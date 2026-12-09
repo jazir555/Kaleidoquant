@@ -1,4 +1,44 @@
-*.gguf
-*.exe
-*.obj
-build*/
+q12h/patches/0001-vulkan-two-device-all-reduce-for-split-mode-tensor-m.patch
+q12h/patches/0002-vulkan-two-device-all-reduce-without-a-CPU-stop-rela.patch
+q12h/patches/0003-vulkan-two-device-all-reduce-ordered-by-host-counter.patch
+q12h/patches/0004-ggml-backend-GGML_META_PROFILE-2-time-the-CPU-s-shar.patch
+q12h/patches/0005-vulkan-run-coopmat1-flash-attention-on-Intel-Xe-with.patch
+q12h/patches/0006-ggml-GGML_TYPE_Q12H-lossless-12.875-bit-storage-for-.patch
+q12h/patches/0007-vulkan-GGML_TYPE_Q12H-dequant-shader-get_rows-and-a-.patch
+q12h/patches/0008-vulkan-q12h-mat-vec-reads-sm-and-the-nibbles-packed-.patch
+q12h/patches/0009-q12h-v2-a-per-block-shift-offset-mode-so-the-mat-vec.patch
+q12h/patches/0010-q12h-fix-dequant-dispatch-workgroup-count-widen-the-.patch
+q12h/patches/0011-vulkan-force-f32-accumulation-for-q12h-in-the-dequan.patch
+q12h/patches/0012-vulkan-choose-the-mul_mat_vec-column-limit-per-devic.patch
+q12h/patches/0013-q11b-lossless-bitplane-type.patch
+q12h/patches/0014-q12kv-flash-attn-and-numcols-hoist.patch
+q12h/patches/0015-sampling-speculative-grammar-active-only.patch
+q12h/results/kv-cost.txt
+q12h/results/perplexity-arc.txt
+q12h/results/q12h-mode-detect.txt
+q12h/results/sycl-control.txt
+Qwen4-35B-A3B.kal7
+Qwen4-35B-A3B-Q4_0.gguf
+Qwen4-35B-A3B-BF16.gguf
+__pycache__/streaming_kaleidoscope.cpython-311.pyc
+__pycache__/kaleidoscope_quant.cpython-311.pyc
+Kaleidoquant q12h/patches/0001-vulkan-two-device-all-reduce-for-split-mode-tensor-m.patch
+Kaleidoquant q12h/patches/0002-vulkan-two-device-all-reduce-without-a-CPU-stop-rela.patch
+Kaleidoquant q12h/patches/0003-vulkan-two-device-all-reduce-ordered-by-host-counter.patch
+Kaleidoquant q12h/patches/0004-ggml-backend-GGML_META_PROFILE-2-time-the-CPU-s-shar.patch
+Kaleidoquant q12h/patches/0005-vulkan-run-coopmat1-flash-attention-on-Intel-Xe-with.patch
+Kaleidoquant q12h/patches/0006-ggml-GGML_TYPE_Q12H-lossless-12.875-bit-storage-for-.patch
+Kaleidoquant q12h/patches/0007-vulkan-GGML_TYPE_Q12H-dequant-shader-get_rows-and-a-.patch
+Kaleidoquant q12h/patches/0008-vulkan-q12h-mat-vec-reads-sm-and-the-nibbles-packed-.patch
+Kaleidoquant q12h/patches/0009-q12h-v2-a-per-block-shift-offset-mode-so-the-mat-vec.patch
+Kaleidoquant q12h/patches/0010-q12h-fix-dequant-dispatch-workgroup-count-widen-the-.patch
+Kaleidoquant q12h/patches/0011-vulkan-force-f32-accumulation-for-q12h-in-the-dequan.patch
+Kaleidoquant q12h/patches/0012-vulkan-choose-the-mul_mat_vec-column-limit-per-devic.patch
+Kaleidoquant q12h/patches/0013-q11b-lossless-bitplane-type.patch
+Kaleidoquant q12h/patches/0015-sampling-speculative-grammar-active-only.patch
+Kaleidoquant q12h/patches/0014-q12kv-flash-attn-and-numcols-hoist.patch
+Kaleidoquant q12h/patches/0013-q11b-lossless-bitplane-type.patch
+Kaleidoquant q12h/results/kv-cost.txt
+Kaleidoquant q12h/results/perplexity-arc.txt
+Kaleidoquant q12h/results/q12h-mode-detect.txt
+Kaleidoquant q12h/results/sycl-control.txt
