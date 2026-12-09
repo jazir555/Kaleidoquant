@@ -719,3 +719,135 @@ EXPORT int encode_kq48_chunk_v2(void *bw_, const uint16_t *d4bits, const int32_t
     }
     return bw->err ? -1 : 0;
 }
+
+/* --- Q12H encode/decode (412-byte blocks, independent per 256 values) --- */
+
+static int cmp_exp_order(const void *pa, const void *pb, void *ctx) {
+    const int32_t *cnt = (const int32_t *)ctx;
+    int a = *(const int *)pa;
+    int b = *(const int *)pb;
+    if (cnt[a] != cnt[b]) return cnt[b] - cnt[a];
+    return a - b;
+}
+
+EXPORT int q12h_encode_chunk(const uint16_t *u16, int64_t n, uint8_t *out, int32_t *block_ok) {
+    if (n < 0 || (n % 256) != 0) return -1;
+    int64_t nb = n / 256;
+    for (int64_t blk = 0; blk < nb; blk++) {
+        uint8_t *o = out + blk * 412;
+        memset(o, 0, 412);
+        block_ok[blk] = 0;
+        const uint16_t *u = u16 + blk * 256;
+        int32_t cnt[256];
+        memset(cnt, 0, sizeof(cnt));
+        int emin = 255, emax = 0, has_ff = 0;
+        uint8_t exps[256];
+        for (int j = 0; j < 256; j++) {
+            int e = (u[j] >> 7) & 0xff;
+            exps[j] = (uint8_t)e;
+            if (e == 0xff) has_ff = 1;
+            cnt[e]++;
+            if (e < emin) emin = e;
+            if (e > emax) emax = e;
+            o[156 + j] = (uint8_t)(((u[j] >> 8) & 0x80u) | (u[j] & 0x7fu));
+        }
+        if (has_ff) continue;
+        uint8_t *lut = o;
+        uint8_t *epos = o + 16;
+        uint16_t *eval_ = (uint16_t *)(o + 20);
+        uint8_t *nib = o + 28;
+        int shift = (emax - emin <= 15 && emin >= 8 && emax <= 254);
+        if (shift) {
+            lut[0] = 0xff;
+            lut[1] = (uint8_t)emin;
+            for (int j = 16; j < 20; j++) epos[j - 16] = 0xff;
+            for (int j = 0; j < 256; j += 2) {
+                int lo = exps[j] - emin;
+                int hi = exps[j + 1] - emin;
+                nib[j >> 1] = (uint8_t)((hi << 4) | lo);
+            }
+            block_ok[blk] = 1;
+            continue;
+        }
+        int present[256];
+        int d = 0;
+        for (int e = 0; e < 256; e++) if (cnt[e] > 0) present[d++] = e;
+        if (d == 0) continue;
+        /* sort present by (-count, exp): insertion sort, d is small */
+        for (int i = 1; i < d; i++) {
+            int v = present[i];
+            int j = i - 1;
+            while (j >= 0 && (cnt[present[j]] < cnt[v] || (cnt[present[j]] == cnt[v] && present[j] > v))) {
+                present[j + 1] = present[j];
+                j--;
+            }
+            present[j + 1] = v;
+        }
+        int topn = d < 16 ? d : 16;
+        int top16[16];
+        for (int i = 0; i < topn; i++) top16[i] = present[i];
+        if (d > 16) {
+            int e255 = exps[255];
+            int in_top = 0;
+            for (int i = 0; i < 16; i++) if (top16[i] == e255) in_top = 1;
+            if (!in_top) {
+                if (cnt[top16[15]] == 1) top16[15] = e255;
+                else continue;
+            }
+        }
+        int32_t inv[256];
+        for (int e = 0; e < 256; e++) inv[e] = -1;
+        for (int i = 0; i < topn; i++) {
+            lut[i] = (uint8_t)top16[i];
+            inv[top16[i]] = i;
+        }
+        for (int i = topn; i < 16; i++) lut[i] = (uint8_t)top16[0];
+        for (int j = 0; j < 4; j++) epos[j] = 0xff;
+        int ne = 0;
+        int fail = 0;
+        uint8_t nibbles[256];
+        for (int j = 0; j < 256; j++) {
+            int ix = inv[exps[j]];
+            if (ix < 0) {
+                if (ne >= 4 || j == 255) { fail = 1; break; }
+                epos[ne] = (uint8_t)j;
+                eval_[ne] = u[j];
+                ne++;
+                nibbles[j] = 0;
+            } else {
+                nibbles[j] = (uint8_t)ix;
+            }
+        }
+        if (fail) continue;
+        for (int j = 0; j < 256; j += 2) nib[j >> 1] = (uint8_t)((nibbles[j + 1] << 4) | nibbles[j]);
+        (void)cmp_exp_order;
+        block_ok[blk] = 1;
+    }
+    return 0;
+}
+
+EXPORT int q12h_decode_chunk(const uint8_t *blocks, int64_t n, uint16_t *u16_out) {
+    if (n < 0 || (n % 256) != 0) return -1;
+    int64_t nb = n / 256;
+    for (int64_t blk = 0; blk < nb; blk++) {
+        const uint8_t *o = blocks + blk * 412;
+        const uint8_t *lut = o;
+        const uint8_t *epos = o + 16;
+        const uint16_t *eval_ = (const uint16_t *)(o + 20);
+        const uint8_t *nib = o + 28;
+        const uint8_t *sm = o + 156;
+        int shift = (lut[0] == 0xff);
+        int base = shift ? lut[1] : 0;
+        uint16_t *u = u16_out + blk * 256;
+        for (int j = 0; j < 256; j++) {
+            int ix = (j & 1) == 0 ? (nib[j >> 1] & 0x0f) : (nib[j >> 1] >> 4);
+            int exp8 = shift ? (base + ix) : lut[ix];
+            u[j] = (uint16_t)(((sm[j] & 0x80u) << 8) | (exp8 << 7) | (sm[j] & 0x7fu));
+        }
+        for (int p = 0; p < 4; p++) {
+            if (epos[p] == 0xff) break;
+            u[epos[p]] = eval_[p];
+        }
+    }
+    return 0;
+}

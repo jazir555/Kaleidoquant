@@ -65,6 +65,10 @@ def _load_lib():
     lib.quantize_q8_chunk.argtypes = [vp, ctypes.c_int64, vp, vp]
     lib.encode_kq48_chunk_v2.restype = ctypes.c_int
     lib.encode_kq48_chunk_v2.argtypes = [vp, vp, vp, vp, vp, ctypes.c_int64, ctypes.c_int64]
+    lib.q12h_encode_chunk.restype = ctypes.c_int
+    lib.q12h_encode_chunk.argtypes = [vp, ctypes.c_int64, vp, vp]
+    lib.q12h_decode_chunk.restype = ctypes.c_int
+    lib.q12h_decode_chunk.argtypes = [vp, ctypes.c_int64, vp]
     return lib
 
 
@@ -767,39 +771,70 @@ def validate_streaming(orig_path, q4_path, kal_path, chunk_elems=1 << 20,
     return {"elapsed": elapsed}
 
 
-def validate_tier3_q12h(orig_path, chunk_elems=1 << 20):
-    """Streaming Q12H encode/decode exactness check over every BF16 tensor."""
+def _q12h_check_task(task):
+    path, data_start, offset, name, start, m = task
+    with open(path, "rb", buffering=0) as f:
+        f.seek(data_start + offset + start * 2)
+        data = read_exact_into(f, m * 2)
+    u = np.ascontiguousarray(np.frombuffer(data, dtype=np.uint16))
+    nb = m // 256
+    enc = np.empty(nb * 412, dtype=np.uint8)
+    ok = np.empty(nb, dtype=np.int32)
+    rc = LIB.q12h_encode_chunk(_ptr(u), m, _ptr(enc), _ptr(ok))
+    if rc != 0:
+        raise k.CodecError(f"C Q12H encode failed for {name!r} at {start}")
+    dec = np.empty(m, dtype=np.uint16)
+    rc = LIB.q12h_decode_chunk(_ptr(enc), m, _ptr(dec))
+    if rc != 0:
+        raise k.CodecError(f"C Q12H decode failed for {name!r} at {start}")
+    mask = np.repeat(ok.astype(bool), 256)
+    if not np.array_equal(dec[mask], u[mask]):
+        raise k.CodecError(f"Q12H tier3 mismatch in {name!r} at {start}")
+    ok_blocks = int(ok.sum())
+    return (ok_blocks * 256, nb - ok_blocks)
+
+
+def validate_tier3_q12h(orig_path, chunk_elems=1 << 20, workers=0):
+    """Parallel C-accelerated Q12H encode/decode exactness check."""
     if chunk_elems % 256 != 0:
         raise ValueError("chunk_elems must be a multiple of 256")
     t0 = time.time()
-    fallback_blocks = 0
-    checked = 0
+    tasks = []
     with open(orig_path, "rb", buffering=0) as f:
         hdr = read_gguf_header(f)
         for info in hdr["infos"]:
             if info["type"] != k.GGML_TYPE_BF16 or len(info["dims"]) < 2 or info["dims"][0] % 256 != 0:
                 continue
             n = int(math.prod(info["dims"]))
-            f.seek(hdr["data_start"] + info["offset"])
             for s in range(0, n, chunk_elems):
                 m = min(chunk_elems, n - s)
-                data = read_exact_into(f, m * 2)
-                u = np.frombuffer(data, dtype=np.uint16)
-                enc = k.encode_ggml_q12h(u)
-                if enc is not None:
-                    if not np.array_equal(k.decode_ggml_q12h(enc, m), u):
-                        raise k.CodecError(f"Q12H tier3 mismatch in {info['name']!r} at {s}")
-                    checked += m
-                else:
-                    for b in range(0, m, 256):
-                        ub = u[b:b + 256]
-                        encb = k.encode_ggml_q12h(ub)
-                        if encb is None:
-                            fallback_blocks += 1
-                            continue
-                        if not np.array_equal(k.decode_ggml_q12h(encb, 256), ub):
-                            raise k.CodecError(f"Q12H tier3 mismatch in {info['name']!r} at {s + b}")
-                        checked += 256
+                if m % 256 != 0:
+                    m = (m // 256) * 256
+                if m <= 0:
+                    continue
+                tasks.append((orig_path, hdr["data_start"], int(info["offset"]), info["name"], int(s), int(m)))
+    checked = 0
+    fallback_blocks = 0
+    if workers == 1:
+        for task in tasks:
+            c, fb = _q12h_check_task(task)
+            checked += c
+            fallback_blocks += fb
+    else:
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        nworkers = workers or min(20, os.cpu_count() or 1)
+        done = 0
+        with ProcessPoolExecutor(max_workers=nworkers) as pool:
+            futs = [pool.submit(_q12h_check_task, task) for task in tasks]
+            for fut in as_completed(futs):
+                c, fb = fut.result()
+                checked += c
+                fallback_blocks += fb
+                done += 1
+                if done % 500 == 0 or done == len(tasks):
+                    print(f"[stream] Q12H tier3 validated {done}/{len(tasks)} chunks "
+                          f"elapsed={time.time() - t0:.1f}s", flush=True)
     elapsed = time.time() - t0
     print(f"[PASS] streaming Q12H tier-3 check: {checked:,} values round-trip exactly; "
           f"{fallback_blocks} block(s) fall back to BF16 in tier 3 ({elapsed:.1f}s)")
@@ -823,13 +858,14 @@ def main(argv=None):
     pv.add_argument("--skip-sidecar-sha", action="store_true")
     pq12 = sub.add_parser("validate-q12h")
     pq12.add_argument("orig")
-    pq12.add_argument("--chunk-elems", type=int, default=1 << 20)
+    pq12.add_argument("--chunk-elems", type=int, default=4 << 20)
+    pq12.add_argument("--workers", type=int, default=0)
     args = ap.parse_args(argv)
     if args.cmd == "quantize":
         quantize_streaming(args.bf16, args.out_q4, args.out_kal, chunk_elems=args.chunk_elems,
                            segment_elems=args.segment_elems)
     elif args.cmd == "validate-q12h":
-        validate_tier3_q12h(args.orig, chunk_elems=args.chunk_elems)
+        validate_tier3_q12h(args.orig, chunk_elems=args.chunk_elems, workers=args.workers)
     else:
         validate_streaming(args.orig, args.q4, args.kal, chunk_elems=args.chunk_elems,
                            check_sidecar_sha=not args.skip_sidecar_sha)
