@@ -1,0 +1,181 @@
+# Kaleidoscope Engram Store — 100% Lossless Inference Design
+
+Goal: run inference with **bit-exact BF16 weights** (hence BF16-identical
+tokens) directly from the lossless Q4 quant pair
+(`*-Q4_0.gguf` + `*.kal7`), without materializing a 111 GB BF16 file.
+
+## What "100% lossless inference" requires
+
+Two independent conditions:
+
+1. **Exact weights** — every value fed to a matvec must be the original
+   BF16 bit pattern.
+2. **Identical kernel numerics** — floating-point accumulation order in
+   the reference BF16 run vs. the lossless run. Same weights through a
+   different kernel can still flip near-tie logits.
+
+Verified baseline: restored-BF16 file + stock llama.cpp satisfied both
+(same SHA-256, same greedy tokens, measured earlier).
+
+## Research grounding
+
+- **Engram (DeepSeek, arXiv:2601.07372)** — conditional memory as a
+  complementary sparsity axis: hashed N-gram → `O(1)` lookup into a
+  massive static table, context-gated fusion. The systems-relevant
+  lesson: **deterministic addressing enables runtime prefetching from
+  host memory with negligible overhead**. Our sidecar already has
+  deterministic addressing (tensor + element offset → segment); the
+  engram store turns that into a tile-addressed materialization cache.
+- **Weight-space programming** (WeightCode arXiv:2611.25476;
+  WeightBench arXiv:2611.18553; WEBench arXiv:2611.37841) — LLMs can
+  *write* executable weight programs/edits that install new behavior
+  into frozen networks. For Kaleidoscope, the sidecar is the natural
+  home for such programs (deltas, adapters), but any program that
+  changes weights breaks the "bit-exact BF16" claim unless it is
+  hash-chained and verified. Exactness first; programmable deltas are
+  an opt-in layer on top.
+- **Weight Space Learning survey (arXiv:2603.10090)** — weights form a
+  structured, learnable domain (hypernetworks/generative models). Not
+  needed for exactness; noted for future sidecar-resident weight
+  generation.
+
+## Candidate inference paths
+
+| Path | Weights exact? | Kernels = stock BF16? | Speed class | Status |
+|---|---|---|---|---|
+| Q4_0 base alone | No (lossy Q4) | n/a | Q4 native (3.5 t/s CPU gen) | Shipped |
+| Restored BF16 file | Yes | Yes | BF16 (1.4 t/s) | Proven token-identical |
+| Tier-3 Q12H/Q11B + q12h-patched llama.cpp | Yes (blocks reconstruct BF16 bits exactly) | No (fused dequant kernels, F32 accumulate) | ~12.875/11.625 bpw bandwidth | Needs empirical token test |
+| **Engram lazy materializer + stock BF16 kernels** | **Yes** | **Yes** | BF16-class warm; cold misses pay sidecar decode | Prototype below |
+
+## EngramStore prototype (this repo: `engram_store.py`)
+
+Lazy, cached, exact tile materialization from Q4+sidecar:
+
+- `get_range(tensor, start, length)` → exact BF16 `uint16` tile
+  (LRU byte-budget cache; verified against the original BF16 file).
+- `prefetch(...)` → async materialization (deterministic addressing).
+- Measured on Qwen4-35B-A3B (single worker):
+  - tile at segment start: **7.4 Melem/s** cold, ~1 ms cached;
+  - MoE expert tile (1M elems, offset 7M): 0.78 s cold (prefix decode);
+  - tile at 100M offset inside a 512M-elem segment: **9.3 s** —
+    prefix decode dominates.
+
+### Key bottleneck → sidecar v2 re-segmentation
+
+KAL7 bitstreams are sequential per segment, so random-access cost is
+`O(tile offset within segment)`. The engram store needs
+**tile-granular segments** (1M–4M elements):
+
+- quantize-time knob: `--segment-elems` (already supported by
+  `streaming_kaleidoscope.py`);
+- entry overhead ~60 B/segment → 55k segments at 1M elems ≈ 3.3 MB;
+- bounded prefix decode ≤ segment size; prefetch granularity = tile.
+
+## Runtime architecture (target)
+
+1. **Loader**: memory-map Q4_0 GGUF + sidecar index; no 111 GB file.
+2. **Engram cache**: LRU of materialized BF16 tiles in RAM
+   (budget-sized, e.g. 8–24 GB), optionally pinned-upload to VRAM.
+3. **Prefetch scheduler**: router/expert-affinity prediction per layer
+   issues tile prefetches one layer ahead; dense tensors (attn, norms)
+   pinned after first touch. MoE sparsity means only active experts
+   are ever materialized per token.
+4. **Kernels**: stock BF16 ggml kernels consume materialized tiles →
+   same numerics as reference BF16 run → token-identical by
+   construction (given identical batching/threading determinism).
+5. **Verification hooks**: per-segment CRCs (present today), optional
+   whole-model binding digest (present today).
+
+Performance model (this machine): single-worker decode ≈ 11 Melem/s,
+20-worker aggregate ≈ 55 Melem/s measured on full restore. Steady-state
+generation cost approaches BF16-mmap speed once the working set
+(hot experts + dense weights) is cached; cold-start cost is one
+materialization pass over the *accessed* weights only — for MoE that
+is a fraction of the 111 GB.
+
+## Roadmap
+
+1. **Re-segment sidecar at tile granularity** (quantize option; keep
+   v1 compatibility via `name#i` entries — already supported).
+2. **Empirically test tier-3 Q12H kernels** (q12h patches 0006/0008/
+   0011: exact dequant, F32 accumulation) vs BF16 tokens — decides
+   whether the fused-kernel path is token-exact in practice.
+3. **llama.cpp engram backend**: replace tensor mmap loads with
+   EngramStore tile fetches; expert-aware prefetch from the router.
+4. **Weight-space programs (optional, opt-in)**: sidecar-resident,
+   hash-chained delta programs applied after exact materialization;
+   exactness claim then applies to `BF16 + program`, verified by hash.
+
+## Empirical results (measured on Qwen4-35B-A3B, this machine)
+
+### Tier-3 Q12H fused kernels: first NOT token-exact, then fixed
+
+Ported q12h patches 0006+0009 (CPU parts) onto llama.cpp b13098
+(type-id collision worked around: F8_E4M3 moved 43→44).
+
+**Old kernel** (scalar F32 accumulation, F32 activations): diverged
+from BF16 at ~token 28 and ran 0.4 t/s. Root causes: (1) activations
+not BF16-rounded as in the stock BF16 path (vec_dot_type was F32),
+(2) accumulation order differed from ggml_vec_dot_bf16.
+
+**Fixed kernel** (`ggml_vec_dot_q12h_f32` rewritten): vec_dot_type =
+BF16 (activations BF16-rounded by the stock machinery, exactly as
+for BF16 weights); each row dequantizes to exact BF16 bits in a
+thread-local scratch buffer; accumulation via stock
+`ggml_vec_dot_bf16`. Result — greedy 64-token completions identical
+(hash `7ee39a51…`) across stock prebuilt BF16, patched BF16 (ubatch
+1), and patched Q12H (ubatch 1 and 128):
+
+| Run (patched binary) | Prompt | Generation |
+|---|---|---|
+| BF16 ubatch 128 | 2.2 t/s | 1.2 t/s |
+| Q12H ubatch 128 | 1.6 t/s | 1.0 t/s |
+| BF16 ubatch 1 | 1.0 t/s | 1.1 t/s |
+| Q12H ubatch 1 | 0.8 t/s | 0.8 t/s |
+
+Caveat: patched-BF16 with ubatch 128 (tiled prompt kernels) diverges
+at token ~55 ("located" vs "sitting") — tiled SGEMM accumulation
+differs; Q12H doesn't take the tiled path and matched stock BF16.
+For guaranteed token-exactness use ubatch 1 (or accept tiled-path
+variance, which also exists between stock builds). Q12H generation
+is ~0.73–0.83× BF16 speed; SIMD dequant is the remaining headroom.
+
+**Fused single-pass AVX2 kernel** (replicating ggml_vec_dot_bf16's
+c1..c4/mul+add/reduction exactly, unpacking on the fly): token-exact
+(hash `7ee39a51…` at ub1) but **slower** — 0.6 t/s gen vs scratch
+path's 0.8 t/s (ub1). Scalar sub-chunk tmp[] builds lose to the simple
+sequential dequant loop. Disabled (`#if 0`) in quants.c; scratch
+path is the measured-best exact kernel.
+
+**Bandwidth bound (why exact ≠ Q4 speed):** CPU decode is bandwidth
+bound. Exact BF16 values must stream ≥ ~11.6 bits/elem in this scheme
+(Q11B 11.625 bpw is the tier-3 floor; Q12H 12.875) vs Q4_0's 4.5.
+Measured gen speeds (this machine): Q4_0 3.5 t/s, BF16 1.2–1.4 t/s,
+Q12H exact 1.0 t/s. Token-exact inference at Q4 speed is information-
+theoretically impossible here; the achievable exact target is
+BF16-class speed. Remaining levers: SIMD-vectorized dequant loop,
+Q11B tier-3 (10% less bandwidth than Q12H), GPU offload.
+
+### Engram v2 sidecar (tile = 4M elems): built and validated
+
+`resegment_sidecar` produced `Qwen4-35B-A3B-engram.kal7`
+(48,954,093,354 bytes, 13,464 entries) from the v1 sidecar + BF16 +
+Q4_0 in 774 s (20 workers). EngramStore tile latency on v2:
+
+- arbitrary-offset tile (100M into tensor): **0.12 s cold** (was 9.3 s
+  on 512M segments — 77×), exact; ~1 ms cached.
+- full restore from v2 verified by SHA-256 against the original BF16.
+- Restore performance: unbatched v2 restore projected ~48 min
+  (per-tile task overhead + scattered IO). Batched restore (64
+  consecutive tiles/worker, persistent handles) measured **915 s**
+  total (60.7 Melem/s) including a since-optimized 385 s setup phase
+  (blob-header re-reads; index scan now captures headers inline,
+  6.2 s). Projected optimized total ≈ 540 s, vs 5,648 s for the
+  original sequential restore (~10×).
+
+## Non-goals
+
+- Learned/predictive weight reconstruction (breaks bit-exactness).
+- Decompressing the whole sidecar at inference start (that is just
+  the 17-minute restore under another name).

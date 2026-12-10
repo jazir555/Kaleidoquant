@@ -42,3 +42,5 @@ Kaleidoquant q12h/results/kv-cost.txt
 Kaleidoquant q12h/results/perplexity-arc.txt
 Kaleidoquant q12h/results/q12h-mode-detect.txt
 Kaleidoquant q12h/results/sycl-control.txt
+Qwen4-35B-A3B-Q12H.gguf
+Qwen4-35B-A3B-engram.kal7

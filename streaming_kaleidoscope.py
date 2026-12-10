@@ -35,7 +35,15 @@ def _load_lib():
                     os.add_dll_directory(cand)
                 except OSError:
                     pass
-    lib = ctypes.CDLL(str(_DLL))
+    lib = None
+    for _attempt in range(10):
+        try:
+            lib = ctypes.CDLL(str(_DLL))
+            break
+        except OSError:
+            if _attempt == 9:
+                raise
+            time.sleep(0.5)
     vp = ctypes.c_void_p
     lib.bw_init.argtypes = [vp]
     lib.bw_set_buf.argtypes = [vp, vp, ctypes.c_size_t]
@@ -497,15 +505,21 @@ def quantize_streaming(bf16_path, q4_path, kal_path, chunk_elems=1 << 20, segmen
 class BodyReader:
     """Random-access sidecar blob body with a C BitReader state."""
 
-    def __init__(self, path, body_offset, body_len):
-        self.f = open(path, "rb", buffering=0)
+    def __init__(self, path, body_offset, body_len, handle=None):
+        if handle is not None:
+            self.f = handle
+            self._own = False
+        else:
+            self.f = open(path, "rb", buffering=0)
+            self._own = True
         self.f.seek(body_offset)
         self.remaining_file = int(body_len)
         self.buf = bytearray()
         self.state = BRState()
 
     def close(self):
-        self.f.close()
+        if self._own:
+            self.f.close()
 
     def ensure(self, needed):
         while len(self.buf) < needed and self.remaining_file > 0:
@@ -560,8 +574,12 @@ def _read_sidecar_index(kal_path, q4_meta, q4_align, q4_names):
             blobs = {}
             for key in ("t_q8", "t_bf16"):
                 blob_len, blob_crc = struct.unpack("<II", read_exact_into(f, 8))
-                blobs[key] = {"offset": f.tell(), "len": blob_len, "crc": blob_crc}
-                f.seek(f.tell() + blob_len)
+                blob_off = f.tell()
+                _magic, seg_len, _bb, payload_crc = struct.unpack(
+                    BLOB_HDR_FMT, read_exact_into(f, 18))
+                blobs[key] = {"offset": blob_off, "len": blob_len, "crc": blob_crc,
+                              "seg_len": int(seg_len), "payload_crc": int(payload_crc)}
+                f.seek(blob_off + blob_len)
             entries[name] = {"orig_type": orig_type, "blobs": blobs}
     return {
         "binding": binding, "pref": pref, "patch": patch,
@@ -841,6 +859,850 @@ def validate_tier3_q12h(orig_path, chunk_elems=1 << 20, workers=0):
     return {"checked": checked, "fallback_blocks": fallback_blocks, "elapsed": elapsed}
 
 
+def _restore_segment_task(task):
+    (q4_path, kal_path, out_path, q4_off, out_off, seg_len, b48_off, b48_len,
+     b4_off, b4_len, crc48_hdr, crc4_hdr, chunk_elems, name) = task
+    fq = open(q4_path, "rb", buffering=0)
+    fo = open(out_path, "r+b", buffering=0)
+    r48 = BodyReader(kal_path, b48_off + 18, b48_len - 18)
+    r4 = BodyReader(kal_path, b4_off + 18, b4_len - 18)
+    crc_q8 = 0
+    crc_u16 = 0
+    try:
+        fq.seek(q4_off)
+        fo.seek(out_off)
+        for s in range(0, seg_len, chunk_elems):
+            m = min(chunk_elems, seg_len - s)
+            q4chunk = read_exact_into(fq, (m // 32) * 18)
+            d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
+            pred = pred_bits(d4_f64)
+            d8bits_out = np.empty(m // 32, dtype=np.uint16)
+            q8out = np.empty(m, dtype=np.int32)
+            r48.ensure(8 * m + 65536)
+            arr48 = r48.set_buf()
+            rc = LIB.decode_kq48_chunk(
+                r48.state.p, _ptr(pred),
+                _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
+                _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                _ptr(d8bits_out), _ptr(q8out), m, 256,
+            )
+            if rc != 0 or LIB.br_error(r48.state.p):
+                raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+            r48.consume()
+            crc_q8 = zlib.crc32(pack_q8_from_bits(d8bits_out, q8out), crc_q8)
+            u16_out = np.empty(m, dtype=np.uint16)
+            r4.ensure(8 * m + 65536)
+            arr4 = r4.set_buf()
+            rc = LIB.decode_kal4_chunk(
+                r4.state.p, _ptr(d8bits_out), _ptr(q8out), _ptr(u16_out), m, 256
+            )
+            if rc != 0 or LIB.br_error(r4.state.p):
+                raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+            r4.consume()
+            chunk_bytes = u16_out.tobytes()
+            crc_u16 = zlib.crc32(chunk_bytes, crc_u16)
+            fo.write(chunk_bytes)
+        r48.finish()
+        r4.finish()
+    finally:
+        r48.close()
+        r4.close()
+        fq.close()
+        fo.close()
+    if (crc_q8 & 0xFFFFFFFF) != crc48_hdr:
+        raise k.CodecError(f"Tensor {name!r} KQ48 payload CRC mismatch")
+    if (crc_u16 & 0xFFFFFFFF) != crc4_hdr:
+        raise k.CodecError(f"Tensor {name!r} KAL4 payload CRC mismatch")
+    return (name, seg_len)
+
+
+def _restore_batch_task(batch):
+    """Decode a run of consecutive segments with persistent file handles."""
+    total_elems = 0
+    fq = fo = kal48 = kal4 = None
+    try:
+        for (q4_path, kal_path, out_path, q4_off, out_off, seg_len, b48_off, b48_len,
+             b4_off, b4_len, crc48_hdr, crc4_hdr, chunk_elems, name) in batch:
+            if fq is None:
+                fq = open(q4_path, "rb", buffering=0)
+                fo = open(out_path, "r+b", buffering=0)
+                kal48 = open(kal_path, "rb", buffering=0)
+                kal4 = open(kal_path, "rb", buffering=0)
+            r48 = BodyReader(kal_path, b48_off + 18, b48_len - 18, handle=kal48)
+            r4 = BodyReader(kal_path, b4_off + 18, b4_len - 18, handle=kal4)
+            crc_q8 = 0
+            crc_u16 = 0
+            try:
+                fq.seek(q4_off)
+                fo.seek(out_off)
+                for s in range(0, seg_len, chunk_elems):
+                    m = min(chunk_elems, seg_len - s)
+                    q4chunk = read_exact_into(fq, (m // 32) * 18)
+                    d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
+                    pred = pred_bits(d4_f64)
+                    d8bits_out = np.empty(m // 32, dtype=np.uint16)
+                    q8out = np.empty(m, dtype=np.int32)
+                    r48.ensure(8 * m + 65536)
+                    arr48 = r48.set_buf()
+                    rc = LIB.decode_kq48_chunk(
+                        r48.state.p, _ptr(pred),
+                        _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
+                        _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                        _ptr(d8bits_out), _ptr(q8out), m, 256,
+                    )
+                    if rc != 0 or LIB.br_error(r48.state.p):
+                        raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+                    r48.consume()
+                    crc_q8 = zlib.crc32(pack_q8_from_bits(d8bits_out, q8out), crc_q8)
+                    u16_out = np.empty(m, dtype=np.uint16)
+                    r4.ensure(8 * m + 65536)
+                    arr4 = r4.set_buf()
+                    rc = LIB.decode_kal4_chunk(
+                        r4.state.p, _ptr(d8bits_out), _ptr(q8out), _ptr(u16_out), m, 256
+                    )
+                    if rc != 0 or LIB.br_error(r4.state.p):
+                        raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+                    r4.consume()
+                    chunk_bytes = u16_out.tobytes()
+                    crc_u16 = zlib.crc32(chunk_bytes, crc_u16)
+                    fo.write(chunk_bytes)
+                r48.finish()
+                r4.finish()
+            finally:
+                r48.close()
+                r4.close()
+            if (crc_q8 & 0xFFFFFFFF) != crc48_hdr:
+                raise k.CodecError(f"Tensor {name!r} KQ48 payload CRC mismatch")
+            if (crc_u16 & 0xFFFFFFFF) != crc4_hdr:
+                raise k.CodecError(f"Tensor {name!r} KAL4 payload CRC mismatch")
+            total_elems += seg_len
+    finally:
+        for fh in (fq, fo, kal48, kal4):
+            if fh is not None:
+                fh.close()
+    return (len(batch), total_elems)
+
+
+def restore_streaming_parallel(q4_path, kal_path, out_path, chunk_elems=4 << 20,
+                               workers=0, skip_binding=False):
+    """Parallel tier-4 restore; segments decode in worker processes.
+
+    Inference never uses this path: llama.cpp runs the plain Q4_0 GGUF at
+    native Q4 speed and never touches the sidecar.  This restore exists to
+    prove (and materialize) bit-exact BF16 on demand.
+    """
+    if chunk_elems % 256 != 0:
+        raise ValueError("chunk_elems must be a multiple of 256")
+    t0 = time.time()
+    with open(q4_path, "rb", buffering=0) as fq4:
+        qhdr = read_gguf_header(fq4)
+        q4_by_name = {t["name"]: t for t in qhdr["infos"]}
+        index = _read_sidecar_index(
+            kal_path, qhdr["meta"], qhdr["align"], [t["name"] for t in qhdr["infos"]]
+        )
+        entries = index["entries"]
+        bf_meta = index["bf_meta"]
+        bf_align = index["bf_align"]
+        bf_names = index["bf_names"]
+        raw_fb = index["raw_fallbacks"]
+        if not skip_binding:
+            if _stream_binding_digest(q4_path, qhdr) != index["binding"]:
+                raise k.CodecError("KAL7 binding digest mismatch")
+            print("[PASS] KAL7 binding digest matches Q4 GGUF", flush=True)
+
+        out_infos = []
+        for name in bf_names:
+            if name in raw_fb:
+                ot, odims, _odata = raw_fb[name]
+                out_infos.append({"name": name, "dims": list(odims), "type": ot,
+                                  "out_nbytes": k.ggml_nbytes(ot, odims)})
+            elif name in entries or f"{name}#0" in entries:
+                seg0 = entries.get(name) or entries[f"{name}#0"]
+                dims = list(q4_by_name[name]["dims"])
+                out_infos.append({"name": name, "dims": dims, "type": seg0["orig_type"],
+                                  "out_nbytes": int(math.prod(dims)) * 2})
+            else:
+                qi = q4_by_name[name]
+                out_infos.append({"name": name, "dims": list(qi["dims"]), "type": qi["type"],
+                                  "out_nbytes": int(qi["nbytes"])})
+        dummy = [dict(t, offset=0) for t in out_infos]
+        header_len = len(serialize_header(bf_meta, dummy, bf_align))
+        data_start = align_up(header_len, bf_align)
+        for t, off in zip(out_infos, aligned_offsets(out_infos, bf_align)):
+            t["offset"] = off
+        total_size = data_start + (out_infos[-1]["offset"] + align_up(int(out_infos[-1]["out_nbytes"]), bf_align) if out_infos else 0)
+
+        # Create output, write header, pre-size (zero-filled) for segment writes.
+        with open(out_path, "w+b", buffering=0) as fout:
+            fout.write(serialize_header(bf_meta, out_infos, bf_align))
+            pad = data_start - fout.tell()
+            if pad > 0:
+                fout.write(b"\x00" * pad)
+            fout.truncate(total_size)
+
+        # Build segment tasks (blob headers already captured by the index scan).
+        tasks = []
+        copies = []  # (name, out_file_offset, kind, payload)
+        if True:
+            for info in out_infos:
+                name = info["name"]
+                out_off = data_start + info["offset"]
+                seg_entries = []
+                if name in entries:
+                    seg_entries = [entries[name]]
+                else:
+                    si = 0
+                    while f"{name}#{si}" in entries:
+                        seg_entries.append(entries[f"{name}#{si}"])
+                        si += 1
+                if seg_entries:
+                    qinfo = q4_by_name[name]
+                    q_tensor_off = qhdr["data_start"] + qinfo["offset"]
+                    seg_start = 0
+                    for entry in seg_entries:
+                        b48 = entry["blobs"]["t_q8"]
+                        b4 = entry["blobs"]["t_bf16"]
+                        seg_len = b48["seg_len"]
+                        crc48_hdr = b48["payload_crc"]
+                        crc4_hdr = b4["payload_crc"]
+                        tasks.append((
+                            q4_path, kal_path, out_path,
+                            q_tensor_off + (seg_start // 32) * 18,
+                            out_off + seg_start * 2,
+                            int(seg_len), int(b48["offset"]), int(b48["len"]),
+                            int(b4["offset"]), int(b4["len"]),
+                            int(crc48_hdr), int(crc4_hdr), int(chunk_elems), name,
+                        ))
+                        seg_start += int(seg_len)
+                elif name in raw_fb:
+                    copies.append((name, out_off, "raw", raw_fb[name][2]))
+                else:
+                    qi = q4_by_name[name]
+                    copies.append((name, out_off, "copy",
+                                   (qhdr["data_start"] + qi["offset"], int(qi["nbytes"]))))
+
+        nworkers = workers or min(20, os.cpu_count() or 1)
+        done_elems = 0
+        done_tasks = 0
+        total_elems = sum(t[5] for t in tasks)
+        # Batch consecutive tiles per worker: sequential IO + persistent handles.
+        batch_tiles = 64 if len(tasks) > 2000 else 1
+        batches = [tasks[i:i + batch_tiles] for i in range(0, len(tasks), batch_tiles)]
+        print(f"[restore] {len(tasks)} segments in {len(batches)} batches, {total_elems:,} elements, "
+              f"workers={nworkers}, binding+setup elapsed={time.time() - t0:.1f}s", flush=True)
+        if nworkers == 1:
+            for batch in batches:
+                _nb, seg_elems = _restore_batch_task(batch)
+                done_elems += seg_elems
+                done_tasks += _nb
+                if done_tasks % 500 == 0 or done_tasks >= len(tasks):
+                    print(f"[restore] {done_tasks}/{len(tasks)} segments "
+                          f"elapsed={time.time() - t0:.1f}s", flush=True)
+        else:
+            from concurrent.futures import ProcessPoolExecutor, as_completed
+
+            with ProcessPoolExecutor(max_workers=nworkers) as pool:
+                futs = [pool.submit(_restore_batch_task, batch) for batch in batches]
+                for fut in as_completed(futs):
+                    _nb, seg_elems = fut.result()
+                    done_elems += seg_elems
+                    done_tasks += _nb
+                    if done_tasks % 500 == 0 or done_tasks >= len(tasks):
+                        print(f"[restore] {done_tasks}/{len(tasks)} segments "
+                              f"elapsed={time.time() - t0:.1f}s", flush=True)
+
+        # Sequential verbatim copies (small F32/copied tensors).
+        if copies:
+            with open(out_path, "r+b", buffering=0) as fout:
+                for _name, out_off, kind, payload in copies:
+                    fout.seek(out_off)
+                    if kind == "raw":
+                        fout.write(payload)
+                    else:
+                        src_off, nbytes = payload
+                        fq4.seek(src_off)
+                        remaining = nbytes
+                        while remaining > 0:
+                            data = read_exact_into(fq4, min(8 << 20, remaining))
+                            fout.write(data)
+                            remaining -= len(data)
+    elapsed = time.time() - t0
+    size = os.path.getsize(out_path)
+    rate = total_elems / elapsed if elapsed > 0 else 0.0
+    print(f"[PASS] parallel tier-4 restore wrote BF16 GGUF ({size:,} bytes) in {elapsed:.1f}s "
+          f"({rate / 1e6:.1f} Melem/s)")
+    return {"size": size, "elapsed": elapsed, "elems": total_elems}
+
+
+def _tier3_segment_task(task):
+    (q4_path, kal_path, out_path, q4_off, out_off, seg_len, b48_off, b48_len,
+     b4_off, b4_len, chunk_elems, mode, name) = task
+    fq = open(q4_path, "rb", buffering=0)
+    fo = open(out_path, "r+b", buffering=0)
+    r48 = BodyReader(kal_path, b48_off + 18, b48_len - 18)
+    r4 = BodyReader(kal_path, b4_off + 18, b4_len - 18)
+    try:
+        fq.seek(q4_off)
+        fo.seek(out_off)
+        for s in range(0, seg_len, chunk_elems):
+            m = min(chunk_elems, seg_len - s)
+            q4chunk = read_exact_into(fq, (m // 32) * 18)
+            d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
+            pred = pred_bits(d4_f64)
+            d8o = np.empty(m // 32, dtype=np.uint16)
+            q8o = np.empty(m, dtype=np.int32)
+            r48.ensure(8 * m + 65536)
+            arr48 = r48.set_buf()
+            rc = LIB.decode_kq48_chunk(
+                r48.state.p, _ptr(pred),
+                _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
+                _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                _ptr(d8o), _ptr(q8o), m, 256,
+            )
+            if rc != 0 or LIB.br_error(r48.state.p):
+                raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+            r48.consume()
+            u16_out = np.empty(m, dtype=np.uint16)
+            r4.ensure(8 * m + 65536)
+            arr4 = r4.set_buf()
+            rc = LIB.decode_kal4_chunk(
+                r4.state.p, _ptr(d8o), _ptr(q8o), _ptr(u16_out), m, 256
+            )
+            if rc != 0 or LIB.br_error(r4.state.p):
+                raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+            r4.consume()
+            u16_out = np.ascontiguousarray(u16_out)
+            if mode == "bf16":
+                fo.write(u16_out.tobytes())
+            else:
+                nb = m // 256
+                enc = np.empty(nb * 412, dtype=np.uint8)
+                ok = np.empty(nb, dtype=np.int32)
+                rc = LIB.q12h_encode_chunk(_ptr(u16_out), m, _ptr(enc), _ptr(ok))
+                if rc != 0 or not np.all(ok):
+                    raise k.CodecError(f"Q12H encode failed for tensor {name!r} at {s}")
+                fo.write(enc.tobytes())
+        r48.finish()
+        r4.finish()
+    finally:
+        r48.close()
+        r4.close()
+        fq.close()
+        fo.close()
+    return (name, seg_len)
+
+
+def _tier3_batch_task(batch):
+    """Decode+encode a run of consecutive segments with persistent handles."""
+    total_elems = 0
+    fq = fo = kal48 = kal4 = None
+    try:
+        for (q4_path, kal_path, out_path, q4_off, out_off, seg_len, b48_off, b48_len,
+             b4_off, b4_len, chunk_elems, mode, name) in batch:
+            if fq is None:
+                fq = open(q4_path, "rb", buffering=0)
+                fo = open(out_path, "r+b", buffering=0)
+                kal48 = open(kal_path, "rb", buffering=0)
+                kal4 = open(kal_path, "rb", buffering=0)
+            r48 = BodyReader(kal_path, b48_off + 18, b48_len - 18, handle=kal48)
+            r4 = BodyReader(kal_path, b4_off + 18, b4_len - 18, handle=kal4)
+            try:
+                fq.seek(q4_off)
+                fo.seek(out_off)
+                for s in range(0, seg_len, chunk_elems):
+                    m = min(chunk_elems, seg_len - s)
+                    q4chunk = read_exact_into(fq, (m // 32) * 18)
+                    d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
+                    pred = pred_bits(d4_f64)
+                    d8o = np.empty(m // 32, dtype=np.uint16)
+                    q8o = np.empty(m, dtype=np.int32)
+                    r48.ensure(8 * m + 65536)
+                    arr48 = r48.set_buf()
+                    rc = LIB.decode_kq48_chunk(
+                        r48.state.p, _ptr(pred),
+                        _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
+                        _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                        _ptr(d8o), _ptr(q8o), m, 256,
+                    )
+                    if rc != 0 or LIB.br_error(r48.state.p):
+                        raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+                    r48.consume()
+                    u16_out = np.empty(m, dtype=np.uint16)
+                    r4.ensure(8 * m + 65536)
+                    arr4 = r4.set_buf()
+                    rc = LIB.decode_kal4_chunk(
+                        r4.state.p, _ptr(d8o), _ptr(q8o), _ptr(u16_out), m, 256
+                    )
+                    if rc != 0 or LIB.br_error(r4.state.p):
+                        raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+                    r4.consume()
+                    u16_out = np.ascontiguousarray(u16_out)
+                    if mode == "bf16":
+                        fo.write(u16_out.tobytes())
+                    else:
+                        nb = m // 256
+                        enc = np.empty(nb * 412, dtype=np.uint8)
+                        ok = np.empty(nb, dtype=np.int32)
+                        rc = LIB.q12h_encode_chunk(_ptr(u16_out), m, _ptr(enc), _ptr(ok))
+                        if rc != 0 or not np.all(ok):
+                            raise k.CodecError(f"Q12H encode failed for tensor {name!r} at {s}")
+                        fo.write(enc.tobytes())
+                r48.finish()
+                r4.finish()
+            finally:
+                r48.close()
+                r4.close()
+            total_elems += seg_len
+    finally:
+        for fh in (fq, fo, kal48, kal4):
+            if fh is not None:
+                fh.close()
+    return (len(batch), total_elems)
+
+
+def emit_tier3_streaming(q4_path, kal_path, out_path, chunk_elems=4 << 20,
+                         workers=0, skip_binding=False):
+    """Parallel tier-3 emit: Q4+sidecar -> GGUF with Q12H tensors (exact BF16
+    values, 12.875 bpw) where ne0%256==0, BF16 elsewhere."""
+    if chunk_elems % 256 != 0:
+        raise ValueError("chunk_elems must be a multiple of 256")
+    t0 = time.time()
+    with open(q4_path, "rb", buffering=0) as fq4:
+        qhdr = read_gguf_header(fq4)
+        q4_by_name = {t["name"]: t for t in qhdr["infos"]}
+        index = _read_sidecar_index(
+            kal_path, qhdr["meta"], qhdr["align"], [t["name"] for t in qhdr["infos"]]
+        )
+        entries = index["entries"]
+        bf_names = index["bf_names"]
+        raw_fb = index["raw_fallbacks"]
+        if not skip_binding:
+            if _stream_binding_digest(q4_path, qhdr) != index["binding"]:
+                raise k.CodecError("KAL7 binding digest mismatch")
+            print("[PASS] KAL7 binding digest matches Q4 GGUF", flush=True)
+        bf_align = index["bf_align"]
+        out_meta = [
+            (key, et, 42 if key == "general.file_type" else v)
+            for key, et, v in index["bf_meta"]
+        ]
+        if not any(key == "general.file_type" for key, _, _ in out_meta):
+            out_meta.append(("general.file_type", k.MVT_UINT32, 42))
+
+        def seg_entries_for(name):
+            if name in entries:
+                return [entries[name]]
+            lst = []
+            si = 0
+            while f"{name}#{si}" in entries:
+                lst.append(entries[f"{name}#{si}"])
+                si += 1
+            return lst
+
+        out_infos = []
+        modes = {}
+        for name in bf_names:
+            if name in raw_fb:
+                ot, odims, _odata = raw_fb[name]
+                out_infos.append({"name": name, "dims": list(odims), "type": ot,
+                                  "out_nbytes": k.ggml_nbytes(ot, odims)})
+                modes[name] = "copy"
+                continue
+            seg_entries = seg_entries_for(name)
+            if seg_entries:
+                dims = list(q4_by_name[name]["dims"])
+                n = int(math.prod(dims))
+                if dims[0] % 256 == 0 and n % 256 == 0:
+                    modes[name] = "q12"
+                    out_infos.append({"name": name, "dims": dims, "type": k.GGML_TYPE_Q12H,
+                                      "out_nbytes": (n // 256) * 412})
+                else:
+                    modes[name] = "bf16"
+                    out_infos.append({"name": name, "dims": dims, "type": k.GGML_TYPE_BF16,
+                                      "out_nbytes": n * 2})
+            else:
+                qi = q4_by_name[name]
+                modes[name] = "copy"
+                out_infos.append({"name": name, "dims": list(qi["dims"]), "type": qi["type"],
+                                  "out_nbytes": int(qi["nbytes"])})
+        dummy = [dict(t, offset=0) for t in out_infos]
+        header_len = len(serialize_header(out_meta, dummy, bf_align))
+        data_start = align_up(header_len, bf_align)
+        for t, off in zip(out_infos, aligned_offsets(out_infos, bf_align)):
+            t["offset"] = off
+        total_size = data_start + (out_infos[-1]["offset"] + align_up(int(out_infos[-1]["out_nbytes"]), bf_align) if out_infos else 0)
+
+        with open(out_path, "w+b", buffering=0) as fout:
+            fout.write(serialize_header(out_meta, out_infos, bf_align))
+            pad = data_start - fout.tell()
+            if pad > 0:
+                fout.write(b"\x00" * pad)
+            fout.truncate(total_size)
+
+        tasks = []
+        copies = []
+        if True:
+            for info in out_infos:
+                name = info["name"]
+                out_off = data_start + info["offset"]
+                if modes[name] == "copy":
+                    if name in raw_fb:
+                        copies.append((name, out_off, "raw", raw_fb[name][2]))
+                    else:
+                        qi = q4_by_name[name]
+                        copies.append((name, out_off, "copy",
+                                       (qhdr["data_start"] + qi["offset"], int(qi["nbytes"]))))
+                    continue
+                qinfo = q4_by_name[name]
+                q_tensor_off = qhdr["data_start"] + qinfo["offset"]
+                seg_start = 0
+                for entry in seg_entries_for(name):
+                    b48 = entry["blobs"]["t_q8"]
+                    b4 = entry["blobs"]["t_bf16"]
+                    seg_len = int(b48["seg_len"])
+                    if modes[name] == "q12":
+                        seg_out_off = out_off + (seg_start // 256) * 412
+                    else:
+                        seg_out_off = out_off + seg_start * 2
+                    tasks.append((
+                        q4_path, kal_path, out_path,
+                        q_tensor_off + (seg_start // 32) * 18,
+                        seg_out_off, seg_len,
+                        int(b48["offset"]), int(b48["len"]),
+                        int(b4["offset"]), int(b4["len"]),
+                        int(chunk_elems), modes[name], name,
+                    ))
+                    seg_start += seg_len
+
+        nworkers = workers or min(20, os.cpu_count() or 1)
+        batch_tiles = 64 if len(tasks) > 2000 else 1
+        batches = [tasks[i:i + batch_tiles] for i in range(0, len(tasks), batch_tiles)]
+        print(f"[tier3] {len(tasks)} segments in {len(batches)} batches, workers={nworkers}, "
+              f"binding+setup elapsed={time.time() - t0:.1f}s", flush=True)
+        done = 0
+        if nworkers == 1:
+            for batch in batches:
+                _nb, _ne = _tier3_batch_task(batch)
+                done += _nb
+                if done % 500 == 0 or done >= len(tasks):
+                    print(f"[tier3] {done}/{len(tasks)} elapsed={time.time() - t0:.1f}s", flush=True)
+        else:
+            from concurrent.futures import ProcessPoolExecutor, as_completed
+
+            with ProcessPoolExecutor(max_workers=nworkers) as pool:
+                futs = [pool.submit(_tier3_batch_task, batch) for batch in batches]
+                for fut in as_completed(futs):
+                    _nb, _ne = fut.result()
+                    done += _nb
+                    if done % 500 == 0 or done >= len(tasks):
+                        print(f"[tier3] {done}/{len(tasks)} elapsed={time.time() - t0:.1f}s", flush=True)
+
+        if copies:
+            with open(out_path, "r+b", buffering=0) as fout:
+                for _name, out_off, kind, payload in copies:
+                    fout.seek(out_off)
+                    if kind == "raw":
+                        fout.write(payload)
+                    else:
+                        src_off, nbytes = payload
+                        fq4.seek(src_off)
+                        remaining = nbytes
+                        while remaining > 0:
+                            data = read_exact_into(fq4, min(8 << 20, remaining))
+                            fout.write(data)
+                            remaining -= len(data)
+    elapsed = time.time() - t0
+    size = os.path.getsize(out_path)
+    print(f"[PASS] tier-3 Q12H GGUF written ({size:,} bytes) in {elapsed:.1f}s")
+    return {"size": size, "elapsed": elapsed}
+
+
+def restore_streaming(q4_path, kal_path, out_path, chunk_elems=1 << 20):
+    """Streaming tier-4 restore: Q4 GGUF + KAL7 sidecar -> exact BF16 GGUF."""
+    if chunk_elems % 256 != 0:
+        raise ValueError("chunk_elems must be a multiple of 256")
+    t0 = time.time()
+    with open(q4_path, "rb", buffering=0) as fq4:
+        qhdr = read_gguf_header(fq4)
+        q4_by_name = {t["name"]: t for t in qhdr["infos"]}
+        index = _read_sidecar_index(
+            kal_path, qhdr["meta"], qhdr["align"], [t["name"] for t in qhdr["infos"]]
+        )
+        entries = index["entries"]
+        bf_meta = index["bf_meta"]
+        bf_align = index["bf_align"]
+        bf_names = index["bf_names"]
+        raw_fb = index["raw_fallbacks"]
+        if _stream_binding_digest(q4_path, qhdr) != index["binding"]:
+            raise k.CodecError("KAL7 binding digest mismatch")
+        print("[PASS] KAL7 binding digest matches Q4 GGUF", flush=True)
+
+        out_infos = []
+        for name in bf_names:
+            if name in raw_fb:
+                ot, odims, _odata = raw_fb[name]
+                out_infos.append({"name": name, "dims": list(odims), "type": ot,
+                                  "out_nbytes": k.ggml_nbytes(ot, odims)})
+            elif name in entries or any(f"{name}#0" in entries for _ in [0]) or f"{name}#0" in entries:
+                seg0 = entries.get(name) or entries[f"{name}#0"]
+                dims = list(q4_by_name[name]["dims"])
+                out_infos.append({"name": name, "dims": dims, "type": seg0["orig_type"],
+                                  "out_nbytes": int(math.prod(dims)) * 2})
+            else:
+                qi = q4_by_name[name]
+                out_infos.append({"name": name, "dims": list(qi["dims"]), "type": qi["type"],
+                                  "out_nbytes": int(qi["nbytes"])})
+        dummy = [dict(t, offset=0) for t in out_infos]
+        header_len = len(serialize_header(bf_meta, dummy, bf_align))
+        data_start = align_up(header_len, bf_align)
+        for t, off in zip(out_infos, aligned_offsets(out_infos, bf_align)):
+            t["offset"] = off
+
+        with open(out_path, "w+b", buffering=0) as fout:
+            fout.write(serialize_header(bf_meta, out_infos, bf_align))
+            pad = data_start - fout.tell()
+            if pad > 0:
+                fout.write(b"\x00" * pad)
+            for idx, info in enumerate(out_infos):
+                name = info["name"]
+                target = data_start + info["offset"]
+                if fout.tell() < target:
+                    fout.write(b"\x00" * (target - fout.tell()))
+                seg_entries = []
+                seg_keys = []
+                if name in entries:
+                    seg_entries = [entries[name]]
+                    seg_keys = [name]
+                else:
+                    si = 0
+                    while f"{name}#{si}" in entries:
+                        seg_keys.append(f"{name}#{si}")
+                        seg_entries.append(entries[f"{name}#{si}"])
+                        si += 1
+                if seg_entries:
+                    qinfo = q4_by_name[name]
+                    fq4.seek(qhdr["data_start"] + qinfo["offset"])
+                    for entry in seg_entries:
+                        b48 = entry["blobs"]["t_q8"]
+                        b4 = entry["blobs"]["t_bf16"]
+                        with open(kal_path, "rb", buffering=0) as f:
+                            f.seek(b48["offset"])
+                            _m48, seg_len, _b48, crc48_hdr = struct.unpack(
+                                BLOB_HDR_FMT, read_exact_into(f, 18))
+                            f.seek(b4["offset"])
+                            _m4, _n4, _b4len, crc4_hdr = struct.unpack(
+                                BLOB_HDR_FMT, read_exact_into(f, 18))
+                        reader48 = BodyReader(kal_path, b48["offset"] + 18, b48["len"] - 18)
+                        reader4 = BodyReader(kal_path, b4["offset"] + 18, b4["len"] - 18)
+                        crc_q8 = 0
+                        crc_u16 = 0
+                        try:
+                            for s in range(0, seg_len, chunk_elems):
+                                m = min(chunk_elems, seg_len - s)
+                                q4chunk = read_exact_into(fq4, (m // 32) * 18)
+                                d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
+                                pred = pred_bits(d4_f64)
+                                d8bits_out = np.empty(m // 32, dtype=np.uint16)
+                                q8out = np.empty(m, dtype=np.int32)
+                                reader48.ensure(16 * m + 65536)
+                                arr48 = reader48.set_buf()
+                                rc = LIB.decode_kq48_chunk(
+                                    reader48.state.p, _ptr(pred),
+                                    _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
+                                    _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                                    _ptr(d8bits_out), _ptr(q8out), m, 256,
+                                )
+                                if rc != 0 or LIB.br_error(reader48.state.p):
+                                    raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+                                reader48.consume()
+                                crc_q8 = zlib.crc32(pack_q8_from_bits(d8bits_out, q8out), crc_q8)
+                                u16_out = np.empty(m, dtype=np.uint16)
+                                reader4.ensure(16 * m + 65536)
+                                arr4 = reader4.set_buf()
+                                rc = LIB.decode_kal4_chunk(
+                                    reader4.state.p, _ptr(d8bits_out), _ptr(q8out), _ptr(u16_out), m, 256
+                                )
+                                if rc != 0 or LIB.br_error(reader4.state.p):
+                                    raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+                                reader4.consume()
+                                chunk_bytes = u16_out.tobytes()
+                                crc_u16 = zlib.crc32(chunk_bytes, crc_u16)
+                                fout.write(chunk_bytes)
+                            reader48.finish()
+                            reader4.finish()
+                        finally:
+                            reader48.close()
+                            reader4.close()
+                        if (crc_q8 & 0xFFFFFFFF) != crc48_hdr:
+                            raise k.CodecError(f"Tensor {name!r} KQ48 payload CRC mismatch")
+                        if (crc_u16 & 0xFFFFFFFF) != crc4_hdr:
+                            raise k.CodecError(f"Tensor {name!r} KAL4 payload CRC mismatch")
+                elif name in raw_fb:
+                    fout.write(raw_fb[name][2])
+                else:
+                    qi = q4_by_name[name]
+                    fq4.seek(qhdr["data_start"] + qi["offset"])
+                    remaining = int(qi["nbytes"])
+                    while remaining > 0:
+                        data = read_exact_into(fq4, min(8 << 20, remaining))
+                        fout.write(data)
+                        remaining -= len(data)
+                pad_len = align_up(int(info["out_nbytes"]), bf_align) - int(info["out_nbytes"])
+                if pad_len > 0:
+                    fout.write(b"\x00" * pad_len)
+                if (idx + 1) % 25 == 0 or idx + 1 == len(out_infos):
+                    print(f"[stream] restored tensor {idx + 1}/{len(out_infos)} ({name}) "
+                          f"elapsed={time.time() - t0:.1f}s", flush=True)
+    elapsed = time.time() - t0
+    size = os.path.getsize(out_path)
+    print(f"[PASS] streaming tier-4 restore wrote BF16 GGUF ({size:,} bytes) in {elapsed:.1f}s")
+    return {"size": size, "elapsed": elapsed}
+
+
+def _resegment_encode_blob(bw, fn, args):
+    n_elems = args[-2]
+    cap = 8 * int(n_elems) + 4096
+    buf = np.empty(int(cap), dtype=np.uint8)
+    LIB.bw_set_buf(bw.p, _ptr(buf), int(cap))
+    rc = fn(bw.p, *args)
+    if rc != 0:
+        raise k.CodecError("C encode failed during re-segmentation")
+    total = LIB.bw_finish(bw.p)
+    if total < 0:
+        raise k.CodecError("C encode finish failed during re-segmentation")
+    return buf[:total].tobytes()
+
+
+def _resegment_tile_task(task):
+    (bf16_path, bf16_off, q4_path, q4_off, entry_name, orig_type, tile_len) = task
+    with open(bf16_path, "rb", buffering=0) as f:
+        f.seek(bf16_off)
+        data = read_exact_into(f, tile_len * 2)
+    u16 = np.ascontiguousarray(np.frombuffer(data, dtype=np.uint16))
+    nb = tile_len // 32
+    d8bits = np.empty(nb, dtype=np.uint16)
+    q8flat = np.empty(tile_len, dtype=np.int32)
+    rc = LIB.quantize_q8_chunk(_ptr(u16), tile_len, _ptr(d8bits), _ptr(q8flat))
+    if rc != 0:
+        raise k.CodecError("C Q8 quantize failed during re-segmentation")
+    q8bytes = pack_q8_from_bits(d8bits, q8flat)
+    with open(q4_path, "rb", buffering=0) as f:
+        f.seek(q4_off)
+        q4chunk = read_exact_into(f, nb * 18)
+    d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, tile_len)
+    d4bits = np.ascontiguousarray(d4_f64.astype(np.float16).view(np.uint16))
+    q4flat = np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))
+
+    bw = BWState()
+    body48 = _resegment_encode_blob(
+        bw, LIB.encode_kq48_chunk_v2,
+        (_ptr(d4bits), _ptr(q4flat), _ptr(d8bits), _ptr(q8flat), tile_len, 256))
+    hdr48 = struct.pack(BLOB_HDR_FMT, k.KQ48_HEADER_MAGIC, tile_len, 256,
+                        zlib.crc32(q8bytes) & 0xFFFFFFFF)
+    blob48 = hdr48 + body48
+
+    bw = BWState()
+    body4 = _resegment_encode_blob(
+        bw, LIB.encode_kal4_chunk,
+        (_ptr(u16), _ptr(d8bits), _ptr(q8flat), tile_len, 256))
+    hdr4 = struct.pack(BLOB_HDR_FMT, k.KAL4_HEADER_MAGIC, tile_len, 256,
+                       zlib.crc32(data) & 0xFFFFFFFF)
+    blob4 = hdr4 + body4
+
+    name_b = entry_name.encode("utf-8")
+    out = bytearray()
+    out += struct.pack("<HI", len(name_b), orig_type)
+    out += name_b
+    out += struct.pack("<II", len(blob48), zlib.crc32(blob48) & 0xFFFFFFFF)
+    out += blob48
+    out += struct.pack("<II", len(blob4), zlib.crc32(blob4) & 0xFFFFFFFF)
+    out += blob4
+    return bytes(out)
+
+
+def resegment_sidecar(bf16_path, q4_path, kal_v1_path, kal_v2_path,
+                      tile_elems=4 << 20, workers=0):
+    """Re-encode the sidecar at tile granularity (engram v2)."""
+    if tile_elems % 256 != 0:
+        raise ValueError("tile_elems must be a multiple of 256")
+    t0 = time.time()
+    with open(kal_v1_path, "rb", buffering=0) as f:
+        hdr = f.read(KAL_HDR_SIZE)
+        magic, base_mode, pref, binding, plen, _count = struct.unpack(KAL_HDR_FMT, hdr)
+        patch = read_exact_into(f, plen)
+    with open(bf16_path, "rb", buffering=0) as f:
+        bhdr = read_gguf_header(f)
+    with open(q4_path, "rb", buffering=0) as f:
+        qhdr = read_gguf_header(f)
+    q_by_name = {t["name"]: t for t in qhdr["infos"]}
+
+    tasks = []
+    for info in bhdr["infos"]:
+        if not is_eligible(info):
+            continue
+        name = info["name"]
+        n = int(math.prod(info["dims"]))
+        ntiles = (n + tile_elems - 1) // tile_elems
+        qinfo = q_by_name[name]
+        for ti in range(ntiles):
+            start = ti * tile_elems
+            m = min(tile_elems, n - start)
+            entry_name = name if ntiles == 1 else f"{name}#{ti}"
+            tasks.append((
+                str(bf16_path),
+                bhdr["data_start"] + info["offset"] + start * 2,
+                str(q4_path),
+                qhdr["data_start"] + qinfo["offset"] + (start // 32) * 18,
+                entry_name,
+                int(info["type"]),
+                int(m),
+            ))
+    nworkers = workers or min(20, os.cpu_count() or 1)
+    print(f"[resegment] {len(tasks)} tiles of <={tile_elems} elems, workers={nworkers}", flush=True)
+
+    with open(kal_v2_path, "w+b", buffering=0) as fout:
+        fout.write(b"\x00" * KAL_HDR_SIZE)
+        fout.write(patch)
+        body_end = fout.tell()
+        done = 0
+        if nworkers == 1:
+            results = (_resegment_tile_task(t) for t in tasks)
+            for entry_bytes in results:
+                fout.write(entry_bytes)
+                body_end += len(entry_bytes)
+                done += 1
+                if done % 500 == 0 or done == len(tasks):
+                    print(f"[resegment] {done}/{len(tasks)} elapsed={time.time() - t0:.1f}s", flush=True)
+        else:
+            from concurrent.futures import ProcessPoolExecutor
+
+            with ProcessPoolExecutor(max_workers=nworkers) as pool:
+                for entry_bytes in pool.map(_resegment_tile_task, tasks, chunksize=4):
+                    fout.write(entry_bytes)
+                    body_end += len(entry_bytes)
+                    done += 1
+                    if done % 500 == 0 or done == len(tasks):
+                        print(f"[resegment] {done}/{len(tasks)} elapsed={time.time() - t0:.1f}s", flush=True)
+        fout.seek(0)
+        fout.write(struct.pack(KAL_HDR_FMT, k.KAL7_SIDECAR_MAGIC, base_mode, pref,
+                               binding, len(patch), len(tasks)))
+        sha = hashlib.sha256()
+        fout.seek(0)
+        remaining = body_end
+        while remaining > 0:
+            data = fout.read(min(8 << 20, remaining))
+            if not data:
+                raise k.CodecError("Unexpected EOF hashing v2 sidecar")
+            sha.update(data)
+            remaining -= len(data)
+        fout.seek(body_end)
+        fout.write(sha.digest())
+        fout.truncate(body_end + 32)
+    size = os.path.getsize(kal_v2_path)
+    print(f"[PASS] engram v2 sidecar written ({size:,} bytes, {len(tasks)} entries) "
+          f"in {time.time() - t0:.1f}s")
+    return {"size": size, "entries": len(tasks), "elapsed": time.time() - t0}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -860,12 +1722,42 @@ def main(argv=None):
     pq12.add_argument("orig")
     pq12.add_argument("--chunk-elems", type=int, default=4 << 20)
     pq12.add_argument("--workers", type=int, default=0)
+    pr = sub.add_parser("restore")
+    pr.add_argument("q4")
+    pr.add_argument("kal")
+    pr.add_argument("-o", "--out", required=True)
+    pr.add_argument("--chunk-elems", type=int, default=4 << 20)
+    pr.add_argument("--workers", type=int, default=0)
+    pr.add_argument("--skip-binding", action="store_true")
+    pt3 = sub.add_parser("tier3")
+    pt3.add_argument("q4")
+    pt3.add_argument("kal")
+    pt3.add_argument("-o", "--out", required=True)
+    pt3.add_argument("--chunk-elems", type=int, default=4 << 20)
+    pt3.add_argument("--workers", type=int, default=0)
+    pt3.add_argument("--skip-binding", action="store_true")
+    prs = sub.add_parser("resegment")
+    prs.add_argument("bf16")
+    prs.add_argument("q4")
+    prs.add_argument("kal_v1")
+    prs.add_argument("-o", "--out", required=True)
+    prs.add_argument("--tile-elems", type=int, default=4 << 20)
+    prs.add_argument("--workers", type=int, default=0)
     args = ap.parse_args(argv)
     if args.cmd == "quantize":
         quantize_streaming(args.bf16, args.out_q4, args.out_kal, chunk_elems=args.chunk_elems,
                            segment_elems=args.segment_elems)
     elif args.cmd == "validate-q12h":
         validate_tier3_q12h(args.orig, chunk_elems=args.chunk_elems, workers=args.workers)
+    elif args.cmd == "restore":
+        restore_streaming_parallel(args.q4, args.kal, args.out, chunk_elems=args.chunk_elems,
+                                   workers=args.workers, skip_binding=args.skip_binding)
+    elif args.cmd == "tier3":
+        emit_tier3_streaming(args.q4, args.kal, args.out, chunk_elems=args.chunk_elems,
+                             workers=args.workers, skip_binding=args.skip_binding)
+    elif args.cmd == "resegment":
+        resegment_sidecar(args.bf16, args.q4, args.kal_v1, args.out,
+                          tile_elems=args.tile_elems, workers=args.workers)
     else:
         validate_streaming(args.orig, args.q4, args.kal, chunk_elems=args.chunk_elems,
                            check_sidecar_sha=not args.skip_sidecar_sha)
