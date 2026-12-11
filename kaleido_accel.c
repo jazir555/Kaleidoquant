@@ -851,3 +851,105 @@ EXPORT int q12h_decode_chunk(const uint8_t *blocks, int64_t n, uint16_t *u16_out
     }
     return 0;
 }
+
+/* --- Q11B encode (372-byte blocks), row-slice pools --- */
+
+EXPORT int q11b_encode_rows_chunk(const uint16_t *u16, int64_t n, int64_t ne0, uint8_t *out) {
+    if (n < 0 || ne0 <= 0 || (ne0 % 256) != 0 || (n % ne0) != 0) return -1;
+    const int64_t nb_slice = ne0 / 256;
+    const int64_t nrows = n / ne0;
+    for (int64_t r = 0; r < nrows; r++) {
+        uint8_t *slice_out = out + r * nb_slice * 372;
+        memset(slice_out, 0, (size_t) nb_slice * 372);
+        const uint16_t *urow = u16 + r * ne0;
+        int64_t pool_used = 0;
+        const int64_t pool_cap = nb_slice * 8;
+        for (int64_t b = 0; b < nb_slice; b++) {
+            uint8_t *o = slice_out + b * 372;
+            const uint16_t *u = urow + b * 256;
+            int32_t cnt[256];
+            memset(cnt, 0, sizeof(cnt));
+            uint8_t exps[256];
+            for (int j = 0; j < 256; j++) {
+                int e = (u[j] >> 7) & 0xff;
+                if (e == 0xff) return -2;
+                exps[j] = (uint8_t) e;
+                cnt[e]++;
+                o[116 + j] = (uint8_t) (((u[j] >> 15) & 1) << 7) | (u[j] & 0x7f);
+            }
+            int win = 0;
+            for (int e = 0; e < 7; e++) win += cnt[e];
+            int best_hits = win;
+            int best_etop = 6;
+            for (int et = 7; et <= 254; et++) {
+                win += cnt[et] - cnt[et - 7];
+                if (win >= best_hits) { best_hits = win; best_etop = et; }
+            }
+            o[4] = (uint8_t) best_etop;
+            int32_t pool_off = (int32_t) (pool_used - 8 * b);
+            memcpy(o, &pool_off, 4);
+            int local_esc = 0;
+            for (int g = 0; g < 8; g++) {
+                if (g > 0) o[5 + g - 1] = (uint8_t) local_esc;
+                uint32_t p0 = 0, p1 = 0, p2 = 0;
+                for (int lane = 0; lane < 32; lane++) {
+                    const int e = exps[g * 32 + lane];
+                    const int d = best_etop - e;
+                    uint32_t code;
+                    if (d >= 0 && d < 7) {
+                        code = (uint32_t) d;
+                    } else {
+                        code = 7u;
+                        if (pool_used >= pool_cap) return -3;
+                        slice_out[(pool_used >> 3) * 372 + 12 + (pool_used & 7)] = (uint8_t) e;
+                        pool_used++;
+                        local_esc++;
+                    }
+                    p0 |= ((code & 1u) << lane);
+                    p1 |= (((code >> 1) & 1u) << lane);
+                    p2 |= (((code >> 2) & 1u) << lane);
+                }
+                memcpy(o + 20 + (3 * g + 0) * 4, &p0, 4);
+                memcpy(o + 20 + (3 * g + 1) * 4, &p1, 4);
+                memcpy(o + 20 + (3 * g + 2) * 4, &p2, 4);
+            }
+        }
+    }
+    return 0;
+}
+
+EXPORT int q11b_decode_rows_chunk(const uint8_t *blocks, int64_t n, int64_t ne0, uint16_t *u16_out) {
+    if (n < 0 || ne0 <= 0 || (ne0 % 256) != 0 || (n % ne0) != 0) return -1;
+    const int64_t nb_slice = ne0 / 256;
+    const int64_t nrows = n / ne0;
+    for (int64_t r = 0; r < nrows; r++) {
+        const uint8_t *slice = blocks + r * nb_slice * 372;
+        uint16_t *urow = u16_out + r * ne0;
+        for (int64_t b = 0; b < nb_slice; b++) {
+            const uint8_t *o = slice + b * 372;
+            const uint8_t *sm = o + 116;
+            const uint32_t *bp = (const uint32_t *) (o + 20);
+            int32_t pool_off;
+            memcpy(&pool_off, o, 4);
+            const int etop = o[4];
+            int local_esc = 0;
+            uint16_t *u = urow + b * 256;
+            for (int g = 0; g < 8; g++) {
+                const uint32_t p0 = bp[3 * g + 0], p1 = bp[3 * g + 1], p2 = bp[3 * g + 2];
+                for (int lane = 0; lane < 32; lane++) {
+                    const uint32_t code = ((p0 >> lane) & 1u) | (((p1 >> lane) & 1u) << 1) | (((p2 >> lane) & 1u) << 2);
+                    int exp8;
+                    if (code < 7u) {
+                        exp8 = etop - (int) code;
+                    } else {
+                        const int64_t flat_q = 8 * b + (int64_t) pool_off + local_esc++;
+                        exp8 = slice[(flat_q >> 3) * 372 + 12 + (flat_q & 7)];
+                    }
+                    const int idx = g * 32 + lane;
+                    u[idx] = (uint16_t) (((sm[idx] & 0x80u) << 8) | (exp8 << 7) | (sm[idx] & 0x7fu));
+                }
+            }
+        }
+    }
+    return 0;
+}

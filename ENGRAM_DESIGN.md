@@ -145,8 +145,37 @@ is ~0.73–0.83× BF16 speed; SIMD dequant is the remaining headroom.
 c1..c4/mul+add/reduction exactly, unpacking on the fly): token-exact
 (hash `7ee39a51…` at ub1) but **slower** — 0.6 t/s gen vs scratch
 path's 0.8 t/s (ub1). Scalar sub-chunk tmp[] builds lose to the simple
-sequential dequant loop. Disabled (`#if 0`) in quants.c; scratch
-path is the measured-best exact kernel.
+sequential dequant loop. Disabled (`#if 0`) in quants.c.
+
+**Vectorized scratch dequant** (AVX2 shuffle-expanded nibbles, LUT via
+VPSHUFB, shift via vector add; output bits identical): token-exact
+(hash `7ee39a51…` at ub1), **0.9 t/s gen ub1** (vs scalar scratch 0.8,
+BF16 ub1 1.1). This is the active kernel. (An initial version had a
+nibble-expansion bug via `_mm256_cvtepu8_epi64` lane layout — caught
+by hash mismatch, fixed via 128-bit-lane shuffle.)
+
+**Q11B tier-3: infeasible for this model.** Row-slice escape counts on
+real weights overflow the 8-escapes/block pool on 33% of
+`ffn_gate_exps` rows (mean escape rate ≈ the 3.125% cap) and 8% of
+`token_embd` rows. The Q11B ggml port (types/traits/ref kernels) is in
+the patched tree and builds, but no Q11B file was emitted; Q12H
+remains the exact tier-3 format.
+
+**Vulkan/GPU:** no Vulkan SDK on this machine and a 97 GB Q12H model
+cannot fit 12 GB VRAM (partial offload only). Left as future work;
+CPU kernel above is the measured exact path.
+
+**Cold-cache mitigation (post-reboot page-fault storms):** a cold
+97 GB mmap prompt pass previously stalled 55+ min on demand faults.
+Two layers now prevent that: (1) in-runtime `PrefetchVirtualMemory`
+over each thread's weight slice in `mul_mat`/`mul_mat_id`
+(patched ggml-cpu.c) converts faults into overlapped read-ahead;
+(2) `warm_cache.py` streams the file once after reboot (53 s at
+1.83 GB/s measured). Re-test after warming: ub128 prompt completed
+in ~4 min wall, Prompt 2.6 t/s / Generation 1.1 t/s, completion
+hash `7ee39a51…` (token-exact). Default cold-start recipe: run
+`warm_cache.py` once after reboot, then infer (ub1 also works cold —
+sparse expert touch — at 0.9 t/s gen).
 
 **Bandwidth bound (why exact ≠ Q4 speed):** CPU decode is bandwidth
 bound. Exact BF16 values must stream ≥ ~11.6 bits/elem in this scheme
