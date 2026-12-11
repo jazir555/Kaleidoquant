@@ -44,3 +44,5 @@ Kaleidoquant q12h/results/q12h-mode-detect.txt
 Kaleidoquant q12h/results/sycl-control.txt
 Qwen4-35B-A3B-Q12H.gguf
 Qwen4-35B-A3B-engram.kal7
+Unsloth reference quant/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+Unsloth reference quant/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf

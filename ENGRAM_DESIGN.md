@@ -167,15 +167,16 @@ CPU kernel above is the measured exact path.
 
 **Cold-cache mitigation (post-reboot page-fault storms):** a cold
 97 GB mmap prompt pass previously stalled 55+ min on demand faults.
-Two layers now prevent that: (1) in-runtime `PrefetchVirtualMemory`
-over each thread's weight slice in `mul_mat`/`mul_mat_id`
-(patched ggml-cpu.c) converts faults into overlapped read-ahead;
-(2) `warm_cache.py` streams the file once after reboot (53 s at
-1.83 GB/s measured). Re-test after warming: ub128 prompt completed
-in ~4 min wall, Prompt 2.6 t/s / Generation 1.1 t/s, completion
-hash `7ee39a51…` (token-exact). Default cold-start recipe: run
-`warm_cache.py` once after reboot, then infer (ub1 also works cold —
-sparse expert touch — at 0.9 t/s gen).
+Eliminated in-runtime, no manual warming needed: (1) per-slice
+`PrefetchVirtualMemory` in `mul_mat`/`mul_mat_id` (patched
+ggml-cpu.c); (2) a background sequential streamer thread in
+`llama-mmap.cpp` (Windows impl) that ReadFiles the model file once,
+in order, starting at mmap creation — pages arrive ahead of compute
+instead of faulting randomly under 20 threads. Measured on a fresh
+cold file copy with NO external warming: load+prompt+64 tokens
+completed in ~91 s (ub128, Prompt 1.6 t/s / Generation 1.1 t/s),
+completion hash `7ee39a51…` (token-exact). `warm_cache.py` remains
+as an optional manual override; it is no longer required.
 
 **Bandwidth bound (why exact ≠ Q4 speed):** CPU decode is bandwidth
 bound. Exact BF16 values must stream ≥ ~11.6 bits/elem in this scheme
