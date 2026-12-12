@@ -1,5 +1,10 @@
 # Kaleidoscope Engram Store — 100% Lossless Inference Design
 
+> For the end-to-end explanation of how running a Kaleidoscope Q4
+> lossless quant works (fast path, exact bounce path, restore path),
+> see [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md). This document covers the
+> engram-store design and empirical results behind it.
+
 Goal: run inference with **bit-exact BF16 weights** (hence BF16-identical
 tokens) directly from the lossless Q4 quant pair
 (`*-Q4_0.gguf` + `*.kal7`), without materializing a 111 GB BF16 file.
@@ -178,6 +183,23 @@ completed in ~91 s (ub128, Prompt 1.6 t/s / Generation 1.1 t/s),
 completion hash `7ee39a51…` (token-exact). `warm_cache.py` remains
 as an optional manual override; it is no longer required.
 
+## Head-to-head vs Unsloth UD-Q4_K_M (reference quant, same machine)
+
+Greedy 64-token runs, llama.cpp b13098 stock binary, CPU, warm cache:
+
+| Quant | Size | Prompt | Generation | Tokens vs BF16 |
+|---|---|---|---|---|
+| Unsloth UD-Q4_K_M (Q4_K) | 35.2 GB | 4.5 t/s | 4.4 t/s | divergent (lossy) |
+| **Kaleidoscope Q4_0 base** | **31.3 GB** | **15.3 t/s** | **7.3 t/s** | divergent (lossy) |
+| Kaleidoscope Q12H exact | 97.4 GB | 1.6 t/s | 1.0–1.2 t/s | **identical** |
+
+Our Q4_0 base is smaller and ~1.7× faster in generation than
+Unsloth's Q4_K_M (Q4_0's simple 18 B/32-elem blocks vs K-quant
+superblocks); prompt figures are noisy at 8 tokens. Note: the
+patched MSYS build crashes in the Q4_0 repack GEMV
+(`--no-repack` works, 6.3 t/s gen); the stock binary runs our Q4_0
+at full speed. The patched binary is only required for Q12H.
+
 **Bandwidth bound (why exact ≠ Q4 speed):** CPU decode is bandwidth
 bound. Exact BF16 values must stream ≥ ~11.6 bits/elem in this scheme
 (Q11B 11.625 bpw is the tier-3 floor; Q12H 12.875) vs Q4_0's 4.5.
@@ -203,6 +225,27 @@ Q4_0 in 774 s (20 workers). EngramStore tile latency on v2:
   (blob-header re-reads; index scan now captures headers inline,
   6.2 s). Projected optimized total ≈ 540 s, vs 5,648 s for the
   original sequential restore (~10×).
+
+### Engram runtime in llama.cpp (Q4 file + sidecar, no tier-3 file)
+
+Implemented in the patched tree (`ggml/src/ggml-cpu/engram.c`), gated
+by `KALEIDOSCOPE_ENGRAM=<engram.kal7>`: Q4_0 tensors stay in the mmap;
+matmul `vec_dot` reconstructs exact BF16 rows from (Q4 block + sidecar
+tile) via a pinned LRU tile cache (hash lookup, generation-guarded
+lock-free hit path, decode outside the lock, wait-for-inflight
+dedup), accumulating with stock `ggml_vec_dot_bf16`; `get_rows`
+(embedding) intercepted likewise; tiled/llamafile/repack bypassed
+when active (activations BF16-rounded exactly as in the BF16 path).
+
+Status: **mechanically functional, not yet token-proven.** No crashes
+or FATALs in 35+ min of 20-thread running after protocol fixes
+(eviction ordering race found via gdb and fixed; decode-dedup added),
+but first-token materialization is far too slow (thousands of tile
+decodes at ~0.5–2 s each, cache thrash at 2048 slots/16 GiB) — the
+test run was stopped before completing the prompt. Steady-state
+speed after warm cache is unmeasured. The tier-3 Q12H path remains
+the only proven token-exact inference route; engram runtime needs
+async prefetch scheduling + faster tile decode to be viable.
 
 ## Non-goals
 
