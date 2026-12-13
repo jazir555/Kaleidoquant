@@ -102,8 +102,13 @@ static int unpack_mixed(BR *br, const int32_t *rads, int64_t n, int32_t *out) {
                 if (br->err) return -1;
                 for (int64_t j = cnt - 1; j >= 0; j--) {
                     uint64_t Kj = (uint64_t)ks[j];
-                    out[idxs[j]] = (int32_t)((uint64_t)acc % Kj);
-                    acc /= Kj;
+                    if ((Kj & (Kj - 1)) == 0) { /* power-of-two radix: shift/mask, no div */
+                        out[idxs[j]] = (int32_t)((uint64_t)acc & (Kj - 1));
+                        acc >>= __builtin_ctzll(Kj);
+                    } else {
+                        out[idxs[j]] = (int32_t)((uint64_t)acc % Kj);
+                        acc /= Kj;
+                    }
                 }
             }
             cnt = 0;
@@ -119,8 +124,13 @@ static int unpack_mixed(BR *br, const int32_t *rads, int64_t n, int32_t *out) {
         if (br->err) return -1;
         for (int64_t j = cnt - 1; j >= 0; j--) {
             uint64_t Kj = (uint64_t)ks[j];
-            out[idxs[j]] = (int32_t)((uint64_t)acc % Kj);
-            acc /= Kj;
+            if ((Kj & (Kj - 1)) == 0) {
+                out[idxs[j]] = (int32_t)((uint64_t)acc & (Kj - 1));
+                acc >>= __builtin_ctzll(Kj);
+            } else {
+                out[idxs[j]] = (int32_t)((uint64_t)acc % Kj);
+                acc /= Kj;
+            }
         }
     }
     return br->err ? -1 : 0;
@@ -445,11 +455,14 @@ EXPORT int decode_kq48_chunk(void *br_, const uint16_t *predbits, const double *
             if (br->err || val < 0 || val > 0xffff) return -1;
             d8bits_out[b] = (uint16_t)val;
         }
-        for (int64_t i = s; i < e; i++) {
-            double d8 = half_to_double(d8bits_out[i >> 5]);
-            int v;
-            q4_to_q8_bounds_one(d4per32[i >> 5], q4[i], d8, &v, &qlo[i - s], &qhi[i - s]);
-            valid_[i - s] = (uint8_t)v;
+        for (int64_t b = b0; b < b1; b++) {
+            double d8 = half_to_double(d8bits_out[b]);
+            double d4 = d4per32[b];
+            for (int64_t i = b * 32; i < e && i < (b + 1) * 32; i++) {
+                int v;
+                q4_to_q8_bounds_one(d4, q4[i], d8, &v, &qlo[i - s], &qhi[i - s]);
+                valid_[i - s] = (uint8_t)v;
+            }
         }
         uint64_t has_esc = br_read(br, 1);
         if (br->err) return -1;
@@ -497,14 +510,16 @@ EXPORT int decode_kal4_chunk(void *br_, const uint16_t *d8bits, const int32_t *q
     int32_t lh_arr[4096];
     for (int64_t s = 0; s < n; s += B) {
         int64_t e = s + B; if (e > n) e = n;
-        for (int64_t i = s; i < e; i++) {
-            double d8 = half_to_double(d8bits[i >> 5]);
-            int is_nz; int32_t ll, lh;
-            kal_bounds(d8, q8[i], &is_nz, &ll, &lh);
-            is_nz_arr[i - s] = (uint8_t)is_nz;
-            ll_arr[i - s] = ll;
-            lh_arr[i - s] = lh;
-            inb[i - s] = (uint8_t)is_nz;
+        for (int64_t bb = s / 32; bb <= (e - 1) / 32; bb++) {
+            double d8 = half_to_double(d8bits[bb]);
+            for (int64_t i = bb * 32 < s ? s : bb * 32; i < e && i < (bb + 1) * 32; i++) {
+                int is_nz; int32_t ll, lh;
+                kal_bounds(d8, q8[i], &is_nz, &ll, &lh);
+                is_nz_arr[i - s] = (uint8_t)is_nz;
+                ll_arr[i - s] = ll;
+                lh_arr[i - s] = lh;
+                inb[i - s] = (uint8_t)is_nz;
+            }
         }
         uint64_t has_nz_esc = br_read(br, 1);
         if (br->err) return -1;

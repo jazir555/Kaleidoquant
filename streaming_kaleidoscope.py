@@ -29,7 +29,7 @@ _DLL = _HERE / "kaleido_accel.dll"
 
 def _load_lib():
     if sys.platform.startswith("win"):
-        for cand in (r"C:\msys64\usr\bin",):
+        for cand in (r"C:\msys64\mingw64\bin", r"C:\msys64\usr\bin"):
             if os.path.isdir(cand):
                 try:
                     os.add_dll_directory(cand)
@@ -551,8 +551,15 @@ class BodyReader:
     def finish(self):
         self.pull_all()
         arr = self.set_buf()
-        if not LIB.br_at_end(self.state.p) or LIB.br_pos(self.state.p) != arr.size:
-            raise k.CodecError("Sidecar blob bitstream did not exhaust cleanly")
+        if LIB.br_at_end(self.state.p) and LIB.br_pos(self.state.p) == arr.size:
+            return
+        # Padding-tolerant: extent-packed sidecars (repack_sidecar.py) pad
+        # blobs to 4 KiB with zeros after the bitstream. Accept iff the
+        # unconsumed residue is entirely zero bytes.
+        pos = LIB.br_pos(self.state.p)
+        if pos <= arr.size and not np.any(arr[pos:]):
+            return
+        raise k.CodecError("Sidecar blob bitstream did not exhaust cleanly")
 
 
 def _read_sidecar_index(kal_path, q4_meta, q4_align, q4_names):
@@ -812,6 +819,72 @@ def _q12h_check_task(task):
     return (ok_blocks * 256, nb - ok_blocks)
 
 
+def _hb_worker_init(hb_path):
+    """Pool worker initializer: self-exit if the main process stops
+    touching the heartbeat file (orphan prevention after hard kills --
+    daemon pool workers otherwise linger on Windows)."""
+    import threading
+
+    def _watch():
+        while True:
+            time.sleep(2)
+            try:
+                if time.time() - os.path.getmtime(hb_path) > 30:
+                    os._exit(3)
+            except OSError:
+                pass
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def _hb_start(hb_path):
+    """Touch hb_path every 2 s from a daemon thread; returns stop()."""
+    import threading
+    stop = threading.Event()
+
+    def _touch():
+        while not stop.is_set():
+            try:
+                with open(hb_path, "a"):
+                    pass
+                os.utime(hb_path, None)
+            except OSError:
+                pass
+            stop.wait(2)
+
+    threading.Thread(target=_touch, daemon=True).start()
+    return stop.set
+
+
+class _hb_pool:
+    """ProcessPoolExecutor context manager with heartbeat orphan watchdog."""
+
+    def __init__(self, hb_path, nworkers):
+        self.hb_path = hb_path
+        self.nworkers = nworkers
+
+    def __enter__(self):
+        from concurrent.futures import ProcessPoolExecutor
+        self._stop = _hb_start(self.hb_path)
+        self._pool = ProcessPoolExecutor(
+            max_workers=self.nworkers,
+            initializer=_hb_worker_init,
+            initargs=(self.hb_path,),
+        )
+        return self._pool
+
+    def __exit__(self, *exc):
+        try:
+            self._pool.__exit__(*exc)
+        finally:
+            self._stop()
+            try:
+                os.remove(self.hb_path)
+            except OSError:
+                pass
+        return False
+
+
 def validate_tier3_q12h(orig_path, chunk_elems=1 << 20, workers=0):
     """Parallel C-accelerated Q12H encode/decode exactness check."""
     if chunk_elems % 256 != 0:
@@ -843,7 +916,7 @@ def validate_tier3_q12h(orig_path, chunk_elems=1 << 20, workers=0):
 
         nworkers = workers or min(20, os.cpu_count() or 1)
         done = 0
-        with ProcessPoolExecutor(max_workers=nworkers) as pool:
+        with _hb_pool(orig_path + ".heartbeat", nworkers) as pool:
             futs = [pool.submit(_q12h_check_task, task) for task in tasks]
             for fut in as_completed(futs):
                 c, fb = fut.result()
@@ -1038,7 +1111,11 @@ def restore_streaming_parallel(q4_path, kal_path, out_path, chunk_elems=4 << 20,
             pad = data_start - fout.tell()
             if pad > 0:
                 fout.write(b"\x00" * pad)
-            fout.truncate(total_size)
+            # Sparse extend: seek-write last byte instead of truncate()
+            # (NTFS truncate zero-fill of ~100 GB costs ~200 s).
+            if total_size > 0:
+                fout.seek(total_size - 1)
+                fout.write(b"\x00")
 
         # Build segment tasks (blob headers already captured by the index scan).
         tasks = []
@@ -1086,7 +1163,7 @@ def restore_streaming_parallel(q4_path, kal_path, out_path, chunk_elems=4 << 20,
         done_tasks = 0
         total_elems = sum(t[5] for t in tasks)
         # Batch consecutive tiles per worker: sequential IO + persistent handles.
-        batch_tiles = 64 if len(tasks) > 2000 else 1
+        batch_tiles = 256 if len(tasks) > 2000 else 1
         batches = [tasks[i:i + batch_tiles] for i in range(0, len(tasks), batch_tiles)]
         print(f"[restore] {len(tasks)} segments in {len(batches)} batches, {total_elems:,} elements, "
               f"workers={nworkers}, binding+setup elapsed={time.time() - t0:.1f}s", flush=True)
@@ -1101,7 +1178,7 @@ def restore_streaming_parallel(q4_path, kal_path, out_path, chunk_elems=4 << 20,
         else:
             from concurrent.futures import ProcessPoolExecutor, as_completed
 
-            with ProcessPoolExecutor(max_workers=nworkers) as pool:
+            with _hb_pool(out_path + ".heartbeat", nworkers) as pool:
                 futs = [pool.submit(_restore_batch_task, batch) for batch in batches]
                 for fut in as_completed(futs):
                     _nb, seg_elems = fut.result()
@@ -1336,7 +1413,11 @@ def emit_tier3_streaming(q4_path, kal_path, out_path, chunk_elems=4 << 20,
             pad = data_start - fout.tell()
             if pad > 0:
                 fout.write(b"\x00" * pad)
-            fout.truncate(total_size)
+            # Sparse extend: seek-write last byte instead of truncate()
+            # (NTFS truncate zero-fill of ~100 GB costs ~200 s).
+            if total_size > 0:
+                fout.seek(total_size - 1)
+                fout.write(b"\x00")
 
         tasks = []
         copies = []
@@ -1374,7 +1455,7 @@ def emit_tier3_streaming(q4_path, kal_path, out_path, chunk_elems=4 << 20,
                     seg_start += seg_len
 
         nworkers = workers or min(20, os.cpu_count() or 1)
-        batch_tiles = 64 if len(tasks) > 2000 else 1
+        batch_tiles = 256 if len(tasks) > 2000 else 1
         batches = [tasks[i:i + batch_tiles] for i in range(0, len(tasks), batch_tiles)]
         print(f"[tier3] {len(tasks)} segments in {len(batches)} batches, workers={nworkers}, "
               f"binding+setup elapsed={time.time() - t0:.1f}s", flush=True)
@@ -1388,7 +1469,7 @@ def emit_tier3_streaming(q4_path, kal_path, out_path, chunk_elems=4 << 20,
         else:
             from concurrent.futures import ProcessPoolExecutor, as_completed
 
-            with ProcessPoolExecutor(max_workers=nworkers) as pool:
+            with _hb_pool(out_path + ".heartbeat", nworkers) as pool:
                 futs = [pool.submit(_tier3_batch_task, batch) for batch in batches]
                 for fut in as_completed(futs):
                     _nb, _ne = fut.result()
@@ -1675,7 +1756,7 @@ def resegment_sidecar(bf16_path, q4_path, kal_v1_path, kal_v2_path,
         else:
             from concurrent.futures import ProcessPoolExecutor
 
-            with ProcessPoolExecutor(max_workers=nworkers) as pool:
+            with _hb_pool(out_path + ".heartbeat", nworkers) as pool:
                 for entry_bytes in pool.map(_resegment_tile_task, tasks, chunksize=4):
                     fout.write(entry_bytes)
                     body_end += len(entry_bytes)

@@ -228,6 +228,9 @@ Q4_0 in 774 s (20 workers). EngramStore tile latency on v2:
 
 ### Engram runtime in llama.cpp (Q4 file + sidecar, no tier-3 file)
 
+> Solution plan for the first-token latency blocker below:
+> [`ENGRAM_NEXT_STEPS.md`](ENGRAM_NEXT_STEPS.md).
+
 Implemented in the patched tree (`ggml/src/ggml-cpu/engram.c`), gated
 by `KALEIDOSCOPE_ENGRAM=<engram.kal7>`: Q4_0 tensors stay in the mmap;
 matmul `vec_dot` reconstructs exact BF16 rows from (Q4 block + sidecar
