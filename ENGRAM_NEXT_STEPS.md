@@ -224,6 +224,20 @@ answer is therefore **materialize once, stream forever**:
   Imports now `msvcrt.dll` + `libgcc_s_seh-1.dll` only; 10/10 stability
   loop (import + EngramStore decode) passes. The ggml-cpu copy inside
   llama-q12b remains Cygwin-target, consistent with llama-cli.
+- **Decoder 3x**: reciprocal-magic division + magic flush thresholds in
+  `unpack_mixed`/`pack_mixed` (was a 128-bit software division per symbol),
+  clzll bitlen, per-block reciprocal + cast floor/ceil bounds, bulk bit/byte
+  readers, AVX2-vectorized kq48 bounds and kal4 BF16-floor bounds (scalar
+  fallback for invalid/edge lanes), skip-bounds for q==0 / non-inb elements.
+  Measured: kq48 35→121 Melem/s, kal4 33→83 Melem/s, bit-exact (self-test).
+  Emit remains I/O-bound (~565 s at 177 GB traffic); CPU floor ~180 s.
+- **Timeout policy (all future runs)**: `run_llama.ps1 -TimeoutSec N`
+  (or `$env:KALEIDOSCOPE_TIMEOUT_SEC`) auto-kills via job stop + parent
+  watchdog, exit 124. Python jobs (emit/restore/repack) run under
+  `timed_run.py <seconds> -- <cmd>` (tree-kill on expiry, exit 124);
+  pool workers additionally self-exit via the `_hb_pool` heartbeat when
+  the main process dies. Set budgets before launching; never let a run
+  sit unbounded.
 - Acceptance: engram tokens proven BF16-identical (smoke2 generated
   "The user has given…" matching BF16 reference; CRC-verify clean over
   3,472 tiles). Generation-speed gate (≥0.8 t/s) is met via the

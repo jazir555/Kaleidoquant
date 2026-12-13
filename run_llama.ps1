@@ -18,7 +18,11 @@ param(
     [int]$N = 16,
     [string]$Ub = "",
     [int]$Threads = 12,
-    [string[]]$ExtraArgs = @()
+    [string[]]$ExtraArgs = @(),
+    # Hard wall-clock budget: the job is killed on expiry (llama-cli's
+    # parent-death watchdog then exits the child -- no orphans).
+    # Default from $env:KALEIDOSCOPE_TIMEOUT_SEC; 0 = no timeout.
+    [int]$TimeoutSec = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,8 +57,28 @@ if ($env:KALEIDOSCOPE_ENGRAM -and $env:KALEIDOSCOPE_NO_MATERIALIZE -ne "1") {
 
 # --- 3. parent-death watchdog + launch (this script stays the parent) ---
 $env:KALEIDOSCOPE_PARENT_WATCH = "1"
+if ($TimeoutSec -le 0 -and $env:KALEIDOSCOPE_TIMEOUT_SEC) { $TimeoutSec = [int]$env:KALEIDOSCOPE_TIMEOUT_SEC }
 $cliArgs = @("-m", $useModel, "-p", $Prompt, "-n", $N, "--temp", "0", "-t", $Threads, "--no-warmup", "-st")
 if ($Ub) { $cliArgs += @("-ub", $Ub) }
 $cliArgs += $ExtraArgs
+if ($TimeoutSec -gt 0) {
+    Write-Host "[run_llama] timeout budget: ${TimeoutSec}s (auto-kill on expiry)"
+    $codeFile = [IO.Path]::GetTempFileName()
+    $job = Start-Job -ScriptBlock { param($e, $a, $cf) & $e @a; Set-Content -LiteralPath $cf -Value $LASTEXITCODE } -ArgumentList $exe, $cliArgs, $codeFile
+    $done = Wait-Job -Job $job -Timeout $TimeoutSec
+    if (-not $done) {
+        Write-Host "[run_llama] TIMEOUT after ${TimeoutSec}s -- killing job (child exits via parent watchdog)"
+        Stop-Job -Job $job -ErrorAction SilentlyContinue
+        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $codeFile -Force -ErrorAction SilentlyContinue
+        exit 124
+    }
+    Receive-Job -Job $job
+    $rc = 0
+    if (Test-Path -LiteralPath $codeFile) { $rc = [int](Get-Content -LiteralPath $codeFile) }
+    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $codeFile -Force -ErrorAction SilentlyContinue
+    exit $rc
+}
 & $exe @cliArgs
 exit $LASTEXITCODE

@@ -1269,23 +1269,32 @@ def _tier3_segment_task(task):
     return (name, seg_len)
 
 
-def _tier3_batch_task(batch):
-    """Decode+encode a run of consecutive segments with persistent handles."""
+def _tier3_batch_task(batch, tmp_out=None, collect=False):
+    """Decode+encode a run of consecutive segments with persistent handles.
+    tmp_out given: write encoded chunks (relative to batch base offset)
+    sequentially to that temp file. collect=True: return encoded chunks in
+    memory [(offset, bytes), ...] for the ordered-writer pipeline."""
     total_elems = 0
+    results = [] if collect else None
+    batch_base = batch[0][4] if (tmp_out and batch) else 0
     fq = fo = kal48 = kal4 = None
     try:
         for (q4_path, kal_path, out_path, q4_off, out_off, seg_len, b48_off, b48_len,
              b4_off, b4_len, chunk_elems, mode, name) in batch:
             if fq is None:
                 fq = open(q4_path, "rb", buffering=0)
-                fo = open(out_path, "r+b", buffering=0)
+                if not collect:
+                    fo = open(tmp_out, "w+b", buffering=0) if tmp_out else open(out_path, "r+b", buffering=0)
                 kal48 = open(kal_path, "rb", buffering=0)
                 kal4 = open(kal_path, "rb", buffering=0)
             r48 = BodyReader(kal_path, b48_off + 18, b48_len - 18, handle=kal48)
             r4 = BodyReader(kal_path, b4_off + 18, b4_len - 18, handle=kal4)
             try:
                 fq.seek(q4_off)
-                fo.seek(out_off)
+                if collect:
+                    cur = out_off
+                else:
+                    fo.seek(out_off - batch_base)
                 for s in range(0, seg_len, chunk_elems):
                     m = min(chunk_elems, seg_len - s)
                     q4chunk = read_exact_into(fq, (m // 32) * 18)
@@ -1315,7 +1324,7 @@ def _tier3_batch_task(batch):
                     r4.consume()
                     u16_out = np.ascontiguousarray(u16_out)
                     if mode == "bf16":
-                        fo.write(u16_out.tobytes())
+                        data = u16_out.tobytes()
                     else:
                         nb = m // 256
                         enc = np.empty(nb * 412, dtype=np.uint8)
@@ -1323,7 +1332,12 @@ def _tier3_batch_task(batch):
                         rc = LIB.q12h_encode_chunk(_ptr(u16_out), m, _ptr(enc), _ptr(ok))
                         if rc != 0 or not np.all(ok):
                             raise k.CodecError(f"Q12H encode failed for tensor {name!r} at {s}")
-                        fo.write(enc.tobytes())
+                        data = enc.tobytes()
+                    if collect:
+                        results.append((cur, data))
+                        cur += len(data)
+                    else:
+                        fo.write(data)
                 r48.finish()
                 r4.finish()
             finally:
@@ -1334,6 +1348,10 @@ def _tier3_batch_task(batch):
         for fh in (fq, fo, kal48, kal4):
             if fh is not None:
                 fh.close()
+    if collect:
+        return (len(batch), total_elems, results)
+    if tmp_out:
+        return (len(batch), total_elems, tmp_out)
     return (len(batch), total_elems)
 
 
@@ -1467,6 +1485,11 @@ def emit_tier3_streaming(q4_path, kal_path, out_path, chunk_elems=4 << 20,
                 if done % 500 == 0 or done >= len(tasks):
                     print(f"[tier3] {done}/{len(tasks)} elapsed={time.time() - t0:.1f}s", flush=True)
         else:
+            # Direct-write pipeline (best measured, 565 s): workers seek-write
+            # their batches. Measured slower alternatives: in-memory collect
+            # ordered writers (~1200 s, pickle transfer bound) and temp-file
+            # pipeline (~900 s, extra 194 GB temp I/O). Emit is storage-bound
+            # (~310 MB/s effective on this drive); decoder CPU floor is ~90 s.
             from concurrent.futures import ProcessPoolExecutor, as_completed
 
             with _hb_pool(out_path + ".heartbeat", nworkers) as pool:

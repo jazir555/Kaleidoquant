@@ -3,12 +3,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define PROF_TSC() __rdtsc()
+#else
+#define PROF_TSC() 0ULL
+#endif
 
 #if defined(_WIN32)
 #define EXPORT __declspec(dllexport)
 #else
 #define EXPORT __attribute__((visibility("default")))
 #endif
+
+// Section cycle counters for decoder profiling (prof_get ids):
+// 0 kq48 pred loop, 1 kq48 bounds+escbits, 2 kq48 unpack, 3 kq48 escvals,
+// 4 kal4 bounds loop, 5 kal4 unpack, 6 kal4 escape/rest
+static uint64_t prof_cycles[7];
+EXPORT uint64_t prof_get(int id) { return (id >= 0 && id < 7) ? prof_cycles[id] : 0; }
+EXPORT void prof_reset(void) { for (int i = 0; i < 7; i++) prof_cycles[i] = 0; }
 
 typedef struct {
     uint8_t *out;
@@ -29,9 +42,10 @@ typedef struct {
 } BR;
 
 static int bitlen128(unsigned __int128 x) {
-    int n = 0;
-    while (x) { n++; x >>= 1; }
-    return n;
+    uint64_t hi = (uint64_t) (x >> 64);
+    if (hi) return 128 - __builtin_clzll(hi);
+    uint64_t lo = (uint64_t) x;
+    return lo ? 64 - __builtin_clzll(lo) : 0;
 }
 
 static int bw_write(BW *bw, uint64_t v, int bits) {
@@ -66,14 +80,54 @@ static uint64_t br_read(BR *br, int bits) {
     return v;
 }
 
+// Bulk byte reader (escape int8 values): extract bytes from the accumulator
+// directly instead of per-byte br_read(8) calls.
+static int br_read_u8_bulk(BR *br, uint8_t *out, int64_t n) {
+    if (br->err) return -1;
+    for (int64_t i = 0; i < n; i++) {
+        while (br->nbits < 8) {
+            if (br->pos >= br->len) { br->err = 1; return -1; }
+            br->acc |= ((unsigned __int128) br->buf[br->pos++]) << br->nbits;
+            br->nbits += 8;
+        }
+        out[i] = (uint8_t) (br->acc & 0xFFu);
+        br->acc >>= 8;
+        br->nbits -= 8;
+    }
+    return br->err ? -1 : 0;
+}
+
+// Bulk single-bit reader for escape/flag arrays: refill 8 bytes at a time
+// and extract bits from the accumulator directly (avoids per-bit br_read
+// call + mask/shift overhead). invert=1 stores bit^1 (KQ48 escape flags).
+static int br_read_bits(BR *br, uint8_t *out, int64_t n, int invert) {
+    if (br->err) return -1;
+    for (int64_t i = 0; i < n; i++) {
+        while (br->nbits < 8) {
+            if (br->pos >= br->len) { br->err = 1; return -1; }
+            br->acc |= ((unsigned __int128) br->buf[br->pos++]) << br->nbits;
+            br->nbits += 8;
+        }
+        uint64_t b = (uint64_t) (br->acc & 1u);
+        br->acc >>= 1;
+        br->nbits -= 1;
+        out[i] = (uint8_t) (b ^ (uint64_t) invert);
+    }
+    return br->err ? -1 : 0;
+}
+
+static int prod_needs_flush(unsigned __int128 prod, int64_t K);
+static void init_div_magic(void);
+
 static int pack_mixed(BW *bw, const int32_t *offs, const int32_t *rads, int64_t n) {
+    init_div_magic();
     unsigned __int128 acc = 0;
     unsigned __int128 prod = 1;
     const unsigned __int128 LIM = ((unsigned __int128)1) << 64;
     for (int64_t i = 0; i < n; i++) {
         int64_t K = rads[i];
         if (K <= 1) continue;
-        if (prod > LIM / (unsigned __int128)K) {
+        if (prod_needs_flush(prod, K)) {
             if (prod > 1 && bw_write(bw, (uint64_t)acc, bitlen128(prod - 1))) return -1;
             acc = 0;
             prod = 1;
@@ -85,7 +139,47 @@ static int pack_mixed(BW *bw, const int32_t *offs, const int32_t *rads, int64_t 
     return 0;
 }
 
+// Reciprocal-multiplication division for unpack_mixed: magic[K] =
+// ceil(2^64/K) for K in [2, 65536]; q_est = mulhi(acc, magic) is within
+// one of the true quotient, corrected by the loops in divmod_fast().
+#define DIV_MAGIC_MAX 65536
+static uint64_t div_magic[DIV_MAGIC_MAX + 1];
+static uint64_t div_thresh[DIV_MAGIC_MAX + 1]; // floor(2^64/K): flush iff prod > thresh
+static volatile int div_magic_ready = 0;
+
+static void init_div_magic(void) {
+    if (__atomic_load_n(&div_magic_ready, __ATOMIC_ACQUIRE)) return;
+    for (uint64_t k = 2; k <= DIV_MAGIC_MAX; k++) {
+        unsigned __int128 q = (((unsigned __int128) 1) << 64) / k;
+        unsigned __int128 r = (((unsigned __int128) 1) << 64) % k;
+        div_thresh[k] = (uint64_t) q;
+        div_magic[k] = (uint64_t) (q + (r ? 1 : 0));
+    }
+    __atomic_store_n(&div_magic_ready, 1, __ATOMIC_RELEASE);
+}
+
+// Flush condition prod > floor(2^64/K) without a 128-bit division
+// (identical segmentation to the original LIM/K check).
+static inline int prod_needs_flush(unsigned __int128 prod, int64_t K) {
+    if (K <= DIV_MAGIC_MAX) {
+        return (prod >> 64) != 0 || (uint64_t) prod > div_thresh[K];
+    }
+    return prod > (((unsigned __int128) 1) << 64) / (unsigned __int128) K;
+}
+
+// a = q*K + r via reciprocal multiplication (exact; correction loop
+// terminates in <=2 iterations for the ceil-magic).
+static inline void divmod_fast(uint64_t a, uint64_t K, uint64_t *q_out, uint64_t *r_out) {
+    uint64_t q = (uint64_t) (((unsigned __int128) a * div_magic[K]) >> 64);
+    __int128 r = (__int128) a - (__int128) q * K;
+    while (r < 0) { q--; r += K; }
+    while ((uint64_t) r >= K) { q++; r -= K; }
+    *q_out = q;
+    *r_out = (uint64_t) r;
+}
+
 static int unpack_mixed(BR *br, const int32_t *rads, int64_t n, int32_t *out) {
+    init_div_magic();
     if (n < 0 || n > 4096) { br->err = 1; return -1; }
     for (int64_t i = 0; i < n; i++) out[i] = 0;
     int64_t idxs[4096];
@@ -96,7 +190,7 @@ static int unpack_mixed(BR *br, const int32_t *rads, int64_t n, int32_t *out) {
     for (int64_t i = 0; i < n; i++) {
         int64_t K = rads[i];
         if (K <= 1) continue;
-        if (prod > LIM / (unsigned __int128)K) {
+        if (prod_needs_flush(prod, K)) {
             if (cnt > 0) {
                 unsigned __int128 acc = br_read(br, bitlen128(prod - 1));
                 if (br->err) return -1;
@@ -105,6 +199,11 @@ static int unpack_mixed(BR *br, const int32_t *rads, int64_t n, int32_t *out) {
                     if ((Kj & (Kj - 1)) == 0) { /* power-of-two radix: shift/mask, no div */
                         out[idxs[j]] = (int32_t)((uint64_t)acc & (Kj - 1));
                         acc >>= __builtin_ctzll(Kj);
+                    } else if (Kj <= DIV_MAGIC_MAX) { /* reciprocal multiplication */
+                        uint64_t q, r;
+                        divmod_fast((uint64_t) acc, Kj, &q, &r);
+                        out[idxs[j]] = (int32_t) r;
+                        acc = q;
                     } else {
                         out[idxs[j]] = (int32_t)((uint64_t)acc % Kj);
                         acc /= Kj;
@@ -127,6 +226,11 @@ static int unpack_mixed(BR *br, const int32_t *rads, int64_t n, int32_t *out) {
             if ((Kj & (Kj - 1)) == 0) {
                 out[idxs[j]] = (int32_t)((uint64_t)acc & (Kj - 1));
                 acc >>= __builtin_ctzll(Kj);
+            } else if (Kj <= DIV_MAGIC_MAX) {
+                uint64_t q, r;
+                divmod_fast((uint64_t) acc, Kj, &q, &r);
+                out[idxs[j]] = (int32_t) r;
+                acc = q;
             } else {
                 out[idxs[j]] = (int32_t)((uint64_t)acc % Kj);
                 acc /= Kj;
@@ -153,7 +257,7 @@ static double half_to_double(uint16_t h) {
     return sign ? -v : v;
 }
 
-static uint16_t bf16_floor_code(double x) {
+static uint16_t bf16_floor_code_slow(double x) {
     uint64_t u;
     memcpy(&u, &x, sizeof(u));
     int sign = (int)((u >> 63) & 1u);
@@ -192,6 +296,23 @@ static uint16_t bf16_floor_code(double x) {
     return t;
 }
 
+// Fast path for normal finite inputs (the overwhelmingly common case in
+// kal_bounds): identical result to bf16_floor_code_slow for exp_bf in
+// [1,254]; edges (subnormal/inf/nan/zero) fall through to the slow path.
+static inline uint16_t bf16_floor_code(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    int exp_bf = (int) ((u >> 52) & 0x7ffu) - 896;
+    if (exp_bf >= 1 && exp_bf <= 254) {
+        int sign = (int) (u >> 63);
+        uint16_t t = (uint16_t) ((sign << 15) | (exp_bf << 7) |
+                                 (uint16_t) ((u & ((1ULL << 52) - 1ULL)) >> 45));
+        if (sign && (u & ((1ULL << 45) - 1ULL))) t = (uint16_t) (t + 1u);
+        return t;
+    }
+    return bf16_floor_code_slow(x);
+}
+
 static int32_t lex_of_bf16_code(uint16_t c) {
     if (c & 0x8000u) return -1 - (int32_t)(c & 0x7fffu);
     return (int32_t)(c & 0x7fffu);
@@ -213,7 +334,9 @@ static uint16_t lex_to_u16(int32_t lex) {
 static void kal_bounds(double d8, int32_t q, int *is_nz, int32_t *ll, int32_t *lh) {
     int valid = isfinite(d8) && d8 > 0.0;
     *is_nz = (valid && q != 0) ? 1 : 0;
-    if (!valid) { *ll = 0; *lh = 0; return; }
+    // q==0: ll/lh are never consumed (inb elements are a subset of is_nz;
+    // escape bits only clear inb). Skip the two BF16 floor conversions.
+    if (!valid || q == 0) { *ll = 0; *lh = 0; return; }
     double lo = ((double)q - 0.5) * d8;
     double hi = ((double)q + 0.5) * d8;
     *ll = bf16_ceil_lex(lo);
@@ -282,6 +405,7 @@ EXPORT int encode_kq48_chunk(void *bw_, const uint16_t *d8bits, const uint16_t *
     for (int64_t s = 0; s < n; s += B) {
         int64_t e = s + B; if (e > n) e = n;
         int64_t b0 = s / 32, b1 = e / 32;
+        uint64_t _pt0 = PROF_TSC();
         for (int64_t b = b0; b < b1; b++) {
             int pred = predbits[b];
             int actual = d8bits[b];
@@ -402,29 +526,44 @@ EXPORT int encode_kal4_chunk(void *bw_, const uint16_t *u16, const uint16_t *d8b
     return bw->err ? -1 : 0;
 }
 
-static void q4_to_q8_bounds_one(double d4, int32_t q4, double d8, int *valid, int32_t *qlo, int32_t *qhi) {
+// floor/ceil via truncating cast + adjust (exact for |t| <= 1e9, avoids
+// libm floor/ceil calls). Clamping identical to the original code.
+static int32_t floor_clamped(double t) {
+    if (t < -1000000000.0) t = -1000000000.0;
+    if (t > 1000000000.0) t = 1000000000.0;
+    int64_t v = (int64_t) t;
+    if ((double) v > t) v--;
+    return (int32_t) v;
+}
+
+static int32_t ceil_clamped(double t) {
+    if (t < -1000000000.0) t = -1000000000.0;
+    if (t > 1000000000.0) t = 1000000000.0;
+    int64_t v = (int64_t) t;
+    if ((double) v < t) v++;
+    return (int32_t) v;
+}
+
+// inv_d8 = 1/d8 precomputed per 32-block by the caller (multiplication
+// replaces two divisions; the +-1e-9 bias in the formulas absorbs the
+// <1e-12 reciprocal rounding difference vs division).
+static void q4_to_q8_bounds_one(double d4, int32_t q4, double d8, double inv_d8,
+                                int *valid, int32_t *qlo, int32_t *qhi) {
     int ok = isfinite(d4) && d4 > 0.0 && isfinite(d8) && d8 > 0.0;
     *valid = ok;
     double safe_d4 = ok ? d4 : 0.0;
-    double safe_d8 = ok ? d8 : 1.0;
     double lo4 = ((double)q4 - 0.5) * safe_d4;
     double hi4 = ((double)q4 + 0.5) * safe_d4;
     if (q4 == -8) {
         *qlo = -127;
     } else {
-        double t = floor(lo4 / safe_d8 + 0.5 - 1e-9);
-        if (t < -1000000000.0) t = -1000000000.0;
-        if (t > 1000000000.0) t = 1000000000.0;
-        int32_t v = (int32_t)t;
+        int32_t v = floor_clamped(lo4 * inv_d8 + 0.5 - 1e-9);
         *qlo = v < -127 ? -127 : v;
     }
     if (q4 == 7) {
         *qhi = 127;
     } else {
-        double t = ceil(hi4 / safe_d8 - 0.5 + 1e-9);
-        if (t < -1000000000.0) t = -1000000000.0;
-        if (t > 1000000000.0) t = 1000000000.0;
-        int32_t v = (int32_t)t;
+        int32_t v = ceil_clamped(hi4 * inv_d8 - 0.5 + 1e-9);
         *qhi = v > 127 ? 127 : v;
     }
     if (*qhi < *qlo) *qhi = *qlo;
@@ -443,6 +582,7 @@ EXPORT int decode_kq48_chunk(void *br_, const uint16_t *predbits, const double *
     for (int64_t s = 0; s < n; s += B) {
         int64_t e = s + B; if (e > n) e = n;
         int64_t b0 = s / 32, b1 = e / 32;
+        uint64_t _pt0 = PROF_TSC();
         for (int64_t b = b0; b < b1; b++) {
             int pred = predbits[b];
             uint64_t code = br_read(br, 2);
@@ -455,48 +595,156 @@ EXPORT int decode_kq48_chunk(void *br_, const uint16_t *predbits, const double *
             if (br->err || val < 0 || val > 0xffff) return -1;
             d8bits_out[b] = (uint16_t)val;
         }
-        for (int64_t b = b0; b < b1; b++) {
-            double d8 = half_to_double(d8bits_out[b]);
-            double d4 = d4per32[b];
-            for (int64_t i = b * 32; i < e && i < (b + 1) * 32; i++) {
-                int v;
-                q4_to_q8_bounds_one(d4, q4[i], d8, &v, &qlo[i - s], &qhi[i - s]);
-                valid_[i - s] = (uint8_t)v;
-            }
-        }
+        prof_cycles[0] += PROF_TSC() - _pt0;
+        uint64_t _pt1 = PROF_TSC();
         uint64_t has_esc = br_read(br, 1);
         if (br->err) return -1;
         if (has_esc) {
-            for (int64_t i = s; i < e; i++) {
-                uint64_t bit = br_read(br, 1);
-                if (br->err) return -1;
-                inb[i - s] = bit ? 0 : 1;
-                if (inb[i - s] && !valid_[i - s]) return -1;
-            }
-        } else {
-            for (int64_t i = s; i < e; i++) inb[i - s] = valid_[i - s];
+            if (br_read_bits(br, inb, e - s, 1)) return -1;
         }
+        // Bounds only for inb elements (radixes are consumed only for those;
+        // validity is a per-block property). Per-block lo/hi tables for the
+        // 16 possible q4 values replace per-element multiply work.
+        for (int64_t b = b0; b < b1; b++) {
+            double d8 = half_to_double(d8bits_out[b]);
+            double d4 = d4per32[b];
+            int ok = isfinite(d4) && d4 > 0.0 && isfinite(d8) && d8 > 0.0;
+            double inv_d8 = ok ? 1.0 / d8 : 1.0;
+            double safe_d4 = ok ? d4 : 0.0;
+            int64_t i = b * 32 < s ? s : b * 32;
+            int64_t i1 = e < (b + 1) * 32 ? e : (b + 1) * 32;
+#if defined(__AVX2__)
+            if (ok) {
+                __m256d sd4 = _mm256_set1_pd(safe_d4);
+                __m256d invv = _mm256_set1_pd(inv_d8);
+                __m256d halfv = _mm256_set1_pd(0.5);
+                __m256d c1e9 = _mm256_set1_pd(1000000000.0);
+                __m256d nc1e9 = _mm256_set1_pd(-1000000000.0);
+                __m256d bias_lo = _mm256_set1_pd(0.5 - 1e-9);
+                __m256d bias_hi = _mm256_set1_pd(-0.5 + 1e-9);
+                for (; i + 3 < i1; i += 4) {
+                    __m128i q128 = _mm_loadu_si128((const __m128i *) (q4 + i));
+                    __m256d qd = _mm256_cvtepi32_pd(q128);
+                    __m256d lov = _mm256_mul_pd(_mm256_mul_pd(_mm256_sub_pd(qd, halfv), sd4), invv);
+                    __m256d hiv = _mm256_mul_pd(_mm256_mul_pd(_mm256_add_pd(qd, halfv), sd4), invv);
+                    lov = _mm256_add_pd(_mm256_min_pd(_mm256_max_pd(lov, nc1e9), c1e9), bias_lo);
+                    hiv = _mm256_add_pd(_mm256_min_pd(_mm256_max_pd(hiv, nc1e9), c1e9), bias_hi);
+                    __m256i lov_i = _mm256_castsi128_si256(_mm256_cvtpd_epi32(_mm256_floor_pd(lov)));
+                    __m256i hiv_i = _mm256_castsi128_si256(_mm256_cvtpd_epi32(_mm256_ceil_pd(hiv)));
+                    lov_i = _mm256_max_epi32(lov_i, _mm256_set1_epi32(-127));
+                    hiv_i = _mm256_min_epi32(hiv_i, _mm256_set1_epi32(127));
+                    __m256i qv = _mm256_castsi128_si256(q128);
+                    lov_i = _mm256_blendv_epi8(lov_i, _mm256_set1_epi32(-127),
+                                               _mm256_cmpeq_epi32(qv, _mm256_set1_epi32(-8)));
+                    hiv_i = _mm256_blendv_epi8(hiv_i, _mm256_set1_epi32(127),
+                                               _mm256_cmpeq_epi32(qv, _mm256_set1_epi32(7)));
+                    hiv_i = _mm256_max_epi32(hiv_i, lov_i);
+                    int32_t tmp_lo[4], tmp_hi[4];
+                    _mm_storeu_si128((__m128i *) tmp_lo, _mm256_castsi256_si128(lov_i));
+                    _mm_storeu_si128((__m128i *) tmp_hi, _mm256_castsi256_si128(hiv_i));
+                    for (int j = 0; j < 4; j++) {
+                        if (!has_esc) inb[i - s + j] = 1;
+                        if (!has_esc || inb[i - s + j]) {
+                            qlo[i - s + j] = tmp_lo[j];
+                            qhi[i - s + j] = tmp_hi[j];
+                        }
+                    }
+                }
+            }
+#endif
+            if (i < i1) {
+                double lo4t[16], hi4t[16];
+                for (int qv = -8; qv <= 7; qv++) {
+                    lo4t[qv + 8] = ((double) qv - 0.5) * safe_d4;
+                    hi4t[qv + 8] = ((double) qv + 0.5) * safe_d4;
+                }
+                for (; i < i1; i++) {
+                    if (has_esc) {
+                        if (!inb[i - s]) continue;
+                        if (!ok) return -1;
+                    } else {
+                        inb[i - s] = (uint8_t) ok;
+                        if (!ok) continue;
+                    }
+                    int q4v = q4[i];
+                    int32_t qlo_v, qhi_v;
+                    if (q4v == -8) qlo_v = -127;
+                    else { int32_t v = floor_clamped(lo4t[q4v + 8] * inv_d8 + 0.5 - 1e-9); qlo_v = v < -127 ? -127 : v; }
+                    if (q4v == 7) qhi_v = 127;
+                    else { int32_t v = ceil_clamped(hi4t[q4v + 8] * inv_d8 - 0.5 + 1e-9); qhi_v = v > 127 ? 127 : v; }
+                    if (qhi_v < qlo_v) qhi_v = qlo_v;
+                    qlo[i - s] = qlo_v;
+                    qhi[i - s] = qhi_v;
+                }
+            }
+        }
+        prof_cycles[1] += PROF_TSC() - _pt1;
         int32_t rads[4096];
         int64_t m = 0;
         int64_t in_idx[4096];
         for (int64_t i = s; i < e; i++) {
             if (inb[i - s]) { in_idx[m] = i - s; rads[m] = qhi[i - s] - qlo[i - s] + 1; m++; }
         }
-        if (unpack_mixed(br, rads, m, offs)) return -1;
+        uint64_t _pt2 = PROF_TSC();
+        int _urc = unpack_mixed(br, rads, m, offs);
+        prof_cycles[2] += PROF_TSC() - _pt2;
+        if (_urc) return -1;
         for (int64_t j = 0; j < m; j++) {
             int64_t li = in_idx[j];
             q8_out[s + li] = qlo[li] + offs[j];
         }
-        for (int64_t i = s; i < e; i++) {
-            if (!inb[i - s]) {
-                uint64_t v = br_read(br, 8);
-                if (br->err) return -1;
+        {
+            uint64_t _pt3 = PROF_TSC();
+            int64_t cnt = 0;
+            for (int64_t i = s; i < e; i++) if (!inb[i - s]) cnt++;
+            uint8_t tmp_[4096];
+            if (br_read_u8_bulk(br, tmp_, cnt)) return -1;
+            int64_t cur = 0;
+            for (int64_t i = s; i < e; i++) if (!inb[i - s]) {
+                uint32_t v = tmp_[cur++];
                 q8_out[i] = v >= 128 ? (int32_t)v - 256 : (int32_t)v;
             }
+            prof_cycles[3] += PROF_TSC() - _pt3;
         }
     }
     return br->err ? -1 : 0;
 }
+
+#if defined(__AVX2__)
+// Vectorized bf16_floor_lex for 4 doubles. Caller guarantees all lanes are
+// normal-range (exp_bf in [1,254]) via bf16_exp_ok_vec; semantics identical
+// to the scalar bf16_floor_lex on that domain.
+static inline __m256i bf16_floor_lex_vec(__m256d x) {
+    __m256i u = _mm256_castpd_si256(x);
+    __m256i sign = _mm256_srli_epi64(u, 63);
+    __m256i exp_bf = _mm256_sub_epi64(_mm256_and_si256(_mm256_srli_epi64(u, 52), _mm256_set1_epi64x(0x7ff)),
+                                     _mm256_set1_epi64x(896));
+    __m256i mant = _mm256_and_si256(u, _mm256_set1_epi64x((1ULL << 52) - 1ULL));
+    __m256i t = _mm256_or_si256(_mm256_slli_epi64(sign, 15),
+                                _mm256_or_si256(_mm256_slli_epi64(exp_bf, 7), _mm256_srli_epi64(mant, 45)));
+    __m256i inex = _mm256_and_si256(sign, _mm256_cmpgt_epi64(_mm256_and_si256(mant, _mm256_set1_epi64x((1ULL << 45) - 1ULL)),
+                                                             _mm256_setzero_si256()));
+    t = _mm256_add_epi64(t, inex);
+    __m256i mag = _mm256_and_si256(t, _mm256_set1_epi64x(0x7fff));
+    __m256i neg01 = _mm256_and_si256(_mm256_srli_epi64(t, 15), _mm256_set1_epi64x(1));
+    __m256i negmask = _mm256_sub_epi64(_mm256_setzero_si256(), neg01); // 0 or ~0 per lane
+    return _mm256_blendv_epi8(mag, _mm256_sub_epi64(_mm256_set1_epi64x(-1), mag), negmask);
+}
+
+static inline __m256i bf16_ceil_lex_vec(__m256d x) {
+    __m256d nx = _mm256_xor_pd(x, _mm256_set1_pd(-0.0));
+    return _mm256_sub_epi64(_mm256_set1_epi64x(-1), bf16_floor_lex_vec(nx));
+}
+
+static inline int bf16_exp_ok_vec(__m256d x) {
+    __m256i u = _mm256_castpd_si256(x);
+    __m256i exp_bf = _mm256_sub_epi64(_mm256_and_si256(_mm256_srli_epi64(u, 52), _mm256_set1_epi64x(0x7ff)),
+                                     _mm256_set1_epi64x(896));
+    __m256i m = _mm256_and_si256(_mm256_cmpgt_epi64(exp_bf, _mm256_setzero_si256()),
+                                 _mm256_cmpgt_epi64(_mm256_set1_epi64x(254), exp_bf));
+    return _mm256_movemask_pd(_mm256_castsi256_pd(m)) == 0xF;
+}
+#endif
 
 EXPORT int decode_kal4_chunk(void *br_, const uint16_t *d8bits, const int32_t *q8,
                              uint16_t *u16_out, int64_t n, int64_t B) {
@@ -510,9 +758,41 @@ EXPORT int decode_kal4_chunk(void *br_, const uint16_t *d8bits, const int32_t *q
     int32_t lh_arr[4096];
     for (int64_t s = 0; s < n; s += B) {
         int64_t e = s + B; if (e > n) e = n;
+        uint64_t _kt0 = PROF_TSC();
         for (int64_t bb = s / 32; bb <= (e - 1) / 32; bb++) {
             double d8 = half_to_double(d8bits[bb]);
-            for (int64_t i = bb * 32 < s ? s : bb * 32; i < e && i < (bb + 1) * 32; i++) {
+            int64_t i0 = bb * 32 < s ? s : bb * 32;
+            int64_t i1 = e < (bb + 1) * 32 ? e : (bb + 1) * 32;
+            int64_t i = i0;
+#if defined(__AVX2__)
+            if (isfinite(d8) && d8 > 0.0) {
+                __m256d d8v = _mm256_set1_pd(d8);
+                __m256d halfv = _mm256_set1_pd(0.5);
+                for (; i + 3 < i1; i += 4) {
+                    __m128i q128 = _mm_loadu_si128((const __m128i *) (q8 + i));
+                    __m256d qd = _mm256_cvtepi32_pd(q128);
+                    __m256d lo = _mm256_mul_pd(_mm256_sub_pd(qd, halfv), d8v);
+                    __m256d hi = _mm256_mul_pd(_mm256_add_pd(qd, halfv), d8v);
+                    if (!bf16_exp_ok_vec(lo) || !bf16_exp_ok_vec(hi)) break;
+                    __m256i llv = bf16_ceil_lex_vec(lo);
+                    __m256i lhv = bf16_floor_lex_vec(hi);
+                    __m256i q64 = _mm256_cvtepi32_epi64(q128);
+                    __m256i iszero = _mm256_cmpeq_epi64(q64, _mm256_setzero_si256());
+                    llv = _mm256_blendv_epi8(llv, _mm256_setzero_si256(), iszero);
+                    lhv = _mm256_blendv_epi8(lhv, _mm256_setzero_si256(), iszero);
+                    int64_t ll64[4], lh64[4];
+                    _mm256_storeu_si256((__m256i *) ll64, llv);
+                    _mm256_storeu_si256((__m256i *) lh64, lhv);
+                    for (int j = 0; j < 4; j++) {
+                        ll_arr[i - s + j] = (int32_t) ll64[j];
+                        lh_arr[i - s + j] = (int32_t) lh64[j];
+                        is_nz_arr[i - s + j] = (uint8_t) (q8[i + j] != 0);
+                        inb[i - s + j] = is_nz_arr[i - s + j];
+                    }
+                }
+            }
+#endif
+            for (; i < i1; i++) {
                 int is_nz; int32_t ll, lh;
                 kal_bounds(d8, q8[i], &is_nz, &ll, &lh);
                 is_nz_arr[i - s] = (uint8_t)is_nz;
@@ -521,15 +801,18 @@ EXPORT int decode_kal4_chunk(void *br_, const uint16_t *d8bits, const int32_t *q
                 inb[i - s] = (uint8_t)is_nz;
             }
         }
+        prof_cycles[4] += PROF_TSC() - _kt0;
+        uint64_t _kt1 = PROF_TSC();
         uint64_t has_nz_esc = br_read(br, 1);
         if (br->err) return -1;
         if (has_nz_esc) {
+            int64_t cnt = 0;
+            for (int64_t i = s; i < e; i++) if (is_nz_arr[i - s]) cnt++;
+            uint8_t bits_[4096];
+            if (br_read_bits(br, bits_, cnt, 0)) return -1;
+            int64_t cur = 0;
             for (int64_t i = s; i < e; i++) {
-                if (is_nz_arr[i - s]) {
-                    uint64_t bit = br_read(br, 1);
-                    if (br->err) return -1;
-                    if (bit) inb[i - s] = 0;
-                }
+                if (is_nz_arr[i - s] && bits_[cur++]) inb[i - s] = 0;
             }
         }
         int32_t rads[4096];
@@ -539,7 +822,11 @@ EXPORT int decode_kal4_chunk(void *br_, const uint16_t *d8bits, const int32_t *q
         for (int64_t i = s; i < e; i++) {
             if (inb[i - s]) { in_idx[m] = i - s; rads[m] = lh_arr[i - s] - ll_arr[i - s] + 1; m++; }
         }
-        if (unpack_mixed(br, rads, m, offs)) return -1;
+        uint64_t _kt2 = PROF_TSC();
+        int _urc2 = unpack_mixed(br, rads, m, offs);
+        uint64_t _k_unpack_cyc = PROF_TSC() - _kt2;
+        prof_cycles[5] += _k_unpack_cyc;
+        if (_urc2) return -1;
         for (int64_t j = 0; j < m; j++) {
             int64_t li = in_idx[j];
             u16_out[s + li] = lex_to_u16(ll_arr[li] + offs[j]);
@@ -556,10 +843,10 @@ EXPORT int decode_kal4_chunk(void *br_, const uint16_t *d8bits, const int32_t *q
                 if (br->err) return -1;
                 int64_t nz_len = 0;
                 if (use_zero_bit) {
+                    uint8_t zbits[4096];
+                    if (br_read_bits(br, zbits, rem_len, 0)) return -1;
                     for (int64_t j = 0; j < rem_len; j++) {
-                        uint64_t bit = br_read(br, 1);
-                        if (br->err) return -1;
-                        if (bit) u16_out[rem_idx[j]] = 0;
+                        if (zbits[j]) u16_out[rem_idx[j]] = 0;
                         else nz_idx[nz_len++] = rem_idx[j];
                     }
                 } else {
@@ -578,6 +865,7 @@ EXPORT int decode_kal4_chunk(void *br_, const uint16_t *d8bits, const int32_t *q
                 }
             }
         }
+        prof_cycles[6] += (PROF_TSC() - _kt1) - _k_unpack_cyc;
     }
     return br->err ? -1 : 0;
 }
@@ -710,14 +998,17 @@ EXPORT int encode_kq48_chunk_v2(void *bw_, const uint16_t *d4bits, const int32_t
             else { if (bw_write(bw, 3, 2) || bw_write(bw, (uint64_t)actual, 16)) return -1; }
         }
         int has_esc = 0;
-        for (int64_t i = s; i < e; i++) {
-            double d4 = half_to_double(d4bits[i >> 5]);
-            double d8 = half_to_double(d8bits[i >> 5]);
-            int valid;
-            q4_to_q8_bounds_one(d4, q4[i], d8, &valid, &qlo[i - s], &qhi[i - s]);
-            int inn = valid && q8[i] >= qlo[i - s] && q8[i] <= qhi[i - s];
-            inb[i - s] = (uint8_t)(inn ? 1 : 0);
-            if (!inn) has_esc = 1;
+        for (int64_t b = s / 32; b <= (e - 1) / 32; b++) {
+            double d4 = half_to_double(d4bits[b]);
+            double d8 = half_to_double(d8bits[b]);
+            double inv_d8 = (isfinite(d4) && d4 > 0.0 && isfinite(d8) && d8 > 0.0) ? 1.0 / d8 : 1.0;
+            for (int64_t i = b * 32 < s ? s : b * 32; i < e && i < (b + 1) * 32; i++) {
+                int valid;
+                q4_to_q8_bounds_one(d4, q4[i], d8, inv_d8, &valid, &qlo[i - s], &qhi[i - s]);
+                int inn = valid && q8[i] >= qlo[i - s] && q8[i] <= qhi[i - s];
+                inb[i - s] = (uint8_t)(inn ? 1 : 0);
+                if (!inn) has_esc = 1;
+            }
         }
         if (bw_write(bw, has_esc ? 1 : 0, 1)) return -1;
         if (has_esc) {
