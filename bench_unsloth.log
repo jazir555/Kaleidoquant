@@ -1,0 +1,37 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b13098-7b9a6d7ec
+model      : C:\Users\mmeadow\Documents\Kaleidoscope quant\Unsloth reference quant\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+ftype      : Q4_K - Medium
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> The capital of France is
+
+[Start thinking]
+
+The user has said "The capital of France is" — an incomplete sentence, seemingly prompting me to complete it. The answer is Paris. I should just complete
+
+[ Prompt: 3.0 t/s | Generation: 2.7 t/s ]
+
+
+Exiting...
+[timed_run] done rc=0 io_read=0.03GB io_write=0.00GB

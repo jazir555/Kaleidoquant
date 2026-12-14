@@ -132,6 +132,7 @@ class EngramStore:
                         )
                         if rc != 0 or s.LIB.br_error(r48.state.p):
                             raise k.CodecError(f"KQ48 decode failed for {name!r}")
+                        del arr48
                         r48.consume()
                         u16_out = np.empty(m, dtype=np.uint16)
                         r4.ensure(8 * m + 65536)
@@ -141,6 +142,7 @@ class EngramStore:
                         )
                         if rc != 0 or s.LIB.br_error(r4.state.p):
                             raise k.CodecError(f"KAL4 decode failed for {name!r}")
+                        del arr4
                         r4.consume()
                         lo = max(local, start)
                         hi = min(local + m, end)

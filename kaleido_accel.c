@@ -710,6 +710,43 @@ EXPORT int decode_kq48_chunk(void *br_, const uint16_t *predbits, const double *
     return br->err ? -1 : 0;
 }
 
+static uint16_t double_to_half_nonneg(double x);
+
+// Fused Q4_0 block decode + KQ48 decode: computes d4/pred/q4s from packed
+// Q4_0 bytes in C (bit-identical to the Python decode_ggml_q4_0_blocks +
+// pred_bits path), then delegates to decode_kq48_chunk.
+EXPORT int decode_kq48_from_q4(void *br_, const uint8_t *q4bytes, uint16_t *d8bits_out,
+                               int32_t *q8_out, int64_t n, int64_t B) {
+    if (!br_ || !q4bytes || n < 0 || (n % 32) != 0) return -1;
+    const int64_t nb = n / 32;
+    double *d4buf = (double *) malloc((size_t) (nb > 0 ? nb : 1) * sizeof(double));
+    uint16_t *predbuf = (uint16_t *) malloc((size_t) (nb > 0 ? nb : 1) * sizeof(uint16_t));
+    int32_t *q4buf = (int32_t *) malloc((size_t) (n > 0 ? n : 1) * sizeof(int32_t));
+    if (!d4buf || !predbuf || !q4buf) { free(d4buf); free(predbuf); free(q4buf); return -1; }
+    for (int64_t b = 0; b < nb; b++) {
+        const uint8_t *blk = q4bytes + b * 18;
+        uint16_t dbits;
+        memcpy(&dbits, blk, 2);
+        double d4 = half_to_double(dbits);
+        d4buf[b] = d4;
+        uint16_t pred = 0;
+        if (isfinite(d4) && d4 > 0.0) {
+            double v = d4 * (7.0 / 127.0);
+            if (v > 65504.0) v = 65504.0;
+            pred = double_to_half_nonneg(v);
+        }
+        predbuf[b] = pred;
+        const uint8_t *qs = blk + 2;
+        for (int j = 0; j < 16; j++) q4buf[b * 32 + j] = (qs[j] & 0xF) - 8;
+        for (int j = 16; j < 32; j++) q4buf[b * 32 + j] = (qs[j - 16] >> 4) - 8;
+    }
+    int rc = decode_kq48_chunk(br_, predbuf, d4buf, q4buf, d8bits_out, q8_out, n, B);
+    free(d4buf);
+    free(predbuf);
+    free(q4buf);
+    return rc;
+}
+
 #if defined(__AVX2__)
 // Vectorized bf16_floor_lex for 4 doubles. Caller guarantees all lanes are
 // normal-range (exp_bf in [1,254]) via bf16_exp_ok_vec; semantics identical

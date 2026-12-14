@@ -51,3 +51,4 @@ __pycache__/repack_sidecar.cpython-311.pyc
 __pycache__/engram_store.cpython-311.pyc
 engram_smoke2.log
 bf16_ref.log
+Qwen4-35B-A3B-Q12V.gguf

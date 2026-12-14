@@ -231,6 +231,15 @@ answer is therefore **materialize once, stream forever**:
   fallback for invalid/edge lanes), skip-bounds for q==0 / non-inb elements.
   Measured: kq48 35→121 Melem/s, kal4 33→83 Melem/s, bit-exact (self-test).
   Emit remains I/O-bound (~565 s at 177 GB traffic); CPU floor ~180 s.
+  Storage measurements (bounded, via timed_run): sequential write
+  0.45 GB/s single-stream, 0.76 GB/s 4-stream (32 GB, SLC-assisted),
+  random-into-sparse 0.15-0.22 GB/s, parallel zero-fill preallocation
+  97 GB in 627 s (0.16 GB/s long-run sustained). The drive's sustained
+  write rate at 97 GB scale caps emit at ~565-650 s regardless of
+  software (ordered-collect ~1200 s and temp-file ~900 s variants were
+  measured slower and reverted; direct-write sparse is the shipping
+  configuration). A sub-120 s emit requires a drive sustaining
+  >=0.8 GB/s writes at 100 GB scale.
 - **Timeout policy (all future runs)**: `run_llama.ps1 -TimeoutSec N`
   (or `$env:KALEIDOSCOPE_TIMEOUT_SEC`) auto-kills via job stop + parent
   watchdog, exit 124. Python jobs (emit/restore/repack) run under
@@ -238,6 +247,27 @@ answer is therefore **materialize once, stream forever**:
   pool workers additionally self-exit via the `_hb_pool` heartbeat when
   the main process dies. Set budgets before launching; never let a run
   sit unbounded.
+- **Virtual emit (sub-60s emit)**: `virtual_emit.py` writes a ~102 MB
+  header-only Q12V GGUF (557 matmul tensors virtualized into the existing
+  BF16 file via `kaleidoscope.virtual_bf16`/`virtual_map` KVs; 325 small
+  copy tensors embedded packed at the front) in **~5 s**, vs 565 s
+  materialized. Patched runtime (`ggml_engram_activate_virtual`): BF16
+  file mmap'd once, `acquire_row` serves rows by pointer arithmetic with
+  a thread-local hint (no decode, no lock on hits); Q12H/BF16 vec_dot and
+  get_rows intercepted; non-virtual BF16 falls back to stock kernel.
+  Loader skips data reads/streamer for virtual tensors. First-token
+  verified BF16-identical ("The"); generation speed = BF16 mmap
+  streaming (cold ~disk-bound, warm = BF16 direct speed). Requires the
+  BF16 source file present; materialized tier-3 remains the portable
+  single-file artifact.
+- **Fused Q12H kernel enabled**: AVX2 single-pass vec_dot (vectorized
+  unpack + PSHUFB LUT, c1..c4 accumulation identical to stock BF16 dot)
+  replaced the scratch dequantize path in quants.c. Sustained bench
+  (n=32, same session conditions): Unsloth UD-Q4_K_M gen 2.7 t/s,
+  BF16 1.5 t/s, Q12H fused **2.0 t/s** -- tokens bit-identical to BF16
+  (32/32). Remaining gap to Unsloth is bytes/token + cache residency
+  (97 GB file vs 35 GB; gen is streaming-bound, kernel no longer the
+  bottleneck). Next lever if pursued: router-aware expert prefetch.
 - Acceptance: engram tokens proven BF16-identical (smoke2 generated
   "The user has given…" matching BF16 reference; CRC-verify clean over
   3,472 tiles). Generation-speed gate (≥0.8 t/s) is met via the

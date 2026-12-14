@@ -65,6 +65,8 @@ def _load_lib():
     lib.br_at_end.argtypes = [vp]
     lib.decode_kq48_chunk.restype = ctypes.c_int
     lib.decode_kq48_chunk.argtypes = [vp, vp, vp, vp, vp, vp, ctypes.c_int64, ctypes.c_int64]
+    lib.decode_kq48_from_q4.restype = ctypes.c_int
+    lib.decode_kq48_from_q4.argtypes = [vp, vp, vp, vp, ctypes.c_int64, ctypes.c_int64]
     lib.decode_kal4_chunk.restype = ctypes.c_int
     lib.decode_kal4_chunk.argtypes = [vp, vp, vp, vp, ctypes.c_int64, ctypes.c_int64]
     lib.quantize_q4q8_chunk.restype = ctypes.c_int
@@ -523,7 +525,7 @@ class BodyReader:
 
     def ensure(self, needed):
         while len(self.buf) < needed and self.remaining_file > 0:
-            take = min(1 << 20, self.remaining_file, max(65536, needed - len(self.buf)))
+            take = min(8 << 20, self.remaining_file, max(65536, needed - len(self.buf)))
             data = self.f.read(take)
             if not data:
                 raise k.CodecError("Unexpected EOF in sidecar blob body")
@@ -540,7 +542,7 @@ class BodyReader:
             self.remaining_file -= len(data)
 
     def set_buf(self):
-        arr = np.frombuffer(bytes(self.buf), dtype=np.uint8)
+        arr = np.frombuffer(self.buf, dtype=np.uint8)
         LIB.br_set_buf(self.state.p, _ptr(arr), arr.size)
         return arr
 
@@ -738,20 +740,17 @@ def validate_streaming(orig_path, q4_path, kal_path, chunk_elems=1 << 20,
                         expected_q8 = pack_q8_from_bits(d8b_exp, q8exp)
 
                         q4chunk = read_exact_into(fq4, (m // 32) * 18)
-                        d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
-                        pred = pred_bits(d4_f64)
                         d8bits_out = np.empty(m // 32, dtype=np.uint16)
                         q8out = np.empty(m, dtype=np.int32)
                         reader48.ensure(16 * m + 65536)
                         arr = reader48.set_buf()
-                        rc = LIB.decode_kq48_chunk(
-                            reader48.state.p, _ptr(pred),
-                            _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
-                            _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                        rc = LIB.decode_kq48_from_q4(
+                            reader48.state.p, _ptr(np.frombuffer(q4chunk, dtype=np.uint8)),
                             _ptr(d8bits_out), _ptr(q8out), m, 256,
                         )
                         if rc != 0 or LIB.br_error(reader48.state.p):
                             raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+                        del arr
                         reader48.consume()
                         rec_q8 = pack_q8_from_bits(d8bits_out, q8out)
                         if rec_q8 != expected_q8:
@@ -766,6 +765,7 @@ def validate_streaming(orig_path, q4_path, kal_path, chunk_elems=1 << 20,
                         )
                         if rc != 0 or LIB.br_error(reader4.state.p):
                             raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+                        del arr
                         reader4.consume()
                         if not np.array_equal(u16_out, u16):
                             raise k.CodecError(f"Tier-4 BF16 bits differ for tensor {name!r} at {gpos}")
@@ -947,20 +947,17 @@ def _restore_segment_task(task):
         for s in range(0, seg_len, chunk_elems):
             m = min(chunk_elems, seg_len - s)
             q4chunk = read_exact_into(fq, (m // 32) * 18)
-            d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
-            pred = pred_bits(d4_f64)
             d8bits_out = np.empty(m // 32, dtype=np.uint16)
             q8out = np.empty(m, dtype=np.int32)
             r48.ensure(8 * m + 65536)
             arr48 = r48.set_buf()
-            rc = LIB.decode_kq48_chunk(
-                r48.state.p, _ptr(pred),
-                _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
-                _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+            rc = LIB.decode_kq48_from_q4(
+                r48.state.p, _ptr(np.frombuffer(q4chunk, dtype=np.uint8)),
                 _ptr(d8bits_out), _ptr(q8out), m, 256,
             )
             if rc != 0 or LIB.br_error(r48.state.p):
                 raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+            del arr48
             r48.consume()
             crc_q8 = zlib.crc32(pack_q8_from_bits(d8bits_out, q8out), crc_q8)
             u16_out = np.empty(m, dtype=np.uint16)
@@ -971,6 +968,7 @@ def _restore_segment_task(task):
             )
             if rc != 0 or LIB.br_error(r4.state.p):
                 raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+            del arr4
             r4.consume()
             chunk_bytes = u16_out.tobytes()
             crc_u16 = zlib.crc32(chunk_bytes, crc_u16)
@@ -1011,20 +1009,17 @@ def _restore_batch_task(batch):
                 for s in range(0, seg_len, chunk_elems):
                     m = min(chunk_elems, seg_len - s)
                     q4chunk = read_exact_into(fq, (m // 32) * 18)
-                    d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
-                    pred = pred_bits(d4_f64)
                     d8bits_out = np.empty(m // 32, dtype=np.uint16)
                     q8out = np.empty(m, dtype=np.int32)
                     r48.ensure(8 * m + 65536)
                     arr48 = r48.set_buf()
-                    rc = LIB.decode_kq48_chunk(
-                        r48.state.p, _ptr(pred),
-                        _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
-                        _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                    rc = LIB.decode_kq48_from_q4(
+                        r48.state.p, _ptr(np.frombuffer(q4chunk, dtype=np.uint8)),
                         _ptr(d8bits_out), _ptr(q8out), m, 256,
                     )
                     if rc != 0 or LIB.br_error(r48.state.p):
                         raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+                    del arr48
                     r48.consume()
                     crc_q8 = zlib.crc32(pack_q8_from_bits(d8bits_out, q8out), crc_q8)
                     u16_out = np.empty(m, dtype=np.uint16)
@@ -1035,6 +1030,7 @@ def _restore_batch_task(batch):
                     )
                     if rc != 0 or LIB.br_error(r4.state.p):
                         raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+                    del arr4
                     r4.consume()
                     chunk_bytes = u16_out.tobytes()
                     crc_u16 = zlib.crc32(chunk_bytes, crc_u16)
@@ -1054,6 +1050,38 @@ def _restore_batch_task(batch):
             if fh is not None:
                 fh.close()
     return (len(batch), total_elems)
+
+
+def _preallocate_parallel(path, lo, hi, nthreads=16):
+    """Zero-fill [lo, hi) of an existing file in parallel slices.
+
+    Contiguous extents make later random seek-writes several times faster
+    than a sparse file (measured 0.85 vs 0.22 GB/s at 4 GiB scale), and
+    multi-threaded zero-fill saturates aggregate write bandwidth
+    (~0.76 GB/s) vs ~190 s single-threaded NTFS truncate zero-fill.
+    """
+    import threading
+    if hi <= lo:
+        return
+    n = max(1, min(nthreads, os.cpu_count() or 1))
+    bounds = [lo + (hi - lo) * i // n for i in range(n + 1)]
+    chunk = b"\x00" * (1 << 22)
+
+    def _fill(a, b):
+        with open(path, "r+b", buffering=0) as f:
+            pos = a
+            while pos < b:
+                w = chunk if b - pos >= len(chunk) else chunk[:b - pos]
+                f.seek(pos)
+                f.write(w)
+                pos += len(w)
+
+    ths = [threading.Thread(target=_fill, args=(bounds[i], bounds[i + 1]))
+           for i in range(n)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
 
 
 def restore_streaming_parallel(q4_path, kal_path, out_path, chunk_elems=4 << 20,
@@ -1111,8 +1139,9 @@ def restore_streaming_parallel(q4_path, kal_path, out_path, chunk_elems=4 << 20,
             pad = data_start - fout.tell()
             if pad > 0:
                 fout.write(b"\x00" * pad)
-            # Sparse extend: seek-write last byte instead of truncate()
-            # (NTFS truncate zero-fill of ~100 GB costs ~200 s).
+            # Sparse extend (seek-write last byte). Parallel zero-fill
+            # preallocation was measured net-negative at 97 GB scale
+            # (627 s setup; drive writeback throttles to ~0.16 GB/s long-run).
             if total_size > 0:
                 fout.seek(total_size - 1)
                 fout.write(b"\x00")
@@ -1224,20 +1253,17 @@ def _tier3_segment_task(task):
         for s in range(0, seg_len, chunk_elems):
             m = min(chunk_elems, seg_len - s)
             q4chunk = read_exact_into(fq, (m // 32) * 18)
-            d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
-            pred = pred_bits(d4_f64)
             d8o = np.empty(m // 32, dtype=np.uint16)
             q8o = np.empty(m, dtype=np.int32)
             r48.ensure(8 * m + 65536)
             arr48 = r48.set_buf()
-            rc = LIB.decode_kq48_chunk(
-                r48.state.p, _ptr(pred),
-                _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
-                _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+            rc = LIB.decode_kq48_from_q4(
+                r48.state.p, _ptr(np.frombuffer(q4chunk, dtype=np.uint8)),
                 _ptr(d8o), _ptr(q8o), m, 256,
             )
             if rc != 0 or LIB.br_error(r48.state.p):
                 raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+            del arr48
             r48.consume()
             u16_out = np.empty(m, dtype=np.uint16)
             r4.ensure(8 * m + 65536)
@@ -1247,6 +1273,7 @@ def _tier3_segment_task(task):
             )
             if rc != 0 or LIB.br_error(r4.state.p):
                 raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+            del arr4
             r4.consume()
             u16_out = np.ascontiguousarray(u16_out)
             if mode == "bf16":
@@ -1298,20 +1325,17 @@ def _tier3_batch_task(batch, tmp_out=None, collect=False):
                 for s in range(0, seg_len, chunk_elems):
                     m = min(chunk_elems, seg_len - s)
                     q4chunk = read_exact_into(fq, (m // 32) * 18)
-                    d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
-                    pred = pred_bits(d4_f64)
                     d8o = np.empty(m // 32, dtype=np.uint16)
                     q8o = np.empty(m, dtype=np.int32)
                     r48.ensure(8 * m + 65536)
                     arr48 = r48.set_buf()
-                    rc = LIB.decode_kq48_chunk(
-                        r48.state.p, _ptr(pred),
-                        _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
-                        _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                    rc = LIB.decode_kq48_from_q4(
+                        r48.state.p, _ptr(np.frombuffer(q4chunk, dtype=np.uint8)),
                         _ptr(d8o), _ptr(q8o), m, 256,
                     )
                     if rc != 0 or LIB.br_error(r48.state.p):
                         raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+                    del arr48
                     r48.consume()
                     u16_out = np.empty(m, dtype=np.uint16)
                     r4.ensure(8 * m + 65536)
@@ -1321,6 +1345,7 @@ def _tier3_batch_task(batch, tmp_out=None, collect=False):
                     )
                     if rc != 0 or LIB.br_error(r4.state.p):
                         raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+                    del arr4
                     r4.consume()
                     u16_out = np.ascontiguousarray(u16_out)
                     if mode == "bf16":
@@ -1431,8 +1456,9 @@ def emit_tier3_streaming(q4_path, kal_path, out_path, chunk_elems=4 << 20,
             pad = data_start - fout.tell()
             if pad > 0:
                 fout.write(b"\x00" * pad)
-            # Sparse extend: seek-write last byte instead of truncate()
-            # (NTFS truncate zero-fill of ~100 GB costs ~200 s).
+            # Sparse extend (seek-write last byte). Parallel zero-fill
+            # preallocation was measured net-negative at 97 GB scale
+            # (627 s setup; drive writeback throttles to ~0.16 GB/s long-run).
             if total_size > 0:
                 fout.seek(total_size - 1)
                 fout.write(b"\x00")
@@ -1603,20 +1629,17 @@ def restore_streaming(q4_path, kal_path, out_path, chunk_elems=1 << 20):
                             for s in range(0, seg_len, chunk_elems):
                                 m = min(chunk_elems, seg_len - s)
                                 q4chunk = read_exact_into(fq4, (m // 32) * 18)
-                                d4_f64, q4s = k.decode_ggml_q4_0_blocks(q4chunk, m)
-                                pred = pred_bits(d4_f64)
                                 d8bits_out = np.empty(m // 32, dtype=np.uint16)
                                 q8out = np.empty(m, dtype=np.int32)
                                 reader48.ensure(16 * m + 65536)
                                 arr48 = reader48.set_buf()
-                                rc = LIB.decode_kq48_chunk(
-                                    reader48.state.p, _ptr(pred),
-                                    _ptr(np.ascontiguousarray(d4_f64, dtype=np.float64)),
-                                    _ptr(np.ascontiguousarray(q4s.reshape(-1).astype(np.int32))),
+                                rc = LIB.decode_kq48_from_q4(
+                                    reader48.state.p, _ptr(np.frombuffer(q4chunk, dtype=np.uint8)),
                                     _ptr(d8bits_out), _ptr(q8out), m, 256,
                                 )
                                 if rc != 0 or LIB.br_error(reader48.state.p):
                                     raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
+                                del arr
                                 reader48.consume()
                                 crc_q8 = zlib.crc32(pack_q8_from_bits(d8bits_out, q8out), crc_q8)
                                 u16_out = np.empty(m, dtype=np.uint16)
@@ -1627,6 +1650,7 @@ def restore_streaming(q4_path, kal_path, out_path, chunk_elems=1 << 20):
                                 )
                                 if rc != 0 or LIB.br_error(reader4.state.p):
                                     raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
+                                del arr
                                 reader4.consume()
                                 chunk_bytes = u16_out.tobytes()
                                 crc_u16 = zlib.crc32(chunk_bytes, crc_u16)
