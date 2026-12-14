@@ -501,6 +501,341 @@ def quantize_streaming(bf16_path, q4_path, kal_path, chunk_elems=1 << 20, segmen
 
 
 # --------------------------------------------------------------------------
+# Structural bounce sidecar (.klsb) — fixed-stride, bit-exact, integer-only
+# --------------------------------------------------------------------------
+
+_KLSB_MAGIC = b"KLSB"
+_KLSB_VERSION = 1
+_KLSB_BLOCK = 256
+_KLSB_HDR = struct.Struct("<4sIIQ")
+
+
+def _bf16_floor_f32bits(u):
+    u = np.ascontiguousarray(u, dtype=np.uint32)
+    sign = u & np.uint32(0x80000000)
+    mag = u & np.uint32(0x7FFFFFFF)
+    has_frac = (mag & np.uint32(0x0000FFFF)) != 0
+    bump = np.where((sign != 0) & has_frac, np.uint32(0x10000), np.uint32(0))
+    return ((mag & np.uint32(0xFFFF0000)) + bump) | sign
+
+
+def _bf16_ceil_f32bits(u):
+    u = np.ascontiguousarray(u, dtype=np.uint32)
+    sign = u & np.uint32(0x80000000)
+    mag = u & np.uint32(0x7FFFFFFF)
+    has_frac = (mag & np.uint32(0x0000FFFF)) != 0
+    bump = np.where((sign == 0) & has_frac, np.uint32(0x10000), np.uint32(0))
+    return ((mag & np.uint32(0xFFFF0000)) + bump) | sign
+
+
+def _klsb_parse_q4(q4b, m):
+    nb = m // 32
+    raw = np.frombuffer(q4b, dtype=np.uint8).reshape(nb, 18)
+    d4bits = raw[:, :2].copy().view('<u2').reshape(nb)
+    qs = raw[:, 2:18]
+    q = np.empty((nb, 32), dtype=np.int32)
+    q[:, :16] = (qs & 0x0F).astype(np.int32) - 8
+    q[:, 16:] = (qs >> 4).astype(np.int32) - 8
+    return d4bits, q.reshape(-1)
+
+
+def _klsb_bounds(d4bits, q4flat):
+    d = d4bits.view('<f2').astype(np.float32)
+    d32 = np.repeat(d, 32)
+    q = q4flat.astype(np.float32)
+    lo = (q - np.float32(0.5)) * d32
+    hi = (q + np.float32(0.5)) * d32
+    llb = (_bf16_ceil_f32bits(lo.view(np.uint32)) >> 16).astype(np.uint16)
+    lhb = (_bf16_floor_f32bits(hi.view(np.uint32)) >> 16).astype(np.uint16)
+    return k.bf16_to_lex(llb), k.bf16_to_lex(lhb)
+
+
+def _klsb_encode_chunk(u16, d4bits, q4flat):
+    if np.any(d4bits & 0x8000):
+        raise k.CodecError("KLSB: negative d4 scale")
+    if np.any(((d4bits >> 10) & 0x1F) == 0x1F):
+        raise k.CodecError("KLSB: non-finite d4 scale")
+    ll, lh = _klsb_bounds(d4bits, q4flat)
+    lw = k.bf16_to_lex(u16)
+    bad = (lw < ll) | (lw > lh)
+    if bool(bad.any()):
+        i = int(np.flatnonzero(bad)[0])
+        raise k.CodecError(
+            f"KLSB: elem {i} out of Q4 window: lw={int(lw[i])} ll={int(ll[i])} lh={int(lh[i])}; "
+            "source is not exactly reconstructable from this Q4_0 file")
+    off = (lw - ll).astype(np.int32)
+    lo_b = (off & 0xFF).astype(np.uint8)
+    esc = off > 255
+    bitmap = np.packbits(esc.reshape(-1, _KLSB_BLOCK), axis=1)
+    cnts = esc.reshape(-1, _KLSB_BLOCK).sum(axis=1)
+    hi_b = (off[esc] >> 8).astype(np.uint8) if bool(esc.any()) else np.empty(0, np.uint8)
+    return lo_b, bitmap, cnts, hi_b
+
+
+def _klsb_selftest():
+    rng = np.random.default_rng(20261214)
+    ng = 8192
+    d4bits = rng.integers(0, 0x7C00, size=ng, dtype=np.uint16)
+    q4flat = rng.integers(-8, 8, size=ng * 32, dtype=np.int32)
+    ll, lh = _klsb_bounds(d4bits, q4flat)
+    d = d4bits.view('<f2').astype(np.float64)
+    d32 = np.repeat(d, 32)
+    qf = q4flat.astype(np.float64)
+    ll_ref = k.bf16_to_lex(k.f64_to_bf16_ceil((qf - 0.5) * d32))
+    lh_ref = k.bf16_to_lex(k.f64_to_bf16_floor((qf + 0.5) * d32))
+    if not (np.array_equal(ll, ll_ref) and np.array_equal(lh, lh_ref)):
+        raise k.CodecError("KLSB self-test FAILED: integer bounds disagree with f64 path")
+    print("[klsb] self-test OK (integer bounds == f64 bounds, 8192 groups)", flush=True)
+
+
+def _klsb_entry_size(name, ndim):
+    return 60 + 8 * ndim + len(name.encode("utf-8"))
+
+
+def _klsb_pack_entry(name, dims, n, lo_off, bmp_off, idx_off, hi_off, hi_bytes, crc):
+    nb = name.encode("utf-8")
+    out = bytearray()
+    out += struct.pack("<HBB", len(nb), len(dims), 0)
+    out += struct.pack("<Q", n)
+    for d in dims:
+        out += struct.pack("<Q", int(d))
+    out += struct.pack("<QQQQQQ", lo_off, bmp_off, idx_off, hi_off, hi_bytes, crc)
+    out += nb
+    return bytes(out)
+
+
+def _klsb_write_tensor(fout, fq, fb, qinfo, binfo, qstart, bstart,
+                       lo_off, bmp_off, idx_off, hi_off, chunk_elems):
+    n = int(math.prod(qinfo["dims"]))
+    fq.seek(qstart + qinfo["offset"])
+    fb.seek(bstart + binfo["offset"])
+    crc = 0
+    done = 0
+    hi_pos = 0
+    while done < n:
+        m_real = min(chunk_elems, n - done)
+        m_pad = (m_real + 255) // 256 * 256
+        pad = m_pad - m_real
+        q4b = read_exact_into(fq, (m_real // 32) * 18)
+        raw = read_exact_into(fb, m_real * 2)
+        crc = zlib.crc32(raw, crc)
+        u16 = np.frombuffer(raw, dtype='<u2').copy()
+        d4bits, q4flat = _klsb_parse_q4(q4b, m_real)
+        if pad:
+            u16 = np.pad(u16, (0, pad))
+            d4bits = np.pad(d4bits, (0, pad // 32))
+            q4flat = np.pad(q4flat, (0, pad))
+        lo_b, bitmap, cnts, hi_b = _klsb_encode_chunk(u16, d4bits, q4flat)
+        fout.seek(lo_off + done)
+        fout.write(lo_b[:m_real].tobytes())
+        b0 = done // 256
+        fout.seek(bmp_off + 32 * b0)
+        fout.write(bitmap.tobytes())
+        starts = (hi_pos + np.concatenate(([0], np.cumsum(cnts)[:-1]))).astype(np.uint32)
+        fout.seek(idx_off + 4 * b0)
+        fout.write(starts.tobytes())
+        if hi_b.size:
+            fout.seek(hi_off + hi_pos)
+            fout.write(hi_b.tobytes())
+        hi_pos += int(cnts.sum())
+        done += m_real
+    if hi_pos > 0xFFFFFFFF:
+        raise k.CodecError("KLSB: esc arena exceeds u32 offsets")
+    return crc & 0xFFFFFFFF, hi_pos
+
+
+def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None):
+    _klsb_selftest()
+    t0 = time.time()
+    with open(q4_path, "rb", buffering=0) as fq, open(bf16_path, "rb", buffering=0) as fb:
+        qh = read_gguf_header(fq)
+        bh = read_gguf_header(fb)
+        qmap = {t["name"]: t for t in qh["infos"]}
+        bmap = {t["name"]: t for t in bh["infos"]}
+        order = [t["name"] for t in qh["infos"] if t["type"] == k.GGML_TYPE_Q4_0]
+        if only:
+            order = [nm for nm in order if nm in only]
+        entries_size = sum(_klsb_entry_size(nm, len(qmap[nm]["dims"])) for nm in order)
+        data_off = align_up(_KLSB_HDR.size + entries_size, 256)
+        fout = open(out_path, "w+b", buffering=0)
+        try:
+            fout.seek(data_off)
+            cursor = data_off
+            entry_blobs = []
+            tot_elems = 0
+            tot_hi = 0
+            for ti, name in enumerate(order):
+                qt = qmap[name]
+                bt = bmap[name]
+                n = int(math.prod(qt["dims"]))
+                nblocks = (n + 255) // 256
+                lo_off = cursor
+                bmp_off = lo_off + n
+                idx_off = align_up(bmp_off + 32 * nblocks, 4)
+                hi_off = idx_off + 4 * nblocks
+                crc, hi_total = _klsb_write_tensor(fout, fq, fb, qt, bt,
+                                                   qh["data_start"], bh["data_start"],
+                                                   lo_off, bmp_off, idx_off, hi_off, chunk_elems)
+                if hi_total > 0xFFFFFFFF:
+                    raise k.CodecError(f"KLSB: hi stream for {name!r} exceeds u32 offsets")
+                entry_blobs.append(_klsb_pack_entry(name, qt["dims"], n, lo_off, bmp_off,
+                                                    idx_off, hi_off, hi_total, crc))
+                tot_elems += n
+                tot_hi += hi_total
+                cursor = align_up(hi_off + hi_total, 8)
+                if (ti + 1) % 20 == 0 or ti + 1 == len(order):
+                    print(f"[klsb] tensor {ti + 1}/{len(order)} ({name}) elapsed={time.time() - t0:.1f}s", flush=True)
+            fout.seek(0)
+            fout.write(_KLSB_HDR.pack(_KLSB_MAGIC, _KLSB_VERSION, len(order), data_off))
+            for b in entry_blobs:
+                fout.write(b)
+        finally:
+            fout.close()
+    size = os.path.getsize(out_path)
+    print(f"[PASS] klsb wrote {out_path} ({size:,} bytes, {tot_elems:,} elems, "
+          f"esc_hi {tot_hi:,} B) in {time.time() - t0:.1f}s", flush=True)
+    return {"size": size, "elems": tot_elems, "hi_bytes": tot_hi, "elapsed": time.time() - t0}
+
+
+def _klsb_read_header(f):
+    f.seek(0)
+    hdr = f.read(_KLSB_HDR.size)
+    if len(hdr) < _KLSB_HDR.size:
+        raise k.CodecError("truncated KLSB header")
+    magic, ver, n, data_off = _KLSB_HDR.unpack(hdr)
+    if magic != _KLSB_MAGIC or ver != _KLSB_VERSION:
+        raise k.CodecError("not a KLSB v1 sidecar")
+    entries = []
+    for _ in range(n):
+        name_len, ndim, flags = struct.unpack("<HBB", f.read(4))
+        n_elems, = struct.unpack("<Q", f.read(8))
+        dims = struct.unpack(f"<{ndim}Q", f.read(8 * ndim)) if ndim else ()
+        lo_off, bmp_off, idx_off, hi_off, hi_bytes, crc = struct.unpack("<QQQQQQ", f.read(48))
+        name = f.read(name_len).decode("utf-8")
+        entries.append(dict(name=name, dims=list(dims), n=int(n_elems),
+                            lo_off=lo_off, bmp_off=bmp_off, idx_off=idx_off,
+                            hi_off=hi_off, hi_bytes=hi_bytes, crc=int(crc)))
+    return entries
+
+
+def _klsb_decode_chunk(d4bits, q4flat, lo_b, bitmap, idx_rel, hi_seg):
+    ll, _lh = _klsb_bounds(d4bits, q4flat)
+    nb = lo_b.size // 256
+    off = lo_b.reshape(nb, 256).astype(np.int32).copy()
+    if hi_seg.size:
+        bits = np.unpackbits(bitmap, axis=1)
+        bsel = bits.astype(bool)
+        if bool(bsel.any()):
+            within = (np.cumsum(bits, axis=1, dtype=np.int64) - bits).reshape(-1)
+            base = np.repeat(idx_rel.astype(np.int64), 256)
+            pos = (base + within)[bsel.reshape(-1)]
+            of = off.reshape(-1)
+            sel = bsel.reshape(-1)
+            of[sel] |= (hi_seg[pos].astype(np.int32) << 8)
+            off = of.reshape(nb, 256)
+    lw = (ll.reshape(nb, 256) + off).reshape(-1).astype(np.int32)
+    return k.lex_to_bf16(lw)
+
+
+def _klsb_decode_tensor(fk, fq, entry, qinfo, qdata_start, chunk_elems):
+    """Generator of (elem_offset, u16_array) chunks decoding one tensor."""
+    n = entry["n"]
+    nblocks = (n + 255) // 256
+    fq.seek(qdata_start + qinfo["offset"])
+    done = 0
+    while done < n:
+        m_real = min(chunk_elems, n - done)
+        m_pad = (m_real + 255) // 256 * 256
+        pad = m_pad - m_real
+        q4b = read_exact_into(fq, (m_real // 32) * 18)
+        d4bits, q4flat = _klsb_parse_q4(q4b, m_real)
+        if pad:
+            d4bits = np.pad(d4bits, (0, pad // 32))
+            q4flat = np.pad(q4flat, (0, pad))
+        nb = m_pad // 256
+        b0 = done // 256
+        fk.seek(entry["lo_off"] + done)
+        lo_b = np.frombuffer(read_exact_into(fk, m_real), dtype=np.uint8).copy()
+        if pad:
+            lo_b = np.pad(lo_b, (0, pad))
+        fk.seek(entry["bmp_off"] + 32 * b0)
+        bitmap = np.frombuffer(read_exact_into(fk, 32 * nb), dtype=np.uint8).reshape(nb, 32)
+        fk.seek(entry["idx_off"] + 4 * b0)
+        idx = np.frombuffer(read_exact_into(fk, 4 * nb), dtype='<u4').astype(np.int64)
+        if b0 + nb < nblocks:
+            fk.seek(entry["idx_off"] + 4 * (b0 + nb))
+            hi_end, = struct.unpack("<I", read_exact_into(fk, 4))
+        else:
+            hi_end = entry["hi_bytes"]
+        idx_rel = idx - idx[0]
+        fk.seek(entry["hi_off"] + int(idx[0]))
+        hi_seg = np.frombuffer(read_exact_into(fk, int(hi_end - idx[0])), dtype=np.uint8)
+        u16 = _klsb_decode_chunk(d4bits, q4flat, lo_b, bitmap, idx_rel, hi_seg)
+        yield done, u16[:m_real]
+        done += m_real
+
+
+def verify_klsb(q4_path, klsb_path, bf16_path=None, chunk_elems=4 << 20, only=None, exact=False):
+    with open(q4_path, "rb", buffering=0) as fq, open(klsb_path, "rb", buffering=0) as fk:
+        qh = read_gguf_header(fq)
+        qmap = {t["name"]: t for t in qh["infos"]}
+        entries = _klsb_read_header(fk)
+        fb = open(bf16_path, "rb", buffering=0) if bf16_path else None
+        bh = read_gguf_header(fb) if fb else None
+        bmap = {t["name"]: t for t in bh["infos"]} if bh else {}
+        bad = 0
+        tot_elems = 0
+        for e in entries:
+            if only and e["name"] not in only:
+                continue
+            if e["name"] not in qmap:
+                print(f"[klsb-verify] {e['name']}: MISSING from q4 file", flush=True)
+                bad += 1
+                continue
+            crc = 0
+            mism = 0
+            for off0, u16 in _klsb_decode_tensor(fk, fq, e, qmap[e["name"]], qh["data_start"], chunk_elems):
+                b = u16.astype('<u2').tobytes()
+                crc = zlib.crc32(b, crc)
+                if fb is not None and exact:
+                    fb.seek(bh["data_start"] + bmap[e["name"]]["offset"] + off0 * 2)
+                    ref = np.frombuffer(read_exact_into(fb, len(b)), dtype='<u2')
+                    mism += int((ref != u16).sum())
+            ok_crc = (crc & 0xFFFFFFFF) == e["crc"]
+            status = "OK" if (ok_crc and mism == 0) else ("CRC-MISMATCH" if not ok_crc else f"BYTE-MISMATCH({mism})")
+            print(f"[klsb-verify] {e['name']}: {status}", flush=True)
+            if not ok_crc or mism:
+                bad += 1
+            tot_elems += e["n"]
+        if fb:
+            fb.close()
+    print(f"[klsb-verify] {tot_elems:,} elems checked, {bad} bad tensors", flush=True)
+    return 1 if bad else 0
+
+
+def bench_klsb(q4_path, klsb_path, max_tensors=None, reps=1, chunk_elems=4 << 20):
+    with open(q4_path, "rb", buffering=0) as fq, open(klsb_path, "rb", buffering=0) as fk:
+        qh = read_gguf_header(fq)
+        qmap = {t["name"]: t for t in qh["infos"]}
+        entries = _klsb_read_header(fk)
+        if max_tensors:
+            entries = entries[:max_tensors]
+        elems = sum(e["n"] for e in entries)
+        sidecar_read = sum(e["n"] + 36 * ((e["n"] + 255) // 256) + e["hi_bytes"] for e in entries)
+        ck = 0
+        dt_total = 0.0
+        for _r in range(reps):
+            t0 = time.perf_counter()
+            for e in entries:
+                for _off0, u16 in _klsb_decode_tensor(fk, fq, e, qmap[e["name"]], qh["data_start"], chunk_elems):
+                    ck ^= int(u16.sum(dtype=np.uint64)) & 0xFFFFFFFFFFFFFFFF
+            dt_total += time.perf_counter() - t0
+        dt = dt_total / reps
+        print(f"[klsb-bench] {elems/dt/1e6:.1f} Melem/s  {2*elems/dt/1e9:.2f} GB/s decoded  "
+              f"{sidecar_read/dt/1e9:.2f} GB/s sidecar  (ck={ck:#x}, reps={reps})", flush=True)
+
+
+# --------------------------------------------------------------------------
 # Streaming validation
 # --------------------------------------------------------------------------
 
@@ -1871,6 +2206,25 @@ def main(argv=None):
     prs.add_argument("-o", "--out", required=True)
     prs.add_argument("--tile-elems", type=int, default=4 << 20)
     prs.add_argument("--workers", type=int, default=0)
+    pkb = sub.add_parser("klsb")
+    pkb.add_argument("q4")
+    pkb.add_argument("bf16")
+    pkb.add_argument("-o", "--out", required=True)
+    pkb.add_argument("--chunk-elems", type=int, default=4 << 20)
+    pkb.add_argument("--only", default="")
+    pkv = sub.add_parser("klsb-verify")
+    pkv.add_argument("q4")
+    pkv.add_argument("klsb")
+    pkv.add_argument("bf16", nargs="?")
+    pkv.add_argument("--chunk-elems", type=int, default=4 << 20)
+    pkv.add_argument("--only", default="")
+    pkv.add_argument("--exact", action="store_true")
+    pbn = sub.add_parser("klsb-bench")
+    pbn.add_argument("q4")
+    pbn.add_argument("klsb")
+    pbn.add_argument("--tensors", type=int, default=0)
+    pbn.add_argument("--reps", type=int, default=1)
+    pbn.add_argument("--chunk-elems", type=int, default=4 << 20)
     args = ap.parse_args(argv)
     if args.cmd == "quantize":
         quantize_streaming(args.bf16, args.out_q4, args.out_kal, chunk_elems=args.chunk_elems,
@@ -1886,6 +2240,16 @@ def main(argv=None):
     elif args.cmd == "resegment":
         resegment_sidecar(args.bf16, args.q4, args.kal_v1, args.out,
                           tile_elems=args.tile_elems, workers=args.workers)
+    elif args.cmd == "klsb":
+        only = {s for s in args.only.split(",") if s} or None
+        build_klsb(args.q4, args.bf16, args.out, chunk_elems=args.chunk_elems, only=only)
+    elif args.cmd == "klsb-verify":
+        only = {s for s in args.only.split(",") if s} or None
+        return verify_klsb(args.q4, args.klsb, args.bf16, chunk_elems=args.chunk_elems,
+                           only=only, exact=args.exact)
+    elif args.cmd == "klsb-bench":
+        bench_klsb(args.q4, args.klsb, max_tensors=args.tensors or None,
+                   reps=args.reps, chunk_elems=args.chunk_elems)
     else:
         validate_streaming(args.orig, args.q4, args.kal, chunk_elems=args.chunk_elems,
                            check_sidecar_sha=not args.skip_sidecar_sha)

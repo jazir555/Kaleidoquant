@@ -273,6 +273,88 @@ answer is therefore **materialize once, stream forever**:
   3,472 tiles). Generation-speed gate (≥0.8 t/s) is met via the
   materialized path, not on-demand decode — by design after the reframe.
 
+## Decision (2026-12-14): runtime path = restored BF16 mmap; tiered n-gram speculation
+
+### Runtime-path decision
+
+Measured fixed-stride expansion cost of the sidecar (all sampled tensors,
+4M elems each, k4 offsets ≤ 8 bits for 100% of in-bounds elements, ~0.7-1.0%
+non-finite/zero-q8/zero-window escapes):
+
+| layout | bytes/elem | file size |
+|---|---|---|
+| q8 raw (1 B) + KAL4 offset (1 B) + d8 (0.0625 B) + bitmap/exceptions (~0.15 B) | ~2.2 | ~114 GB |
+| packed 5-bit q8-off + 8-bit KAL4-off, 416 B per 256-elem block | ~1.7 | ~88 GB |
+| existing restored BF16 (2 B/elem, mmap, tokenization-proven) | 2.0 | 103.5 GB |
+
+No exact fixed-stride layout beats the existing BF16 file by more than ~15%,
+and the simple one exceeds it. Decision: the runtime is the **restored
+`Qwen4-35B-A3B-BF16.gguf` via mmap + stock kernels** (token-exact, zero new
+code, on-disk artifact already present and SHA-verified). Q12V/Q12H are
+retired from the runtime path; Q4_0+KAL7 remains the distribution/archival
+format and the thing `streaming_kaleidoscope.py restore` regenerates BF16
+from (~5-15 min, parallel C decoder, bit-verified). KAL7 decode stays the
+ceiling on nobody's critical path; no expanded sidecar will be built.
+
+### Speculative decoding — 3-tier n-gram self-speculation (implemented)
+
+`common/ngram-cache.*` in the patched llama.cpp was extended from a 2-tier
+context/static-cache drafter into a 3-tier PPM-style scheme (all greedy,
+target-verified, so output is whatever the target's argmax produces):
+
+- **Tier 1 (context)**: chained lookup with confidence gating — the draft
+  chain stops when the dominant candidate's empirical share falls below
+  `--spec-ngram-cache-p-min <F>` (default 0.5; 0 disables). Absence of
+  evidence is used as evidence of absence: novel text yields short/no drafts
+  instead of wasted verify passes.
+- **Tier 2 (dynamic file)**: `-lcd <path>` — cache persisted across runs;
+  tier for cross-session repetition (writes a file at exit; opt-in).
+- **Tier 3 (static corpus)**: `-lcs <path>` — prebuilt static cache
+  (`llama-lookup-create` from a text corpus) as last-resort fallback tier.
+- **Adaptive chain budget**: AIMD on a per-sequence cap — grow by 2 on
+  ≥50% acceptance, halve on full rejection (floor 2, ceiling
+  `--spec-ngram-cache-n-draft`, default 16, was hard-coded 8).
+- longest-order-first backoff was already the behavior (verified in code:
+  the primary lookup iterates orders descending).
+
+Numbers (BF16, this machine, greedy, 64-token completion of "The capital of
+France is"):
+
+| config | gen t/s | output vs baseline |
+|---|---|---|
+| plain BF16 (baseline) | 1.7 | — |
+| ngram-map-k | 1.8 | **byte-identical** |
+| ngram-cache tiered (n-draft 16, p-min 0.5) | 1.6-1.7 | 1-token near-tie flip ("located"→"sitting") |
+| ngram-cache, deterministic across reruns | 1.7 | byte-identical to itself |
+| ngram-cache + `-lcd` dynamic cache, 1st run | 1.9 | 1-token near-tie flip (same spot) |
+| ngram-cache + `-lcd` dynamic cache, 2nd run | 2.0 | byte-identical to pass 1 |
+| repetitive prompt, tiered ngram-cache | **3.2** | byte-identical to baseline (2.0 t/s) |
+
+CLI access: `-lcs/-lcd` (lookup cache files) and the new
+`--spec-ngram-cache-n-draft N` / `--spec-ngram-cache-p-min F` flags are now
+registered for llama-cli (previously lookup flags were server/lookup-tool
+only). Dynamic cache is opt-in: it writes the merged context cache to the
+`-lcd` path at exit.
+
+**Token-exactness status (hard requirement — read before shipping)**: greedy
+spec decode emits the target's argmax under the *batched verify forward
+pass*, not under the baseline's per-token forward. On this CPU backend the two
+differ on rare near-tie logits: byte-identical output is NOT guaranteed
+across configs (observed 1 flip / 64 tokens for ngram-cache; 0 flips for
+ngram-map-k and on the repetitive prompt; baseline runs are byte-identical
+run-to-run). `-fa off` does not change this (verified). Options: (a) accept
+near-tie flips (standard llama.cpp spec-decode semantics), (b) disable spec
+for certified-exact runs, or (c) batch-invariant kernel work (large,
+unscoped). Spec-decode acceptance itself is always exact w.r.t. the verify
+forward — drafts can never inject a token the model's argmax forbids there.
+
+**Memory warning**: BF16 (103.5 GB, mmap) + Q4_0 draft (29 GB) thrashed a
+32 GB box into UI-level lag; the draft never got past loading. n-gram
+drafts are the only viable draft mechanism on this machine. The Q4_0
+repack-GEMV crash (aligned YMM spill in `ggml_gemv_q4_0_8x8_q8_0`) is also
+fixed (static-const LUTs instead of by-value `__m256i` parameters) — Q4_0
+now runs standalone, but it is not the speculation path.
+
 ## Problem statement
 
 The in-runtime engram path (run `Qwen4-35B-A3B-Q4_0.gguf` with

@@ -1,0 +1,82 @@
+## Objective
+- Build a Kaleidoscope Q4 lossless quant for any BF16 GGUF runnable directly as Q4 while reading exact corrections from the sidecar on disk (engram-style), with bit-exact weights and token-exact BF16-quality inference at minimal speed degradation.
+- Current goal: make token generation at least 2× the current exact-path speed (currently 2.0 t/s on Q12H fused; target ≥4 t/s) while staying token-for-token and bit-for-bit exact to BF16; also ensure emit fits under 60 s (achieved via virtual emit).
+
+## Important Details
+- "Lossless" = Q4_0 GGUF + KAL7 sidecar pair; Q4_0 alone is ordinary lossy Q4.
+- 100% lossless inference requires exact BF16 weight bits + identical kernel numerics (BF16-rounded activations, stock BF16 accumulation order).
+- Machine: 32 GB RAM, 12 GB VRAM, RTX 4070 SUPER, i7-12700KF; 32 GB page cache vs 97 GB exact working set — storage-bound.
+- Official BF16 source: `Qwen4-35B-A3B-BF16.gguf`, SHA-256 `6d6bad5e4c8287cef7d90342aa75720cd4eb25ea7c6c3e8a5d906d3cec9ddcbc`.
+- Canonical greedy completion hash for prompt `"The capital of France is"`, 64 tokens: `7ee39a5190278751d34798a89e8d6e21ca7cb97db697da5af76682d0ae030ef3`.
+- Watchdog policy (user-mandated): every long run must be bounded — `timed_run.py <sec> [--max-io-gb N] [--max-write-gb N] -- <cmd>` (exit 124 timeout, 125 I/O budget; I/O watchdog protects drive wear); `run_llama.ps1 -TimeoutSec N` (or `$env:KALEIDOSCOPE_TIMEOUT_SEC`); pool heartbeat `_hb_pool` in `streaming_kaleidoscope.py` (workers self-exit ≤30 s if main dies); llama-cli parent-death watchdog (`KALEIDOSCOPE_PARENT_WATCH=1`, Toolhelp parent lookup — MSYS2 zeroes NtQueryInformationProcess field).
+- Orphan prevention was a recurring "mystery slowness" root cause: killed wrappers left llama-cli/python workers burning CPU across runs. Always kill by PID tree (`taskkill /T /F`) and verify.
+- `kaleido_accel.dll` must be built with MinGW-w64 GCC (`C:\msys64\mingw64\bin\gcc.exe`, needs `mingw64\bin` on PATH; install `pacman -S mingw-w64-x86_64-gcc`), NOT the Cygwin-target GCC (msys-2.0.dll import caused ~1-in-3 AV/hang in native Python). Imports now `msvcrt.dll` + `libgcc_s_seh-1.dll`. 10/10 stability loop passed. The ggml-cpu copy inside llama-q12b stays Cygwin-target (consistent with llama-cli).
+- Drive sustained write at 97 GB scale ≈0.16 GB/s (SLC exhaustion); materialized emit floor ~565 s regardless of software. Emit target solved by virtualization instead.
+- Q12H file is redundant scaffolding: canonical exact artifact = Q4+sidecar (80 GB); virtual Q12V = 5 s local emit; materialized BF16 already on disk. Q12H only used as kernel benchmark (currently deleted to save space).
+- MSYS2 builds use `/usr/bin/cc.exe` (x86_64-pc-cygwin), `-march=native`; gdb mangles paths with spaces (use junction `C:\kq` → `C:\Users\mmeadow\Documents\Kaleidoscope quant`, and single-word prompts).
+- Python: `C:\Users\mmeadow\AppData\Local\Programs\Python\Python311\python.exe` (has numpy, py-spy).
+- py-spy cannot attach (handle invalid); use built-in rdtsc section counters `prof_get`/`prof_reset` in kaleido_accel.c instead.
+- Unsloth baseline (stock binary `C:\Users\mmeadow\AppData\Local\Temp\kilo\llama-bin\llama-cli.exe`): gen 2.7 t/s; BF16 patched: 1.5 t/s; Q12H fused: 2.0 t/s (32/32 tokens BF16-identical).
+- Speculative decoding exists in llama-cli: `--spec-type draft-simple`, `--spec-draft-n-max N`, `-md <draft>`; target=Q12V virtual, draft=Q4_0.
+
+## Work State
+### Completed
+- Q4 extension, KAL7/Q12H/Q11B format verification, self-test (`kaleidoscope_quant.py --self-test`) passes after all decoder patches.
+- Lossless Q4 pair produced and SHA-verified; tier-2/tier-4 exactness; restore BF16 SHA matches original.
+- Streaming quantize/validate/restore/tier3/resegment CLI in `streaming_kaleidoscope.py`; parallel restore, resegment, EngramStore prototype, tier-3 Q12H emit.
+- `ENGRAM_NEXT_STEPS.md` updated with: hidden-inversion doc, Defragmentation programme (D1–D7), Status section, timeout policy, decoder 3×, storage measurements, virtual emit, fused Q12H kernel notes.
+- **Engram runtime (engram.c)**: Phase 1 prefetch scheduler (condvar worker pool, dedup'd tile queue, lookahead-on-miss, dense-only activation enqueue, expert-first two-class eviction, `is_expert` flag, `KALEIDOSCOPE_ENGRAM_PREFETCH_ALL=1` opt-in); Phase 2 decode speedups (slicing-by-8 CRC zlib-verified, TLS file handles, hoisted scratch, per-block `half_to_double`, `KALEIDOSCOPE_ENGRAM_SKIP_CRC`, `KALEIDOSCOPE_ENGRAM_TIER=q8` draft tier, `KALEIDOSCOPE_ENGRAM_PROFILE` atexit TSV dump, `KALEIDOSCOPE_ENGRAM_CACHE_MB` slot sizing, `KALEIDOSCOPE_ENGRAM_DEBUG` counters with hint_hits); AVX2 nibble→int32 unpack in `decode_tile`; lock-free thread-local hint fast path (hint hits >> locked acquires).
+- **Decoder 3× in `kaleido_accel.c`** (both copies synced): reciprocal-magic division (`div_magic[]`, `div_thresh[]`, `divmod_fast`, `DIV_MAGIC_MAX 65536`, atomic init), `prod_needs_flush` (killed per-symbol 128-bit `__divti3`), clzll `bitlen128`, per-block reciprocal + cast `floor_clamped`/`ceil_clamped`, bulk `br_read_bits`/`br_read_u8_bulk`, AVX2 kq48 bounds + AVX2 kal4 BF16-floor bounds (`bf16_floor_lex_vec`, `bf16_ceil_lex_vec`, `bf16_exp_ok_vec`, scalar fallback), q==0/non-inb bounds skip, fused `decode_kq48_from_q4` (C Q4-block decode, all 6 Python call sites transformed). Measured: kq48 35→121 Melem/s, kal4 33→83 Melem/s, bit-exact (self-test).
+- **Fused AVX2 Q12H kernel** enabled in `quants.c` (replaced `#if 0` scratch path): PSHUFB LUT unpack → FMA, c1..c4 accumulation identical to stock BF16 dot. Sustained: gen 2.0 t/s, 32/32 tokens BF16-identical.
+- **Emit optimizations**: sparse extend instead of NTFS truncate (259 s→2.9 s setup), `--skip-binding`, workers=16, direct-write config (best 565 s; collect ~1200 s and temp-file ~900 s variants measured slower and reverted; parallel zero-fill prealloc 627 s net-negative, reverted).
+- **DLL toolchain fix**: MinGW rebuild + `_load_lib` searches `mingw64\bin` first; 10/10 stability; `EngramStore` nondeterministic crash resolved.
+- **Watchdogs**: `timed_run.py` (time + tree-kill + I/O byte budgets, verified kills), `run_llama.ps1 -TimeoutSec` (verified), `_hb_pool` heartbeat (verified: workers self-exit after main kill), llama-cli parent-death watchdog (verified twice after fixing MSYS `_WIN32` guard → `__MSYS__`, NTSTATUS→LONG, Toolhelp parent lookup).
+- **Orphan mitigations**: `run_llama.ps1` sweeps stale llama-cli for same model; `-st` (single-turn) added so REPL doesn't hang after generation.
+- **Phase-3 repack** (`repack_sidecar.py`): fixed 8-byte seek bug, ran 150 s, verified (13,464 entries, layer-grouped, 48/48 CRCs, byte-identical decode via production task, runtime init OK); `BodyReader.finish()` made padding-tolerant. Artifact deleted.
+- **Hot-shadow scoring test**: PASS (fabricated profile, hot set/coverage/order correct).
+- **Q12H regeneration + smoke**: done multiple times (last 935 s), token-exact, artifact deleted after bench.
+- **Virtual emit (`virtual_emit.py`)**: header-only Q12V GGUF (~102 MB apparent, 97.4 GB sparse nominal) in **~5 s** (was 178 s — fixed by packing 325 copy tensors contiguously at front; header tensor order must match offset order for gguf sequential-offset validation; sparse-extend to nominal total for file-bounds check). 557 matmul tensors virtualized via `kaleidoscope.virtual_bf16`/`kaleidoscope.virtual_map` KVs.
+- **Virtual runtime** (`ggml_engram_activate_virtual` in engram.c/ggml-cpu.c): BF16 file mmap'd, `acquire_row` serves rows via thread-local `EngramVHint` (no lock on hits), `ggml_vec_dot_bf16_virtual` wrapper with stock fallback for non-virtual tensors, Q12H/BF16 vec_dot + get_rows intercepted, loader skips data reads/validation/streamer for virtual tensors (`ggml_engram_is_virtual_name`), `engram_owner` gate on registration (draft model tensors must not overwrite registry), idempotent activation across fit-retry loads, registration after buffer migration, recursive pthread mutex (Cygwin non-recursive deadlock fixed), Q4_0 traits NOT patched in virtual activate (draft must use stock kernel). First token verified "The" (BF16-identical); sidecar mode regression-checked clean.
+- **Speculative wiring started**: `--spec-type draft-simple` identified; crash isolated to known patched-binary Q4_0 repack GEMV bug (see Blocked).
+
+### Active
+- Fixing the Q4_0 repack GEMV SIGSEGV (required for speculative target=Q12V + draft=Q4_0 to reach ≥4 t/s gen).
+- Crash diagnosis complete: `ggml_gemv_q4_0_8x8_q8_0+34` faults on `vmovdqa %ymm0,0x40(%rsp)` (aligned YMM spill) — GCC assumed 32-byte stack alignment at kernel entry but the calling TU doesn't guarantee it (alignment mismatch ~50% of call paths). Disassembly: `sub $0x68,%rsp` then `vmovdqa ...0x40(%rsp)` → needs rsp+0x40 ≡ 0 mod 32.
+- Was inspecting `ggml/src/ggml-cpu/CMakeLists.txt` compile options to force `-mpreferred-stack-boundary=3` (or equivalent 32-byte stack alignment) on the ggml-cpu target when conversation ended.
+
+### Blocked
+- Q4_0 repack GEMV crash in patched binary: backtrace `ggml_gemv_q4_0_8x8_q8_0` ← `ggml::cpu::repack::tensor_traits<block_q4_0,8,8>::compute_forward` ← `ggml_cpu_extra_compute_forward`. Single definition (arch/x86/repack.cpp:1448); all flags `-march=native`; root cause = stack alignment ABI mismatch between TUs. `--no-repack` avoids it but user demands the crash be fixed, not bypassed.
+- Engram on-demand first-token latency remains minutes-scale (dense working set 5,784 tiles ≈45 GB can't fit 32 GB cache) — superseded by virtual path for local use; on-demand decode still validation/prototype only.
+- Q11B tier-3 emit cancelled (row-slice escape overflow on 33% `ffn_gate_exps`, 8% `token_embd` rows).
+- Vulkan unavailable (no SDK; 97 GB can't fit 12 GB VRAM).
+
+## Next Move
+1. Fix the repack GEMV stack-alignment crash: add 32-byte preferred stack boundary to ggml-cpu target (e.g. `target_compile_options(ggml-cpu PRIVATE -mpreferred-stack-boundary=3)` in `ggml/src/ggml-cpu/CMakeLists.txt`, or patch the kernel prologue to use unaligned `vmovdqu`), rebuild, and gdb-verify Q4_0 runs without `--no-repack` (use `C:\kq` junction + single-word prompt in `run_repack_gdb.sh`).
+2. Rerun speculative smoke: target `Qwen4-35B-A3B-Q12V.gguf` + draft `Qwen4-35B-A3B-Q4_0.gguf`, `--spec-type draft-simple --spec-draft-n-max 8`, under `timed_run.py 900 --max-io-gb 3000`; compare gen t/s vs 2.0 baseline and verify completion matches BF16 reference (`The user has given an incomplete prompt: ... Paris.`); target ≥4 t/s.
+3. If acceptance speed still short: next levers are router-aware expert prefetch and/or ngram speculative types (`--spec-type ngram-simple` etc.); update `ENGRAM_NEXT_STEPS.md`.
+
+## Relevant Files
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\kaleidoscope_quant.py`: reference Python codec, KAL7/KQ48/KAL4/Q12H/Q11B formats, `--self-test`.
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\streaming_kaleidoscope.py`: production streaming quantize/validate/restore/tier3/resegment CLI; `BodyReader` (padding-tolerant `finish()`), `_tier3_batch_task(batch, tmp_out, collect)`, `_hb_pool` heartbeat, `_load_lib` (mingw64 first), fused `decode_kq48_from_q4` call sites, direct-write emit config (best 565 s).
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\kaleido_accel.c` / `kaleido_accel.dll`: C decoders/encoders (magic division, AVX2 bounds, bulk readers, rdtsc prof counters `prof_get`/`prof_reset`, fused `decode_kq48_from_q4`); built with `C:\msys64\mingw64\bin\gcc.exe -O3 -march=x86-64-v3 -shared -lm`.
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\virtual_emit.py`: 5 s header-only Q12V emit (packed copy tensors first, sparse-extend to nominal).
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\repack_sidecar.py`: `repack` (layer-grouped, 4 KiB pad) + `hot-shadow` commands.
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\timed_run.py`: time + tree-kill + I/O budget watchdog (exit 124/125).
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\run_llama.ps1`: orphan sweep + materialization cache + `-st` + parent-watch + `-TimeoutSec`.
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\ENGRAM_NEXT_STEPS.md`: plan/status doc (all sections current).
+- Bench harnesses: `iterate_tier3.py`, `stage_bench.py`, `io_bench2.py`/`io_bench3.py` (run under timed_run), `run_repack_gdb.sh`, `run_spec_gdb.sh`.
+- `C:\Users\mmeadow\AppData\Local\Temp\kilo\llama-q12b`: patched llama.cpp tree.
+  - `ggml/src/ggml-cpu/engram.c` / `engram.h`: engram runtime + virtual mode (`ggml_engram_init_virtual`, `ggml_engram_activate_virtual`, `EngramVHint`, `ggml_engram_is_virtual_name`, `ggml_engram_has_virtual_tensor`, recursive mutex, `engram_owner` semantics).
+  - `ggml/src/ggml-cpu/ggml-cpu.c`: `ggml_vec_dot_q4_0_engram`, `ggml_vec_dot_bf16_virtual`, `ggml_engram_activate(_virtual)` trait patching (Q4_0 traits untouched in virtual mode).
+  - `ggml/src/ggml-cpu/quants.c`: fused AVX2 `ggml_vec_dot_q12h_f32` (enabled), scratch fallback under `#else`.
+  - `ggml/src/ggml-cpu/ops.cpp`: get_rows engram intercept for Q4_0/Q12H.
+  - `ggml/src/ggml-cpu/CMakeLists.txt`: target for stack-alignment fix (`-march=native` at ~line 350, per-file ARCH_FLAGS).
+  - `ggml/src/ggml-cpu/arch/x86/repack.cpp:1448`: `ggml_gemv_q4_0_8x8_q8_0` (crash site, `vmovdqa` spill).
+  - `src/llama-model-loader.cpp` / `.h`: virtual activation via `kaleidoscope.virtual_bf16` KV, `engram_owner` gate (3 register sites), `is_virtual_tensor` skip-read guards in all loader branches, prefetch disabled for virtual files, `extern "C"` decls for `ggml_engram_activate(_virtual)`/`is_virtual_name`.
+  - `tools/cli/cli.cpp`: parent-death watchdog (Toolhelp, `_exit` on parent death, `KALEIDOSCOPE_PARENT_WATCH=1`).
+  - Binary: `build\bin\llama-cli.exe`.
+- `C:\Users\mmeadow\AppData\Local\Temp\kilo\llama-bin\llama-cli.exe`: stock b13098 baseline binary.
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\Qwen4-35B-A3B-Q12V.gguf`: virtual emit (97.4 GB apparent, ~102 MB real).
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\Qwen4-35B-A3B-BF16.gguf` (+ hardlinked `...-engram.bf16.gguf`), `...-Q4_0.gguf`, `...-engram.kal7`: essential set.
+- `C:\Users\mmeadow\Documents\Kaleidoscope quant\Unsloth reference quant\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` (+ `-00002-`): comparison baseline.
+- `C:\kq`: junction to `C:\Users\mmeadow\Documents\Kaleidoscope quant` for gdb path mangling workarounds.
