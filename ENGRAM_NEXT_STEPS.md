@@ -405,13 +405,30 @@ correction layer instead of raw BF16. **One tier suffices** (measured on
   |---|---|---|---|
   | BF16 file, tiled (reference) | 1.7 | 2.0 | reference |
   | BF16 file, generic vec path | ~1.6 | 1.8 | values exact; 1 near-tie flip @char305 |
-  | **Q4 + .klsb fused kernel** | **0.7** | 0.8–0.9 | values exact; same char-305 flip only |
+  | **Q4 + .klsb fused kernel** | **1.3** | 1.2 | values exact; same char-305 flip only |
   | Unsloth UD-Q4_K_M (lossy) | 3.3 | 4.4 | **no** (diverges @token ~5) |
 
-  The fused kernel is compute-bound on scalar reconstruction (tmp16
-  assembly + ll tables) despite reading fewer bytes (1.87 vs 2.0 B/elem);
-  SIMD reconstruction (vectorized ll gather + branchless escape fixup,
-  Q12H-style) is the follow-up to close the gap to BF16-class speed.
+  Kernel history: scalar reconstruct 0.7 t/s → AVX2 float-ll path 1.2 t/s →
+  integer LUT anchor (65536×16 lex table built at activation, split-table
+  byte-shuffle gather, zero floats in the hot loop) 1.3 t/s, output
+  byte-identical at every step. Correctness bugs caught by diffing/unit
+  tests en route: (1) loader repacking silently changes the weight layout
+  the kernel assumes — forced off in klsb mode; (2) sign-test inversion in
+  the vectorized ceil; (3) `packus` lane order; (4) shuffle-gather hi-byte
+  index construction (vpgather was tried and is 2× slower on this CPU —
+  microcoded — hence the split-table shuffle).
+  Cycle profile (sampled rdtsc, 106M calls): lookup 1.3%, reconstruct
+  ~37% (+ group prologue in the unaccounted ~32%), FMA ~30%, fallback 0 calls.
+  No lock/contention pathology (scales linearly 0.1→1.2 t/s from 1→12
+  threads); the residual cost is reconstruct ALU + multi-stream page faults
+  (5 streams vs BF16's 1). Ceiling check: at ~3B active elems/token and
+  ~30 GB/s DRAM, an in-RAM exact path caps near ~5 t/s on this box; a 10x
+  BF16 figure (17 t/s) would need ~100 GB/s effective — physically out of
+  reach here regardless of kernel quality (it is the GPU-resident regime
+  the Q12H reference measured on Arc B60). Remaining levers, in order:
+  (a) branchless escape blend (kill tmp round-trip, ~78% of halves),
+  (b) v2 interleaved records (5 streams → 2), (c) tile-stationary
+  scheduling from the defrag programme above.
   Exactness note: generic-path vs tiled-path accumulation flips rare
   near-ties (char 305 here) even with pure BF16 values — this is a
   backend numerics property, not a sidecar defect.

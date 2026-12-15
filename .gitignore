@@ -1,3 +1,7 @@
+q12h/
+Unsloth reference quant/
+.kilo/
+.cache/
 q12h/patches/0001-vulkan-two-device-all-reduce-for-split-mode-tensor-m.patch
 q12h/patches/0002-vulkan-two-device-all-reduce-without-a-CPU-stop-rela.patch
 q12h/patches/0003-vulkan-two-device-all-reduce-ordered-by-host-counter.patch

@@ -167,10 +167,15 @@ materialize+stock fallback (`klsb_decode_range` via `acquire_row`);
 `get_rows` (embeddings) likewise materializes. **Caveat:** repacking must
 be disabled in this mode (`use_extra_bufts` forced off when
 `KALEIDOSCOPE_KLSB` is set, `common.cpp`) — the kernel reads raw Q4 blocks.
-Measured (this machine, greedy, 64-token gen): **0.7 t/s gen** — correct
-but compute-bound on scalar reconstruction; SIMD reconstruction is the
-follow-up optimization. Token output matches the BF16 reference except one
-generic-path near-tie flip (same flip seen with pure BF16 values through
-the generic path — accumulation-path numerics, not value errors).
-Standalone scalar decode measured separately at 173 Melem/s (0.35 GB/s
-decoded) with the C `klsb_bench` tool (`--verify` byte-compare included).
+Measured (this machine, greedy, 64-token gen): **1.3 t/s gen** (ll from a
+precomputed global lex-anchor LUT (65536 scales × 16 q values, built at
+activation) gathered via split-table byte shuffles — pure integer hot loop,
+no floats; Q12H-style scalar escape patch over set bits only, next-block
+prefetch). Output byte-identical to the scalar reference kernel. Cycle
+profile (sampled rdtsc): lookup 1.3%, reconstruct ~37% + group prologue,
+FMA ~30%, fallback never taken, remainder = memory stalls. Token output
+matches the BF16 reference except one generic-path near-tie flip (same flip
+seen with pure BF16 values through the generic path — accumulation-path
+numerics, not value errors). Standalone scalar decode measured separately
+at 173 Melem/s (0.35 GB/s decoded) with the C `klsb_bench` tool
+(`--verify` byte-compare included).
