@@ -154,11 +154,23 @@ hot path. Build time for the full sidecar: 694.5 s (C hot loop).
    every element against the BF16 reference file; per-tensor CRC-32 recorded
    in the header must match as well. (Verified on the model: 0 mismatches.)
 
-## 8. Non-goals (v0)
+## 8. Runtime integration (implemented)
 
-- No ggml kernel integration yet (`vec_dot` reading `.klsb` regions directly).
-  v0 ships format reference encoder/decoder (`streaming_kaleidoscope.py klsb`,
-  `klsb-verify`, `klsb-bench`) and the C `klsb_bench` microbenchmark
-  (standalone scalar decode 173 Melem/s ≈ 1.7× the KAL7 entropy path;
-  kernel fusion is the follow-up that makes the decode cost disappear
-  under the matmul).
+`vec_dot` for `GGML_TYPE_Q4_0` is patched to `ggml_vec_dot_q4_0_klsb` in
+`quants.c` when `KALEIDOSCOPE_KLSB=<file>` is set (activated in
+`llama-model-loader.cpp` next to the engram/virtual hooks; `vec_dot_type`
+patched to BF16 like engram mode). The kernel reconstructs exact BF16
+values on the fly (per-group ll tables + lo/escape assembly into a 16-wide
+tmp, then the Q12H-identical c1..c4 FMA tail) — bit-identical logits to
+stock BF16 accumulation. `nrc>1` (batched) and ragged rows use the
+materialize+stock fallback (`klsb_decode_range` via `acquire_row`);
+`get_rows` (embeddings) likewise materializes. **Caveat:** repacking must
+be disabled in this mode (`use_extra_bufts` forced off when
+`KALEIDOSCOPE_KLSB` is set, `common.cpp`) — the kernel reads raw Q4 blocks.
+Measured (this machine, greedy, 64-token gen): **0.7 t/s gen** — correct
+but compute-bound on scalar reconstruction; SIMD reconstruction is the
+follow-up optimization. Token output matches the BF16 reference except one
+generic-path near-tie flip (same flip seen with pure BF16 values through
+the generic path — accumulation-path numerics, not value errors).
+Standalone scalar decode measured separately at 173 Melem/s (0.35 GB/s
+decoded) with the C `klsb_bench` tool (`--verify` byte-compare included).

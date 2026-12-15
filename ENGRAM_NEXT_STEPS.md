@@ -390,6 +390,31 @@ correction layer instead of raw BF16. **One tier suffices** (measured on
 - The 325 non-Q4_0 tensors (F32 norms/gates/SSM params, 91 MB) are
   byte-identical in both GGUFs and ~72% of their values are not
   BF16-representable — they cannot be losslessly shrunk and stay as-is.
+- Runtime kernel integrated (2026-12-15): `KALEIDOSCOPE_KLSB=<file>` patches
+  Q4_0 `vec_dot` to `ggml_vec_dot_q4_0_klsb` (`quants.c`, Q12H-identical
+  c1..c4 accumulation, scalar reconstruct into 16-wide tmp) with
+  materialize+stock fallback for batched/ragged rows; loader forces
+  no-repack in this mode (`use_extra_bufts` off — a repacked buffer breaks
+  the raw-block assumption and was the cause of a silent wrong-output bug
+  caught by exactness diffing). Loader gotcha found en route: the loader
+  instantiates twice — activation must set `engram_owner` unconditionally,
+  not only on first activation, or registration never fires on the real load.
+- Head-to-head (same binary/flags, greedy, "The capital of France is", n=64):
+
+  | path | gen t/s | prompt t/s | exact? |
+  |---|---|---|---|
+  | BF16 file, tiled (reference) | 1.7 | 2.0 | reference |
+  | BF16 file, generic vec path | ~1.6 | 1.8 | values exact; 1 near-tie flip @char305 |
+  | **Q4 + .klsb fused kernel** | **0.7** | 0.8–0.9 | values exact; same char-305 flip only |
+  | Unsloth UD-Q4_K_M (lossy) | 3.3 | 4.4 | **no** (diverges @token ~5) |
+
+  The fused kernel is compute-bound on scalar reconstruction (tmp16
+  assembly + ll tables) despite reading fewer bytes (1.87 vs 2.0 B/elem);
+  SIMD reconstruction (vectorized ll gather + branchless escape fixup,
+  Q12H-style) is the follow-up to close the gap to BF16-class speed.
+  Exactness note: generic-path vs tiled-path accumulation flips rare
+  near-ties (char 305 here) even with pure BF16 values — this is a
+  backend numerics property, not a sidecar defect.
 
 ## Problem statement
 
