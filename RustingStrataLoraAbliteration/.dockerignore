@@ -1,0 +1,9 @@
+target
+.git
+.github
+.claude
+.posts
+# src/main.rs embeds docs/USAGE.md via include_str! for built-in calibrate prose.
+docs/*
+!docs/USAGE.md
+examples

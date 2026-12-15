@@ -28,6 +28,11 @@ Verification: standalone kl_sb_ref.cu compares the kernel bit-exactly
 against a scalar CPU-order reference on blk.27.hc_ffn_up (ne0=256) and
 blk.27.attn_v (ne0=2048): PASS. End-to-end -ngl 14 (cache 2 GB, token_embd/
 per_layer CPU): zero fallbacks, correct text, 1.5 prompt / 1.6 gen t/s.
-Full-model identity vs klsb_vec6 still diverges at char 173 (old kernel:
-158; "a bit" vs "a tiny bit"): the Q4 dot product is exact, so the residual
-is in the non-Q4 CUDA ops (attention/softmax/RMSNorm reduction order).
+Full-model token-identity vs the CPU oracle klsb_vec6.md: **IDENTICAL**
+(276/276 chars, 64 greedy tokens, -ngl 14, 1.5 prompt / 1.5 gen t/s, zero
+fallbacks). The last mismatch was NOT another op's reduction order: the CPU
+kernel's vec_dot_type is BF16, so ggml-cpu rounds activations to BF16
+(ggml_compute_fp32_to_bf16, RNE) before the dot; CUDA src1 is F32, and the
+GPU kernel was reading it unrounded. Added klsb_round_f32_to_bf16 (identical
+RNE + quiet-NaN semantics) in klsb_dot_lane for x_f32. After that the GPU
+output matches the CPU oracle char-for-char.
