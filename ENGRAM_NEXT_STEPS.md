@@ -355,6 +355,42 @@ repack-GEMV crash (aligned YMM spill in `ggml_gemv_q4_0_8x8_q8_0`) is also
 fixed (static-const LUTs instead of by-value `__m256i` parameters) — Q4_0
 now runs standalone, but it is not the speculation path.
 
+### Structural bounce sidecar (`.klsb`) — implemented 2026-12-14
+
+Follows the Q12H reference mechanism (fixed-stride blocks, escape pools,
+integer-only in-register reconstruction — see `q12h/SPEC.md`) applied to the
+correction layer instead of raw BF16. **One tier suffices** (measured on
+100M+ elements across dense/expert/embedding tensors):
+
+- Almost every element satisfies `lw ∈ [ll, lh]`, the lex-quantization windows
+  anchored at the Q4 block; rare boundary elements fall a few lex units
+  outside (fp16-rounded stored `d4` vs quantize-time scale) and are handled
+  by the absolute-value escape pool (Q12H `eval[]` pattern — the first full
+  build aborted on one such element, which is exactly why the pool stores
+  absolute BF16 bits rather than offset high-bytes).
+- The in-window offset `lw − ll` fits 8 bits for ~90 %, otherwise ≤ 16 bits;
+  max observed 32,130. A single 8-bit code + absolute escape pool covers
+  everything: per 256-elem block ≈ 338–350 B (**~1.32 B/elem**, full-model
+  sidecar built: **72.9 GB / 55,495,294,976 elems**, pool 9.62 GB,
+  out-of-window elements **74 total** — all in `ssm_beta_alpha`, all handled
+  by construction) vs KAL7's 45.6 GB entropy-coded at ~83–121 Melem/s decode.
+- Reconstruction is pure integer math (fp16 widen + exact f32 products +
+  sign-magnitude floor/ceil bit tricks + one add) — no FP delta, no codec.
+  Format spec: `KLSB_FORMAT.md`; encoder/decoder/verifier/benchmark live in
+  `streaming_kaleidoscope.py` (`klsb`, `klsb-verify`, `klsb-bench`).
+- Verified so far: integer bounds == f64 bounds (self-test on 8192 groups);
+  full-model build in **694.5 s** (C hot loop in `kaleido_accel.dll`,
+  `klsb_encode_chunk` — first numpy build aborted on an out-of-window
+  boundary element, which is what the absolute escapes now cover); full
+  `--exact` decode vs the BF16 reference: **all 55,495,294,976 elements
+  BIT-EXACT** (independent C decoder, byte-compared).
+  Standalone scalar C decode: **173 Melem/s (0.35 GB/s decoded)** ≈ 1.7×
+  the KAL7 entropy path; the full win needs the fused ggml kernel
+  (follow-up, mirrors the in-tree Q12H AVX2 kernels' shape).
+- The 325 non-Q4_0 tensors (F32 norms/gates/SSM params, 91 MB) are
+  byte-identical in both GGUFs and ~72% of their values are not
+  BF16-representable — they cannot be losslessly shrunk and stay as-is.
+
 ## Problem statement
 
 The in-runtime engram path (run `Qwen4-35B-A3B-Q4_0.gguf` with

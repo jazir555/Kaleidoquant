@@ -79,6 +79,8 @@ def _load_lib():
     lib.q12h_encode_chunk.argtypes = [vp, ctypes.c_int64, vp, vp]
     lib.q12h_decode_chunk.restype = ctypes.c_int
     lib.q12h_decode_chunk.argtypes = [vp, ctypes.c_int64, vp]
+    lib.klsb_encode_chunk.restype = ctypes.c_int
+    lib.klsb_encode_chunk.argtypes = [vp, vp, vp, ctypes.c_int64, vp, vp, vp, vp, vp, vp]
     return lib
 
 
@@ -550,26 +552,52 @@ def _klsb_bounds(d4bits, q4flat):
     return k.bf16_to_lex(llb), k.bf16_to_lex(lhb)
 
 
+def _klsb_encode_chunk_c(u16, d4bits, q4flat):
+    m = u16.size
+    lo_b = np.empty(m, dtype=np.uint8)
+    nb = m // 256
+    bitmap = np.zeros((nb, 32), dtype=np.uint8)
+    cnts = np.empty(nb, dtype=np.int64)
+    pool = np.empty(2 * m, dtype=np.uint8)
+    esc = ctypes.c_int64(0)
+    oow = ctypes.c_int64(0)
+    rc = LIB.klsb_encode_chunk(
+        _ptr(np.ascontiguousarray(u16)), _ptr(np.ascontiguousarray(d4bits)),
+        _ptr(np.ascontiguousarray(q4flat)), m,
+        _ptr(lo_b), _ptr(bitmap), _ptr(cnts), _ptr(pool),
+        ctypes.byref(esc), ctypes.byref(oow))
+    if rc != 0:
+        raise k.CodecError(f"KLSB C encode failed rc={rc}")
+    hi_b = pool[: 2 * int(esc.value)].tobytes()
+    return lo_b, bitmap, cnts, hi_b, int(oow.value)
+
+
 def _klsb_encode_chunk(u16, d4bits, q4flat):
+    try:
+        return _klsb_encode_chunk_c(u16, d4bits, q4flat)
+    except (AttributeError, OSError):
+        pass
+    return _klsb_encode_chunk_np(u16, d4bits, q4flat)
+
+
+def _klsb_encode_chunk_np(u16, d4bits, q4flat):
     if np.any(d4bits & 0x8000):
         raise k.CodecError("KLSB: negative d4 scale")
     if np.any(((d4bits >> 10) & 0x1F) == 0x1F):
         raise k.CodecError("KLSB: non-finite d4 scale")
     ll, lh = _klsb_bounds(d4bits, q4flat)
     lw = k.bf16_to_lex(u16)
-    bad = (lw < ll) | (lw > lh)
-    if bool(bad.any()):
-        i = int(np.flatnonzero(bad)[0])
-        raise k.CodecError(
-            f"KLSB: elem {i} out of Q4 window: lw={int(lw[i])} ll={int(ll[i])} lh={int(lh[i])}; "
-            "source is not exactly reconstructable from this Q4_0 file")
     off = (lw - ll).astype(np.int32)
     lo_b = (off & 0xFF).astype(np.uint8)
-    esc = off > 255
+    # Escape = absolute BF16 u16 in the pool (Q12H eval[] pattern). Covers
+    # both wide offsets (off > 255) and the rare out-of-window elements caused
+    # by fp16-rounded d4 shifting the lex window by a few units.
+    esc = (off < 0) | (off > 255)
+    n_oow = int(((lw < ll) | (lw > lh)).sum())
     bitmap = np.packbits(esc.reshape(-1, _KLSB_BLOCK), axis=1)
     cnts = esc.reshape(-1, _KLSB_BLOCK).sum(axis=1)
-    hi_b = (off[esc] >> 8).astype(np.uint8) if bool(esc.any()) else np.empty(0, np.uint8)
-    return lo_b, bitmap, cnts, hi_b
+    hi_b = u16[esc].astype('<u2').tobytes() if bool(esc.any()) else b""
+    return lo_b, bitmap, cnts, hi_b, n_oow
 
 
 def _klsb_selftest():
@@ -612,6 +640,7 @@ def _klsb_write_tensor(fout, fq, fb, qinfo, binfo, qstart, bstart,
     crc = 0
     done = 0
     hi_pos = 0
+    tot_oow = 0
     while done < n:
         m_real = min(chunk_elems, n - done)
         m_pad = (m_real + 255) // 256 * 256
@@ -625,23 +654,24 @@ def _klsb_write_tensor(fout, fq, fb, qinfo, binfo, qstart, bstart,
             u16 = np.pad(u16, (0, pad))
             d4bits = np.pad(d4bits, (0, pad // 32))
             q4flat = np.pad(q4flat, (0, pad))
-        lo_b, bitmap, cnts, hi_b = _klsb_encode_chunk(u16, d4bits, q4flat)
+        lo_b, bitmap, cnts, hi_b, n_oow = _klsb_encode_chunk(u16, d4bits, q4flat)
+        tot_oow += n_oow
         fout.seek(lo_off + done)
         fout.write(lo_b[:m_real].tobytes())
         b0 = done // 256
         fout.seek(bmp_off + 32 * b0)
         fout.write(bitmap.tobytes())
-        starts = (hi_pos + np.concatenate(([0], np.cumsum(cnts)[:-1]))).astype(np.uint32)
+        starts = (hi_pos + 2 * np.concatenate(([0], np.cumsum(cnts)[:-1]))).astype(np.uint32)
         fout.seek(idx_off + 4 * b0)
         fout.write(starts.tobytes())
-        if hi_b.size:
+        if hi_b:
             fout.seek(hi_off + hi_pos)
-            fout.write(hi_b.tobytes())
-        hi_pos += int(cnts.sum())
+            fout.write(hi_b)
+        hi_pos += 2 * int(cnts.sum())
         done += m_real
     if hi_pos > 0xFFFFFFFF:
         raise k.CodecError("KLSB: esc arena exceeds u32 offsets")
-    return crc & 0xFFFFFFFF, hi_pos
+    return crc & 0xFFFFFFFF, hi_pos, tot_oow
 
 
 def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None):
@@ -664,6 +694,7 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None):
             entry_blobs = []
             tot_elems = 0
             tot_hi = 0
+            tot_oow_all = 0
             for ti, name in enumerate(order):
                 qt = qmap[name]
                 bt = bmap[name]
@@ -673,15 +704,18 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None):
                 bmp_off = lo_off + n
                 idx_off = align_up(bmp_off + 32 * nblocks, 4)
                 hi_off = idx_off + 4 * nblocks
-                crc, hi_total = _klsb_write_tensor(fout, fq, fb, qt, bt,
+                crc, hi_total, n_oow = _klsb_write_tensor(fout, fq, fb, qt, bt,
                                                    qh["data_start"], bh["data_start"],
                                                    lo_off, bmp_off, idx_off, hi_off, chunk_elems)
                 if hi_total > 0xFFFFFFFF:
                     raise k.CodecError(f"KLSB: hi stream for {name!r} exceeds u32 offsets")
+                if n_oow:
+                    print(f"[klsb] {name}: {n_oow} out-of-window elems (absolute escapes)", flush=True)
                 entry_blobs.append(_klsb_pack_entry(name, qt["dims"], n, lo_off, bmp_off,
                                                     idx_off, hi_off, hi_total, crc))
                 tot_elems += n
                 tot_hi += hi_total
+                tot_oow_all += n_oow
                 cursor = align_up(hi_off + hi_total, 8)
                 if (ti + 1) % 20 == 0 or ti + 1 == len(order):
                     print(f"[klsb] tensor {ti + 1}/{len(order)} ({name}) elapsed={time.time() - t0:.1f}s", flush=True)
@@ -693,8 +727,9 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None):
             fout.close()
     size = os.path.getsize(out_path)
     print(f"[PASS] klsb wrote {out_path} ({size:,} bytes, {tot_elems:,} elems, "
-          f"esc_hi {tot_hi:,} B) in {time.time() - t0:.1f}s", flush=True)
-    return {"size": size, "elems": tot_elems, "hi_bytes": tot_hi, "elapsed": time.time() - t0}
+          f"esc_pool {tot_hi:,} B, out-of-window {tot_oow_all:,}) in {time.time() - t0:.1f}s", flush=True)
+    return {"size": size, "elems": tot_elems, "hi_bytes": tot_hi, "oow": tot_oow_all,
+            "elapsed": time.time() - t0}
 
 
 def _klsb_read_header(f):
@@ -720,20 +755,16 @@ def _klsb_read_header(f):
 
 def _klsb_decode_chunk(d4bits, q4flat, lo_b, bitmap, idx_rel, hi_seg):
     ll, _lh = _klsb_bounds(d4bits, q4flat)
-    nb = lo_b.size // 256
-    off = lo_b.reshape(nb, 256).astype(np.int32).copy()
+    lw = (ll + lo_b.astype(np.int32)).astype(np.int32)
     if hi_seg.size:
         bits = np.unpackbits(bitmap, axis=1)
         bsel = bits.astype(bool)
         if bool(bsel.any()):
+            pool_u16 = np.frombuffer(hi_seg, dtype='<u2')
             within = (np.cumsum(bits, axis=1, dtype=np.int64) - bits).reshape(-1)
             base = np.repeat(idx_rel.astype(np.int64), 256)
-            pos = (base + within)[bsel.reshape(-1)]
-            of = off.reshape(-1)
-            sel = bsel.reshape(-1)
-            of[sel] |= (hi_seg[pos].astype(np.int32) << 8)
-            off = of.reshape(nb, 256)
-    lw = (ll.reshape(nb, 256) + off).reshape(-1).astype(np.int32)
+            bytepos = (base + 2 * within)[bsel.reshape(-1)]
+            lw[bsel.reshape(-1)] = k.bf16_to_lex(pool_u16[(bytepos // 2).astype(np.intp)])
     return k.lex_to_bf16(lw)
 
 

@@ -1296,3 +1296,102 @@ EXPORT int q11b_decode_rows_chunk(const uint8_t *blocks, int64_t n, int64_t ne0,
     }
     return 0;
 }
+
+/* --- KLSB structural-bounce encoder chunk -------------------------------
+ * Per element: ll/lh from (d4, q) via exact float32 products + integer
+ * bf16 floor/ceil; off = lw - ll. In-range small offsets (0..255) go to
+ * lo[]; everything else (incl. rare out-of-window elements from fp16-
+ * rounded d4) goes to the pool as absolute BF16 bits (Q12H eval[] style).
+ * Precondition: m % 256 == 0; pool_out capacity >= 2*m bytes.
+ * Writes: lo_out[m], bitmap_out[(m/256)*32], cnts_out[m/256] (int64),
+ * pool_out[2*n_esc]. *out_esc = escaped elements, *out_oow = outside-window.
+ */
+static float klsb_half_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000)) << 16;
+    uint32_t exp = (h >> 10) & 0x1F;
+    uint32_t mant = h & 0x3FF;
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while (!(mant & 0x400)) { mant <<= 1; exp--; }
+            mant &= 0x3FF;
+            bits = sign | ((exp + 112) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (mant << 13);
+    }
+    float f; memcpy(&f, &bits, 4); return f;
+}
+
+static uint32_t klsb_bf16_floor_f32(uint32_t u) {
+    uint32_t sign = u & 0x80000000u;
+    uint32_t mag = u & 0x7FFFFFFFu;
+    uint32_t bump = (sign && (mag & 0xFFFFu)) ? 0x10000u : 0u;
+    return ((mag & 0xFFFF0000u) + bump) | sign;
+}
+
+static uint32_t klsb_bf16_ceil_f32(uint32_t u) {
+    uint32_t sign = u & 0x80000000u;
+    uint32_t mag = u & 0x7FFFFFFFu;
+    uint32_t bump = (!sign && (mag & 0xFFFFu)) ? 0x10000u : 0u;
+    return ((mag & 0xFFFF0000u) + bump) | sign;
+}
+
+static int32_t klsb_lex16(uint16_t u) {
+    return (u & 0x8000u) ? (int32_t)(-1 - (int32_t)(u & 0x7FFFu)) : (int32_t)(u & 0x7FFFu);
+}
+
+EXPORT int klsb_encode_chunk(const uint16_t *u16, const uint16_t *d4bits, const int32_t *q4flat,
+                             int64_t m, uint8_t *lo_out, uint8_t *bitmap_out,
+                             int64_t *cnts_out, uint8_t *pool_out,
+                             int64_t *out_esc, int64_t *out_oow) {
+    int64_t nb = m >> 8;
+    int64_t esc_total = 0, oow_total = 0;
+    memset(bitmap_out, 0, (size_t)(nb * 32));
+    uint16_t *pool16 = (uint16_t *) pool_out;
+    for (int64_t blk = 0; blk < nb; blk++) {
+        int rank = 0;
+        uint8_t *bmrow = bitmap_out + blk * 32;
+        for (int g32 = 0; g32 < 8; g32++) {
+            int64_t gi0 = (blk * 8 + g32) * 32;
+            float d = klsb_half_to_f32(d4bits[gi0 >> 5]);
+            int32_t ll_tab[16], lh_tab[16];
+            for (int qq = 0; qq < 16; qq++) {
+                float lo_f = ((float)(qq - 8) - 0.5f) * d;
+                float hi_f = ((float)(qq - 8) + 0.5f) * d;
+                uint32_t lb, hb;
+                memcpy(&lb, &lo_f, 4); memcpy(&hb, &hi_f, 4);
+                ll_tab[qq] = klsb_lex16((uint16_t)(klsb_bf16_ceil_f32(lb) >> 16));
+                lh_tab[qq] = klsb_lex16((uint16_t)(klsb_bf16_floor_f32(hb) >> 16));
+            }
+            for (int i = 0; i < 32; i++) {
+                int64_t gi = gi0 + i;
+                int32_t q = q4flat[gi];
+                int32_t ll = ll_tab[q + 8];
+                int32_t lh = lh_tab[q + 8];
+                int32_t lw = klsb_lex16(u16[gi]);
+                if (lw < ll || lw > lh) oow_total++;
+                int32_t off = lw - ll;
+                if (off >= 0 && off <= 255) {
+                    lo_out[gi] = (uint8_t) off;
+                } else {
+                    int bitpos = g32 * 32 + i;
+                    bmrow[bitpos >> 3] |= (uint8_t)(1u << (7 - (bitpos & 7)));
+                    lo_out[gi] = (uint8_t)(off & 0xFF);
+                    pool16[esc_total++] = u16[gi];
+                    rank++;
+                }
+            }
+        }
+        cnts_out[blk] = rank;
+    }
+    *out_esc = esc_total;
+    *out_oow = oow_total;
+    return 0;
+}
+
