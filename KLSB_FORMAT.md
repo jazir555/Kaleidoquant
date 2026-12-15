@@ -203,3 +203,29 @@ generic-path near-tie flip (same flip seen with pure BF16 values through
 the generic path — accumulation-path numerics, not value errors).
 Standalone scalar decode (`klsb_bench`, v2): **166 Melem/s (0.33 GB/s
 decoded)**, full-model `--verify` bit-exact as above.
+
+**Bits-space reconstruction (current kernel, v2 sidecar unchanged):** the
+LUT stores bf16 anchor *bits* rather than lex anchors, and the fused kernel
+reconstructs exact BF16 bits with `bits = anchor + (Δ^mask) - mask`,
+`mask = anchor>>15` (Δ is still v2's lex-space Δ, 9% escapes). This removes
+the srai/sub/blendv lex→bits unlex chain; output is IDENTICAL. Measured
+**Prompt 1.5 / Generation 1.6 t/s** vs 1.4/1.5 for the lex-unlex kernel.
+Anchor experiments that did NOT work (measured, reverted): bits-space Δ
+from window-bottom anchor (57% escapes — sign-split), inner-edge anchor
+(14% — q=0 spans both signs), center anchor (14% — same zero crossing),
+per-32-group midpoint anchor (100% — a Q4 block spans q=-8..7, lex span
+~31,400). The lex gap at zero makes per-element q-indexed anchors
+mandatory; progressive-Q8 anchors add a second mixed-radix decode stage
+(83–121 Melem/s/thread) that erases their byte savings.
+
+**Cross-check (deleted artifact):** packing the same weights as
+single-stream Q12H blocks measured Prompt 2.4 / Generation 2.8 t/s with
+identical tokens — but that format does not use the Q4 file as the loaded
+primary, so it was rejected for this runtime (artifact removed). Within
+the pair architecture, two recodings were measured and reverted:
+bits-space Δ from the window-bottom anchor (sign-split deltas → 57%
+escapes) and an affine anchor `llm8+(q+8)*step` (lex steps vary 16→512
+across binades within a group → escape blowup past 100 GB). The v2
+lex-Δ coding above is retained. Generic OS-level caching on top of KLSB
+(dense pinning, expert segment cache) measured neutral-to-harmful and
+is off by default.

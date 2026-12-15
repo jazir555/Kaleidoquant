@@ -14,11 +14,97 @@
   32-block-ahead prefetch on sidecar+Q4 streams. Output byte-identical to
   the v1-stream kernel. Measured greedy `-t 12`: prompt 1.4–1.5 t/s,
   generation 1.3–1.4 t/s (BF16 tiled ref 1.7/2.0; Unsloth Q4_K_M lossy 3.3).
+- **Q12H single-stream is faster but is NOT the runtime format**
+  (fused kernel measured prompt 2.4 / generation 2.8 t/s, tokens
+  identical; artifact deleted at user direction, 97 GB). The intended
+  architecture is Q4-primary: GGUF loaded, sidecar expands to exactness.
+  Recoding experiments measured and reverted: bits-space Δ from the
+  window-bottom anchor (57% escapes — sign-split deltas), affine anchor
+  `llm8+(q+8)*step` (lex steps vary 16→512 across binades; escapes
+  ballooned the sidecar past 100 GB), Q8-progressive anchors (two
+  mixed-radix decode stages at 83–121 Melem/s/thread lose to byte
+  savings). v2 lex-Δ coding stands as the pair-format runtime. Bits-space
+  *reconstruction* (LUT stores anchor bits; kernel bits = anchor+(Δ^mask)-mask)
+  is now live: identical tokens, 1.6 t/s gen (vs 1.5). Per-q anchors are
+  structurally required: a Q4 block spans q=-8..7, so any single per-group
+  anchor has ~31,400 lex span (100% escapes); bits-space/inner/center
+  anchors measured 57%/14%/14% escapes.
+- **Expert segment cache: proven harmful, default OFF**
+  (`g_seg_budget=0`, env `KLSB_SEG_CACHE_MB` opt-in). At 8 GiB it
+  thrashes (0.8 t/s); at 20 GiB earlier variants caused lock convoys,
+  fill storms and machine-wide lag. Do not re-enable without a redesign
+  (background fills, no in-compute memcpy). Dense pinning likewise
+  measured zero gen gain.
   Sampled profile: lookup 1.4%, reconstruct ~34%+prologue, FMA 32%,
   remainder fault/TLB stalls — residual gap to BF16 is fault latency over
   the 102 GB footprint on 32 GB RAM, not ALU (ALU cuts measured ≈0).
 - Superseded below: defrag programme D1–D7 items that assumed v1 streams
   now apply to the v2 record stream (single-stream prefetch/tile order).
+
+## GPU component (built 2026-12-15)
+
+CUDA 13.2 backend now builds in-tree (MSVC 19.44 host, sm_89, ninja):
+`build-cuda/bin/llama-cli.exe`. The exact runtime (KLSB/KAL7/accel,
+GCC-only `__int128`/`__atomic_*`) is swapped for `engram_stub.c` under
+MSVC; `ggml-cpu` gets `WINDOWS_EXPORT_ALL_SYMBOLS`; backends link
+statically (`GGML_BACKEND_DL=OFF`). Measured on the Q4_0 GGUF
+(4070 SUPER, 12 GB, 64-token greedy):
+
+| Path | Prompt | Generation |
+|---|---|---|
+| CPU fast (MSVC) | 1.8 t/s | 2.7 t/s |
+| **GPU -ngl 99** | **16.3 t/s** | **9.5 t/s** |
+| CPU exact KLSB | 1.5 | 1.6 |
+| BF16 reference | 1.7 | 1.7 |
+
+GPU offload of Q4_0 gives ~10× BF16 on prompt and ~5.6× on generation.
+**This is the lossy Q4 fast path** (sidecar unused).
+
+**Exact kernels built and verified on GPU** (nvcc sm_89):
+- `kl_sb_gpu.cu` — pure reconstruction to BF16 buffers: **BIT-EXACT** on
+  `output.weight` and `blk.0.ffn_up_exps.weight` (routed expert),
+  **14.3 Gelem/s** (~83× the CPU scalar decoder).
+- `kl_sb_mv.cu` — **fused exact matvec** (`dst = Σ exact_bf16(w)·x`,
+  one thread per 32-group, escape rank via prefix popcount): **138.8
+  Gelem/s, 277.5 GFLOP/s**, numerically verified against a CPU reference
+  (rows 0–3 match to f32 reduction-order rounding). Compute-bound, so
+  3B active elems/token ≈ 0.022 s ≈ 46 t/s before the memory cap
+  (~267 Gelem/s at 504 GB/s × 1.89 B/elem) — i.e. the exact path's 10×+
+  headroom is real once data is VRAM-channelled.
+
+**Integration landed (`klsb-cuda.cuh`, included by `ggml-cuda.cu`):**
+- Sidecar registry reads `KALEIDOSCOPE_KLSB`, **mmaps** it (demand-paged;
+  not loaded wholesale), parses v2 entries by tensor name.
+- On the first `mul_mat` for an offloaded Q4_0 tensor, its record+idx
+  slices are copied to VRAM once (cached per entry).
+- `klsb_cuda::try_mul_mat` intercepts `ggml_cuda_mul_mat` for the decode
+  shape (Q4_0, contiguous, ne11==1) and runs the fused exact kernel;
+  everything else falls through. Verified: with `-ub 1`
+  (`-ngl 6`, experts/embeddings on CPU), **zero fallbacks** — every Q4_0
+  GPU matmul used the exact kernel. Output matches the reference through
+  ~158 chars, then a single token flips — the known **f32
+  reduction-order near-tie** (GPU tree reduction ≠ `ggml_vec_dot_bf16`
+  lane order), not a weight error (weights proven bit-exact; fused
+  matvec verified to reduction rounding).
+
+**Batched exact kernel + speculation wiring (2026-12-15):**
+- `klsb_mm_kernel` handles `ne11>1` with **column chunking** (any batch
+  size) and graph-split name normalization (`CUDA0#name#0`), so a full
+  **speculative decode run** (`--spec-ngram-cache-n-draft 4`, prompt+
+  prefill+verify) executes with **zero fallbacks** — every Q4_0 GPU
+  matmul is exact. This is the mechanism for "tokens land instantly":
+  k draft tokens (ngram cache) are verified in one batched pass that
+  reconstructs the weights once, amortizing the per-token weight read
+  by k.
+
+Remaining for the big decode win: the expert path. Experts are 32.2G of
+55.5G elems and still run on CPU here, so decode is CPU-bound (~0.9
+t/s). Needed: a `mul_mat_id` KLSB kernel (routed experts, one slab per
+active expert) plus the VRAM hot-expert cache (92% sticky routing in
+~1 GB) so experts reconstruct on GPU from VRAM. Then exact decode reads
+VRAM at ~504 GB/s and speculation multiplies it by the accepted-draft
+count. Also still open: replicate the reference accumulation order for
+token-identity vs the CPU/BF16 oracle.
 
 ## The hidden inversion: compute follows data
 

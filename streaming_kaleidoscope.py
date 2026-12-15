@@ -509,6 +509,7 @@ def quantize_streaming(bf16_path, q4_path, kal_path, chunk_elems=1 << 20, segmen
 _KLSB_MAGIC = b"KLSB"
 _KLSB_VERSION = 1
 _KLSB_VERSION_V2 = 2
+_KLSB_VERSION_V3 = 3
 _KLSB_BLOCK = 256
 _KLSB_HDR = struct.Struct("<4sIIQ")
 
@@ -775,7 +776,7 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None, ver
                 bt = bmap[name]
                 n = int(math.prod(qt["dims"]))
                 nblocks = (n + 255) // 256
-                if version == 2:
+                if version in (2, 3):
                     rec_off = align_up(cursor, 8)
                     crc, rec_bytes, idx_off, hi_total, n_oow = _klsb_write_tensor_v2(
                         fout, fq, fb, qt, bt, qh["data_start"], bh["data_start"],
@@ -827,8 +828,8 @@ def _klsb_read_header(f):
     if len(hdr) < _KLSB_HDR.size:
         raise k.CodecError("truncated KLSB header")
     magic, ver, n, data_off = _KLSB_HDR.unpack(hdr)
-    if magic != _KLSB_MAGIC or ver not in (_KLSB_VERSION, _KLSB_VERSION_V2):
-        raise k.CodecError("not a KLSB v1/v2 sidecar")
+    if magic != _KLSB_MAGIC or ver not in (_KLSB_VERSION, _KLSB_VERSION_V2, _KLSB_VERSION_V3):
+        raise k.CodecError("not a KLSB v1/v2/v3 sidecar")
     entries = []
     for _ in range(n):
         name_len, ndim, flags = struct.unpack("<HBB", f.read(4))
@@ -837,9 +838,10 @@ def _klsb_read_header(f):
         f0, f1, f2, f3, f4, crc = struct.unpack("<QQQQQQ", f.read(48))
         name = f.read(name_len).decode("utf-8")
         e = dict(name=name, dims=list(dims), n=int(n_elems), ver=int(ver), crc=int(crc))
-        if ver == 2:
+        if ver in (2, 3):
             # f0=rec_off, f1=idx_off, f2=f3=0, f4=rec_bytes
-            e.update(rec_off=f0, idx_off=f1, rec_bytes=f4,
+            # (v3 = same record layout, bits-space delta semantics)
+            e.update(rec_off=f0, idx_off=f1, rec_bytes=f4, flags=0,
                      lo_off=0, bmp_off=0, hi_off=0, hi_bytes=0)
         else:
             e.update(lo_off=f0, bmp_off=f1, idx_off=f2, hi_off=f3, hi_bytes=f4,
@@ -877,6 +879,8 @@ def _klsb_decode_chunk_v2(d4bits, q4flat, lo_b, bitmap, starts_rel, recbytes):
     return k.lex_to_bf16(lw)
 
 
+
+
 def _klsb_decode_tensor_v2(fk, fq, entry, qinfo, qdata_start, chunk_elems):
     n = entry["n"]
     nblocks = (n + 255) // 256
@@ -912,7 +916,7 @@ def _klsb_decode_tensor_v2(fk, fq, entry, qinfo, qdata_start, chunk_elems):
 
 def _klsb_decode_tensor(fk, fq, entry, qinfo, qdata_start, chunk_elems):
     """Generator of (elem_offset, u16_array) chunks decoding one tensor."""
-    if entry.get("ver") == 2:
+    if entry.get("ver") in (2, 3):
         yield from _klsb_decode_tensor_v2(fk, fq, entry, qinfo, qdata_start, chunk_elems)
         return
     n = entry["n"]
@@ -997,7 +1001,8 @@ def bench_klsb(q4_path, klsb_path, max_tensors=None, reps=1, chunk_elems=4 << 20
         if max_tensors:
             entries = entries[:max_tensors]
         elems = sum(e["n"] for e in entries)
-        sidecar_read = sum((e["rec_bytes"] + 8 * ((e["n"] + 255) // 256)) if e.get("ver") == 2
+        sidecar_read = sum((e["rec_bytes"] + (8 * ((e["n"] + 255) // 256) if e.get("ver") == 2 else 0))
+                           if e.get("ver") in (2, 3)
                            else (e["n"] + 36 * ((e["n"] + 255) // 256) + e["hi_bytes"]) for e in entries)
         ck = 0
         dt_total = 0.0

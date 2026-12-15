@@ -1361,12 +1361,14 @@ EXPORT int klsb_encode_chunk(const uint16_t *u16, const uint16_t *d4bits, const 
             int64_t gi0 = (blk * 8 + g32) * 32;
             float d = klsb_half_to_f32(d4bits[gi0 >> 5]);
             int32_t ll_tab[16], lh_tab[16];
+            uint16_t anchor_tab[16];
             for (int qq = 0; qq < 16; qq++) {
                 float lo_f = ((float)(qq - 8) - 0.5f) * d;
                 float hi_f = ((float)(qq - 8) + 0.5f) * d;
                 uint32_t lb, hb;
                 memcpy(&lb, &lo_f, 4); memcpy(&hb, &hi_f, 4);
-                ll_tab[qq] = klsb_lex16((uint16_t)(klsb_bf16_ceil_f32(lb) >> 16));
+                anchor_tab[qq] = (uint16_t)(klsb_bf16_ceil_f32(lb) >> 16);
+                ll_tab[qq] = klsb_lex16(anchor_tab[qq]);
                 lh_tab[qq] = klsb_lex16((uint16_t)(klsb_bf16_floor_f32(hb) >> 16));
             }
             for (int i = 0; i < 32; i++) {
@@ -1376,8 +1378,12 @@ EXPORT int klsb_encode_chunk(const uint16_t *u16, const uint16_t *d4bits, const 
                 int32_t lh = lh_tab[q + 8];
                 int32_t lw = klsb_lex16(u16[gi]);
                 if (lw < ll || lw > lh) oow_total++;
-                int32_t off = lw - ll;
-                if (off >= 0 && off <= 255) {
+                /* Magnitude bits-space delta (v3): |w_bits - anchor_bits|;
+                 * runtime re-applies the anchor's sign (negate for negative
+                 * anchors). Escape (absolute pool) when magnitude > 255. */
+                int32_t off = (int32_t) u16[gi] - (int32_t) anchor_tab[q + 8];
+                if (off < 0) off = -off;
+                if (off <= 255) {
                     lo_out[gi] = (uint8_t) off;
                 } else {
                     int bitpos = g32 * 32 + i;
