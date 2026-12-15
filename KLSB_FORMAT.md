@@ -90,6 +90,25 @@ tensor (zlib CRC-32).
 
 Entry size = `60 + 8*ndim + len(name)`.
 
+### v2 layout (current; runtime requires v2)
+
+Same header/entry framing (`version = 2`), but per tensor the four v1 streams
+are interleaved into **one record stream** plus the small u64 index:
+
+```
+record[b] = bmp[32] | lo[256] | pool[u16 x popcount(bmp)]   (variable size)
+idx[b]    = u64 byte offset of record[b] relative to rec_off
+```
+
+Entry u64 fields reinterpreted: `rec_off, idx_off, 0, 0, rec_bytes, crc32`.
+Record average ≈ 334 B (288 fixed + ~46 pool). u64 idx is required: the
+largest tensor (`per_layer_token_embd.weight`, 20.48 Gelem) has a 26.4 GB
+record stream. Producers: `streaming_kaleidoscope.py klsb --v2` (direct
+encode) and `klsb_convert` (streaming v1→v2 rewrite, no recomputation).
+Verified: python `--exact` subset + C `klsb_bench --verify` full model
+(**all 55,495,294,976 elems bit-exact**). Size as converted: 73,785,183,640 B
+(1.33 B/elem incl. u64 idx + alignment padding).
+
 ## 4. Decode
 
 ```
@@ -167,15 +186,20 @@ materialize+stock fallback (`klsb_decode_range` via `acquire_row`);
 `get_rows` (embeddings) likewise materializes. **Caveat:** repacking must
 be disabled in this mode (`use_extra_bufts` forced off when
 `KALEIDOSCOPE_KLSB` is set, `common.cpp`) — the kernel reads raw Q4 blocks.
-Measured (this machine, greedy, 64-token gen): **1.3 t/s gen** (ll from a
-precomputed global lex-anchor LUT (65536 scales × 16 q values, built at
-activation) gathered via split-table byte shuffles — pure integer hot loop,
-no floats; Q12H-style scalar escape patch over set bits only, next-block
-prefetch). Output byte-identical to the scalar reference kernel. Cycle
-profile (sampled rdtsc): lookup 1.3%, reconstruct ~37% + group prologue,
-FMA ~30%, fallback never taken, remainder = memory stalls. Token output
-matches the BF16 reference except one generic-path near-tie flip (same flip
-seen with pure BF16 values through the generic path — accumulation-path
-numerics, not value errors). Standalone scalar decode measured separately
-at 173 Melem/s (0.35 GB/s decoded) with the C `klsb_bench` tool
-(`--verify` byte-compare included).
+Measured (this machine, greedy, 64-token gen, `-t 12`): **1.3–1.5 t/s**
+(prompt/gen; v1 kernel 1.3/1.2). Current kernel (v2 records): ll from
+precomputed **split byte LUTs** (65536 scales × 16 q, lo/hi bytes built at
+activation) gathered with 2 pshufb per 16 elems; lex→bf16 via
+srai/sub/blendv; escapes patched **in-register** with one-hot blendv masks
+(no tmp store/patch/reload); records prefetched **32 blocks ahead** on both
+remaining streams (sidecar + Q4). Sampled rdtsc profile (v1-stream kernel):
+lookup 1.4%, reconstruct ~34% + group prologue, FMA 32%, fallback never
+taken, remainder = page-fault/TLB stalls — after the ALU cuts above
+(measured ≈0 gain from gather/blend alone), the residual cost is fault
+latency across the 102 GB Q4+sidecar footprint on 32 GB RAM, which is why
+v2 collapses 5 fault streams to 2. Output byte-identical to the v1-stream
+kernel (`klsb_vec6.log`); matches the BF16 reference except one
+generic-path near-tie flip (same flip seen with pure BF16 values through
+the generic path — accumulation-path numerics, not value errors).
+Standalone scalar decode (`klsb_bench`, v2): **166 Melem/s (0.33 GB/s
+decoded)**, full-model `--verify` bit-exact as above.

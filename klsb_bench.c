@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#define OFF64(x) ((long long)(x))
 
 static double now_s(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -147,11 +148,11 @@ int main(int argc, char ** argv) {
     char mg[5] = {0};
     uint32_t kver, kn; uint64_t kdata;
     if (!read_exact(fk, mg, 4) || !rd_u32(fk, &kver) || !rd_u32(fk, &kn) || !rd_u64(fk, &kdata)) return 1;
-    if (memcmp(mg, "KLSB", 4) != 0 || kver != 1) { fprintf(stderr, "bad klsb header\n"); return 1; }
-    typedef struct { char * name; uint64_t n, lo, bmp, idx, hi, hibytes; } kentry;
+    if (memcmp(mg, "KLSB", 4) != 0 || kver != 2) { fprintf(stderr, "bad klsb header (need v2)\n"); return 1; }
+    typedef struct { char * name; uint64_t n, rec, idx, recbytes; } kentry;
     kentry * ke = (kentry *) calloc(kn, sizeof(kentry));
     for (uint32_t i = 0; i < kn; i++) {
-        uint16_t nl; uint32_t nd; uint8_t flags;
+        uint16_t nl; uint32_t nd = 0; uint8_t flags;
         if (!read_exact(fk, &nl, 2) || !read_exact(fk, &nd, 1) || !read_exact(fk, &flags, 1)) return 1;
         uint64_t ne; if (!rd_u64(fk, &ne)) return 1;
         for (uint32_t d = 0; d < nd; d++) { uint64_t x; if (!rd_u64(fk, &x)) return 1; }
@@ -159,16 +160,14 @@ int main(int argc, char ** argv) {
         char * name = (char *) malloc(nl + 1);
         if (!read_exact(fk, name, nl)) return 1; name[nl] = 0;
         ke[i].name = name; ke[i].n = ne;
-        ke[i].lo = f6[0]; ke[i].bmp = f6[1]; ke[i].idx = f6[2]; ke[i].hi = f6[3]; ke[i].hibytes = f6[4];
+        ke[i].rec = f6[0]; ke[i].idx = f6[1]; ke[i].recbytes = f6[4];
     }
     if (max_tensors) kn = kn < (uint32_t) max_tensors ? kn : (uint32_t) max_tensors;
 
     const int64_t CH = 4 << 20;
     uint8_t * q4b = (uint8_t *) malloc((size_t)(CH / 32) * 18);
-    uint8_t * lo = (uint8_t *) malloc(CH);
-    uint8_t * bm = (uint8_t *) malloc(CH / 8);
-    uint8_t * hi = (uint8_t *) malloc(CH); /* per chunk upper bound pool */
-    uint32_t * idx = (uint32_t *) malloc((CH / 256) * 4);
+    uint8_t * recbytes = (uint8_t *) malloc((size_t)(CH / 256) * 800 + 4096);
+    uint64_t * idx = (uint64_t *) malloc((CH / 256) * 8);
     uint16_t * out = (uint16_t *) malloc(CH * 2);
     uint16_t * refbuf = (uint16_t *) malloc(CH * 2);
     uint64_t n_mism = 0; int first_bad_set = 0;
@@ -182,45 +181,42 @@ int main(int argc, char ** argv) {
             kentry * e = &ke[ei];
             qtensor * t = NULL;
             for (size_t j = 0; j < nqt; j++) if (!strcmp(qt[j].name, e->name)) { t = &qt[j]; break; }
-            if (!t) { fprintf(stderr, "tensor %s not in q4 file\n"); continue; }
+            if (!t) { fprintf(stderr, "tensor %s not in q4 file (nqt=%zu first=%s)\n", e->name, nqt, nqt ? qt[0].name : "?"); continue; }
             qtensor * btt = NULL;
             if (fb) {
                 for (size_t j = 0; j < nbt; j++) if (!strcmp(bt[j].name, e->name)) { btt = &bt[j]; break; }
                 if (!btt) { fprintf(stderr, "tensor %s not in bf16 file\n", e->name); n_mism = UINT64_MAX; continue; }
             }
             tot_elems += e->n;
-            tot_read += e->n + 36 * ((e->n + 255) / 256) + e->hibytes;
-            fseeko(fq, (off_t)(qdata_start + t->off), SEEK_SET);
+            tot_read += e->recbytes + 8 * ((e->n + 255) / 256);
+            _fseeki64(fq, OFF64(qdata_start + t->off), SEEK_SET);
             uint64_t done = 0;
             while (done < e->n) {
                 int64_t m_real = (int64_t) ((e->n - done) < (uint64_t) CH ? (e->n - done) : (uint64_t) CH);
                 int64_t m_pad = ((m_real + 255) / 256) * 256;
                 if (fread(q4b, 1, (size_t)(m_real / 32) * 18, fq) != (size_t)(m_real / 32) * 18) return 1;
-                fseeko(fk, (off_t)(e->lo + done), SEEK_SET);
-                if (fread(lo, 1, (size_t) m_real, fk) != (size_t) m_real) return 1;
-                memset(lo + m_real, 0, (size_t)(m_pad - m_real));
                 int64_t nb = m_pad / 256;
-                fseeko(fk, (off_t)(e->bmp + 32 * (done / 256)), SEEK_SET);
-                if (fread(bm, 1, (size_t)(32 * nb), fk) != (size_t)(32 * nb)) return 1;
-                fseeko(fk, (off_t)(e->idx + 4 * (done / 256)), SEEK_SET);
-                if (fread(idx, 4, (size_t) nb, fk) != (size_t) nb) return 1;
-                int64_t hi_start = idx[0];
-                int64_t hi_end;
+                _fseeki64(fk, OFF64(e->idx + 8 * (done / 256)), SEEK_SET);
+                if (fread(idx, 8, (size_t) nb, fk) != (size_t) nb) return 1;
+                int64_t rec_start = (int64_t) idx[0];
+                int64_t rec_end;
                 uint64_t b1 = done / 256 + nb;
                 if (b1 < (e->n + 255) / 256) {
-                    uint32_t nx; fseeko(fk, (off_t)(e->idx + 4 * b1), SEEK_SET);
-                    if (fread(&nx, 4, 1, fk) != 1) return 1;
-                    hi_end = nx;
-                } else hi_end = (int64_t) e->hibytes;
-                if (hi_end > hi_start) {
-                    fseeko(fk, (off_t)(e->hi + hi_start), SEEK_SET);
-                    if (fread(hi, 1, (size_t)(hi_end - hi_start), fk) != (size_t)(hi_end - hi_start)) return 1;
+                    uint64_t nx; _fseeki64(fk, OFF64(e->idx + 8 * b1), SEEK_SET);
+                    if (fread(&nx, 8, 1, fk) != 1) return 1;
+                    rec_end = (int64_t) nx;
+                } else rec_end = (int64_t) e->recbytes;
+                if (rec_end > rec_start) {
+                    _fseeki64(fk, OFF64(e->rec + rec_start), SEEK_SET);
+                    if (fread(recbytes, 1, (size_t)(rec_end - rec_start), fk) != (size_t)(rec_end - rec_start)) return 1;
                 }
                 /* reconstruct with per-group ll tables (16 entries/group) */
                 for (int64_t blk = 0; blk < nb; blk++) {
-                    int64_t base = idx[blk] - hi_start;
+                    const uint8_t * recp = recbytes + (idx[blk] - rec_start);
                     int rank = 0;
-                    const uint8_t * bmrow = bm + blk * 32;
+                    const uint8_t * bmrow = recp;
+                    const uint8_t * lobase = recp + 32;
+                    const uint16_t * pool = (const uint16_t *) (recp + 288);
                     for (int g32 = 0; g32 < 8; g32++) {
                         int64_t gi0 = (blk * 8 + g32) * 32;
                         if (gi0 >= m_pad) break;
@@ -240,11 +236,11 @@ int main(int argc, char ** argv) {
                             int64_t gi = gi0 + i;
                             int32_t q = (i < 16) ? ((qbytes[i] & 0x0F) - 8) : ((qbytes[i - 16] >> 4) - 8);
                             int bitpos = g32 * 32 + i;
-                            int32_t offv = lo[gi];
+                            int32_t offv = lobase[bitpos];
                             int bit = (bmrow[bitpos >> 3] >> (7 - (bitpos & 7))) & 1;
                             if (bit) {
                                 /* absolute-escape: pool holds raw BF16 bits (u16) */
-                                out[gi] = ((const uint16_t *) hi)[(base >> 1) + rank];
+                                out[gi] = pool[rank];
                                 rank++;
                             } else {
                                 out[gi] = unlex(ll_tab[q + 8] + offv);
@@ -253,7 +249,7 @@ int main(int argc, char ** argv) {
                     }
                 }
                 if (fb) {
-                    fseeko(fb, (off_t)(bdata_start + btt->off + done * 2), SEEK_SET);
+                    _fseeki64(fb, OFF64(bdata_start + btt->off + done * 2), SEEK_SET);
                     if (fread(refbuf, 2, (size_t) m_real, fb) != (size_t) m_real) return 1;
                     for (int64_t i = 0; i < m_real; i++) {
                         if (out[i] != refbuf[i]) {

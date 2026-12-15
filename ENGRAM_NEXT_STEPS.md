@@ -1,5 +1,25 @@
 # Engram Runtime — Next-Step Solution
 
+## Status update 2026-12-15 (KLSB v2 + kernel opts landed)
+
+- **KLSB v2 interleaved records** are now the runtime format (`version=2`):
+  per-tensor single record stream `[bmp32|lo256|pool]` + u64 idx (u64 because
+  `per_layer_token_embd.weight` records are 26.4 GB). Producers:
+  `streaming_kaleidoscope.py klsb --v2` and `klsb_convert` (v1→v2 streaming
+  rewrite). Full-model proof: C `klsb_bench --verify` — all 55,495,294,976
+  elems bit-exact vs BF16. Runtime (`quants.c`/`engram.c`) rejects v1.
+  Converted sidecar: `Qwen4-35B-A3B-engram.v2.klsb` (73.8 GB).
+- **Kernel**: split byte-LUT ll gather (2 pshufb/16 elems), srai/sub/blendv
+  unlex, in-register one-hot blendv escapes (tmp16 patch path deleted),
+  32-block-ahead prefetch on sidecar+Q4 streams. Output byte-identical to
+  the v1-stream kernel. Measured greedy `-t 12`: prompt 1.4–1.5 t/s,
+  generation 1.3–1.4 t/s (BF16 tiled ref 1.7/2.0; Unsloth Q4_K_M lossy 3.3).
+  Sampled profile: lookup 1.4%, reconstruct ~34%+prologue, FMA 32%,
+  remainder fault/TLB stalls — residual gap to BF16 is fault latency over
+  the 102 GB footprint on 32 GB RAM, not ALU (ALU cuts measured ≈0).
+- Superseded below: defrag programme D1–D7 items that assumed v1 streams
+  now apply to the v2 record stream (single-stream prefetch/tile order).
+
 ## The hidden inversion: compute follows data
 
 The cold-first-token bound (touched bytes ÷ arrival bandwidth) looks
