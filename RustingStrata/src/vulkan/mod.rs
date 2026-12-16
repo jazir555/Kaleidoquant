@@ -406,7 +406,9 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg).push_next(&mut p11);
     unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
     let p = p2.properties;
-    if p.device_type == vk::PhysicalDeviceType::CPU { return Some("a CPU device".into()); }
+    if p.device_type == vk::PhysicalDeviceType::CPU && std::env::var_os("STRATA_VK_ALLOW_CPU").is_none() {
+        return Some("a CPU device (set STRATA_VK_ALLOW_CPU=1 to validate on a software Vulkan driver)".into());
+    }
     if p.api_version < vk::API_VERSION_1_3 { return Some("Vulkan 1.3 is needed".into()); }
     if !((sg.min_subgroup_size..=sg.max_subgroup_size).contains(&32) && sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE))
         && !(sg.min_subgroup_size == 64 && sg.max_subgroup_size == 64 && p11.subgroup_size == 64) {
@@ -468,7 +470,10 @@ impl Vk {
             unsafe { instance.get_physical_device_properties2(u.0, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut id)) };
             id.device_uuid
         }).collect();
-        let pick = crate::backend::device_order(&crate::cuda::device_uuids(), &ids).get(device).copied().flatten();
+        // STRATA_VK_ALLOW_CPU (a software ICD for validation, e.g. lavapipe) bypasses the CUDA device pairing, so
+        // device 0 is the CPU device even when the host also has NVIDIA CUDA devices visible.
+        let cuda_ids = if std::env::var_os("STRATA_VK_ALLOW_CPU").is_some() { Vec::new() } else { crate::cuda::device_uuids() };
+        let pick = crate::backend::device_order(&cuda_ids, &ids).get(device).copied().flatten();
         let Some((pd, name)) = pick.map(|i| usable[i].clone()) else {
             unsafe { instance.destroy_instance(None) };
             return Err(anyhow!("no usable Vulkan device {device} ({} usable; {})", usable.len(), why.join("; "))).context("Vulkan init");
@@ -515,7 +520,8 @@ impl Vk {
         // The tiled fallback needs a 1024-thread workgroup and 32 KB of shared memory (see attn_prefill_tile.comp).
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
-        let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        // CPU software drivers (lavapipe) expose unified host/device memory, like an iGPU's UMA heap.
+        let igpu = matches!(dev_props.device_type, vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU);
         // shaderFloat64: the kernels that use double have FP64-free variants (`SPV_NOFP64`), taken when the device has none
         // (Intel Arc) or with STRATA_VK_NO_FP64 set, to try them on a device that does.
         let fp64 = std::env::var_os("STRATA_VK_NO_FP64").is_none() && {
@@ -1741,7 +1747,7 @@ impl Backend for Vk {
         if let Some(side) = &w.klsb {
             anyhow::ensure!(w.ty == GgmlType::Q4_0, "klsb exact dequant: weight type {}", w.ty.name());
             if rows == 0 { return Ok(()); }
-            self.run("klsb_dequant", &[], [rows, 1, 1], &[
+            self.run("klsb_dequant", &[], [rows.div_ceil(8), 1, 1], &[
                 &w.ptr, &side.rec.addr(), &side.idx.addr(), &side.elem_base, &side.block_base,
                 &out, &(rows as u32), &(w.cols as u32), &w.scale,
             ])?;

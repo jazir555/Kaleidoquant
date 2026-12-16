@@ -8,7 +8,9 @@ layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     U64 tiles;
     F32 x; uint x_stride;
-    I32 xrow;
+    // 0 means the row index is the position; non-zero is an I32 device address (avoid a null pointer in SPIR-V:
+    // lavapipe crashes branching on OpConvertPtrToU of a null PhysicalStorageBuffer pointer).
+    uint64_t xrow_addr;
     F32 y; uint y_stride; uint rows; uint cols;
     float scale; int act;
 } p;
@@ -37,6 +39,10 @@ void main() {
         uint64_t row_off = uint64_t(row) * uint64_t(ng) * 18u;
         U8 rec = U8(reca);
         U64 idx = U64(idxa);
+        // The load source is always a valid buffer (x when there is no gather); selecting after the load avoids
+        // branching on a null PhysicalStorageBuffer pointer, which lavapipe crashes on.
+        bool gather = p.xrow_addr != 0u;
+        I32 xrow = I32(gather ? p.xrow_addr : uint64_t(p.x));
         for (uint g = 0u; g < ng; g++) {
             U8 qb = U8(q4a + row_off + uint64_t(g) * 18u);
             uint64_t sflat = uint64_t(row) * uint64_t(p.cols) + uint64_t(g) * 32u;
@@ -45,7 +51,8 @@ void main() {
             [[unroll]] for (uint c = 0u; c < 8u; c++) {
                 if (c < num) {
                     uint pos = m0 + c0 + c;
-                    uint xr = (uint64_t(p.xrow) != 0u) ? uint(p.xrow.v[pos]) : pos;
+                    uint xr = uint(xrow.v[pos]);
+                    xr = gather ? xr : pos;
                     F32 xrow = F32(uint64_t(p.x) + uint64_t(xr) * uint64_t(p.x_stride) * 4u);
                     float xv = klsb_round_f32_to_bf16(xrow.v[xo]);
                     precise float prod = wv * xv;

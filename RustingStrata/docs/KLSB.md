@@ -80,10 +80,46 @@ on the development machine; it is not run by default.
   host-share are disabled when KLSB is active. CUDA/HIP compile the KLSB
   kernels from `kernels.cu` (`STRATA_HIP` guards); Vulkan uses dedicated
   GLSL compute shaders with `NoContraction` and committed SPIR-V. HIP runtime
-  is not exercised on NVIDIA-only machines; Vulkan exact kernels are validated
-  on NVIDIA Vulkan, with AMD/Intel driver behavior untested.
+  is not exercised on NVIDIA-only machines. Vulkan exact kernels are validated
+  bit-exactly on NVIDIA Vulkan and, as a second implementation, on Mesa
+  lavapipe (llvmpipe CPU, Mesa 26.3.2) with `STRATA_VK_ALLOW_CPU=1` and
+  `LP_NATIVE_VECTOR_WIDTH=1024` (subgroup size 32; the default 256-bit
+  llvmpipe config reports subgroup size 8 and is rejected like any other
+  non-32/64 device; SwiftShader reports subgroup size 4). lavapipe validation
+  exposed two driver-sensitive shader issues now fixed: `klsb_gemm_grouped`
+  avoids a null `PhysicalStorageBuffer` pointer path when `xrow` is absent,
+  and `klsb_dequant` processes 8 rows per 256-thread workgroup instead of a
+  32/64-thread workgroup, which intermittently crashed llvmpipe. AMD/Intel
+  hardware driver behavior remains untested.
 - Non-CUDA/HIP/Vulkan backends fall back to the ordinary Q4_0 kernels and warn
   once when a KLSB sidecar is attached.
+
+## CPU speculation and batched verify
+
+- `Runner::Cpu` now reuses `NgramDrafter` for CPU n-gram speculative decoding
+  (`--spec-type`/ngram flags or `--spec-default`) when greedy/free and
+  `--parallel <= 1`; MTP/DFlash stay GPU-only. Greedy verification uses the
+  normal `Sampler::pick_mut` per row and sampled verification uses
+  `accept_mut`; drafts are capped by remaining request tokens and rollback uses
+  `StateSnapshot` + `Model::rollback_after_verify` (restore recurrent/PLE,
+  truncate attention/QSA to `start_pos`, replay the accepted prefix through
+  `step`). Output is token-identical to non-spec greedy decode; drafts are
+  reported like GPU drafts in finish/bench/serve.
+- `Model::verify_tokens` returns per-token logits and advances state exactly as
+  sequential `step`. For `qwen4exp` models with multiple PLE layers the shared
+  `ple_hist` ring taps are push-offset based (`id-9/id-6/id-3`), giving exact
+  dependency-safe batching windows (`P=2` two-token blocks, `P=3` full chunk,
+  `P>=4` singletons): heavy layers inside the span run through
+  `hc_layer_batch` with ring taps computed from per-chunk norms + the saved
+  initial ring and the final ring rebuilt from the last 9 token-major pushes.
+  `sensenova_loop` mHC routers are batched with exact per-token merge order.
+- Synthetic-fixture numbers (test profile, 30×32 tokens): 2-PLE verify
+  19.75 → 13.54 ms (1.66× → 2.48×, `token_major_layers` 960 → 0,
+  `batched_mm_calls` 1080 → 8550); 3-PLE verify ~38.6–49.7 → 10.3–13.2 ms
+  (~3.78×, `token_major_layers=0`); mHC verify 21.5 → 4.46 ms (4.83×); CPU
+  n-gram speculation 10.6 → 6.83 ms on a repetitive prompt (40/40 drafts
+  accepted, 1.55×). For `P=2` inner layers get 2-token reuse (max exact
+  window); `P>=4` inner span remains singleton due to ring semantics.
 
 ## Canonical validation reference
 
@@ -107,6 +143,43 @@ benchmarks):
 `tools/klsb_parity.py` checks RustingStrata against a reference BF16 run or a
 recorded SHA-256 (see Tooling below).
 
+## RustingStrata real-model measurements
+
+Machine: i7-12700KF (20 threads), 32 GB RAM, RTX 4070 SUPER 12 GB, release
+binary built with `RUSTFLAGS="-C target-cpu=native"` (a generic release build
+warns that CPU work is ~10x slower). Model files:
+`Qwen4-35B-A3B-Q4_0.gguf` (31.3 GB) + `Qwen4-35B-A3B-engram.v2.klsb`
+(73.8 GB). Commands used `tools/timed_run.py 900 --max-io-gb 400 -- ...`
+and `--temp 0` (greedy).
+
+| run (`generate --prompt "The capital of France is" -n 64 --temp 0`) | prompt | gen |
+|---|---:|---:|
+| GPU exact KLSB (`--gpu --klsb ...`) | 5 tok 1.11 tok/s | 64 tok **2.05 tok/s** |
+| CPU exact KLSB (no `--gpu`) | 5 tok 0.45 tok/s | 64 tok **1.10 tok/s** |
+| GPU lossy Q4 baseline (no `--klsb`) | 5 tok 48.44 tok/s | 64 tok 27.35 tok/s |
+
+- GPU exact profiling: 760 of 10240 experts resident on GPU in 4409 MB
+  (5.9 GB weights/state); expert hit rate 54.2% (10106 misses, 10 swaps);
+  experts on CPU account for 69.7% of gen time; `sidecar_upload_bytes=6.38 GB`,
+  `mapped_host_fallback_bytes=0`, `exact_launches=1390`,
+  `exact_elems=19.8 G`. Lossy baseline caches 4560 experts (90.7% hit rate) —
+  the per-slot sidecar record/index sections (~3x slot bytes) are the main
+  speed limiter vs lossy Q4.
+- Long-prompt GPU prefill check (32-token prompt, `-n 4 --temp 0 --gpu`):
+  prompt 32 tok 1.37 tok/s, gen 1.56 tok/s;
+  `prefill_klsb_gpu_layers=40 prefill_klsb_gpu_experts=2830
+  prefill_klsb_gpu_missed=2386 prefill_klsb_cpu_layers=0`, sidecar upload
+  16.38 GB, no mapped-host fallback — real-model GPU exact grouped prefill and
+  CPU-exact misses both exercised.
+- Correctness: GPU and CPU greedy runs are deterministic individually and
+  identical for the first 8 tokens; at `-n 64` they diverge after ~10 tokens
+  (`Lyon` vs `London`) from pre-existing CPU-vs-CUDA non-Q4 op reduction-order
+  differences (the same caveat as other quant types; not a KLSB weight error —
+  KLSB reconstruction and reference-order dot are bit-exact in tests and
+  validated against the parent oracle). A RustingStrata BF16 reference run was
+  not measured (111 GB file, disk I/O bound); the parent llama.cpp KLSB
+  reference measured ~1.5 tok/s gen on the same class of hardware.
+
 ## Tests
 
 ```
@@ -115,6 +188,33 @@ cargo test --lib cpu_moe::tests       # CPU MoE wrappers incl. KLSB mixed path
 cargo test --lib expert_cache
 cargo test --lib gpu_model::prefill::tests
 ```
+
+Vulkan exact-path checks:
+
+```
+cargo test --test backend spirv_is_fresh
+cargo test --test backend shared_memory_matches_the_committed_spirv
+cargo test --test backend vulkan_klsb -- --test-threads=1
+cargo test --lib vulkan::spv_smem
+```
+
+To run the Vulkan KLSB tests on the CPU lavapipe ICD (without changing the
+NVIDIA default), point the Vulkan loader at the MSYS2 lavapipe JSON and set the
+software-driver hooks:
+
+```
+VK_DRIVER_FILES=C:/msys64/ucrt64/share/vulkan/icd.d/lvp_icd.x86_64.json \
+VK_LOADER_DRIVERS_SELECT=lvp_icd.x86_64.json \
+STRATA_VK_ALLOW_CPU=1 LP_NATIVE_VECTOR_WIDTH=1024 \
+cargo test --test backend vulkan_klsb -- --nocapture --test-threads=1
+```
+
+(`STRATA_VK_ALLOW_CPU=1` also bypasses CUDA UUID device pairing so device 0 is
+the software device, and treats the CPU device's unified memory like an iGPU
+heap. C:/msys64/ucrt64/bin must be on PATH for lavapipe's DLLs; keep the pinned
+`glslc` first on PATH when also running `spirv_is_fresh`.) All three Vulkan
+KLSB tests pass bit-identically on NVIDIA and lavapipe, including repeated runs
+(10/10 each).
 
 Avoid unfiltered `cargo test --lib`: pre-existing CUDA/NVRTC/GPU tests are slow
 (a full NVRTC source compile test can take minutes).
@@ -162,10 +262,25 @@ if feature detection is false.)
   grouped backends not supporting it, or low-VRAM cases fall back to the CPU
   exact path. Early GPU staging of sidecar sections is enabled where the
   backend overlaps copies.
-- Vulkan KLSB SPIR-V was generated with a newer `glslc` (MSYS2 shaderc) than
-  the pre-existing 84 committed SPVs, which were left untouched;
-  `tests/backend.rs` `spirv_is_fresh` requires matching the original
-  project glslc version for a clean byte-for-byte regeneration.
+- Vulkan SPIR-V: all 95 committed `.spv` files (the 90 pre-existing plus the 5
+  KLSB kernels) are byte-for-byte reproducible with the pinned upstream
+  toolchain: shaderc v2026.4 with its pinned glslang 16.6.0
+  (`e1b562a8bed273a02f30b59b66a5d499793cede5`), spirv-tools v2026.4
+  (`ef96ed763b43b59b33b31b362f09a02b729fa1c9`) and spirv-headers
+  `04fd3caa1e8267e4d95c806cad901181728e1006`, as shipped in Vulkan SDK
+  1.4.363.0 `glslc` (verified by building tag v2026.4 with MSVC; the 90
+  pre-existing SPVs matched unchanged and the 5 new KLSB SPVs were regenerated
+  with it). Put that `glslc` on PATH (or set `STRATA_GLSC`) and run
+  `sh tools/gen_spirv.sh`; `cargo test --test backend spirv_is_fresh` rewrites
+  all outputs to a temp directory and compares them. `tools/gen_spirv.sh` compiles with
+  `--target-env=vulkan1.3 -O` (and `-DNO_FP64` for the 11 `_nofp64` variants),
+  warns if `glslc --version` is not 2026.4, and honors
+  `STRATA_GLSC=/path/to/glslc`. The `glslc` on PATH must be that toolchain:
+  MSYS2/distro packages pair shaderc with other glslang/spirv-tools revisions
+  and emit byte-different SPIR-V (MSYS2 shaderc 2026.5/glslang 16.7 also
+  switches to `VulkanMemoryModel`). `tests/backend.rs::spirv_is_fresh` runs the
+  script via `sh` and compares all bytes; all 95 outputs pass
+  `spirv-val --target-env vulkan1.3`.
 - Sidecar format is v2 only at runtime (`Klsb::open` rejects other versions).
   The parent `kaleido_accel.c` currently contains experimental v3
   magnitude/bits-space delta code; its artifacts are not accepted by

@@ -390,7 +390,10 @@ unaccepted on-disk variant mentioned in §1.
   SwiGLU writes f32 activations. Routed KLSB expert prefill runs on GPU exact
   when `supports_klsb_grouped()` holds (CUDA/HIP/Vulkan); mixed layers,
   non-grouped backends, or low-VRAM cases fall back to CPU exact. Mapped
-  experts / host-share are disabled while KLSB is active.
+  experts / host-share are disabled while KLSB is active. Vulkan's committed
+  SPIR-V is pinned to shaderc v2026.4 / glslang 16.6.0 / spirv-tools v2026.4
+  (Vulkan SDK 1.4.363.0; `tools/gen_spirv.sh`), and the Vulkan exact kernels
+  are validated bit-exactly on NVIDIA and Mesa lavapipe (see KLSB.md).
 - **Other backends** warn once when a sidecar is attached and continue with
   the ordinary Q4_0 kernels. Alternate forward engines that upload `GpuTensor`
   outside `GpuModel` (DeepSeek/Inkling/Vision helpers) do not attach dense

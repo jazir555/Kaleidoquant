@@ -153,15 +153,19 @@ fn preflight_of_the_reference_model() {
 /// The committed SPIR-V is what `tools/gen_spirv.sh` makes from the shaders now.
 #[test]
 fn spirv_is_fresh() {
-    if std::process::Command::new("glslc").arg("--version").output().is_err() { return eprintln!("SKIP: no glslc"); }
+    let ver = match std::process::Command::new("glslc").arg("--version").output() {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().replace(['\r', '\n'], " | "),
+        Err(_) => return eprintln!("SKIP: no glslc"),
+    };
     let tmp = std::env::temp_dir().join(format!("strata-spv-{}", std::process::id()));
-    let st = std::process::Command::new("tools/gen_spirv.sh").arg(&tmp).status().unwrap();
-    assert!(st.success());
+    let st = std::process::Command::new("sh").arg("tools/gen_spirv.sh").arg(&tmp).status().unwrap();
+    assert!(st.success(), "tools/gen_spirv.sh failed with glslc: {ver}");
     let names = |d: &std::path::Path| { let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect(); v.sort(); v };
     let committed = std::path::Path::new("src/vulkan/spv");
     assert_eq!(names(&tmp), names(committed), "run tools/gen_spirv.sh");
     for n in names(&tmp) {
-        assert!(std::fs::read(tmp.join(&n)).unwrap() == std::fs::read(committed.join(&n)).unwrap(), "{n:?} is stale: run tools/gen_spirv.sh");
+        assert!(std::fs::read(tmp.join(&n)).unwrap() == std::fs::read(committed.join(&n)).unwrap(),
+            "{n:?} is stale with glslc ({ver}): run tools/gen_spirv.sh with shaderc v2026.4 / glslang 16.6.0 / spirv-tools v2026.4 (Vulkan SDK 1.4.363.0 glslc)");
     }
     std::fs::remove_dir_all(&tmp).unwrap();
 }
@@ -415,7 +419,7 @@ fn klsb_dense_ref(weights: &[f32], rows: usize, cols: usize, x: &[f32], x_stride
 fn vulkan_klsb_dense_rows_dequant_match_cpu() {
     use rusting_strata::backend::Backend;
     use rusting_strata::ops::silu;
-    let Ok(vk) = common::vk_new() else { eprintln!("SKIP: no Vulkan device"); return; };
+    let vk = match common::vk_new() { Ok(v) => v, Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; } };
     let b: &dyn Backend = &vk;
     assert!(b.supports_klsb());
     assert!(b.supports_klsb_grouped());
@@ -586,7 +590,7 @@ fn vulkan_klsb_moe_gemv_matches_cpu() {
     use rusting_strata::backend::Backend;
     use rusting_strata::klsb::{bf16_round_vec, exact_dot_row};
     use rusting_strata::quant::GgmlType;
-    let Ok(vk) = common::vk_new() else { eprintln!("SKIP: no Vulkan device"); return; };
+    let vk = match common::vk_new() { Ok(v) => v, Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; } };
     let b: &dyn Backend = &vk;
     assert!(b.supports_klsb());
 
@@ -646,7 +650,7 @@ fn vulkan_klsb_grouped_gemm_matches_cpu() {
     use rusting_strata::backend::{Backend, Buf};
     use rusting_strata::klsb::{bf16_round_vec, exact_dot_row};
     use rusting_strata::ops::silu;
-    let Ok(vk) = common::vk_new() else { eprintln!("SKIP: no Vulkan device"); return; };
+    let vk = match common::vk_new() { Ok(v) => v, Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; } };
     let b: &dyn Backend = &vk;
     assert!(b.supports_klsb());
     assert!(b.supports_klsb_grouped());

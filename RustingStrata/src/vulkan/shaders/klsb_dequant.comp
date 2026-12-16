@@ -1,6 +1,9 @@
 #version 460
 // Exact KLSB dequant: out[row * cols + g * 32 + lane] = reconstructed BF16 weight * scale.
-layout(local_size_x = 32) in;
+// 256 threads = 8 rows per workgroup (one warp per row).  32/64-thread workgroups crashed lavapipe
+// (Mesa 26.3.2, LP_NATIVE_VECTOR_WIDTH=1024, required subgroup size 32) intermittently during dispatch;
+// the 8-row mapping keeps the exact same per-warp code and is stable on both llvmpipe and NVIDIA.
+layout(local_size_x = 256) in;
 #include "common.glsl"
 #include "klsb.glsl"
 
@@ -12,9 +15,10 @@ layout(push_constant) uniform P {
 } p;
 
 void main() {
-    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 8u + (tid >> 5u);
     if (row >= p.rows) return;
-    uint lane = gl_LocalInvocationID.x & 31u;
     uint ng = p.cols >> 5u;
     uint64_t row_off = uint64_t(row) * uint64_t(ng) * 18u;
     for (uint g = 0u; g < ng; g++) {

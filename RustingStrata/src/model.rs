@@ -634,18 +634,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn hc_layer_one(&self, il: usize, r: &mut [f32], ls: &mut LayerState, pos: usize, rope_pos: [i32; 4]) {
-        let (h, inj) = self.hc_read(r, &format!("blk.{il}.hc_attn_"));
-        let mix = match ls {
-            LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-            LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
-        };
-        Self::hc_write(r, &mix, &inj);
-        let (h, inj) = self.hc_read(r, &format!("blk.{il}.hc_ffn_"));
-        let ffn = if self.cfg.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
-        Self::hc_write(r, &ffn, &inj);
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn hc_layer_batch(&self, il: usize, rs: &mut [Vec<f32>], ls: &mut LayerState, ple_hist: &mut [f32],
                       ple_kv: Option<(&[Vec<f32>], &[Vec<f32>])>, pos: usize, rope: &[[i32; 4]]) {
@@ -662,9 +650,10 @@ impl<'a> Model<'a> {
 
     /// qwen4exp `prefill`/verify chunk. Zero or one PLE layer runs layer-major across the chunk (the single shared
     /// PLE ring advances token by token within that layer, matching `step`). With several PLE layers the shared ring
-    /// interleaves layers inside every token, so the span from the first to the last PLE layer runs token-major in
-    /// exact sequential order while the PLE key/value projections are batched across the chunk; layers before the
-    /// first and after the last PLE layer stay fully batched because they never touch the ring.
+    /// interleaves layers inside every token; the span from the first to the last PLE layer runs in blocks whose width
+    /// is the largest window that preserves exact ring dependency order (full chunk for 3 PLE layers, 2 tokens for 2,
+    /// 1 for 4+), with every heavy matmul still batched across the block and the last PLE layer's heavy half run on
+    /// the whole chunk. The ring's final rows are rebuilt from the exact token-major push order.
     fn forward_hc_chunk(&self, st: &mut State, ts: &[u32], rope: &[[i32; 4]], mode: HeadMode) -> Vec<Vec<f32>> {
         let c = &self.cfg;
         let (pos, n) = (st.pos, ts.len());
@@ -689,30 +678,89 @@ impl<'a> Model<'a> {
         } else {
             let first = ple_layers[0];
             let last = *ple_layers.last().unwrap();
+            let p = ple_layers.len();
+            let mut ple_rank = vec![usize::MAX; c.n_layer];
             let mut ple_kv: HashMap<usize, (Vec<Vec<f32>>, Vec<Vec<f32>>)> = HashMap::new();
-            for &il in &ple_layers {
+            for (j, &il) in ple_layers.iter().enumerate() {
                 let q = OnceCell::new();
                 let keys = self.mm(&self.t(il, "ple_key.weight"), &embs, &q);
                 let values = self.mm(&self.t(il, "ple_value.weight"), &embs, &q);
                 ple_kv.insert(il, (keys, values));
+                ple_rank[il] = j;
             }
             for il in 0..first {
                 self.hc_layer_batch(il, &mut rs, &mut st.layers[il], &mut st.ple_hist, None, pos, rope);
             }
-            for t in 0..n {
+            let d = c.hc_n * c.n_embd;
+            let init_hist = st.ple_hist.clone();
+            let mut norms: Vec<Vec<f32>> = vec![Vec::new(); n * p];
+            let width = Self::ple_block_width(p).min(n).max(1);
+            let mut b0 = 0;
+            while b0 < n {
+                let b1 = (b0 + width).min(n);
+                let token_major = b1 - b0 == 1;
                 for il in first..=last {
                     if let Some((keys, values)) = ple_kv.get(&il) {
-                        self.ple_mix(il, &mut rs[t], &keys[t], &values[t], &mut st.ple_hist);
+                        let j = ple_rank[il];
+                        for t in b0..b1 {
+                            let local = t * p + j;
+                            let norm = {
+                                let tap = |dep: isize| -> &[f32] {
+                                    if dep >= 0 {
+                                        &norms[dep as usize]
+                                    } else {
+                                        let row = (dep + PLE_HIST as isize) as usize;
+                                        &init_hist[row * d..(row + 1) * d]
+                                    }
+                                };
+                                let taps = [
+                                    tap(local as isize - 9),
+                                    tap(local as isize - 6),
+                                    tap(local as isize - 3),
+                                ];
+                                self.ple_mix_taps(il, &mut rs[t], &keys[t], &values[t], taps)
+                            };
+                            norms[local] = norm;
+                        }
                     }
-                    self.hc_layer_one(il, &mut rs[t], &mut st.layers[il], pos + t, rope[t]);
+                    if token_major { cpu_batch::record_token_major_layer(); }
+                    if il == last { break; }
+                    self.hc_layer_batch(il, &mut rs[b0..b1], &mut st.layers[il], &mut st.ple_hist, None, pos + b0, &rope[b0..b1]);
                 }
-                cpu_batch::record_token_major_layer();
+                b0 = b1;
             }
+            let total = n * p;
+            for r in 0..PLE_HIST {
+                let local = total as isize - PLE_HIST as isize + r as isize;
+                let dst = &mut st.ple_hist[r * d..(r + 1) * d];
+                if local >= 0 {
+                    dst.copy_from_slice(&norms[local as usize]);
+                } else {
+                    let q = (local + PLE_HIST as isize) as usize;
+                    dst.copy_from_slice(&init_hist[q * d..(q + 1) * d]);
+                }
+            }
+            self.hc_layer_batch(last, &mut rs, &mut st.layers[last], &mut st.ple_hist, None, pos, rope);
             for il in last + 1..c.n_layer {
                 self.hc_layer_batch(il, &mut rs, &mut st.layers[il], &mut st.ple_hist, None, pos, rope);
             }
         }
         self.hc_head_rows(&rs, mode)
+    }
+
+    fn ple_block_width(p: usize) -> usize {
+        if p <= 1 { return usize::MAX; }
+        let pi = p as isize;
+        let mut w = usize::MAX;
+        for j in 0..pi {
+            for k in 1..=3isize {
+                let delta = PLE_NGRAM as isize * k;
+                let q = (delta + pi - 1 - j) / pi;
+                let jp = j - delta + q * pi;
+                if jp > j { w = w.min(q as usize); }
+            }
+        }
+        w
     }
 
     /// SenseNova-Loop mHC chunk: the stream router projections run batched over the chunk (one weight read per
@@ -1651,6 +1699,16 @@ impl<'a> Model<'a> {
 
     /// `ple` after its two projections of the embedding: `key_raw` = ple_key · emb, `value` = ple_value · emb.
     fn ple_mix(&self, il: usize, r: &mut [f32], key_raw: &[f32], value: &[f32], hist: &mut [f32]) {
+        let d = hist.len() / PLE_HIST;
+        let norm = {
+            let taps = [&hist[..d], &hist[PLE_NGRAM * d..(PLE_NGRAM + 1) * d], &hist[2 * PLE_NGRAM * d..(2 * PLE_NGRAM + 1) * d]];
+            self.ple_mix_taps(il, r, key_raw, value, taps)
+        };
+        hist.copy_within(d.., 0);
+        hist[(PLE_HIST - 1) * d..].copy_from_slice(&norm);
+    }
+
+    fn ple_mix_taps(&self, il: usize, r: &mut [f32], key_raw: &[f32], value: &[f32], taps: [&[f32]; PLE_KERNEL - 1]) -> Vec<f32> {
         let (n, d) = (self.cfg.n_embd, r.len());
         let mut key = vec![0f32; d];
         self.gnorm(key_raw, &self.f(il, "ple_norm_key.weight"), &mut key);
@@ -1666,18 +1724,16 @@ impl<'a> Model<'a> {
         let mut norm = vec![0f32; d];
         self.gnorm(&gated, &self.f(il, "ple_norm_conv.weight"), &mut norm);
         let kw = self.f(il, "ple_conv1d.weight"); // [channel][tap]
-        let hist_ref: &[f32] = &*hist;
         r.par_chunks_mut(1024).enumerate().for_each(|(c, dst)| {
             let base = c * 1024;
             for (off, ro) in dst.iter_mut().enumerate() {
                 let i = base + off;
                 let mut acc = kw[i * PLE_KERNEL + PLE_KERNEL - 1] * norm[i];
-                for k in 0..PLE_KERNEL - 1 { acc += kw[i * PLE_KERNEL + k] * hist_ref[k * PLE_NGRAM * d + i]; }
+                for k in 0..PLE_KERNEL - 1 { acc += kw[i * PLE_KERNEL + k] * taps[k][i]; }
                 *ro += gated[i] + ops::silu(acc);
             }
         });
-        hist.copy_within(d.., 0);
-        hist[(PLE_HIST - 1) * d..].copy_from_slice(&norm);
+        norm
     }
 
     /// One decoder block (mixer and FFN, each with residual) on x at position `pos`.
@@ -3357,23 +3413,29 @@ mod tests {
     /// Tiny qwen4exp: 4 layers (Delta, Attn, Delta, Attn), 2 PLE layers (1 and 2, one Attn and one Delta),
     /// hyper-connections hc_n=2, a QSA indexer on the attention layers, and mhc_streams metadata > 0.
     fn make_qwen4exp_fixture(path: &Path) {
+        make_qwen4exp_ple_fixture(path, 4, 2, 2, &[true, false, true, false], &[1, 2]);
+    }
+
+    fn make_qwen4exp_ple_fixture(path: &Path, n_layer: usize, hc_n: usize, mhc_streams: usize, recurrent: &[bool], ple_layers: &[usize]) {
+        let d = 64 * hc_n;
+        let du = d as u64;
         let mut f = Fx::new("qwen4exp");
-        f.u32("qwen4exp.block_count", 4);
+        f.u32("qwen4exp.block_count", n_layer as u32);
         f.u32("qwen4exp.embedding_length", 64);
         f.u32("qwen4exp.feed_forward_length", 64);
         f.u32("qwen4exp.attention.head_count", 1);
         f.u32("qwen4exp.attention.head_count_kv", 1);
         f.u32("qwen4exp.attention.key_length", 64);
         f.f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
-        f.arr_bool("qwen4exp.attention.recurrent_layers", &[true, false, true, false]);
+        f.arr_bool("qwen4exp.attention.recurrent_layers", recurrent);
         f.u32("qwen4exp.ssm.inner_size", 8);
         f.u32("qwen4exp.ssm.state_size", 4);
         f.u32("qwen4exp.ssm.group_count", 1);
         f.u32("qwen4exp.ssm.time_step_rank", 2);
         f.u32("qwen4exp.ssm.conv_kernel", 3);
-        f.u32("qwen4exp.hyper_connection.count", 2);
+        f.u32("qwen4exp.hyper_connection.count", hc_n as u32);
         f.u32("qwen4exp.hyper_connection.low_rank", 8);
-        f.u32("qwen4exp.mhc.streams", 2);
+        f.u32("qwen4exp.mhc.streams", mhc_streams as u32);
         f.u32("qwen4exp.embedding_length_per_layer_input", 32);
         f.arr_u64("qwen4exp.ple.layer_multipliers", &[3, 5, 7]);
         f.arr_u64("qwen4exp.ple.head_offsets", &[0, 8]);
@@ -3389,25 +3451,25 @@ mod tests {
         f.t("output_norm.weight", &[64], 0.0);
         f.t("output.weight", &[64, 8], 0.02);
         f.t("per_layer_token_embd.weight", &[32, 16], 0.02);
-        f.t("output_hc_norm.weight", &[128], 0.0);
-        f.t("output_hc_down.weight", &[128, 8], 0.01);
-        f.t("output_hc_up.weight", &[8, 128], 0.01);
-        for il in 0..4 {
+        f.t("output_hc_norm.weight", &[du], 0.0);
+        f.t("output_hc_down.weight", &[du, 8], 0.01);
+        f.t("output_hc_up.weight", &[8, du], 0.01);
+        for il in 0..n_layer {
             for half in ["attn", "ffn"] {
-                f.t(&format!("blk.{il}.hc_{half}_norm.weight"), &[128], 0.0);
-                f.t(&format!("blk.{il}.hc_{half}_down.weight"), &[128, 8], 0.01);
-                f.t(&format!("blk.{il}.hc_{half}_up.weight"), &[8, 128], 0.01);
-                f.t(&format!("blk.{il}.hc_{half}_inject.weight"), &[128, 2], 0.01);
+                f.t(&format!("blk.{il}.hc_{half}_norm.weight"), &[du], 0.0);
+                f.t(&format!("blk.{il}.hc_{half}_down.weight"), &[du, 8], 0.01);
+                f.t(&format!("blk.{il}.hc_{half}_up.weight"), &[8, du], 0.01);
+                f.t(&format!("blk.{il}.hc_{half}_inject.weight"), &[du, hc_n as u64], 0.01);
             }
-            if il == 1 || il == 2 {
-                f.t(&format!("blk.{il}.ple_key.weight"), &[64, 128], 0.01);
+            if ple_layers.contains(&il) {
+                f.t(&format!("blk.{il}.ple_key.weight"), &[64, du], 0.01);
                 f.t(&format!("blk.{il}.ple_value.weight"), &[64, 64], 0.01);
-                f.t(&format!("blk.{il}.ple_norm_key.weight"), &[128], 0.0);
-                f.t(&format!("blk.{il}.ple_norm_query.weight"), &[128], 0.0);
-                f.t(&format!("blk.{il}.ple_norm_conv.weight"), &[128], 0.0);
-                f.t(&format!("blk.{il}.ple_conv1d.weight"), &[4, 128], 0.01);
+                f.t(&format!("blk.{il}.ple_norm_key.weight"), &[du], 0.0);
+                f.t(&format!("blk.{il}.ple_norm_query.weight"), &[du], 0.0);
+                f.t(&format!("blk.{il}.ple_norm_conv.weight"), &[du], 0.0);
+                f.t(&format!("blk.{il}.ple_conv1d.weight"), &[4, du], 0.01);
             }
-            if il == 0 || il == 2 {
+            if recurrent[il] {
                 f.t(&format!("blk.{il}.attn_qkv.weight"), &[64, 16], 0.01);
                 f.t(&format!("blk.{il}.attn_gate.weight"), &[64, 8], 0.01);
                 f.t(&format!("blk.{il}.ssm_beta.weight"), &[64, 2], 0.01);
@@ -3510,7 +3572,7 @@ mod tests {
             let stats = cpu_batch_stats();
             assert!(stats.chunk_forwards >= 1 && stats.batched_tokens >= tokens.len() as u64, "batched verify path not taken: {stats:?}");
             assert!(stats.batched_mm_calls > 0, "batched multi-row mm not taken: {stats:?}");
-            if want_multi_ple { assert!(stats.token_major_layers > 0, "multi-PLE token-major span not taken: {stats:?}"); }
+            if want_multi_ple { assert_eq!(stats.token_major_layers, 0, "multi-PLE span left token-major: {stats:?}"); }
             assert_eq!(got.len(), tokens.len());
             for i in 0..tokens.len() {
                 assert!(same_f32_bits(&got[i], &want[i]), "{}: verify row {i} differs from step", path.display());
@@ -3576,6 +3638,65 @@ mod tests {
     }
 
     #[test]
+    fn multi_ple_layouts_batched_verify_prefill_and_chunks_match_step_bits() {
+        let dir = std::env::temp_dir().join(format!("strata-multi-ple-layouts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: Vec<(&str, usize, usize, Vec<bool>, Vec<usize>, usize)> = vec![
+            ("1-ple", 4, 2, vec![true, false, true, false], vec![1], 1),
+            ("2-ple first-mid", 6, 2, vec![true, false, true, false, true, false], vec![0, 3], 2),
+            ("2-ple mid-last", 6, 2, vec![false, true, false, true, false, true], vec![2, 5], 2),
+            ("2-ple first-last hc3", 5, 3, vec![true, false, true, false, true], vec![0, 4], 2),
+            ("3-ple first-mid-last", 6, 2, vec![true, false, true, false, true, false], vec![0, 3, 5], 3),
+            ("3-ple separated hc3", 6, 3, vec![false, true, false, true, false, true], vec![1, 3, 4], 3),
+            ("4-ple", 6, 2, vec![true, false, true, false, true, false], vec![0, 2, 4, 5], 4),
+        ];
+        let tokens: Vec<u32> = (0..37).map(|i| (i % 7 + 1) as u32).collect();
+        for (name, n_layer, hc_n, recurrent, ple_layers, p) in &cases {
+            let path = dir.join(format!("{name}.gguf"));
+            make_qwen4exp_ple_fixture(&path, *n_layer, *hc_n, if *hc_n == 3 { 4 } else { 2 }, recurrent, ple_layers);
+            let g = Gguf::open(&path).unwrap();
+            let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+            let mut st_step = State::new(&m.cfg);
+            let want: Vec<Vec<f32>> = tokens.iter().map(|&t| m.step(&mut st_step, t)).collect();
+            let mut st_one = State::new(&m.cfg);
+            let one = m.verify_tokens(&mut st_one, &tokens[..1]).unwrap();
+            assert!(same_f32_bits(&one[0], &want[0]), "{name}: single token verify differs");
+            let mut st_one_step = State::new(&m.cfg);
+            let _ = m.step(&mut st_one_step, tokens[0]);
+            assert!(same_state_bits(&st_one, &st_one_step), "{name}: single token state differs");
+            let mut st_ver = State::new(&m.cfg);
+            cpu_batch_reset();
+            let got = m.verify_tokens(&mut st_ver, &tokens).unwrap();
+            let stats = cpu_batch_stats();
+            assert!(stats.chunk_forwards >= 2 && stats.batched_mm_calls > 0, "{name}: batch path not taken: {stats:?}");
+            if *p == 3 { assert_eq!(stats.token_major_layers, 0, "{name}: 3-PLE span left token-major: {stats:?}"); }
+            assert_eq!(got.len(), want.len());
+            for i in 0..want.len() {
+                assert!(same_f32_bits(&got[i], &want[i]), "{name}: verify row {i} differs from step");
+            }
+            assert!(same_state_bits(&st_step, &st_ver), "{name}: verify final state differs");
+            let mut st_pf = State::new(&m.cfg);
+            let got_pf = m.prefill(&mut st_pf, &tokens, &mut |_| {});
+            assert!(same_f32_bits(&got_pf, want.last().unwrap()), "{name}: prefill logits differ");
+            assert!(same_state_bits(&st_step, &st_pf), "{name}: prefill state differs");
+            let mut st_chunks = State::new(&m.cfg);
+            let mut off = 0;
+            for len in [2usize, 3, 5, 4, 7, 16] {
+                let (got, fed) = m.forward_chunk(&mut st_chunks, &tokens[off..off + len], HeadMode::All);
+                assert_eq!(fed, len);
+                for (i, row) in got.iter().enumerate() {
+                    assert!(same_f32_bits(row, &want[off + i]), "{name}: chunk row {} differs", off + i);
+                }
+                off += len;
+            }
+            assert_eq!(off, tokens.len());
+            assert!(same_state_bits(&st_step, &st_chunks), "{name}: chunked final state differs");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn verify_rollback_restores_recurrent_and_kv_state() {
         let dir = std::env::temp_dir().join(format!("strata-verify-rollback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3615,11 +3736,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("strata-bench-batch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (qpath, mpath) = (dir.join("q4.gguf"), dir.join("mhc.gguf"));
+        let (qpath, tpath, mpath) = (dir.join("q4.gguf"), dir.join("q4x3.gguf"), dir.join("mhc.gguf"));
         make_qwen4exp_fixture(&qpath);
+        make_qwen4exp_ple_fixture(&tpath, 6, 2, 2, &[true, false, true, false, true, false], &[0, 3, 5]);
         make_mhc_fixture(&mpath);
         let tokens: Vec<u32> = (0..32).map(|i| (i % 7 + 1) as u32).collect();
-        for (name, path) in [("multi-PLE qwen4exp", &qpath), ("mHC sensenova_loop", &mpath)] {
+        for (name, path) in [("multi-PLE qwen4exp", &qpath), ("multi-PLE x3 qwen4exp", &tpath), ("mHC sensenova_loop", &mpath)] {
             let g = Gguf::open(path).unwrap();
             let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
             let reps = 30;
