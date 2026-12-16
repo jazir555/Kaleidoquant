@@ -118,8 +118,7 @@ pub fn klsb_prof_reset() { klsb_prof::reset(); }
 
 #[inline]
 fn bf16_round_into(src: &[f32], dst: &mut [f32]) {
-    debug_assert_eq!(src.len(), dst.len());
-    for (d, &v) in dst.iter_mut().zip(src) { *d = crate::klsb::bf16_round_f32(v); }
+    crate::klsb::bf16_round_into(src, dst);
 }
 
 struct SendPtr<T>(*mut T);
@@ -144,8 +143,9 @@ thread_local! {
     static KLSB_MM_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Exact KLSB matmul, each weight row reconstructed once and dotted against every token activation.
-/// `fill_xr` fills n * cols BF16-rounded token activations; `write(t, r, v)` stores the result.
+/// Exact KLSB matmul, each weight row's sidecar/Q4 blocks decoded once and dotted against every
+/// token activation directly (no reconstructed row buffer). `fill_xr` fills n * cols BF16-rounded
+/// token activations; `write(t, r, v)` stores the result.
 fn klsb_matmul_core<F: FnOnce(&mut [f32]), W: Fn(usize, usize, f32) + Sync>(
     ks: &crate::klsb::KlsbSlice, rows: usize, cols: usize, n: usize, scale: f32, fill_xr: F, write: W,
 ) {
@@ -164,7 +164,7 @@ fn klsb_matmul_core<F: FnOnce(&mut [f32]), W: Fn(usize, usize, f32) + Sync>(
         let threads = rayon::current_num_threads().max(1);
         let write = &write;
         (0..threads).into_par_iter().for_each(|_| {
-            let mut rowbuf = vec![0f32; cols];
+            let mut row_out = vec![0f32; n];
             loop {
                 let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if b >= nblocks { break; }
@@ -173,20 +173,14 @@ fn klsb_matmul_core<F: FnOnce(&mut [f32]), W: Fn(usize, usize, f32) + Sync>(
                 if prof {
                     for r in r0..r1 {
                         let tr = std::time::Instant::now();
-                        ks.reconstruct_row_f32(r, cols, &mut rowbuf);
+                        ks.exact_dot_row_multi_bf16_flat(r, cols, xr, n, &mut row_out, scale);
                         klsb_prof::add_reconstruct(1, cols, tr.elapsed());
-                        for t in 0..n {
-                            let xb = &xr[t * cols..(t + 1) * cols];
-                            write(t, r, crate::klsb::exact_dot_row(&rowbuf, xb) * scale);
-                        }
+                        for t in 0..n { write(t, r, row_out[t]); }
                     }
                 } else {
                     for r in r0..r1 {
-                        ks.reconstruct_row_f32(r, cols, &mut rowbuf);
-                        for t in 0..n {
-                            let xb = &xr[t * cols..(t + 1) * cols];
-                            write(t, r, crate::klsb::exact_dot_row(&rowbuf, xb) * scale);
-                        }
+                        ks.exact_dot_row_multi_bf16_flat(r, cols, xr, n, &mut row_out, scale);
+                        for t in 0..n { write(t, r, row_out[t]); }
                     }
                 }
             }

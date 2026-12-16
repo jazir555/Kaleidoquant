@@ -116,6 +116,11 @@ fn shared_memory_matches_the_committed_spirv() {
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi", &q2k, 0).unwrap(), 49152, "gemmi with Q2_K");
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_16", &q2k, 0).unwrap(), 40960, "gemmi_16 with Q2_K");
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_s_16", &q2k, 0).unwrap(), 20992, "gemmi_s_16 with Q2_K");
+    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("klsb_matvec", &[], 0).unwrap(), 8192);
+    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("klsb_gemv_rows", &[], 0).unwrap(), 8192);
+    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("klsb_moe_gemv", &[], 0).unwrap(), 1024);
+    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("klsb_dequant", &[], 0).unwrap(), 0);
+    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("klsb_gemm_grouped", &[], 0).unwrap(), 8192);
 }
 
 /// The refusal `Vk::pipeline` raises before it creates anything: kernel, specialization, bytes needed and limit.
@@ -320,6 +325,442 @@ fn dflash_capture_interleaves_layers_across_tiles() {
             for (j, (&a, b)) in got.iter().zip(want).enumerate() {
                 assert!((a - b).abs() < 1e-5, "{bk} hc={hc} at {j}: {a} vs {b}");
             }
+        }
+    }
+}
+
+/// Synthetic Q4_0 blocks plus a matching KLSB v2 record/index stream and the exact BF16-widened weights.
+fn synthetic_klsb(rows: usize, cols: usize, mut seed: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<f32>) {
+    use rusting_strata::klsb::bf16_ceil_bits;
+    let elems = rows * cols;
+    assert_eq!(elems % 256, 0, "synthetic KLSB expects whole 256-element blocks");
+    let nblocks = elems / 256;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let mut q4 = vec![0u8; elems / 32 * 18];
+    for g in 0..elems / 32 {
+        let d = 0.03125f32 * (1.0 + (rnd() % 8) as f32 * 0.25);
+        let bits = half::f16::from_f32(d).to_bits();
+        q4[g * 18] = bits as u8;
+        q4[g * 18 + 1] = (bits >> 8) as u8;
+        for i in 0..16 { q4[g * 18 + 2 + i] = (rnd() & 0xFF) as u8; }
+    }
+    let mut target = vec![0u16; elems];
+    let mut rec_stream = Vec::new();
+    let mut idx_bytes = Vec::new();
+    for b in 0..nblocks {
+        let mut bmp = [0u8; 32];
+        let mut lo = [0u8; 256];
+        let mut pool: Vec<u16> = Vec::new();
+        for local in 0..256 {
+            let global = b * 256 + local;
+            let group = global / 32;
+            let p = global % 32;
+            let qb = &q4[group * 18..group * 18 + 18];
+            let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+            let qn = if p < 16 { qb[2 + p] & 0x0F } else { qb[2 + p - 16] >> 4 };
+            let anchor = bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);
+            let bits = if rnd() % 11 == 0 {
+                bmp[local >> 3] |= 1 << (7 - (local & 7));
+                lo[local] = (rnd() & 0xFF) as u8;
+                let v = 0x3C00u16.wrapping_add((rnd() % 0x0800) as u16);
+                pool.push(v);
+                v
+            } else {
+                let delta = (rnd() & 0xFF) as u8;
+                lo[local] = delta;
+                let mask: i32 = if anchor >> 15 != 0 { -1 } else { 0 };
+                (anchor as i32 + ((delta as i32 ^ mask) - mask)) as u16
+            };
+            target[global] = bits;
+        }
+        idx_bytes.extend_from_slice(&(rec_stream.len() as u64).to_le_bytes());
+        rec_stream.extend_from_slice(&bmp);
+        rec_stream.extend_from_slice(&lo);
+        for v in &pool { rec_stream.extend_from_slice(&v.to_le_bytes()); }
+    }
+    let weights: Vec<f32> = target.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+    (q4, rec_stream, idx_bytes, weights)
+}
+
+fn vk_klsb_tensor(b: &dyn rusting_strata::backend::Backend, q4: &[u8], rec: &[u8], idx: &[u8], rows: usize, cols: usize,
+                  scale: f32, elem_base: u64, block_base: u64) -> rusting_strata::backend::GpuTensor {
+    use rusting_strata::backend::{GpuTensor, KlsbSide};
+    use rusting_strata::quant::GgmlType;
+    let q4b = b.alloc(q4.len()).unwrap();
+    b.htod(q4, &q4b, 0).unwrap();
+    let recb = b.alloc(rec.len()).unwrap();
+    b.htod(rec, &recb, 0).unwrap();
+    let idxb = b.alloc(idx.len()).unwrap();
+    b.htod(idx, &idxb, 0).unwrap();
+    let mut gt = GpuTensor::new(GgmlType::Q4_0, rows, cols, q4b).with_scale(scale);
+    gt.klsb = Some(KlsbSide { rec: recb, idx: idxb, elem_base, block_base });
+    gt
+}
+
+fn klsb_dense_ref(weights: &[f32], rows: usize, cols: usize, x: &[f32], x_stride: usize, nt: usize, scale: f32) -> Vec<f32> {
+    let mut out = vec![0f32; nt * rows];
+    for t in 0..nt {
+        let xr = rusting_strata::klsb::bf16_round_vec(&x[t * x_stride..t * x_stride + cols]);
+        for r in 0..rows {
+            out[t * rows + r] = rusting_strata::klsb::exact_dot_row(&weights[r * cols..(r + 1) * cols], &xr) * scale;
+        }
+    }
+    out
+}
+
+#[test]
+fn vulkan_klsb_dense_rows_dequant_match_cpu() {
+    use rusting_strata::backend::Backend;
+    use rusting_strata::ops::silu;
+    let Ok(vk) = common::vk_new() else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b: &dyn Backend = &vk;
+    assert!(b.supports_klsb());
+    assert!(b.supports_klsb_grouped());
+
+    let (rows, cols, scale) = (6usize, 256usize, 0.875f32);
+    let (q4, rec, idx, weights) = synthetic_klsb(rows, cols, 0x1234_5678);
+    let gt = vk_klsb_tensor(b, &q4, &rec, &idx, rows, cols, scale, 0, 0);
+
+    let nt = 9usize;
+    let (xs, ys) = (cols + 7, rows + 5);
+    let x: Vec<f32> = (0..nt * xs).map(|i| {
+        if i % xs < cols { ((i * 37 % 101) as f32 - 50.0) * 0.013 } else { 999.0 }
+    }).collect();
+    let xb = common::up(b, &x);
+    let want = klsb_dense_ref(&weights, rows, cols, &x, xs, nt, scale);
+    let y_init: Vec<f32> = (0..nt * ys).map(|i| (i * 17 % 53) as f32 * 0.031 - 0.7).collect();
+    let ybuf = b.zeros::<f32>(nt * ys).unwrap();
+
+    // act 0: store.
+    b.put(&y_init, &ybuf, 0).unwrap();
+    b.gemm_dense(&gt, nt, xb.addr(), xs, ybuf.addr(), ys, 0).unwrap();
+    b.sync().unwrap();
+    let got = b.get::<f32>(&ybuf, 0, nt * ys).unwrap();
+    for t in 0..nt {
+        for r in 0..rows {
+            let (g, w) = (got[t * ys + r], want[t * rows + r]);
+            assert_eq!(g.to_bits(), w.to_bits(), "dense act0 t={t} r={r}: {g} vs {w}");
+        }
+        for r in rows..ys {
+            assert_eq!(got[t * ys + r].to_bits(), y_init[t * ys + r].to_bits(), "dense wrote past row end t={t} r={r}");
+        }
+    }
+
+    // act 1: silu(y_old) * result.
+    b.put(&y_init, &ybuf, 0).unwrap();
+    b.gemm_dense(&gt, nt, xb.addr(), xs, ybuf.addr(), ys, 1).unwrap();
+    b.sync().unwrap();
+    let got = b.get::<f32>(&ybuf, 0, nt * ys).unwrap();
+    for t in 0..nt {
+        for r in 0..rows {
+            let y0 = y_init[t * ys + r];
+            let w = silu(y0) * want[t * rows + r];
+            let g = got[t * ys + r];
+            assert!((g - w).abs() <= 2e-5 * w.abs().max(1.0), "dense act1 t={t} r={r}: {g} vs {w}");
+        }
+    }
+
+    // act 2: y_old + result.
+    b.put(&y_init, &ybuf, 0).unwrap();
+    b.gemm_dense(&gt, nt, xb.addr(), xs, ybuf.addr(), ys, 2).unwrap();
+    b.sync().unwrap();
+    let got = b.get::<f32>(&ybuf, 0, nt * ys).unwrap();
+    for t in 0..nt {
+        for r in 0..rows {
+            let w = y_init[t * ys + r] + want[t * rows + r];
+            assert_eq!(got[t * ys + r].to_bits(), w.to_bits(), "dense act2 t={t} r={r}");
+        }
+    }
+
+    // prequant_gemm_x is a no-op for a sidecar tensor, and gemvq ignores a supplied (garbage) xq.
+    b.prequant_gemm_x(&gt, nt, xb.addr(), xs).unwrap();
+    let xq = b.zeros::<u8>(nt * cols * 9 / 8).unwrap();
+    b.put(&vec![0x5au8; nt * cols * 9 / 8], &xq, 0).unwrap();
+    let yq = b.zeros::<f32>(nt * ys).unwrap();
+    b.gemvq(&gt, xb.addr(), xs, xq.addr(), yq.addr(), ys, nt).unwrap();
+    b.sync().unwrap();
+    let got = b.get::<f32>(&yq, 0, nt * ys).unwrap();
+    for t in 0..nt {
+        for r in 0..rows {
+            assert_eq!(got[t * ys + r].to_bits(), want[t * rows + r].to_bits(), "gemvq sidecar ignores xq t={t} r={r}");
+        }
+    }
+    // gemvq2 with a sidecar tensor falls back to two exact gemvq launches.
+    let ya = b.zeros::<f32>(nt * rows).unwrap();
+    let yb = b.zeros::<f32>(nt * rows).unwrap();
+    b.gemvq2(&gt, &gt, xb.addr(), xs, xq.addr(), ya.addr(), yb.addr(), nt).unwrap();
+    b.sync().unwrap();
+    for y in [&ya, &yb] {
+        let got = b.get::<f32>(y, 0, nt * rows).unwrap();
+        for i in 0..nt * rows {
+            assert_eq!(got[i].to_bits(), want[i].to_bits(), "gemvq2 sidecar fallback");
+        }
+    }
+
+    // gemv_rows_n: multiple tokens, duplicate ids, x_stride padding, and a negative id left untouched.
+    let ids = vec![3i32, 0, 3, 5, -1];
+    let n_rows = ids.len();
+    let idsb = common::up(b, &ids);
+    let sentinel = -123.25f32;
+    let ysent: Vec<f32> = vec![sentinel; nt * n_rows];
+    let yr = b.zeros::<f32>(nt * n_rows).unwrap();
+    b.put(&ysent, &yr, 0).unwrap();
+    b.gemv_rows_n(&gt, xb.addr(), xs, 0, idsb.addr(), n_rows, yr.addr(), nt).unwrap();
+    b.sync().unwrap();
+    let got = b.get::<f32>(&yr, 0, nt * n_rows).unwrap();
+    for t in 0..nt {
+        for i in 0..n_rows {
+            let w = if ids[i] < 0 { sentinel } else { want[t * rows + ids[i] as usize] };
+            assert_eq!(got[t * n_rows + i].to_bits(), w.to_bits(), "gemv_rows_n t={t} i={i} id={}", ids[i]);
+        }
+    }
+    let x0 = common::up(b, &x[..cols]);
+    let y1 = b.zeros::<f32>(n_rows).unwrap();
+    b.put(&ysent[..n_rows], &y1, 0).unwrap();
+    b.gemv_rows(&gt, x0.addr(), idsb.addr(), n_rows, y1.addr()).unwrap();
+    b.sync().unwrap();
+    let got = b.get::<f32>(&y1, 0, n_rows).unwrap();
+    for i in 0..n_rows {
+        let w = if ids[i] < 0 { sentinel } else { want[ids[i] as usize] };
+        assert_eq!(got[i].to_bits(), w.to_bits(), "gemv_rows i={i}");
+    }
+
+    // dequant.
+    let out = b.zeros::<f32>(rows * cols).unwrap();
+    b.dequant(&gt, rows, out.addr()).unwrap();
+    b.sync().unwrap();
+    let got = b.get::<f32>(&out, 0, rows * cols).unwrap();
+    for i in 0..rows * cols {
+        assert_eq!(got[i].to_bits(), (weights[i] * scale).to_bits(), "dequant i={i}");
+    }
+
+    // Row-aligned subview whose sidecar elem_base (128) is not a multiple of the 256-element block.
+    let (fq4, frec, fidx, fw) = synthetic_klsb(4, 128, 0xdead_beef);
+    let row_bytes = 128 / 32 * 18;
+    let (srows, scols, elem_base, block_base) = (2usize, 128usize, 128u64, 0u64);
+    let q4s = &fq4[72..72 + 2 * row_bytes];
+    let sw = &fw[128..128 + 2 * 128];
+    let sgt = vk_klsb_tensor(b, q4s, &frec, &fidx[..16], srows, scols, scale, elem_base, block_base);
+    let snt = 5usize;
+    let sxs = scols + 3;
+    let sx: Vec<f32> = (0..snt * sxs).map(|i| ((i * 29 % 83) as f32 - 41.0) * 0.017).collect();
+    let sxb = common::up(b, &sx);
+    let swant = klsb_dense_ref(sw, srows, scols, &sx, sxs, snt, scale);
+    let sybuf = b.zeros::<f32>(snt * (srows + 2)).unwrap();
+    b.gemm_dense(&sgt, snt, sxb.addr(), sxs, sybuf.addr(), srows + 2, 0).unwrap();
+    b.sync().unwrap();
+    let sgot = b.get::<f32>(&sybuf, 0, snt * (srows + 2)).unwrap();
+    for t in 0..snt {
+        for r in 0..srows {
+            assert_eq!(sgot[t * (srows + 2) + r].to_bits(), swant[t * srows + r].to_bits(),
+                       "subview elem_base=128 dense t={t} r={r}");
+        }
+    }
+    let sids = vec![1i32, 1, 0, -1];
+    let sidsb = common::up(b, &sids);
+    let syr = b.zeros::<f32>(snt * sids.len()).unwrap();
+    b.gemv_rows_n(&sgt, sxb.addr(), sxs, 0, sidsb.addr(), sids.len(), syr.addr(), snt).unwrap();
+    b.sync().unwrap();
+    let sgot = b.get::<f32>(&syr, 0, snt * sids.len()).unwrap();
+    for t in 0..snt {
+        for i in 0..sids.len() {
+            if sids[i] < 0 { continue; }
+            let w = swant[t * srows + sids[i] as usize];
+            assert_eq!(sgot[t * sids.len() + i].to_bits(), w.to_bits(), "subview gemv_rows_n t={t} i={i}");
+        }
+    }
+    let sout = b.zeros::<f32>(srows * scols).unwrap();
+    b.dequant(&sgt, srows, sout.addr()).unwrap();
+    b.sync().unwrap();
+    let sgot = b.get::<f32>(&sout, 0, srows * scols).unwrap();
+    for i in 0..srows * scols {
+        assert_eq!(sgot[i].to_bits(), (sw[i] * scale).to_bits(), "subview dequant i={i}");
+    }
+}
+
+#[test]
+fn vulkan_klsb_moe_gemv_matches_cpu() {
+    use rusting_strata::backend::Backend;
+    use rusting_strata::klsb::{bf16_round_vec, exact_dot_row};
+    use rusting_strata::quant::GgmlType;
+    let Ok(vk) = common::vk_new() else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b: &dyn Backend = &vk;
+    assert!(b.supports_klsb());
+
+    let (rows, cols) = (5usize, 256usize);
+    let ids = [1i32, 0, 1, -1];
+    let k = ids.len();
+    let xg = 2usize;
+    let experts = vec![synthetic_klsb(rows, cols, 0x1111), synthetic_klsb(rows, cols, 0x2222)];
+    let align8 = |n: usize| (n + 7) & !7;
+    let q4_len = rows * cols / 32 * 18;
+    let rec_off = align8(q4_len);
+    let max_rec = experts.iter().map(|e| e.1.len()).max().unwrap();
+    let max_idx = experts.iter().map(|e| e.2.len()).max().unwrap();
+    let idx_off = align8(rec_off + max_rec);
+    let stride = align8(idx_off + max_idx);
+    let mut slots = vec![0u8; 2 * stride];
+    for (e, (q4, rec, idx, _)) in experts.iter().enumerate() {
+        let base = e * stride;
+        slots[base..base + q4.len()].copy_from_slice(q4);
+        slots[base + rec_off..base + rec_off + rec.len()].copy_from_slice(rec);
+        slots[base + idx_off..base + idx_off + idx.len()].copy_from_slice(idx);
+    }
+    let slots_buf = b.alloc(slots.len()).unwrap();
+    b.htod(&slots, &slots_buf, 0).unwrap();
+    let (w, rec0, idx0) = (slots_buf.addr(), slots_buf.addr() + rec_off as u64, slots_buf.addr() + idx_off as u64);
+    let idsb = common::up(b, &ids);
+    let xs = cols + 3;
+    let x: Vec<f32> = (0..(k / xg) * xs).map(|i| ((i * 41 % 97) as f32 - 48.0) * 0.011).collect();
+    let xb = common::up(b, &x);
+    let y_init: Vec<f32> = (0..k * rows).map(|i| (i as f32) * 0.01 - 9.0).collect();
+    let ybuf = b.zeros::<f32>(k * rows).unwrap();
+    b.put(&y_init, &ybuf, 0).unwrap();
+    let scale = 0.75f32;
+    b.moe_gemv_klsb(GgmlType::Q4_0, rows, cols, w, stride, rec0, idx0, idsb.addr(), k,
+                     xb.addr(), xs, xg, ybuf.addr(), scale).unwrap();
+    b.sync().unwrap();
+    let got = b.get::<f32>(&ybuf, 0, k * rows).unwrap();
+    for j in 0..k {
+        let slot = ids[j];
+        if slot < 0 {
+            for r in 0..rows {
+                assert_eq!(got[j * rows + r].to_bits(), y_init[j * rows + r].to_bits(), "moe negative slot j={j} r={r}");
+            }
+            continue;
+        }
+        let wts = &experts[slot as usize].3;
+        let xr = bf16_round_vec(&x[(j / xg) * xs..(j / xg) * xs + cols]);
+        for r in 0..rows {
+            let want = exact_dot_row(&wts[r * cols..(r + 1) * cols], &xr) * scale;
+            assert_eq!(got[j * rows + r].to_bits(), want.to_bits(), "moe j={j} slot={slot} r={r}: {} vs {want}", got[j * rows + r]);
+        }
+    }
+}
+
+#[test]
+fn vulkan_klsb_grouped_gemm_matches_cpu() {
+    use rusting_strata::backend::{Backend, Buf};
+    use rusting_strata::klsb::{bf16_round_vec, exact_dot_row};
+    use rusting_strata::ops::silu;
+    let Ok(vk) = common::vk_new() else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b: &dyn Backend = &vk;
+    assert!(b.supports_klsb());
+    assert!(b.supports_klsb_grouped());
+
+    struct Slot { q4: Buf, rec: Buf, idx: Buf, w: Vec<f32> }
+    let upload = |rows: usize, cols: usize, seed: u64| -> Slot {
+        let (q4, rec, idx, w) = synthetic_klsb(rows, cols, seed);
+        let q4b = b.alloc(q4.len()).unwrap(); b.htod(&q4, &q4b, 0).unwrap();
+        let recb = b.alloc(rec.len()).unwrap(); b.htod(&rec, &recb, 0).unwrap();
+        let idxb = b.alloc(idx.len()).unwrap(); b.htod(&idx, &idxb, 0).unwrap();
+        Slot { q4: q4b, rec: recb, idx: idxb, w }
+    };
+    let (g_rows, g_cols) = (48usize, 128usize);
+    let (d_rows, d_cols) = (96usize, 64usize);
+    let load = |rows: usize, cols: usize, base: u64| -> Vec<Slot> {
+        (0..2usize).map(|e| upload(rows, cols, base + e as u64 * 17)).collect()
+    };
+    let gate = load(g_rows, g_cols, 0x1000);
+    let up = load(g_rows, g_cols, 0x2000);
+    let down = load(d_rows, d_cols, 0x3000);
+
+    let ranges = [(0usize, 131usize), (131, 140)];
+    let positions = 140usize;
+    let expert_of = |p: usize| -> usize { if p < ranges[0].1 { 0 } else { 1 } };
+    let build_tiles = |m: &[Slot]| -> Vec<u64> {
+        let mut out = Vec::new();
+        for (e, &(start, end)) in ranges.iter().enumerate() {
+            let mut m0 = start;
+            while m0 < end {
+                let cnt = rusting_strata::backend::GEMM_BM.min(end - m0);
+                out.extend([m[e].q4.addr(), m[e].rec.addr(), m[e].idx.addr(), m0 as u64 | ((cnt as u64) << 32)]);
+                m0 += cnt;
+            }
+        }
+        out
+    };
+
+    let t = 70usize;
+    let gate_scale = 0.75f32;
+    let up_scale = 0.5f32;
+    let down_scale = 0.625f32;
+    let x_gu: Vec<f32> = (0..t * g_cols).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013).collect();
+    let x_gu_buf = common::up(b, &x_gu);
+    let xrow: Vec<i32> = (0..positions).map(|p| ((p * 11 + 3) % t) as i32).collect();
+    let xrow_buf = common::up(b, &xrow);
+
+    // Gate act 0 with xrow gather: exact bits.
+    let tiles_gate = build_tiles(&gate);
+    let tb_gate = common::up(b, &tiles_gate);
+    let ge = b.zeros::<f32>(positions * g_rows).unwrap();
+    b.klsb_gemm_grouped(g_rows, g_cols, tb_gate.addr(), &tiles_gate, x_gu_buf.addr(), g_cols, t,
+                        xrow_buf.addr(), ge.addr(), g_rows, gate_scale, 0).unwrap();
+    b.sync().unwrap();
+    let gate_got = b.get::<f32>(&ge, 0, positions * g_rows).unwrap();
+    let mut gate_ref = vec![0f32; positions * g_rows];
+    for p in 0..positions {
+        let token = xrow[p] as usize;
+        let xr = bf16_round_vec(&x_gu[token * g_cols..(token + 1) * g_cols]);
+        let e = expert_of(p);
+        for r in 0..g_rows {
+            let want = exact_dot_row(&gate[e].w[r * g_cols..(r + 1) * g_cols], &xr) * gate_scale;
+            gate_ref[p * g_rows + r] = want;
+            assert_eq!(gate_got[p * g_rows + r].to_bits(), want.to_bits(), "grouped gate p={p} r={r}");
+        }
+    }
+
+    // Up act 1 in place: silu(gate) * up (fused silu uses the common kernel approximation).
+    let tiles_up = build_tiles(&up);
+    let tb_up = common::up(b, &tiles_up);
+    b.klsb_gemm_grouped(g_rows, g_cols, tb_up.addr(), &tiles_up, x_gu_buf.addr(), g_cols, t,
+                        xrow_buf.addr(), ge.addr(), g_rows, up_scale, 1).unwrap();
+    b.sync().unwrap();
+    let gu_got = b.get::<f32>(&ge, 0, positions * g_rows).unwrap();
+    for p in 0..positions {
+        let token = xrow[p] as usize;
+        let xr = bf16_round_vec(&x_gu[token * g_cols..(token + 1) * g_cols]);
+        let e = expert_of(p);
+        for r in 0..g_rows {
+            let upv = exact_dot_row(&up[e].w[r * g_cols..(r + 1) * g_cols], &xr) * up_scale;
+            let want = silu(gate_ref[p * g_rows + r]) * upv;
+            let got = gu_got[p * g_rows + r];
+            assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "grouped up act1 p={p} r={r}: {got} vs {want}");
+        }
+    }
+
+    // Gate act 2: y0 + result (exact bits).
+    let y0: Vec<f32> = (0..positions * g_rows).map(|i| (i as f32) * 0.0007 - 0.3).collect();
+    let wait = b.zeros::<f32>(positions * g_rows).unwrap();
+    b.put(&y0, &wait, 0).unwrap();
+    b.klsb_gemm_grouped(g_rows, g_cols, tb_gate.addr(), &tiles_gate, x_gu_buf.addr(), g_cols, t,
+                        xrow_buf.addr(), wait.addr(), g_rows, gate_scale, 2).unwrap();
+    b.sync().unwrap();
+    let add_got = b.get::<f32>(&wait, 0, positions * g_rows).unwrap();
+    for i in 0..positions * g_rows {
+        let want = y0[i] + gate_ref[i];
+        assert_eq!(add_got[i].to_bits(), want.to_bits(), "grouped gate act2 i={i}");
+    }
+
+    // Down projection act 0, null xrow.
+    let xd: Vec<f32> = (0..positions * d_cols).map(|i| ((i * 23 % 89) as f32 - 44.0) * 0.019).collect();
+    let xd_buf = common::up(b, &xd);
+    let tiles_down = build_tiles(&down);
+    let tb_down = common::up(b, &tiles_down);
+    let yd = b.zeros::<f32>(positions * d_rows).unwrap();
+    b.klsb_gemm_grouped(d_rows, d_cols, tb_down.addr(), &tiles_down, xd_buf.addr(), d_cols, positions,
+                        0u64, yd.addr(), d_rows, down_scale, 0).unwrap();
+    b.sync().unwrap();
+    let yd_got = b.get::<f32>(&yd, 0, positions * d_rows).unwrap();
+    for p in 0..positions {
+        let xr = bf16_round_vec(&xd[p * d_cols..(p + 1) * d_cols]);
+        let e = expert_of(p);
+        for r in 0..d_rows {
+            let want = exact_dot_row(&down[e].w[r * d_cols..(r + 1) * d_cols], &xr) * down_scale;
+            assert_eq!(yd_got[p * d_rows + r].to_bits(), want.to_bits(), "grouped down p={p} r={r}");
         }
     }
 }

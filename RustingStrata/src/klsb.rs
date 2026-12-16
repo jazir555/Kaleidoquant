@@ -3,6 +3,7 @@
 use anyhow::{Context, bail, ensure};
 use memmap2::Mmap;
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(target_arch = "x86_64")]
@@ -18,6 +19,25 @@ const BLOCK_ELEMS: u64 = 256;
 const REC_FIXED: usize = 32 + 256;
 const Q4_0_BLOCK_BYTES: usize = 18;
 const Q4_0_ELEMS: u64 = 32;
+
+thread_local! {
+    /// Reused fallback row reconstruction and BF16-rounding buffers (no per-row heap allocation).
+    static KLSB_ROW_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static KLSB_ROUND_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static KLSB_OUT_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static KLSB_FLAGS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+struct SendMutPtr(*mut f32);
+// SAFETY: callers only write disjoint indices through independent copies of the pointer.
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+impl Clone for SendMutPtr { fn clone(&self) -> Self { *self } }
+impl Copy for SendMutPtr {}
+impl SendMutPtr {
+    #[inline]
+    unsafe fn write_at(&self, i: usize, v: f32) { unsafe { *self.0.add(i) = v; } }
+}
 
 #[cfg(target_arch = "x86_64")]
 #[repr(align(32))]
@@ -74,16 +94,20 @@ fn anchor_lut() -> &'static AnchorLut {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn has_klsb_avx2() -> bool {
-    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt")
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt"))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn has_klsb_avx512() -> bool {
-    has_klsb_avx2()
-        && is_x86_feature_detected!("avx512f")
-        && is_x86_feature_detected!("avx512bw")
-        && is_x86_feature_detected!("avx512vl")
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        has_klsb_avx2()
+            && is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+    })
 }
 
 
@@ -268,6 +292,22 @@ unsafe fn accum8_safe_avx2(acc: __m256, w: __m256, x: __m256) -> __m256 {
         let x_safe = std::hint::black_box(_mm256_and_ps(x, keep));
         _mm256_add_ps(acc, _mm256_mul_ps(w_safe, x_safe))
     }
+}
+
+/// True when either 16-lane decoded half contains a weight magnitude below `2^-125`
+/// (BF16 abs bits < 0x0100: zero, subnormal, or tiny normal). Those groups take the
+/// subnormal-safe accumulation path so tiny escaped/decoded values in nonzero-scale
+/// groups do not pay the x86 subnormal multiply/add assist.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn group_needs_safe_avx2(bits0: __m256i, bits1: __m256i) -> bool {
+    let absmask = _mm256_set1_epi16(0x7fff);
+    let a0 = _mm256_and_si256(bits0, absmask);
+    let a1 = _mm256_and_si256(bits1, absmask);
+    let minabs = _mm256_min_epu16(a0, a1);
+    let tiny = _mm256_cmpgt_epi16(_mm256_set1_epi16(0x0100), minabs);
+    _mm256_testz_si256(tiny, tiny) == 0
 }
 
 /// AVX-512 helper for zero-scale groups: delegate each 16-lane half to the AVX2
@@ -483,6 +523,397 @@ unsafe fn exact_dot_row_avx2(row: &[f32], x: &[f32]) -> f32 {
     }
 }
 
+/// Precompute one subnormal-safe flag per 32-element group of a reconstructed f32 row.
+/// Shared across tokens in the batched multi-token helper so the tiny-value check is paid
+/// once per weight group instead of once per token.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn row_group_safe_flags_avx2(row: &[f32], flags: &mut [u8]) -> bool {
+    let groups = row.len() / 32;
+    let rp = row.as_ptr();
+    let fp = flags.as_mut_ptr();
+    let absmask = _mm256_set1_epi32(0x7fff_ffffu32 as i32);
+    let tiny_thresh = _mm256_set1_epi32(0x0100_0000u32 as i32);
+    let mut any = false;
+    for g in 0..groups {
+        let r = unsafe { rp.add(g * 32) };
+        let w0 = unsafe { _mm256_loadu_ps(r) };
+        let w1 = unsafe { _mm256_loadu_ps(r.add(8)) };
+        let w2 = unsafe { _mm256_loadu_ps(r.add(16)) };
+        let w3 = unsafe { _mm256_loadu_ps(r.add(24)) };
+        let m0 = _mm256_and_si256(_mm256_castps_si256(w0), absmask);
+        let m1 = _mm256_and_si256(_mm256_castps_si256(w1), absmask);
+        let m2 = _mm256_and_si256(_mm256_castps_si256(w2), absmask);
+        let m3 = _mm256_and_si256(_mm256_castps_si256(w3), absmask);
+        let m01 = _mm256_min_epu32(m0, m1);
+        let m23 = _mm256_min_epu32(m2, m3);
+        let minmag = _mm256_min_epu32(m01, m23);
+        let tiny = _mm256_cmpgt_epi32(tiny_thresh, minmag);
+        let safe = _mm256_testz_si256(tiny, tiny) == 0;
+        any |= safe;
+        unsafe { *fp.add(g) = u8::from(safe); }
+    }
+    any
+}
+
+/// AVX2 row dot for rows with no subnormal/tiny weight groups: no per-group tiny check.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn exact_dot_row_avx2_plain(row: &[f32], x: &[f32]) -> f32 {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let xp = x.as_ptr();
+        let mut c1 = _mm256_setzero_ps();
+        let mut c2 = _mm256_setzero_ps();
+        let mut c3 = _mm256_setzero_ps();
+        let mut c4 = _mm256_setzero_ps();
+        let mut g = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let xr = xp.add(g);
+            c1 = _mm256_add_ps(c1, _mm256_mul_ps(_mm256_loadu_ps(r), _mm256_loadu_ps(xr)));
+            c2 = _mm256_add_ps(c2, _mm256_mul_ps(_mm256_loadu_ps(r.add(8)), _mm256_loadu_ps(xr.add(8))));
+            c3 = _mm256_add_ps(c3, _mm256_mul_ps(_mm256_loadu_ps(r.add(16)), _mm256_loadu_ps(xr.add(16))));
+            c4 = _mm256_add_ps(c4, _mm256_mul_ps(_mm256_loadu_ps(r.add(24)), _mm256_loadu_ps(xr.add(24))));
+            g += 32;
+        }
+        let mut acc = [0f32; 32];
+        _mm256_storeu_ps(acc.as_mut_ptr(), c1);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(8), c2);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(16), c3);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(24), c4);
+        exact_tree(&acc)
+    }
+}
+
+/// Two-token AVX2 plain row dot: interleaves two independent 32-lane accumulator sets so the
+/// separate round-to-nearest multiply/add chains can saturate both FP pipes. Each token keeps
+/// the exact same ascending 32-element accumulation order and reference tree as the single dot.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn exact_dot_row_avx2_plain_pair(row: &[f32], x0: &[f32], x1: &[f32]) -> (f32, f32) {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let p0 = x0.as_ptr();
+        let p1 = x1.as_ptr();
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+        );
+        let (mut b0, mut b1, mut b2, mut b3) = (
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+        );
+        let mut g = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let e0 = p0.add(g);
+            let e1 = p1.add(g);
+            let w0 = _mm256_loadu_ps(r);
+            let w1 = _mm256_loadu_ps(r.add(8));
+            let w2 = _mm256_loadu_ps(r.add(16));
+            let w3 = _mm256_loadu_ps(r.add(24));
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(w0, _mm256_loadu_ps(e0)));
+            b0 = _mm256_add_ps(b0, _mm256_mul_ps(w0, _mm256_loadu_ps(e1)));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(w1, _mm256_loadu_ps(e0.add(8))));
+            b1 = _mm256_add_ps(b1, _mm256_mul_ps(w1, _mm256_loadu_ps(e1.add(8))));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(w2, _mm256_loadu_ps(e0.add(16))));
+            b2 = _mm256_add_ps(b2, _mm256_mul_ps(w2, _mm256_loadu_ps(e1.add(16))));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(w3, _mm256_loadu_ps(e0.add(24))));
+            b3 = _mm256_add_ps(b3, _mm256_mul_ps(w3, _mm256_loadu_ps(e1.add(24))));
+            g += 32;
+        }
+        let mut aa = [0f32; 32];
+        let mut ba = [0f32; 32];
+        _mm256_storeu_ps(aa.as_mut_ptr(), a0);
+        _mm256_storeu_ps(aa.as_mut_ptr().add(8), a1);
+        _mm256_storeu_ps(aa.as_mut_ptr().add(16), a2);
+        _mm256_storeu_ps(aa.as_mut_ptr().add(24), a3);
+        _mm256_storeu_ps(ba.as_mut_ptr(), b0);
+        _mm256_storeu_ps(ba.as_mut_ptr().add(8), b1);
+        _mm256_storeu_ps(ba.as_mut_ptr().add(16), b2);
+        _mm256_storeu_ps(ba.as_mut_ptr().add(24), b3);
+        (exact_tree(&aa), exact_tree(&ba))
+    }
+}
+
+/// Two-token AVX2 flag-driven row dot (for rows containing tiny/subnormal groups).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn exact_dot_row_avx2_flags_pair(
+    row: &[f32], x0: &[f32], x1: &[f32], flags: &[u8],
+) -> (f32, f32) {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let p0 = x0.as_ptr();
+        let p1 = x1.as_ptr();
+        let fp = flags.as_ptr();
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+        );
+        let (mut b0, mut b1, mut b2, mut b3) = (
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+        );
+        let mut g = 0usize;
+        let mut gi = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let e0 = p0.add(g);
+            let e1 = p1.add(g);
+            let w0 = _mm256_loadu_ps(r);
+            let w1 = _mm256_loadu_ps(r.add(8));
+            let w2 = _mm256_loadu_ps(r.add(16));
+            let w3 = _mm256_loadu_ps(r.add(24));
+            if *fp.add(gi) == 0 {
+                a0 = _mm256_add_ps(a0, _mm256_mul_ps(w0, _mm256_loadu_ps(e0)));
+                b0 = _mm256_add_ps(b0, _mm256_mul_ps(w0, _mm256_loadu_ps(e1)));
+                a1 = _mm256_add_ps(a1, _mm256_mul_ps(w1, _mm256_loadu_ps(e0.add(8))));
+                b1 = _mm256_add_ps(b1, _mm256_mul_ps(w1, _mm256_loadu_ps(e1.add(8))));
+                a2 = _mm256_add_ps(a2, _mm256_mul_ps(w2, _mm256_loadu_ps(e0.add(16))));
+                b2 = _mm256_add_ps(b2, _mm256_mul_ps(w2, _mm256_loadu_ps(e1.add(16))));
+                a3 = _mm256_add_ps(a3, _mm256_mul_ps(w3, _mm256_loadu_ps(e0.add(24))));
+                b3 = _mm256_add_ps(b3, _mm256_mul_ps(w3, _mm256_loadu_ps(e1.add(24))));
+            } else {
+                a0 = accum8_safe_avx2(a0, w0, _mm256_loadu_ps(e0));
+                b0 = accum8_safe_avx2(b0, w0, _mm256_loadu_ps(e1));
+                a1 = accum8_safe_avx2(a1, w1, _mm256_loadu_ps(e0.add(8)));
+                b1 = accum8_safe_avx2(b1, w1, _mm256_loadu_ps(e1.add(8)));
+                a2 = accum8_safe_avx2(a2, w2, _mm256_loadu_ps(e0.add(16)));
+                b2 = accum8_safe_avx2(b2, w2, _mm256_loadu_ps(e1.add(16)));
+                a3 = accum8_safe_avx2(a3, w3, _mm256_loadu_ps(e0.add(24)));
+                b3 = accum8_safe_avx2(b3, w3, _mm256_loadu_ps(e1.add(24)));
+            }
+            g += 32;
+            gi += 1;
+        }
+        let mut aa = [0f32; 32];
+        let mut ba = [0f32; 32];
+        _mm256_storeu_ps(aa.as_mut_ptr(), a0);
+        _mm256_storeu_ps(aa.as_mut_ptr().add(8), a1);
+        _mm256_storeu_ps(aa.as_mut_ptr().add(16), a2);
+        _mm256_storeu_ps(aa.as_mut_ptr().add(24), a3);
+        _mm256_storeu_ps(ba.as_mut_ptr(), b0);
+        _mm256_storeu_ps(ba.as_mut_ptr().add(8), b1);
+        _mm256_storeu_ps(ba.as_mut_ptr().add(16), b2);
+        _mm256_storeu_ps(ba.as_mut_ptr().add(24), b3);
+        (exact_tree(&aa), exact_tree(&ba))
+    }
+}
+
+/// Two-token AVX-512 plain row dot.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
+unsafe fn exact_dot_row_avx512_plain_pair(row: &[f32], x0: &[f32], x1: &[f32]) -> (f32, f32) {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let p0 = x0.as_ptr();
+        let p1 = x1.as_ptr();
+        let (mut a0, mut a1) = (_mm512_setzero_ps(), _mm512_setzero_ps());
+        let (mut b0, mut b1) = (_mm512_setzero_ps(), _mm512_setzero_ps());
+        let mut g = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let e0 = p0.add(g);
+            let e1 = p1.add(g);
+            let w0 = _mm512_loadu_ps(r);
+            let w1 = _mm512_loadu_ps(r.add(16));
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(w0, _mm512_loadu_ps(e0)));
+            b0 = _mm512_add_ps(b0, _mm512_mul_ps(w0, _mm512_loadu_ps(e1)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(w1, _mm512_loadu_ps(e0.add(16))));
+            b1 = _mm512_add_ps(b1, _mm512_mul_ps(w1, _mm512_loadu_ps(e1.add(16))));
+            g += 32;
+        }
+        let mut aa = [0f32; 32];
+        let mut ba = [0f32; 32];
+        _mm512_storeu_ps(aa.as_mut_ptr(), a0);
+        _mm512_storeu_ps(aa.as_mut_ptr().add(16), a1);
+        _mm512_storeu_ps(ba.as_mut_ptr(), b0);
+        _mm512_storeu_ps(ba.as_mut_ptr().add(16), b1);
+        (exact_tree(&aa), exact_tree(&ba))
+    }
+}
+
+/// Two-token AVX-512 flag-driven row dot.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
+unsafe fn exact_dot_row_avx512_flags_pair(
+    row: &[f32], x0: &[f32], x1: &[f32], flags: &[u8],
+) -> (f32, f32) {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let p0 = x0.as_ptr();
+        let p1 = x1.as_ptr();
+        let fp = flags.as_ptr();
+        let (mut a0, mut a1) = (_mm512_setzero_ps(), _mm512_setzero_ps());
+        let (mut b0, mut b1) = (_mm512_setzero_ps(), _mm512_setzero_ps());
+        let mut g = 0usize;
+        let mut gi = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let e0 = p0.add(g);
+            let e1 = p1.add(g);
+            let w0 = _mm512_loadu_ps(r);
+            let w1 = _mm512_loadu_ps(r.add(16));
+            if *fp.add(gi) == 0 {
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(w0, _mm512_loadu_ps(e0)));
+                b0 = _mm512_add_ps(b0, _mm512_mul_ps(w0, _mm512_loadu_ps(e1)));
+                a1 = _mm512_add_ps(a1, _mm512_mul_ps(w1, _mm512_loadu_ps(e0.add(16))));
+                b1 = _mm512_add_ps(b1, _mm512_mul_ps(w1, _mm512_loadu_ps(e1.add(16))));
+            } else {
+                a0 = accum16_safe_f32_avx512(a0, w0, e0);
+                b0 = accum16_safe_f32_avx512(b0, w0, e1);
+                a1 = accum16_safe_f32_avx512(a1, w1, e0.add(16));
+                b1 = accum16_safe_f32_avx512(b1, w1, e1.add(16));
+            }
+            g += 32;
+            gi += 1;
+        }
+        let mut aa = [0f32; 32];
+        let mut ba = [0f32; 32];
+        _mm512_storeu_ps(aa.as_mut_ptr(), a0);
+        _mm512_storeu_ps(aa.as_mut_ptr().add(16), a1);
+        _mm512_storeu_ps(ba.as_mut_ptr(), b0);
+        _mm512_storeu_ps(ba.as_mut_ptr().add(16), b1);
+        (exact_tree(&aa), exact_tree(&ba))
+    }
+}
+
+/// AVX-512 row dot for rows with no subnormal/tiny weight groups.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
+unsafe fn exact_dot_row_avx512_plain(row: &[f32], x: &[f32]) -> f32 {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let xp = x.as_ptr();
+        let mut a0 = _mm512_setzero_ps();
+        let mut a1 = _mm512_setzero_ps();
+        let mut g = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let xr = xp.add(g);
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(_mm512_loadu_ps(r), _mm512_loadu_ps(xr)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(_mm512_loadu_ps(r.add(16)), _mm512_loadu_ps(xr.add(16))));
+            g += 32;
+        }
+        let mut acc = [0f32; 32];
+        _mm512_storeu_ps(acc.as_mut_ptr(), a0);
+        _mm512_storeu_ps(acc.as_mut_ptr().add(16), a1);
+        exact_tree(&acc)
+    }
+}
+
+/// Reference-order AVX2 row dot using precomputed per-group safe flags (identical bits to
+/// `exact_dot_row_avx2`; the flag only selects the same subnormal-safe accumulator path).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn exact_dot_row_avx2_flags(row: &[f32], x: &[f32], flags: &[u8]) -> f32 {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let xp = x.as_ptr();
+        let fp = flags.as_ptr();
+        let mut c1 = _mm256_setzero_ps();
+        let mut c2 = _mm256_setzero_ps();
+        let mut c3 = _mm256_setzero_ps();
+        let mut c4 = _mm256_setzero_ps();
+        let mut g = 0usize;
+        let mut gi = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let xr = xp.add(g);
+            let w0 = _mm256_loadu_ps(r);
+            let w1 = _mm256_loadu_ps(r.add(8));
+            let w2 = _mm256_loadu_ps(r.add(16));
+            let w3 = _mm256_loadu_ps(r.add(24));
+            if *fp.add(gi) == 0 {
+                c1 = _mm256_add_ps(c1, _mm256_mul_ps(w0, _mm256_loadu_ps(xr)));
+                c2 = _mm256_add_ps(c2, _mm256_mul_ps(w1, _mm256_loadu_ps(xr.add(8))));
+                c3 = _mm256_add_ps(c3, _mm256_mul_ps(w2, _mm256_loadu_ps(xr.add(16))));
+                c4 = _mm256_add_ps(c4, _mm256_mul_ps(w3, _mm256_loadu_ps(xr.add(24))));
+            } else {
+                c1 = accum8_safe_avx2(c1, w0, _mm256_loadu_ps(xr));
+                c2 = accum8_safe_avx2(c2, w1, _mm256_loadu_ps(xr.add(8)));
+                c3 = accum8_safe_avx2(c3, w2, _mm256_loadu_ps(xr.add(16)));
+                c4 = accum8_safe_avx2(c4, w3, _mm256_loadu_ps(xr.add(24)));
+            }
+            g += 32;
+            gi += 1;
+        }
+        let mut acc = [0f32; 32];
+        _mm256_storeu_ps(acc.as_mut_ptr(), c1);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(8), c2);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(16), c3);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(24), c4);
+        exact_tree(&acc)
+    }
+}
+
+/// Subnormal-safe 16-lane accumulator for an already-widened f32 weight vector (rare path).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
+unsafe fn accum16_safe_f32_avx512(acc: __m512, w: __m512, xp: *const f32) -> __m512 {
+    unsafe {
+        let mut aa = [0f32; 16];
+        let mut wa = [0f32; 16];
+        _mm512_storeu_ps(aa.as_mut_ptr(), acc);
+        _mm512_storeu_ps(wa.as_mut_ptr(), w);
+        let lo = accum8_safe_avx2(
+            _mm256_loadu_ps(aa.as_ptr()), _mm256_loadu_ps(wa.as_ptr()),
+            _mm256_loadu_ps(xp),
+        );
+        let hi = accum8_safe_avx2(
+            _mm256_loadu_ps(aa.as_ptr().add(8)), _mm256_loadu_ps(wa.as_ptr().add(8)),
+            _mm256_loadu_ps(xp.add(8)),
+        );
+        _mm256_storeu_ps(aa.as_mut_ptr(), lo);
+        _mm256_storeu_ps(aa.as_mut_ptr().add(8), hi);
+        _mm512_loadu_ps(aa.as_ptr())
+    }
+}
+
+/// AVX-512 reference-order row dot using precomputed per-group safe flags (16-lane accumulators).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
+unsafe fn exact_dot_row_avx512_flags(row: &[f32], x: &[f32], flags: &[u8]) -> f32 {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let xp = x.as_ptr();
+        let fp = flags.as_ptr();
+        let mut a0 = _mm512_setzero_ps();
+        let mut a1 = _mm512_setzero_ps();
+        let mut g = 0usize;
+        let mut gi = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let xr = xp.add(g);
+            let w0 = _mm512_loadu_ps(r);
+            let w1 = _mm512_loadu_ps(r.add(16));
+            if *fp.add(gi) == 0 {
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(w0, _mm512_loadu_ps(xr)));
+                a1 = _mm512_add_ps(a1, _mm512_mul_ps(w1, _mm512_loadu_ps(xr.add(16))));
+            } else {
+                a0 = accum16_safe_f32_avx512(a0, w0, xr);
+                a1 = accum16_safe_f32_avx512(a1, w1, xr.add(16));
+            }
+            g += 32;
+            gi += 1;
+        }
+        let mut acc = [0f32; 32];
+        _mm512_storeu_ps(acc.as_mut_ptr(), a0);
+        _mm512_storeu_ps(acc.as_mut_ptr().add(16), a1);
+        exact_tree(&acc)
+    }
+}
+
 #[inline(never)]
 fn exact_tree(acc: &[f32; 32]) -> f32 {
     let mut c = [0f32; 8];
@@ -631,10 +1062,13 @@ impl Klsb {
     }
 
     pub fn validate_against(&self, g: &Gguf) -> anyhow::Result<()> {
-        let q4_count = g.tensors.values().filter(|t| t.ty == 2).count();
-        ensure!(q4_count == self.entries.len(),
-            "{}: KLSB has {} entries but the GGUF has {q4_count} Q4_0 tensors",
-            self.path.display(), self.entries.len());
+        // Sidecars may be subsets (`klsb_tool build --only`): every listed entry must match a
+        // Q4_0 tensor in the GGUF, while unlisted Q4_0 tensors keep their ordinary kernels.
+        // Deep index/record-framing checks are bounded for very large full-model sidecars.
+        const DEEP_VALIDATE_BLOCK_BUDGET: u64 = 4_000_000;
+        let total_blocks = self.entries.iter().try_fold(0u64, |a, e| a.checked_add(e.nblocks))
+            .context("KLSB total block count overflow")?;
+        let deep_check = total_blocks <= DEEP_VALIDATE_BLOCK_BUDGET;
         let mut slices = Vec::with_capacity(self.entries.len());
         for (ei, e) in self.entries.iter().enumerate() {
             let t = g.tensors.get(&e.name)
@@ -662,6 +1096,41 @@ impl Klsb {
                 .context("KLSB tensor byte size overflow")?;
             ensure!(bytes.len() as u64 == want_bytes,
                 "{}: KLSB tensor {}: GGUF byte length {} != {want_bytes}", self.path.display(), e.name, bytes.len());
+            if deep_check && e.nblocks > 0 && e.rec_bytes > 0 {
+                let idx_s = self.idx_slice(e)
+                    .with_context(|| format!("{}: KLSB tensor {}: missing index slice", self.path.display(), e.name))?;
+                let rec_s = self.rec_slice(e)
+                    .with_context(|| format!("{}: KLSB tensor {}: missing record slice", self.path.display(), e.name))?;
+                let read_idx = |b: u64| -> anyhow::Result<u64> {
+                    let off = usize::try_from(b * 8).context("KLSB index offset overflow")?;
+                    let raw: [u8; 8] = idx_s.get(off..off + 8)
+                        .and_then(|s| s.try_into().ok())
+                        .context("KLSB index entry out of bounds")?;
+                    Ok(u64::from_le_bytes(raw))
+                };
+                let mut cur = read_idx(0)?;
+                for b in 0..e.nblocks {
+                    let next = if b + 1 < e.nblocks { read_idx(b + 1)? } else { e.rec_bytes };
+                    ensure!(cur <= next && next <= e.rec_bytes,
+                        "{}: KLSB tensor {}: malformed record index at block {b} ({cur}..{next}, rec_bytes {})",
+                        self.path.display(), e.name, e.rec_bytes);
+                    let len = next - cur;
+                    ensure!(len >= REC_FIXED as u64,
+                        "{}: KLSB tensor {}: record at block {b} too short ({len} bytes)",
+                        self.path.display(), e.name);
+                    let start = usize::try_from(cur).context("KLSB record offset overflow")?;
+                    let end = usize::try_from(next).context("KLSB record offset overflow")?;
+                    let bmp = rec_s.get(start..start + 32)
+                        .with_context(|| format!("{}: KLSB tensor {}: record header out of bounds", self.path.display(), e.name))?;
+                    let esc: usize = bmp.iter().map(|x| x.count_ones() as usize).sum();
+                    ensure!(len as usize == REC_FIXED + 2 * esc,
+                        "{}: KLSB tensor {}: malformed record framing at block {b} (len {len}, escapes {esc})",
+                        self.path.display(), e.name);
+                    ensure!(end <= rec_s.len(),
+                        "{}: KLSB tensor {}: record at block {b} out of bounds", self.path.display(), e.name);
+                    cur = next;
+                }
+            }
             let row_bytes = (e.dims[0] / Q4_0_ELEMS) * Q4_0_BLOCK_BYTES as u64;
             let start = bytes.as_ptr() as usize;
             let end = start.checked_add(bytes.len()).context("KLSB tensor address overflow")?;
@@ -935,8 +1404,9 @@ impl Klsb {
         }
     }
 
-    /// Exact scalar KLSB dot of the row at flat element `elem0` with activation `x`: BF16-round `x`,
-    /// reconstruct the row's BF16 weights, accumulate in ascending 32-element lane order, and scale.
+    /// Exact KLSB dot of the row at flat element `elem0` with activation `x`: BF16-round `x`,
+    /// dot directly over the sidecar via the fused AVX2/AVX-512 kernel when available (scalar
+    /// reconstruction fallback otherwise), and apply `scale` once at the end.
     #[allow(clippy::too_many_arguments)]
     pub fn exact_dot_f32(
         &self,
@@ -949,25 +1419,50 @@ impl Klsb {
     ) -> f32 {
         assert_eq!(x.len(), cols);
         let xr = bf16_round_vec(x);
+        self.exact_dot_bf16(entry, q4_tensor, elem0, cols, &xr, scale)
+    }
+
+    /// Exact KLSB dot of the row at flat element `elem0` with an already BF16-rounded activation
+    /// (`x_bf16`), applying `scale` once. Uses the fused sidecar kernel directly with no row buffer;
+    /// falls back to exact reconstruction + reference-order dot on non-x86 or malformed ranges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exact_dot_bf16(
+        &self,
+        entry: &KlsbEntry,
+        q4_tensor: &[u8],
+        elem0: u64,
+        cols: usize,
+        x_bf16: &[f32],
+        scale: f32,
+    ) -> f32 {
+        assert_eq!(x_bf16.len(), cols);
+        assert!(cols % 32 == 0, "KLSB row length must be a multiple of 32");
         #[cfg(target_arch = "x86_64")]
         {
+            if cols == 0 {
+                return 0.0f32 * scale;
+            }
             if has_klsb_avx512() {
                 if let Some(dot) = unsafe {
-                    self.exact_dot_row_sidecar_avx512(entry, q4_tensor, elem0, cols, &xr)
+                    self.exact_dot_row_sidecar_avx512(entry, q4_tensor, elem0, cols, x_bf16)
                 } {
                     return dot * scale;
                 }
-            } else if has_klsb_avx2() {
+            }
+            if has_klsb_avx2() {
                 if let Some(dot) = unsafe {
-                    self.exact_dot_row_sidecar_avx2(entry, q4_tensor, elem0, cols, &xr)
+                    self.exact_dot_row_sidecar_avx2(entry, q4_tensor, elem0, cols, x_bf16)
                 } {
                     return dot * scale;
                 }
             }
         }
-        let mut row = vec![0f32; cols];
-        self.reconstruct_f32_cached(entry, q4_tensor, elem0, &mut row);
-        exact_dot_row(&row, &xr) * scale
+        KLSB_ROW_SCRATCH.with(|cell| {
+            let mut row = cell.borrow_mut();
+            row.resize(cols, 0.0);
+            self.reconstruct_f32_cached(entry, q4_tensor, elem0, &mut row);
+            exact_dot_row(&row, x_bf16) * scale
+        })
     }
 
     /// Shared validation for the fused sidecar kernels: returns
@@ -975,18 +1470,14 @@ impl Klsb {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,popcnt")]
     #[inline]
-    unsafe fn fused_row_args(
+    unsafe fn fused_row_args_common(
         &self,
         e: &KlsbEntry,
         q4: &[u8],
         elem0: u64,
         cols: usize,
-        x: &[f32],
     ) -> Option<(&[u8], &[u8], usize, usize)> {
-        if x.len() != cols || cols % 32 != 0 || elem0 % 32 != 0 {
-            return None;
-        }
-        if cols == 0 {
+        if cols == 0 || cols % 32 != 0 || elem0 % 32 != 0 {
             return None;
         }
         let end = elem0.checked_add(cols as u64)?;
@@ -1008,6 +1499,25 @@ impl Klsb {
             return None;
         }
         Some((idx_s, rec_s, qbase as usize, ng))
+    }
+
+    /// Shared validation for the fused sidecar kernels: returns
+    /// `(idx_s, rec_s, qbase, ng)` after bounds checks.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    #[inline]
+    unsafe fn fused_row_args(
+        &self,
+        e: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        x: &[f32],
+    ) -> Option<(&[u8], &[u8], usize, usize)> {
+        if x.len() != cols {
+            return None;
+        }
+        unsafe { self.fused_row_args_common(e, q4, elem0, cols) }
     }
 
     /// Fused decode-and-dot over a sidecar-backed row; returns `None` to trigger the scalar fallback.
@@ -1075,23 +1585,28 @@ impl Klsb {
                         let idx0 = _mm_and_si128(qbytes, msk);
                         let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
                         let x0 = xg.add(gi * 32);
-                        let special = (d4 & 0x7fff) == 0;
                         let bits0 = decode_half_avx2(
                             rp, idx0, tlo, thi, loc, &mut rank, room, lut_shuf, onehot,
                         );
+                        let bits1 = decode_half_avx2(
+                            rp, idx1, tlo, thi, loc + 16, &mut rank, room, lut_shuf, onehot,
+                        );
+                        let zero_scale = (d4 & 0x7fff) == 0;
+                        let has_escape = core::ptr::read_unaligned(
+                            rp.add(gi * 4) as *const u32,
+                        ) != 0;
+                        let safe = zero_scale
+                            || (has_escape && group_needs_safe_avx2(bits0, bits1));
                         let (w0, w1) = widen_bits16(bits0);
-                        if special {
+                        if safe {
                             c1 = accum8_safe_avx2(c1, w0, _mm256_loadu_ps(x0));
                             c2 = accum8_safe_avx2(c2, w1, _mm256_loadu_ps(x0.add(8)));
                         } else {
                             c1 = _mm256_add_ps(c1, _mm256_mul_ps(w0, _mm256_loadu_ps(x0)));
                             c2 = _mm256_add_ps(c2, _mm256_mul_ps(w1, _mm256_loadu_ps(x0.add(8))));
                         }
-                        let bits1 = decode_half_avx2(
-                            rp, idx1, tlo, thi, loc + 16, &mut rank, room, lut_shuf, onehot,
-                        );
                         let (w2, w3) = widen_bits16(bits1);
-                        if special {
+                        if safe {
                             c3 = accum8_safe_avx2(c3, w2, _mm256_loadu_ps(x0.add(16)));
                             c4 = accum8_safe_avx2(c4, w3, _mm256_loadu_ps(x0.add(24)));
                         } else {
@@ -1138,23 +1653,28 @@ impl Klsb {
                     let idx0 = _mm_and_si128(qbytes, msk);
                     let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
                     let x0 = xp.add(g * 32);
-                    let special = (d4 & 0x7fff) == 0;
                     let bits0 = decode_half_avx2(
                         rec_p, idx0, tlo, thi, loc, &mut rank, pool_room, lut_shuf, onehot,
                     );
+                    let bits1 = decode_half_avx2(
+                        rec_p, idx1, tlo, thi, loc + 16, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    let zero_scale = (d4 & 0x7fff) == 0;
+                    let has_escape = core::ptr::read_unaligned(
+                        rec_p.add((loc >> 5) * 4) as *const u32,
+                    ) != 0;
+                    let safe = zero_scale
+                        || (has_escape && group_needs_safe_avx2(bits0, bits1));
                     let (w0, w1) = widen_bits16(bits0);
-                    if special {
+                    if safe {
                         c1 = accum8_safe_avx2(c1, w0, _mm256_loadu_ps(x0));
                         c2 = accum8_safe_avx2(c2, w1, _mm256_loadu_ps(x0.add(8)));
                     } else {
                         c1 = _mm256_add_ps(c1, _mm256_mul_ps(w0, _mm256_loadu_ps(x0)));
                         c2 = _mm256_add_ps(c2, _mm256_mul_ps(w1, _mm256_loadu_ps(x0.add(8))));
                     }
-                    let bits1 = decode_half_avx2(
-                        rec_p, idx1, tlo, thi, loc + 16, &mut rank, pool_room, lut_shuf, onehot,
-                    );
                     let (w2, w3) = widen_bits16(bits1);
-                    if special {
+                    if safe {
                         c3 = accum8_safe_avx2(c3, w2, _mm256_loadu_ps(x0.add(16)));
                         c4 = accum8_safe_avx2(c4, w3, _mm256_loadu_ps(x0.add(24)));
                     } else {
@@ -1236,11 +1756,19 @@ impl Klsb {
                         let idx0 = _mm_and_si128(qbytes, msk);
                         let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
                         let x0 = xg.add(gi * 32);
-                        let special = (d4 & 0x7fff) == 0;
                         let bits0 = decode_half_avx2(
                             rp, idx0, tlo, thi, loc, &mut rank, room, lut_shuf, onehot,
                         );
-                        if special {
+                        let bits1 = decode_half_avx2(
+                            rp, idx1, tlo, thi, loc + 16, &mut rank, room, lut_shuf, onehot,
+                        );
+                        let zero_scale = (d4 & 0x7fff) == 0;
+                        let has_escape = core::ptr::read_unaligned(
+                            rp.add(gi * 4) as *const u32,
+                        ) != 0;
+                        let safe = zero_scale
+                            || (has_escape && group_needs_safe_avx2(bits0, bits1));
+                        if safe {
                             a0 = accum16_safe_avx512(a0, bits0, x0);
                         } else {
                             let w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
@@ -1248,10 +1776,7 @@ impl Klsb {
                             ));
                             a0 = _mm512_add_ps(a0, _mm512_mul_ps(w0, _mm512_loadu_ps(x0)));
                         }
-                        let bits1 = decode_half_avx2(
-                            rp, idx1, tlo, thi, loc + 16, &mut rank, room, lut_shuf, onehot,
-                        );
-                        if special {
+                        if safe {
                             a1 = accum16_safe_avx512(a1, bits1, x0.add(16));
                         } else {
                             let w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
@@ -1299,11 +1824,19 @@ impl Klsb {
                     let idx0 = _mm_and_si128(qbytes, msk);
                     let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
                     let x0 = xp.add(g * 32);
-                    let special = (d4 & 0x7fff) == 0;
                     let bits0 = decode_half_avx2(
                         rec_p, idx0, tlo, thi, loc, &mut rank, pool_room, lut_shuf, onehot,
                     );
-                    if special {
+                    let bits1 = decode_half_avx2(
+                        rec_p, idx1, tlo, thi, loc + 16, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    let zero_scale = (d4 & 0x7fff) == 0;
+                    let has_escape = core::ptr::read_unaligned(
+                        rec_p.add((loc >> 5) * 4) as *const u32,
+                    ) != 0;
+                    let safe = zero_scale
+                        || (has_escape && group_needs_safe_avx2(bits0, bits1));
+                    if safe {
                         a0 = accum16_safe_avx512(a0, bits0, x0);
                     } else {
                         let w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
@@ -1311,10 +1844,7 @@ impl Klsb {
                         ));
                         a0 = _mm512_add_ps(a0, _mm512_mul_ps(w0, _mm512_loadu_ps(x0)));
                     }
-                    let bits1 = decode_half_avx2(
-                        rec_p, idx1, tlo, thi, loc + 16, &mut rank, pool_room, lut_shuf, onehot,
-                    );
-                    if special {
+                    if safe {
                         a1 = accum16_safe_avx512(a1, bits1, x0.add(16));
                     } else {
                         let w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
@@ -1330,6 +1860,141 @@ impl Klsb {
             _mm512_storeu_ps(acc.as_mut_ptr().add(16), a1);
             Some(exact_tree(&acc))
         }
+    }
+
+    /// Batched KLSB row dot API over activation slices: decodes the row's 256-element blocks
+    /// once and dots against every pre-rounded token vector, preserving per-token exact bits.
+    /// `out.len()` must equal `xs_bf16.len()`; `scale` is applied once per token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exact_dot_row_multi_bf16(
+        &self,
+        entry: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        xs_bf16: &[&[f32]],
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        assert_eq!(out.len(), xs_bf16.len());
+        self.exact_dot_row_multi_generic(
+            entry, q4, elem0, cols, xs_bf16.len(), out, scale,
+            |j| xs_bf16[j],
+        );
+    }
+
+    /// Batched KLSB row dot API with pre-rounded activations packed `[token][cols]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exact_dot_row_multi_bf16_flat(
+        &self,
+        entry: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        xs_bf16_flat: &[f32],
+        n_tokens: usize,
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        assert_eq!(out.len(), n_tokens);
+        assert_eq!(xs_bf16_flat.len(), n_tokens * cols);
+        self.exact_dot_row_multi_generic(
+            entry, q4, elem0, cols, n_tokens, out, scale,
+            |j| &xs_bf16_flat[j * cols..(j + 1) * cols],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exact_dot_row_multi_generic<'x, F>(
+        &self,
+        entry: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        n: usize,
+        out: &mut [f32],
+        scale: f32,
+        get_x: F,
+    ) where
+        F: Fn(usize) -> &'x [f32],
+    {
+        assert_eq!(out.len(), n);
+        assert!(cols % 32 == 0, "KLSB row length must be a multiple of 32");
+        if n == 0 { return; }
+        if n == 1 {
+            let x = get_x(0);
+            assert_eq!(x.len(), cols);
+            out[0] = self.exact_dot_bf16(entry, q4, elem0, cols, x, scale);
+            return;
+        }
+        for j in 0..n {
+            assert_eq!(get_x(j).len(), cols);
+        }
+        if cols == 0 {
+            out.fill(0.0f32 * scale);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_klsb_avx2() {
+            let use_avx512 = has_klsb_avx512();
+            KLSB_ROW_SCRATCH.with(|rcell| {
+                let mut row = rcell.borrow_mut();
+                row.resize(cols, 0.0);
+                self.reconstruct_f32_cached(entry, q4, elem0, &mut row);
+                KLSB_FLAGS_SCRATCH.with(|fcell| {
+                    let mut flags = fcell.borrow_mut();
+                    flags.resize(cols / 32, 0);
+                    let any_safe = unsafe { row_group_safe_flags_avx2(&row, &mut flags) };
+                    let mut j = 0usize;
+                    while j + 1 < n {
+                        let x0 = get_x(j);
+                        let x1 = get_x(j + 1);
+                        let (d0, d1) = unsafe {
+                            if any_safe {
+                                if use_avx512 {
+                                    exact_dot_row_avx512_flags_pair(&row, x0, x1, &flags)
+                                } else {
+                                    exact_dot_row_avx2_flags_pair(&row, x0, x1, &flags)
+                                }
+                            } else if use_avx512 {
+                                exact_dot_row_avx512_plain_pair(&row, x0, x1)
+                            } else {
+                                exact_dot_row_avx2_plain_pair(&row, x0, x1)
+                            }
+                        };
+                        out[j] = d0 * scale;
+                        out[j + 1] = d1 * scale;
+                        j += 2;
+                    }
+                    if j < n {
+                        let x = get_x(j);
+                        let dot = unsafe {
+                            if any_safe {
+                                if use_avx512 {
+                                    exact_dot_row_avx512_flags(&row, x, &flags)
+                                } else {
+                                    exact_dot_row_avx2_flags(&row, x, &flags)
+                                }
+                            } else if use_avx512 {
+                                exact_dot_row_avx512_plain(&row, x)
+                            } else {
+                                exact_dot_row_avx2_plain(&row, x)
+                            }
+                        };
+                        out[j] = dot * scale;
+                    }
+                });
+            });
+            return;
+        }
+        KLSB_ROW_SCRATCH.with(|rcell| {
+            let mut row = rcell.borrow_mut();
+            row.resize(cols, 0.0);
+            self.reconstruct_f32_cached(entry, q4, elem0, &mut row);
+            for j in 0..n {
+                out[j] = exact_dot_row(&row, get_x(j)) * scale;
+            }
+        });
     }
 
     fn idx_at(&self, e: &KlsbEntry, block: u64) -> Option<u64> {
@@ -1413,17 +2078,23 @@ pub fn bf16_round_f32(x: f32) -> f32 {
     bf16_bits_to_f32(bf16_round_f32_bits(x))
 }
 
-/// Round every activation to BF16 (RNE) and widen back to f32.
-pub fn bf16_round_vec(x: &[f32]) -> Vec<f32> {
-    let mut out = vec![0f32; x.len()];
+/// Round every activation to BF16 (RNE) and widen back to f32 into a caller buffer.
+pub fn bf16_round_into(x: &[f32], out: &mut [f32]) {
+    assert_eq!(x.len(), out.len());
     #[cfg(target_arch = "x86_64")]
     if x.len() >= 8 && is_x86_feature_detected!("avx2") {
-        unsafe { bf16_round_vec_avx2(x, &mut out); }
-        return out;
+        unsafe { bf16_round_vec_avx2(x, out); }
+        return;
     }
     for (o, &v) in out.iter_mut().zip(x) {
         *o = bf16_round_f32(v);
     }
+}
+
+/// Round every activation to BF16 (RNE) and widen back to f32.
+pub fn bf16_round_vec(x: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    bf16_round_into(x, &mut out);
     out
 }
 
@@ -1473,29 +2144,143 @@ impl<'a> KlsbSlice<'a> {
         self.klsb.reconstruct_f32_cached(self.entry, self.q4, elem0, out);
     }
 
-    /// Exact dot of row `r` with an activation already rounded to BF16.
+    /// Exact dot of row `r` with an activation already rounded to BF16. Keeps the historical
+    /// `wbuf` contract: `wbuf` receives the reconstructed row (so fallback/scalar callers can reuse it).
     pub fn exact_dot_row_bf16(&self, r: usize, cols: usize, x_bf16: &[f32], scale: f32, wbuf: &mut [f32]) -> f32 {
         self.reconstruct_row_f32(r, cols, wbuf);
         exact_dot_row(wbuf, x_bf16) * scale
     }
 
-    /// y[r] = exact_dot(row r, BF16-rounded x) * scale.
-    pub fn exact_matvec(&self, rows: usize, cols: usize, x: &[f32], y: &mut [f32], scale: f32) {
-        assert_eq!((x.len(), y.len()), (cols, rows));
-        let xr = bf16_round_vec(x);
+    /// Exact dot of row `r` directly from sidecar+Q4 with an activation already rounded to BF16,
+    /// without reconstructing the row into a buffer.
+    pub fn exact_dot_row_bf16_fused(&self, r: usize, cols: usize, x_bf16: &[f32], scale: f32) -> f32 {
+        assert_eq!(x_bf16.len(), cols);
+        let elem0 = self.elem_base + (r as u64) * (cols as u64);
+        self.klsb.exact_dot_bf16(self.entry, self.q4, elem0, cols, x_bf16, scale)
+    }
+
+    /// Exact dot of row `r` with raw f32 activations: rounds `x` to BF16 internally (no per-row
+    /// allocation; reuses a thread-local scratch) and uses the fused sidecar kernel.
+    pub fn exact_dot_row_f32(&self, r: usize, cols: usize, x: &[f32], scale: f32) -> f32 {
+        assert_eq!(x.len(), cols);
+        assert!(cols % 32 == 0, "KLSB row length must be a multiple of 32");
+        KLSB_ROUND_SCRATCH.with(|cell| {
+            let mut xr = cell.borrow_mut();
+            xr.resize(cols, 0.0);
+            bf16_round_into(x, &mut xr);
+            self.exact_dot_row_bf16_fused(r, cols, &xr, scale)
+        })
+    }
+
+    /// Exact dot of row `r` against multiple pre-rounded BF16 token vectors in one pass over the
+    /// row's sidecar/Q4 blocks: `out[t] = dot(row r, xs_bf16[t]) * scale`, preserving per-token bits.
+    pub fn exact_dot_row_multi_bf16(
+        &self,
+        r: usize,
+        cols: usize,
+        xs_bf16: &[&[f32]],
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        assert_eq!(out.len(), xs_bf16.len());
+        let elem0 = self.elem_base + (r as u64) * (cols as u64);
+        self.klsb.exact_dot_row_multi_bf16(self.entry, self.q4, elem0, cols, xs_bf16, out, scale);
+    }
+
+    /// Batched row dot with pre-rounded activations packed `[token][cols]` in one flat buffer.
+    pub fn exact_dot_row_multi_bf16_flat(
+        &self,
+        r: usize,
+        cols: usize,
+        xs_bf16_flat: &[f32],
+        n_tokens: usize,
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        assert_eq!(out.len(), n_tokens);
+        let elem0 = self.elem_base + (r as u64) * (cols as u64);
+        self.klsb.exact_dot_row_multi_bf16_flat(
+            self.entry, self.q4, elem0, cols, xs_bf16_flat, n_tokens, out, scale,
+        );
+    }
+
+    /// Batched row dot with pre-rounded activations packed `[token][cols]` and an index list:
+    /// token slot `j` uses row `token_indices[j]` of `xs_bf16_flat`.
+    pub fn exact_dot_row_multi_bf16_indexed(
+        &self,
+        r: usize,
+        cols: usize,
+        xs_bf16_flat: &[f32],
+        token_indices: &[usize],
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        self.exact_dot_row_multi_bf16_indexed_stride(
+            r, cols, xs_bf16_flat, cols, token_indices, out, scale,
+        );
+    }
+
+    /// `exact_dot_row_multi_bf16_indexed` with an explicit activation row stride (`>= cols`),
+    /// e.g. MoE buffers where each token activation occupies a wider row than the weight row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exact_dot_row_multi_bf16_indexed_stride(
+        &self,
+        r: usize,
+        cols: usize,
+        xs_bf16_flat: &[f32],
+        stride: usize,
+        token_indices: &[usize],
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        let n = token_indices.len();
+        assert_eq!(out.len(), n);
+        assert!(stride >= cols, "activation stride {stride} < row cols {cols}");
+        for &idx in token_indices {
+            let end = idx.checked_mul(stride).and_then(|o| o.checked_add(cols));
+            assert!(
+                end.is_some_and(|e| e <= xs_bf16_flat.len()),
+                "token index {idx} out of range for flat activations"
+            );
+        }
+        if n == 1 {
+            let start = token_indices[0] * stride;
+            out[0] = self.exact_dot_row_bf16_fused(
+                r, cols, &xs_bf16_flat[start..start + cols], scale,
+            );
+            return;
+        }
+        let elem0 = self.elem_base + (r as u64) * (cols as u64);
+        self.klsb.exact_dot_row_multi_generic(
+            self.entry, self.q4, elem0, cols, n, out, scale,
+            |j| {
+                let start = token_indices[j] * stride;
+                &xs_bf16_flat[start..start + cols]
+            },
+        );
+    }
+
+    fn exact_matvec_bf16_into_impl(&self, rows: usize, cols: usize, xr: &[f32], y: &mut [f32], scale: f32) {
+        assert_eq!((xr.len(), y.len()), (cols, rows));
+        assert!(cols % 32 == 0, "KLSB row length must be a multiple of 32");
+        if rows == 0 { return; }
         #[cfg(target_arch = "x86_64")]
         let (use_avx512, use_avx2) = (has_klsb_avx512(), has_klsb_avx2());
-        y.par_chunks_mut(16).enumerate().for_each_init(|| vec![0f32; cols], |buf, (ci, ys)| {
+        y.par_chunks_mut(16).enumerate().for_each(|(ci, ys)| {
             for (k, yv) in ys.iter_mut().enumerate() {
                 let r = ci * 16 + k;
+                let elem0 = self.elem_base + (r as u64) * (cols as u64);
                 #[cfg(target_arch = "x86_64")]
                 if use_avx512 || use_avx2 {
-                    let elem0 = self.elem_base + (r as u64) * (cols as u64);
                     let dot = unsafe {
                         if use_avx512 {
-                            self.klsb.exact_dot_row_sidecar_avx512(self.entry, self.q4, elem0, cols, &xr)
+                            self.klsb.exact_dot_row_sidecar_avx512(
+                                self.entry, self.q4, elem0, cols, xr,
+                            )
                         } else {
-                            self.klsb.exact_dot_row_sidecar_avx2(self.entry, self.q4, elem0, cols, &xr)
+                            self.klsb.exact_dot_row_sidecar_avx2(
+                                self.entry, self.q4, elem0, cols, xr,
+                            )
                         }
                     };
                     if let Some(dot) = dot {
@@ -1503,27 +2288,104 @@ impl<'a> KlsbSlice<'a> {
                         continue;
                     }
                 }
-                self.reconstruct_row_f32(r, cols, buf);
-                *yv = exact_dot_row(buf, &xr) * scale;
+                *yv = KLSB_ROW_SCRATCH.with(|rcell| {
+                    let mut row = rcell.borrow_mut();
+                    row.resize(cols, 0.0);
+                    self.klsb.reconstruct_f32_cached(self.entry, self.q4, elem0, &mut row);
+                    exact_dot_row(&row, xr) * scale
+                });
             }
         });
     }
 
-    /// Exact matmul: out[t][r] = exact_dot(row r, BF16-rounded xs[t]) * scale; each weight row is reconstructed once.
+    /// y[r] = exact_dot(row r, BF16-rounded x) * scale, writing directly into `y`.
+    pub fn exact_matvec_into(&self, rows: usize, cols: usize, x: &[f32], y: &mut [f32], scale: f32) {
+        assert_eq!((x.len(), y.len()), (cols, rows));
+        assert!(cols % 32 == 0, "KLSB row length must be a multiple of 32");
+        if rows == 0 { return; }
+        let xr = bf16_round_vec(x);
+        self.exact_matvec_bf16_into_impl(rows, cols, &xr, y, scale);
+    }
+
+    /// y[r] = exact_dot(row r, pre-rounded x_bf16) * scale, writing directly into `y`.
+    pub fn exact_matvec_bf16_into(&self, rows: usize, cols: usize, x_bf16: &[f32], y: &mut [f32], scale: f32) {
+        self.exact_matvec_bf16_into_impl(rows, cols, x_bf16, y, scale);
+    }
+
+    /// y[r] = exact_dot(row r, BF16-rounded x) * scale.
+    pub fn exact_matvec(&self, rows: usize, cols: usize, x: &[f32], y: &mut [f32], scale: f32) {
+        self.exact_matvec_into(rows, cols, x, y, scale);
+    }
+
+    /// Exact matmul writing token-major into `out` (`out[t * rows + r] = dot(row r, xs[t]) * scale`),
+    /// with pre-rounded activations packed `[token][cols]`. Each weight row's blocks are decoded once.
+    pub fn exact_matmul_bf16_into(
+        &self,
+        rows: usize,
+        cols: usize,
+        x_bf16_flat: &[f32],
+        n_tokens: usize,
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        assert_eq!(out.len(), n_tokens * rows);
+        assert_eq!(x_bf16_flat.len(), n_tokens * cols);
+        assert!(cols % 32 == 0, "KLSB row length must be a multiple of 32");
+        if rows == 0 || n_tokens == 0 { return; }
+        if cols == 0 {
+            out.fill(0.0f32 * scale);
+            return;
+        }
+        if n_tokens == 1 {
+            self.exact_matvec_bf16_into_impl(rows, cols, x_bf16_flat, out, scale);
+            return;
+        }
+        let op = SendMutPtr(out.as_mut_ptr());
+        (0..rows).into_par_iter().for_each(|r| {
+            KLSB_OUT_SCRATCH.with(|ocell| {
+                let mut res = ocell.borrow_mut();
+                res.resize(n_tokens, 0.0);
+                self.exact_dot_row_multi_bf16_flat(
+                    r, cols, x_bf16_flat, n_tokens, &mut res[..], scale,
+                );
+                for t in 0..n_tokens {
+                    unsafe { op.write_at(t * rows + r, res[t]); }
+                }
+            });
+        });
+    }
+
+    /// Exact matmul writing token-major into `out` (`out[t * rows + r] = dot(row r, x) * scale`).
+    /// Activations are BF16-rounded internally, each weight row's blocks are decoded once per token batch.
+    pub fn exact_matmul_into(
+        &self,
+        rows: usize,
+        cols: usize,
+        xs: &[&[f32]],
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        let n = xs.len();
+        for x in xs { assert_eq!(x.len(), cols); }
+        assert_eq!(out.len(), n * rows);
+        assert!(cols % 32 == 0, "KLSB row length must be a multiple of 32");
+        if rows == 0 || n == 0 { return; }
+        let mut xr_flat = vec![0f32; n * cols];
+        for (t, x) in xs.iter().enumerate() {
+            bf16_round_into(x, &mut xr_flat[t * cols..(t + 1) * cols]);
+        }
+        self.exact_matmul_bf16_into(rows, cols, &xr_flat, n, out, scale);
+    }
+
+    /// Exact matmul: out[t][r] = exact_dot(row r, BF16-rounded xs[t]) * scale; each weight row is decoded once.
     pub fn exact_matmul(&self, rows: usize, cols: usize, xs: &[&[f32]], scale: f32) -> Vec<Vec<f32>> {
         let n = xs.len();
         for x in xs { assert_eq!(x.len(), cols); }
         if n == 0 { return Vec::new(); }
-        let xr: Vec<Vec<f32>> = xs.iter().map(|x| bf16_round_vec(x)).collect();
-        let by_row: Vec<Vec<f32>> = (0..rows).into_par_iter().map_init(|| vec![0f32; cols], |buf, r| {
-            self.reconstruct_row_f32(r, cols, buf);
-            xr.iter().map(|x| exact_dot_row(buf, x) * scale).collect()
-        }).collect();
-        let mut ys = vec![vec![0f32; rows]; n];
-        for (r, row) in by_row.iter().enumerate() {
-            for t in 0..n { ys[t][r] = row[t]; }
-        }
-        ys
+        if rows == 0 { return vec![Vec::new(); n]; }
+        let mut flat = vec![0f32; n * rows];
+        self.exact_matmul_into(rows, cols, xs, &mut flat, scale);
+        flat.chunks_exact(rows).map(<[f32]>::to_vec).collect()
     }
 }
 
@@ -1562,6 +2424,37 @@ mod tests {
             b.push(0);
         }
         b.extend_from_slice(q4);
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn write_test_gguf_multi(path: &Path, tensors: &[(&str, &[u64], &[u8])]) {
+        let align = |v: usize| v.next_multiple_of(32);
+        let mut offsets = Vec::with_capacity(tensors.len());
+        let mut cur = 0usize;
+        for &(_, _, q4) in tensors {
+            offsets.push(cur);
+            cur = align(cur + q4.len());
+        }
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        for (i, &(name, dims, _)) in tensors.iter().enumerate() {
+            b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims { b.extend_from_slice(&d.to_le_bytes()); }
+            b.extend_from_slice(&2u32.to_le_bytes());
+            b.extend_from_slice(&(offsets[i] as u64).to_le_bytes());
+        }
+        while b.len() % 32 != 0 { b.push(0); }
+        let data_start = b.len();
+        b.resize(data_start + cur, 0);
+        for (i, &(_, _, q4)) in tensors.iter().enumerate() {
+            let at = data_start + offsets[i];
+            b[at..at + q4.len()].copy_from_slice(q4);
+        }
         std::fs::write(path, b).unwrap();
     }
 
@@ -2414,6 +3307,323 @@ mod tests {
                 assert_result_eq(ys[ti][r], want_dot, &format!("pattern matmul t={ti} r={r}"));
             }
         }
+        let _ = std::fs::remove_file(&s.klsb_path);
+        let _ = std::fs::remove_file(&s.gguf_path);
+    }
+
+    fn scalar_row(k: &Klsb, e: &KlsbEntry, q4: &[u8], elem0: u64, cols: usize) -> Vec<f32> {
+        let mut row = vec![0f32; cols];
+        k.reconstruct_f32_cached_scalar(e, q4, elem0, &mut row);
+        row
+    }
+
+    #[test]
+    fn fused_single_and_multi_helpers_match_scalar() {
+        for &cols in &[32usize, 64, 128, 192, 256, 512] {
+            let rows = 3usize;
+            let dims = [cols as u64, rows as u64];
+            let tag = format!("fused-multi-{cols}");
+            let s = build_varied(&tag, &dims, 0x9a11 + cols as u64);
+            let k = Klsb::open(&s.klsb_path).unwrap();
+            let g = Gguf::open(&s.gguf_path).unwrap();
+            k.validate_against(&g).unwrap();
+            let e = k.get(s.name).unwrap();
+            let bytes = g.bytes(g.tensors.get(s.name).unwrap());
+            let ks = KlsbSlice { klsb: &k, entry: e, q4: bytes, elem_base: 0 };
+
+            let nt = 3usize;
+            let xs: Vec<Vec<f32>> = (0..nt).map(|t| varied_activations(cols, t)).collect();
+            let xrs_pre: Vec<Vec<f32>> = xs.iter().map(|x| bf16_round_vec(x)).collect();
+            let xrs_scalar: Vec<Vec<f32>> = xs.iter().map(|x| {
+                x.iter().map(|&v| bf16_round_f32(v)).collect()
+            }).collect();
+            for t in 0..nt {
+                for i in 0..cols {
+                    assert_bits_eq(
+                        xrs_pre[t][i], xrs_scalar[t][i],
+                        &format!("cols={cols} t={t} round[{i}]"),
+                    );
+                }
+            }
+            let xrefs_pre: Vec<&[f32]> = xrs_pre.iter().map(Vec::as_slice).collect();
+            let xrefs_raw: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let mut xr_flat = Vec::with_capacity(nt * cols);
+            for x in &xrs_pre { xr_flat.extend_from_slice(x); }
+
+            let mut y_full = vec![0f32; rows];
+            let mut y_full_bf16 = vec![0f32; rows];
+            ks.exact_matvec(rows, cols, &xs[0], &mut y_full, 0.75);
+            ks.exact_matvec_bf16_into(rows, cols, &xrs_pre[0], &mut y_full_bf16, 0.75);
+            let mut y_into = vec![0f32; rows];
+            ks.exact_matvec_into(rows, cols, &xs[0], &mut y_into, 0.75);
+
+            let mut mm_raw = vec![0f32; nt * rows];
+            ks.exact_matmul_into(rows, cols, &xrefs_raw, &mut mm_raw, 1.25);
+            let mut mm_pre = vec![0f32; nt * rows];
+            ks.exact_matmul_bf16_into(rows, cols, &xr_flat, nt, &mut mm_pre, -0.75);
+            let mm_vec = ks.exact_matmul(rows, cols, &xrefs_raw, 1.25);
+            assert_eq!(mm_vec.len(), nt);
+
+            for r in 0..rows {
+                let scale = match r { 0 => 0.75, 1 => -1.25, _ => 1.0 / 3.0 };
+                let elem0 = (r * cols) as u64;
+                let row_want = scalar_row(&k, e, &s.q4, elem0, cols);
+                let mut want_pre = Vec::with_capacity(nt);
+                let mut want_raw = Vec::with_capacity(nt);
+                for t in 0..nt {
+                    let wp = exact_dot_row_scalar(&row_want, &xrs_scalar[t]) * scale;
+                    want_pre.push(wp);
+                    let wr = exact_dot_row_scalar(&row_want, &xrs_scalar[t]) * 1.25;
+                    want_raw.push(wr);
+
+                    assert_result_eq(
+                        k.exact_dot_bf16(e, &s.q4, elem0, cols, &xrs_pre[t], scale),
+                        wp, &format!("cols={cols} r={r} t={t} k.exact_dot_bf16"),
+                    );
+                    assert_result_eq(
+                        ks.exact_dot_row_bf16_fused(r, cols, &xrs_pre[t], scale),
+                        wp, &format!("cols={cols} r={r} t={t} slice fused"),
+                    );
+                    assert_result_eq(
+                        ks.exact_dot_row_f32(r, cols, &xs[t], scale),
+                        wp, &format!("cols={cols} r={r} t={t} slice f32"),
+                    );
+                    assert_result_eq(
+                        k.exact_dot_f32(e, &s.q4, elem0, cols, &xs[t], scale),
+                        wp, &format!("cols={cols} r={r} t={t} exact_dot_f32"),
+                    );
+                    assert_result_eq(
+                        ks.exact_dot_row_bf16(r, cols, &xrs_pre[t], scale, &mut vec![0f32; cols]),
+                        wp, &format!("cols={cols} r={r} t={t} legacy wbuf"),
+                    );
+                }
+
+                let mut out_k = vec![0f32; nt];
+                k.exact_dot_row_multi_bf16(e, &s.q4, elem0, cols, &xrefs_pre, &mut out_k, scale);
+                let mut out_ks = vec![0f32; nt];
+                ks.exact_dot_row_multi_bf16(r, cols, &xrefs_pre, &mut out_ks, scale);
+                let mut out_flat = vec![0f32; nt];
+                ks.exact_dot_row_multi_bf16_flat(r, cols, &xr_flat, nt, &mut out_flat, scale);
+                let mut out_flat_k = vec![0f32; nt];
+                k.exact_dot_row_multi_bf16_flat(e, &s.q4, elem0, cols, &xr_flat, nt, &mut out_flat_k, scale);
+                for t in 0..nt {
+                    assert_result_eq(out_k[t], want_pre[t], &format!("cols={cols} r={r} t={t} multi k"));
+                    assert_result_eq(out_ks[t], want_pre[t], &format!("cols={cols} r={r} t={t} multi slice"));
+                    assert_result_eq(out_flat[t], want_pre[t], &format!("cols={cols} r={r} t={t} multi flat"));
+                    assert_result_eq(out_flat_k[t], want_pre[t], &format!("cols={cols} r={r} t={t} multi flat k"));
+                }
+                let order = [2usize, 0usize];
+                let mut out_idx = vec![0f32; order.len()];
+                ks.exact_dot_row_multi_bf16_indexed(r, cols, &xr_flat, &order, &mut out_idx, scale);
+                for (j, &t) in order.iter().enumerate() {
+                    assert_result_eq(
+                        out_idx[j], want_pre[t],
+                        &format!("cols={cols} r={r} j={j} multi indexed"),
+                    );
+                }
+                let stride = cols + 32;
+                let mut padded = vec![0f32; nt * stride];
+                for t in 0..nt {
+                    padded[t * stride..t * stride + cols].copy_from_slice(&xrs_pre[t]);
+                }
+                let mut out_stride = vec![0f32; order.len()];
+                ks.exact_dot_row_multi_bf16_indexed_stride(
+                    r, cols, &padded, stride, &order, &mut out_stride, scale,
+                );
+                for (j, &t) in order.iter().enumerate() {
+                    assert_result_eq(
+                        out_stride[j], want_pre[t],
+                        &format!("cols={cols} r={r} j={j} multi indexed stride"),
+                    );
+                }
+                let mut one = [0f32; 1];
+                ks.exact_dot_row_multi_bf16_flat(r, cols, &xr_flat[..cols], 1, &mut one, scale);
+                assert_result_eq(one[0], want_pre[0], &format!("cols={cols} r={r} multi n=1"));
+
+                let want_mv = exact_dot_row_scalar(&row_want, &xrs_scalar[0]) * 0.75;
+                assert_result_eq(y_full[r], want_mv, &format!("cols={cols} r={r} matvec"));
+                assert_result_eq(y_into[r], want_mv, &format!("cols={cols} r={r} matvec_into"));
+                assert_result_eq(y_full_bf16[r], want_mv, &format!("cols={cols} r={r} matvec_bf16"));
+                for t in 0..nt {
+                    assert_result_eq(
+                        mm_raw[t * rows + r], want_raw[t],
+                        &format!("cols={cols} r={r} t={t} matmul_into"),
+                    );
+                    let want_pre_mm = exact_dot_row_scalar(&row_want, &xrs_scalar[t]) * -0.75;
+                    assert_result_eq(
+                        mm_pre[t * rows + r], want_pre_mm,
+                        &format!("cols={cols} r={r} t={t} matmul_bf16_into"),
+                    );
+                    assert_result_eq(
+                        mm_vec[t][r], want_raw[t],
+                        &format!("cols={cols} r={r} t={t} exact_matmul"),
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(&s.klsb_path);
+            let _ = std::fs::remove_file(&s.gguf_path);
+        }
+    }
+
+    #[test]
+    fn fused_multi_handles_subview_unusual_escapes_and_tiny_scales() {
+        // Dense/all-escape regimes, 8/9-escape halves, special values and tiny/zero scales.
+        let cols = 512usize;
+        let rows = 2usize;
+        let s = build_pattern_escapes("multi-pattern", &[cols as u64, rows as u64], 0x51ed);
+        let k = Klsb::open(&s.klsb_path).unwrap();
+        let g = Gguf::open(&s.gguf_path).unwrap();
+        k.validate_against(&g).unwrap();
+        let e = k.get(s.name).unwrap();
+        let bytes = g.bytes(g.tensors.get(s.name).unwrap());
+        let ks = KlsbSlice { klsb: &k, entry: e, q4: bytes, elem_base: 0 };
+        let xs: Vec<Vec<f32>> = (0..3).map(|t| varied_activations(cols, t + 1)).collect();
+        let xrs_pre: Vec<Vec<f32>> = xs.iter().map(|x| bf16_round_vec(x)).collect();
+        let xrs_scalar: Vec<Vec<f32>> = xs.iter().map(|x| {
+            x.iter().map(|&v| bf16_round_f32(v)).collect()
+        }).collect();
+        let xrefs: Vec<&[f32]> = xrs_pre.iter().map(Vec::as_slice).collect();
+        let mut xr_flat = Vec::with_capacity(xs.len() * cols);
+        for x in &xrs_pre { xr_flat.extend_from_slice(x); }
+        for r in 0..rows {
+            let elem0 = (r * cols) as u64;
+            let row_want = scalar_row(&k, e, &s.q4, elem0, cols);
+            let mut out = vec![0f32; xs.len()];
+            ks.exact_dot_row_multi_bf16_flat(r, cols, &xr_flat, xs.len(), &mut out, 0.875);
+            let order = [1usize, 0, 2];
+            let mut out_idx = vec![0f32; order.len()];
+            ks.exact_dot_row_multi_bf16_indexed(r, cols, &xr_flat, &order, &mut out_idx, -1.5);
+            let mut mm = vec![0f32; order.len() * rows];
+            let pre_order: Vec<&[f32]> = order.iter().map(|&i| xrefs[i]).collect();
+            ks.exact_matmul_bf16_into(rows, cols, &xr_flat, order.len(), &mut mm, 0.5);
+            for t in 0..xs.len() {
+                let want = exact_dot_row_scalar(&row_want, &xrs_scalar[t]) * 0.875;
+                assert_result_eq(out[t], want, &format!("pattern multi t={t} r={r}"));
+                assert_result_eq(
+                    ks.exact_dot_row_bf16_fused(r, cols, &xrs_pre[t], 0.875),
+                    want, &format!("pattern fused t={t} r={r}"),
+                );
+            }
+            for (j, &t) in order.iter().enumerate() {
+                let want_idx = exact_dot_row_scalar(&row_want, &xrs_scalar[t]) * -1.5;
+                assert_result_eq(out_idx[j], want_idx, &format!("pattern indexed j={j} r={r}"));
+                let want_mm = exact_dot_row_scalar(&row_want, &xrs_scalar[t]) * 0.5;
+                assert_result_eq(
+                    mm[j * rows + r], want_mm,
+                    &format!("pattern matmul j={j} r={r}"),
+                );
+                let mut one = [0f32; 1];
+                ks.exact_dot_row_multi_bf16(r, cols, &pre_order[j..j + 1], &mut one, -1.5);
+                assert_result_eq(one[0], want_idx, &format!("pattern single-list j={j} r={r}"));
+            }
+        }
+        let _ = std::fs::remove_file(&s.klsb_path);
+        let _ = std::fs::remove_file(&s.gguf_path);
+
+        // Non-256-aligned cols and sub-view elem_base (192 elements into the tensor).
+        let cols = 192usize;
+        let rows = 4usize;
+        let s = build_varied("fused-subview", &[cols as u64, rows as u64], 0x5b0b);
+        let k = Klsb::open(&s.klsb_path).unwrap();
+        let g = Gguf::open(&s.gguf_path).unwrap();
+        k.validate_against(&g).unwrap();
+        let e = k.get(s.name).unwrap();
+        let bytes = g.bytes(g.tensors.get(s.name).unwrap());
+        let row_bytes = cols / 32 * 18;
+        let ks = KlsbSlice::resolve(&k, &g, &bytes[row_bytes..]).unwrap();
+        assert_eq!(ks.elem_base, cols as u64);
+        let vrows = rows - 1;
+        let xs: Vec<Vec<f32>> = (0..2).map(|t| varied_activations(cols, t + 1)).collect();
+        let xrs_pre: Vec<Vec<f32>> = xs.iter().map(|x| bf16_round_vec(x)).collect();
+        let xrs_scalar: Vec<Vec<f32>> = xs.iter().map(|x| {
+            x.iter().map(|&v| bf16_round_f32(v)).collect()
+        }).collect();
+        let mut xr_flat = Vec::with_capacity(xs.len() * cols);
+        for x in &xrs_pre { xr_flat.extend_from_slice(x); }
+        let xrefs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let mut mm = vec![0f32; xs.len() * vrows];
+        ks.exact_matmul_into(vrows, cols, &xrefs, &mut mm, 0.625);
+        for r in 0..vrows {
+            let elem0 = ks.elem_base + (r as u64) * cols as u64;
+            let row_want = scalar_row(&k, e, &s.q4, elem0, cols);
+            let mut out = vec![0f32; xs.len()];
+            ks.exact_dot_row_multi_bf16_flat(r, cols, &xr_flat, xs.len(), &mut out, 0.625);
+            for t in 0..xs.len() {
+                let want = exact_dot_row_scalar(&row_want, &xrs_scalar[t]) * 0.625;
+                assert_result_eq(out[t], want, &format!("subview multi r={r} t={t}"));
+                assert_result_eq(
+                    mm[t * vrows + r], want,
+                    &format!("subview matmul_into r={r} t={t}"),
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&s.klsb_path);
+        let _ = std::fs::remove_file(&s.gguf_path);
+    }
+
+    #[test]
+    fn subset_sidecar_validation_rejects_bad_entries_but_allows_extra_q4() {
+        let s = build_varied("subset-val", &[128, 4], 0x7117);
+        let k = Klsb::open(&s.klsb_path).unwrap();
+        let e = k.get(s.name).unwrap();
+        let extra_dims = [64u64, 2];
+        let mut extra_q4 = vec![0u8; 128 / 32 * 18];
+        for b in extra_q4.chunks_exact_mut(18) {
+            b[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        }
+        let dir = std::env::temp_dir();
+        let multi = dir.join(format!("strata-subset-{}-multi.gguf", std::process::id()));
+        write_test_gguf_multi(&multi, &[
+            (s.name, &[128, 4], &s.q4),
+            ("blk.1.extra.weight", &extra_dims, &extra_q4),
+        ]);
+        let mut g = Gguf::open(&multi).unwrap();
+        g.attach_klsb(&s.klsb_path).unwrap();
+        assert!(g.klsb().is_some());
+        assert!(g.klsb().unwrap().get("blk.1.extra.weight").is_none());
+        let g2 = Gguf::open(&multi).unwrap();
+        k.validate_against(&g2).unwrap();
+        let listed = KlsbSlice::resolve(&k, &g2, g2.bytes(g2.tensors.get(s.name).unwrap()));
+        assert!(listed.is_some());
+        let extra = KlsbSlice::resolve(&k, &g2, g2.bytes(g2.tensors.get("blk.1.extra.weight").unwrap()));
+        assert!(extra.is_none(), "unlisted Q4_0 tensor must resolve as non-KLSB");
+
+        // Unknown sidecar names are still rejected.
+        let unknown = dir.join(format!("strata-subset-{}-unknown.gguf", std::process::id()));
+        write_test_gguf_multi(&unknown, &[("blk.9.other.weight", &[128, 4], &s.q4)]);
+        let gu = Gguf::open(&unknown).unwrap();
+        assert!(k.validate_against(&gu).is_err());
+        let _ = std::fs::remove_file(&unknown);
+
+        // Dimension mismatches are rejected.
+        let mismatch = dir.join(format!("strata-subset-{}-dims.gguf", std::process::id()));
+        write_test_gguf_multi(&mismatch, &[(s.name, &[64, 8], &s.q4)]);
+        let gm = Gguf::open(&mismatch).unwrap();
+        assert!(k.validate_against(&gm).is_err());
+        let _ = std::fs::remove_file(&mismatch);
+
+        // Malformed index (descending / too-short record gap) is rejected by validation.
+        let raw = std::fs::read(&s.klsb_path).unwrap();
+        let mut bad_idx = raw.clone();
+        let off1 = e.idx_off as usize + 8;
+        bad_idx[off1..off1 + 8].copy_from_slice(&32u64.to_le_bytes());
+        let bad_idx_path = dir.join(format!("strata-subset-{}-badidx.klsb", std::process::id()));
+        std::fs::write(&bad_idx_path, &bad_idx).unwrap();
+        let kb = Klsb::open(&bad_idx_path).unwrap();
+        assert!(kb.validate_against(&g2).is_err());
+        let _ = std::fs::remove_file(&bad_idx_path);
+
+        // Malformed record framing (bitmap claims more escapes than the record holds) is rejected.
+        let mut bad_rec = raw.clone();
+        let rec0 = e.rec_off as usize;
+        bad_rec[rec0] = 0xff;
+        let bad_rec_path = dir.join(format!("strata-subset-{}-badrec.klsb", std::process::id()));
+        std::fs::write(&bad_rec_path, &bad_rec).unwrap();
+        let kr = Klsb::open(&bad_rec_path).unwrap();
+        assert!(kr.validate_against(&g2).is_err());
+        let _ = std::fs::remove_file(&bad_rec_path);
+
+        let _ = std::fs::remove_file(&multi);
         let _ = std::fs::remove_file(&s.klsb_path);
         let _ = std::fs::remove_file(&s.gguf_path);
     }

@@ -87,6 +87,31 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
+/// Largest draft length the enabled N-gram types can produce: suffix/simple/map use `draft_max`, `ngram-mod`
+/// uses its independent `mod_n_max`, and `ngram-cache` uses `cache_n_draft`. An empty type list keeps `draft_max`.
+fn ngram_draft_cap(cfg: &crate::ngram::NgramConfig) -> usize {
+    use crate::ngram::SpecType;
+    if cfg.types.is_empty() { return cfg.draft_max; }
+    let mut cap = 0usize;
+    for ty in &cfg.types {
+        let c = match ty {
+            SpecType::None => 0,
+            SpecType::Suffix | SpecType::NgramSimple | SpecType::NgramMapK | SpecType::NgramMapK4v => cfg.draft_max,
+            SpecType::NgramMod => cfg.mod_n_max,
+            SpecType::NgramCache => cfg.cache_n_draft.max(1),
+        };
+        cap = cap.max(c);
+    }
+    cap
+}
+
+/// Speculative draft cap before the context/position room: the max of `k` (MTP/DFlash fallback), the N-gram types'
+/// cap and the DeltaNet snapshot cap, bounded by the backend's verify capacity (`tmax - 1`; `nsnap` also caps).
+fn spec_draft_cap(k: usize, ngram: usize, has_delta: bool, nsnap: usize, tmax: usize) -> usize {
+    let verify = tmax.saturating_sub(1);
+    if has_delta { nsnap.min(verify) } else { k.max(ngram).min(verify) }
+}
+
 mod arena;
 mod host_share;
 mod prefill;
@@ -4743,11 +4768,8 @@ impl<'a> GpuModel<'a> {
     /// uses zero-cost high-confidence suffix bursts when matched, falls back to `dflash_spec_step` / `spec_step` on misses,
     /// keeps DFlash KV / `MtpHead` synchronized across N-gram steps, and feeds verified tokens back into `NgramDrafter`.
     pub fn hybrid_spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
-        let max_draft = if self.has_delta() {
-            self.nsnap
-        } else {
-            self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max).min(self.tmax() - 1)
-        };
+        let ngram_cap = self.ngram.as_ref().map_or(0, |ng| ngram_draft_cap(&ng.cfg));
+        let max_draft = spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.nsnap, self.tmax());
         let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
         if self.tail().dflash.is_some() {
             let (draft, order) = match self.ngram.as_mut() {
@@ -4851,7 +4873,8 @@ impl<'a> GpuModel<'a> {
         let max_draft = if self.has_delta() && self.nsnap == 0 {
             0
         } else {
-            self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max.max(self.k)).min(self.tmax() - 1)
+            let ngram_cap = self.ngram.as_ref().map_or(0, |ng| ngram_draft_cap(&ng.cfg));
+            spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.nsnap, self.tmax())
         };
         let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
         let draft = match self.ngram.as_mut() {
@@ -5508,8 +5531,10 @@ impl<'a> GpuModel<'a> {
                             sw(s.down.ty, "shg", "shu", c.n_ff_shexp, nt, "shq")
                         }
                     };
-                    // The host share needs the CPU part (a mailbox) and a backend that is not resuming.
-                    let hs = self.host_exp.as_ref().filter(|_| !fast && !resume && rot.is_none())
+                    // The host share needs the CPU part (a mailbox) and a backend that is not resuming. KLSB-backed
+                    // experts never take its raw-pointer `moe_gemv_blocks`: their missed experts stay on the CPU exact
+                    // worker and their resident ones use `moe_gemv_klsb` (hid=0/hmin=0 makes `moe_route` assign none).
+                    let hs = self.host_exp.as_ref().filter(|_| !fast && !resume && rot.is_none() && !(kl_g || kl_u || kl_d))
                         .and_then(|h| h.layers.get(il).copied().flatten().map(|l| (h.hid.addr(), h.hmin, l)));
                     let (hid, hmin) = hs.map_or((0, 0), |(a, n, _)| (a, n));
                     // Prefetch the next layer's predicted experts while this layer runs (knob off by default).
@@ -5573,7 +5598,8 @@ impl<'a> GpuModel<'a> {
                         }
                         // The host share's gate and up beside the cached experts' (the other stream), in few blocks: its
                         // blocks wait on PCIe, and in the usual launch shape they held the SMs the cached GEMVs needed.
-                        if let Some((hid, _, hl)) = hs {
+                        if let Some((hid, _, hl)) = hs.filter(|_| !(kl_g || kl_u || kl_d)) {
+                            debug_assert!(!(kl_g || kl_u || kl_d), "host-share GEMV on a KLSB sidecar layer {il}");
                             g.moe_gemv_blocks(mg.ty, mg.rows, mg.cols, hl.gate, hl.stride_gu, hid, kt, hx, ne, k, p("ge"), Some((hl.up_off, p("ue") as i64 - p("ge") as i64)), p("hq"), HOST_BLOCKS)?;
                         }
                         if !sh_gemm && !sw2 {
@@ -5604,7 +5630,8 @@ impl<'a> GpuModel<'a> {
                     let (sh, sg) = match shared { Some(s) => (p("shy"), if s.gate_inp.is_some() { p("sg") } else { 0 }), None => (0, 0) };
                     // Hyper-connections: the FFN output collects in "mo" (zero) and goes to the streams from there.
                     let fx = if l.hc.is_some() { p("mo") } else { x };
-                    if let Some((hid, _, hl)) = hs {
+                    if let Some((hid, _, hl)) = hs.filter(|_| !(kl_g || kl_u || kl_d)) {
+                        debug_assert!(!kl_d, "host-share down GEMV on a KLSB sidecar layer {il}");
                         g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
                     }
                     if kl_d {
@@ -5821,11 +5848,34 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
-        split_ends, split_shares, tally, KV_START,
+        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, ngram_draft_cap, parse_mtp_adapt_thresh,
+        spec_draft_cap, DraftGate, GpuModel, split_ends, split_shares, tally, KV_START,
     };
     use crate::gguf::Gguf;
     use crate::model::Model;
+
+    #[test]
+    fn spec_draft_cap_uses_enabled_ngram_type_caps_and_verify_limit() {
+        use crate::ngram::{NgramConfig, SpecType};
+        let cfg = |types: Vec<SpecType>, draft_max: usize, mod_n_max: usize, cache_n_draft: usize| NgramConfig {
+            types, draft_max, mod_n_max, cache_n_draft, ..Default::default()
+        };
+        assert_eq!(ngram_draft_cap(&cfg(vec![SpecType::NgramMod], 4, 12, 64)), 12,
+            "ngram-mod uses its independent n_max cap, not draft_max");
+        assert_eq!(ngram_draft_cap(&cfg(vec![SpecType::NgramCache], 16, 64, 24)), 24,
+            "ngram-cache uses cache_n_draft");
+        assert_eq!(ngram_draft_cap(&cfg(vec![SpecType::NgramMod], 8, 6, 64)), 6,
+            "a disabled type's cap does not count");
+        assert_eq!(ngram_draft_cap(&cfg(vec![SpecType::Suffix, SpecType::NgramSimple], 12, 64, 64)), 12);
+        assert_eq!(ngram_draft_cap(&cfg(vec![SpecType::NgramMapK, SpecType::NgramMapK4v], 10, 64, 64)), 10);
+        assert_eq!(ngram_draft_cap(&cfg(vec![], 7, 64, 64)), 7);
+        // Verify capacity bounds the cap; MTP k and the DeltaNet snapshot cap are respected.
+        assert_eq!(spec_draft_cap(6, 64, false, 0, 17), 16);
+        assert_eq!(spec_draft_cap(6, 12, false, 0, 17), 12);
+        assert_eq!(spec_draft_cap(6, 0, false, 0, 5), 4);
+        assert_eq!(spec_draft_cap(2, 64, true, 8, 17), 8);
+        assert_eq!(spec_draft_cap(2, 64, true, 0, 17), 0);
+    }
 
     #[test]
     fn dflash_shortens_after_misses_and_recovers_within_cap() {

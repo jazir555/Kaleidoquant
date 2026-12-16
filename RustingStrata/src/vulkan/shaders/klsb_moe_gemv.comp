@@ -1,0 +1,53 @@
+#version 460
+// Exact KLSB slot-strided MoE decode GEMV: one emulated warp per (row, slot j).
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "klsb.glsl"
+
+layout(push_constant) uniform P {
+    U8 w; uint64_t stride; U8 rec0; U8 idx0;
+    I32 ids;
+    F32 x; uint x_stride; uint xg;
+    F32 y; uint rows; uint cols;
+    float scale;
+} p;
+
+shared float ksh[8u * 32u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u, lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 8u + warp;
+    uint j = gl_WorkGroupID.y;
+    int slot = p.ids.v[j];
+    bool live = slot >= 0 && row < p.rows;
+    float acc = 0.0;
+    if (live) {
+        uint64_t s = uint64_t(uint(slot)) * p.stride;
+        uint ng = p.cols >> 5u;
+        uint64_t row_off = uint64_t(row) * uint64_t(ng) * 18u;
+        U8 rec = U8(uint64_t(p.rec0) + s);
+        U64 idx = U64(uint64_t(p.idx0) + s);
+        F32 xrow = F32(uint64_t(p.x) + uint64_t(j / p.xg) * uint64_t(p.x_stride) * 4u);
+        for (uint g = 0u; g < ng; g++) {
+            U8 qb = U8(uint64_t(p.w) + s + row_off + uint64_t(g) * 18u);
+            uint64_t sflat = uint64_t(row) * uint64_t(p.cols) + uint64_t(g) * 32u;
+            float wv = klsb_w_lane(qb, rec, idx, sflat, 0u, 0u, lane);
+            uint xo = g * 32u + lane;
+            float xv = klsb_round_f32_to_bf16(xrow.v[xo]);
+            precise float prod = wv * xv;
+            precise float next = acc + prod;
+            acc = next;
+        }
+        ksh[warp * 32u + lane] = acc;
+    }
+    barrier();
+    if (live && lane == 0u) {
+        float pv[32];
+        [[unroll]] for (uint i = 0u; i < 32u; i++) pv[i] = ksh[warp * 32u + i];
+        float res = klsb_reduce_tree(pv);
+        precise float v = res * p.scale;
+        F32 yptr = F32(uint64_t(p.y) + (uint64_t(j) * uint64_t(p.rows) + uint64_t(row)) * 4u);
+        yptr.v[0] = v;
+    }
+}

@@ -82,6 +82,11 @@ impl Vk {
             for name in ["swiglu_q", "quant_xq"] {
                 let _ = self.0.pipeline(&mut st, name, &[self.0.llama]);
             }
+            if types.contains(&GgmlType::Q4_0) {
+                for name in ["klsb_matvec", "klsb_gemv_rows", "klsb_moe_gemv", "klsb_dequant", "klsb_gemm_grouped"] {
+                    let _ = self.0.pipeline(&mut st, name, &[]);
+                }
+            }
         }
         Ok(())
     }
@@ -124,6 +129,9 @@ impl Vk {
                 for nt in 1..=4 { for wpb in [1u32, 8] { push("gemv_f", [&ws[..], &[nt, 32 * wpb]].concat()); } }
                 push("moe_gemv_f", ws.clone());
             }
+        }
+        for name in ["klsb_matvec", "klsb_gemv_rows", "klsb_moe_gemv", "klsb_dequant", "klsb_gemm_grouped"] {
+            pairs.push((name, Vec::new()));
         }
         pairs
     }

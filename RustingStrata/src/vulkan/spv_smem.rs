@@ -381,4 +381,13 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn klsb_exact_kernels_shared_memory() {
+        assert_eq!(shared_bytes("klsb_matvec", &[], 0).unwrap(), 8192);
+        assert_eq!(shared_bytes("klsb_gemv_rows", &[], 0).unwrap(), 8192);
+        assert_eq!(shared_bytes("klsb_moe_gemv", &[], 0).unwrap(), 1024);
+        assert_eq!(shared_bytes("klsb_dequant", &[], 0).unwrap(), 0);
+        assert_eq!(shared_bytes("klsb_gemm_grouped", &[], 0).unwrap(), 8192);
+    }
 }

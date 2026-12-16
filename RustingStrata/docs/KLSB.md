@@ -14,7 +14,10 @@ rustingstrata generate --model Qwen4-35B-A3B-Q4_0.gguf \
 ```
 
 `KALEIDOSCOPE_KLSB=<path>` does the same as `--klsb`. The sidecar is validated
-against the GGUF at load (entry count, names, dims, Q4_0 type, bounds).
+against the GGUF at load: every sidecar entry must name a Q4_0 tensor with
+matching dims/element count and in-bounds, well-framed records/indices. Subset
+sidecars are accepted (unlisted Q4_0 tensors keep their ordinary kernels), so
+`klsb_tool build --only` output loads and validates directly.
 `rustingstrata generate` has no `--greedy` flag; `--temp 0` is greedy.
 
 ## Semantics
@@ -96,7 +99,8 @@ Avoid unfiltered `cargo test --lib`: pre-existing CUDA/NVRTC/GPU tests are slow
 - Expert matrices need a positive multiple of 256 elements.
 - Exact CPU path is correctness-first: on x86_64 it uses AVX2 fast paths
   (split-byte anchor LUT, cached record reconstruction, fused decode-and-dot,
-  BF16 activation rounding, 32-block-ahead sidecar/Q4 prefetch) with scalar fallbacks;
+  batched multi-token fused decode-once-per-row helpers for dense matmul and MoE
+  groups, BF16 activation rounding, 32-block-ahead sidecar/Q4 prefetch) with scalar fallbacks;
   other targets use the scalar path. No RustingStrata speed numbers are claimed
   here; parent C/llama.cpp measurements are attributed in
   [KLSB_FORMAT.md](KLSB_FORMAT.md) §6.

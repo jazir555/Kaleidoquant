@@ -4669,15 +4669,14 @@ struct PairDot {
 fn expert_mat_dot(t: &Tensor, kl: Option<&KlsbSlice>, x: &[f32]) -> Vec<f32> {
     let (rows, cols) = (t.rows, t.cols);
     let mut out = vec![0f32; rows];
-    let mut buf = vec![0f32; cols];
     if let Some(ks) = kl {
         let xb = klslb::bf16_round_vec(x);
         for r in 0..rows {
-            ks.reconstruct_row_f32(r, cols, &mut buf);
-            out[r] = klslb::exact_dot_row(&buf, &xb) * t.scale;
+            out[r] = ks.exact_dot_row_bf16_fused(r, cols, &xb, t.scale);
         }
         return out;
     }
+    let mut buf = vec![0f32; cols];
     let dot = int_dot(t.ty);
     let fdot = float_dot(t.ty);
     let rb = t.row_bytes();
@@ -4877,7 +4876,7 @@ fn klsb_expert_batch_impl(
         let next = AtomicUsize::new(0);
         on_pool(|| {
             let gu_ptr = gu_ptr;
-            let mut rowbuf = vec![0f32; ne];
+            let mut rowbuf: Vec<f32> = Vec::new();
             loop {
                 let ti = next.fetch_add(1, Relaxed);
                 if ti >= n_gu_tasks { break; }
@@ -4892,17 +4891,14 @@ fn klsb_expert_batch_impl(
                 if let Some(ks) = kl {
                     for r in task.r0 as usize..task.r1 as usize {
                         let tr = prof.then(std::time::Instant::now);
-                        ks.reconstruct_row_f32(r, cols, &mut rowbuf[..cols]);
+                        let dst = base + r * gl;
+                        let out = unsafe { std::slice::from_raw_parts_mut(gu_ptr.0.add(dst), gl) };
+                        ks.exact_dot_row_multi_bf16_indexed_stride(
+                            r, cols, xb_in, ne, toks, out, t.scale,
+                        );
                         if let Some(tr) = tr {
                             crate::model::klsb_prof::add_reconstruct_moe(1, cols, tr.elapsed());
                             crate::model::klsb_prof::add_moe_rows(1);
-                        }
-                        let dst = base + r * gl;
-                        for j in 0..gl {
-                            let tk = toks[j];
-                            let xb = &xb_in[tk * ne..(tk + 1) * ne];
-                            let v = klslb::exact_dot_row(&rowbuf[..cols], xb) * t.scale;
-                            unsafe { *gu_ptr.0.add(dst + j) = v; }
                         }
                     }
                 } else {
@@ -4920,6 +4916,7 @@ fn klsb_expert_batch_impl(
                                 let src: &[f32] = if rot.is_some() { &hr[tk] } else { hs_ref[tk] };
                                 fdot(w, src) * t.scale
                             } else {
+                                if rowbuf.len() < cols { rowbuf.resize(cols, 0.0); }
                                 t.row(r, &mut rowbuf[..cols]);
                                 let src: &[f32] = if rot.is_some() { &hr[tk] } else { hs_ref[tk] };
                                 rowbuf[..cols].iter().zip(src).map(|(a, b)| a * b).sum()
@@ -5038,7 +5035,7 @@ fn klsb_expert_batch_impl(
         let next = AtomicUsize::new(0);
         on_pool(|| {
             let down_ptr = down_ptr;
-            let mut rowbuf = vec![0f32; ff];
+            let mut rowbuf: Vec<f32> = Vec::new();
             loop {
                 let ti = next.fetch_add(1, Relaxed);
                 if ti >= n_down_tasks { break; }
@@ -5050,19 +5047,17 @@ fn klsb_expert_batch_impl(
                 let cls = t.cols;
                 let base = ne * at;
                 if let Some(ks) = klsb_d[gi].as_ref() {
+                    let toks = &order[at..at + gl];
                     for r in task.r0 as usize..task.r1 as usize {
                         let tr = prof.then(std::time::Instant::now);
-                        ks.reconstruct_row_f32(r, cls, &mut rowbuf[..cls]);
+                        let dst = base + r * gl;
+                        let out = unsafe { std::slice::from_raw_parts_mut(down_ptr.0.add(dst), gl) };
+                        ks.exact_dot_row_multi_bf16_indexed_stride(
+                            r, cls, xb_down, ff, toks, out, t.scale,
+                        );
                         if let Some(tr) = tr {
                             crate::model::klsb_prof::add_reconstruct_moe(1, cls, tr.elapsed());
                             crate::model::klsb_prof::add_moe_rows(1);
-                        }
-                        let dst = base + r * gl;
-                        for j in 0..gl {
-                            let p = order[at + j];
-                            let xb = &xb_down[p * ff..p * ff + cls];
-                            let v = klslb::exact_dot_row(&rowbuf[..cls], xb) * t.scale;
-                            unsafe { *down_ptr.0.add(dst + j) = v; }
                         }
                     }
                 } else {
@@ -5079,6 +5074,7 @@ fn klsb_expert_batch_impl(
                             } else if let Some(fdot) = fdot {
                                 fdot(w, &down_src_ref[p * ff..(p + 1) * ff]) * t.scale
                             } else {
+                                if rowbuf.len() < cls { rowbuf.resize(cls, 0.0); }
                                 t.row(r, &mut rowbuf[..cls]);
                                 rowbuf[..cls].iter().zip(&down_src_ref[p * ff..(p + 1) * ff]).map(|(a, b)| a * b).sum()
                             };
@@ -5126,8 +5122,7 @@ fn klsb_expert_batch_impl(
 }
 
 fn bf16_round_into(src: &[f32], dst: &mut [f32]) {
-    debug_assert_eq!(src.len(), dst.len());
-    for (d, &v) in dst.iter_mut().zip(src) { *d = klslb::bf16_round_f32(v); }
+    klslb::bf16_round_into(src, dst);
 }
 
 fn expert_outputs_klsb(
@@ -7401,6 +7396,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for (tag, down_ty, down_id, klsb_names) in [
             ("all_q4", GgmlType::Q4_0, 2u32, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"][..]),
+            ("subset_down_q4", GgmlType::Q4_0, 2u32, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"][..]),
             ("mixed", GgmlType::Q4K, 12u32, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"][..]),
         ] {
             let path = dir.join(format!("{tag}.gguf"));
@@ -7494,6 +7490,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for (tag, tys, klsb_names) in [
             ("all_q4", [(GgmlType::Q4_0, 2), (GgmlType::Q4_0, 2), (GgmlType::Q4_0, 2)], &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"][..]),
+            ("subset_down_q4", [(GgmlType::Q4_0, 2), (GgmlType::Q4_0, 2), (GgmlType::Q4_0, 2)], &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"][..]),
             ("mixed_down_q4k", [(GgmlType::Q4_0, 2), (GgmlType::Q4_0, 2), (GgmlType::Q4K, 12)], &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"][..]),
             ("mixed_up_q4k", [(GgmlType::Q4_0, 2), (GgmlType::Q4K, 12), (GgmlType::Q4_0, 2)], &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight"][..]),
         ] {

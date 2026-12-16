@@ -9191,3 +9191,62 @@ extern "C" __global__ void klsb_dequant(const u8* __restrict__ q4, const u8* __r
         out[(size_t)row * (size_t)cols + (size_t)g * 32 + lane] = klsb_fmul(wv, scale);
     }
 }
+
+// Exact grouped prefill GEMM for sidecar-backed Q4_0 expert tiles. `tiles` is a device array of four u64 a tile:
+// [q4 slot base, rec slot base, idx slot base, m0 | cnt << 32]. Positions m0 .. m0 + cnt are expert-sorted rows;
+// x row of position p is xrow[p] when xrow is non-null, else p; y is written at row p. Each tile owns its matrix's
+// Q4_0 bytes and its per-slot rebased KLSB record/index streams (elem_base = block_base = 0). `act`: 0 stores,
+// 1 computes y = silu(y) * result (SwiGLU with the gate already in y), 2 adds to y.
+// grid = (ceil(rows / KLSB_WPB), ceil(max_cnt / KLSB_NTW), n_tiles), block = 32 * KLSB_WPB.
+extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, const float* __restrict__ x,
+                                             int x_stride, const int* __restrict__ xrow,
+                                             float* __restrict__ y, int y_stride,
+                                             int rows, int cols, float scale, int act) {
+    __shared__ float sh[KLSB_WPB * KLSB_NTW * 32];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int t = (int)blockIdx.z;
+    u64 q4a = tiles[4 * t], reca = tiles[4 * t + 1], idxa = tiles[4 * t + 2], mc = tiles[4 * t + 3];
+    int m0 = (int)(u32)mc;
+    int cnt = (int)(u32)(mc >> 32);
+    int c0 = (int)blockIdx.y * KLSB_NTW;
+    int row = (int)blockIdx.x * KLSB_WPB + warp;
+    if (row >= rows || c0 >= cnt) return;
+    int num = min(KLSB_NTW, cnt - c0);
+    const u8* q4row = (const u8*)q4a + (size_t)row * (size_t)(cols >> 5) * 18;
+    const u8* rec = (const u8*)reca;
+    const u64* idx = (const u64*)idxa;
+    float acc[KLSB_NTW];
+#pragma unroll
+    for (int c = 0; c < KLSB_NTW; c++) acc[c] = 0.0f;
+    int ng = cols >> 5;
+    for (int g = 0; g < ng; g++) {
+        const u8* qb = q4row + (size_t)g * 18;
+        u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
+        float wv = klsb_w_lane(qb, rec, idx, sflat, 0, 0, lane);
+        size_t xo = (size_t)g * 32 + lane;
+#pragma unroll
+        for (int c = 0; c < KLSB_NTW; c++) {
+            if (c < num) {
+                int p = m0 + c0 + c;
+                int xr = xrow ? xrow[p] : p;
+                float xv = klsb_round_f32_to_bf16(x[(size_t)xr * (size_t)x_stride + xo]);
+                acc[c] = klsb_fadd(klsb_fmul(wv, xv), acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < KLSB_NTW; c++)
+        if (c < num) sh[(warp * KLSB_NTW + c) * 32 + lane] = acc[c];
+    __syncwarp();
+    if (lane == 0) {
+        for (int c = 0; c < num; c++) {
+            const float* p = sh + (warp * KLSB_NTW + c) * 32;
+            float res = klsb_reduce_tree(p);
+            float v = klsb_fmul(res, scale);
+            float* yp = y + (size_t)(m0 + c0 + c) * (size_t)y_stride + row;
+            if (act == 0) *yp = v;
+            else if (act == 1) *yp = klsb_fmul(silu(*yp), v);
+            else *yp = klsb_fadd(*yp, v);
+        }
+    }
+}

@@ -5,7 +5,7 @@
 use super::{Ffn, GpuModel, HcAt, Mixer};
 use anyhow::Context;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
-use crate::expert_cache::{ExpertCache, MATS};
+use crate::expert_cache::{ExpertCache, MATS, Mat};
 use crate::model::Model;
 use crate::weights::Prefetch;
 use super::pf_prof::{self, Pp};
@@ -33,6 +33,8 @@ const STAGE: usize = 16;
 /// staged, 894/892 in place. The logits are bit-identical either way.
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
 static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
+#[cfg(test)]
+static TEST_KLSB_PREFILL_GPU_LAYERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 3;
@@ -86,6 +88,75 @@ fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration
     (frac + if cpu > gpu { -STEP } else { STEP }).clamp(STEP, 1.0)
 }
 
+/// One routed expert slot's addresses for the three expert matrices: Q4 bytes and, when sidecar-backed, its KLSB
+/// record and rebased index streams. `pos` is the expert's position within a staging section.
+#[derive(Clone, Copy)]
+struct ExpertSlot { e: usize, pos: usize, w: [u64; 3], rec: [u64; 3], idx: [u64; 3] }
+
+/// Bytes of one staging section: the matrices' expert-major weight blocks, then each sidecar matrix's index section
+/// (`STAGE * idx_bytes`) and record section (`STAGE * rec_cap`). Mirrors the expert-pool slot layout, but the
+/// weights stay in the existing matrix-major order so runs of consecutive experts copy in one call.
+fn stage_section_bytes(bytes: &[usize; 3], sides: [Option<(usize, usize)>; 3]) -> usize {
+    let mut off = 0usize;
+    for &b in bytes { off = (off + b).next_multiple_of(16); }
+    let mut o = STAGE * off;
+    for i in 0..3 {
+        if let Some((idx, cap)) = sides[i] {
+            o = o.next_multiple_of(8);
+            o += STAGE * idx;
+            o += STAGE * cap;
+        }
+    }
+    o.next_multiple_of(16)
+}
+
+/// Sidecar offsets within one staging section for a layer's expert matrices (`0` where a matrix has no sidecar).
+fn stage_side_layout(mats: &[Mat; 3]) -> ([usize; 3], [usize; 3]) {
+    let mut off = 0usize;
+    for m in mats { off = (off + m.bytes).next_multiple_of(16); }
+    let mut o = STAGE * off;
+    let (mut idx_off, mut rec_off) = ([0usize; 3], [0usize; 3]);
+    for i in 0..3 {
+        if mats[i].has_klsb_side() {
+            o = o.next_multiple_of(8);
+            idx_off[i] = o;
+            o += STAGE * mats[i].side_idx_bytes;
+            rec_off[i] = o;
+            o += STAGE * mats[i].side_rec_cap;
+        }
+    }
+    (idx_off, rec_off)
+}
+
+/// Copy one staged group `(expert, slot position)` into a staging section: Q4 runs stay one `htod` each, and each
+/// sidecar-backed matrix uploads the expert's record slice and rebased index at its slot position.
+#[allow(clippy::too_many_arguments)]
+fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)], section: usize,
+                      staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3]) -> anyhow::Result<()> {
+    for (mi, (name, mat)) in MATS.iter().zip(mats).enumerate() {
+        let w = m.w.layer(il, name)?;
+        let mut k = 0usize;
+        while k < grp.len() {
+            let (e0, pos0) = grp[k];
+            let mut end = k + 1;
+            while end < grp.len() && grp[end].0 == grp[end - 1].0 + 1 && grp[end].1 == grp[end - 1].1 + 1 { end += 1; }
+            let len = end - k;
+            let slice = &w.data[e0 * mat.bytes..(e0 + len) * mat.bytes];
+            g.htod(slice, staging, section + STAGE * mat.off + pos0 * mat.bytes)?;
+            crate::weights::cold(slice);
+            k = end;
+        }
+        if mat.has_klsb_side() {
+            for &(e, pos) in grp {
+                crate::expert_cache::upload_klsb_expert_at(m, g, il, name, mat, e, m.cfg.n_expert, staging,
+                    section + idx_off[mi] + pos * mat.side_idx_bytes,
+                    section + rec_off[mi] + pos * mat.side_rec_cap)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
@@ -102,25 +173,40 @@ pub(super) struct Scratch {
     /// ids | xrow | inv, `chunk * k` each.
     ints: Buf,
     tiles: Buf,
+    /// Four-u64 tile list for exact KLSB grouped prefill (sidecar models only).
+    ktiles: Option<Buf>,
     staging: Buf,
 }
 
-struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize }
+struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, ktiles: usize, staging: usize }
 
 fn plan(m: &Model, chunk: usize) -> Plan {
     let c = &m.cfg;
-    let mut stage_bytes = 0;
     let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+    let klsb = m.w.g.klsb().is_some();
+    let mut geoms: Vec<([usize; 3], [Option<(usize, usize)>; 3])> = Vec::new();
+    let mut global_caps = [0usize; 3];
     for il in 0..max_il {
         if il < c.n_layer && !c.is_moe_layer(il) { continue; }
-        let mut b = 0;
-        for name in MATS {
-            if let Ok(t) = m.w.layer(il, name) {
-                b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
+        let mut bytes = [0usize; 3];
+        for (i, name) in MATS.iter().enumerate() {
+            if let Ok(t) = m.w.layer(il, name) { bytes[i] = t.expert(0, c.n_expert).data.len(); }
+        }
+        let needs = if klsb { crate::expert_cache::klsb_layer_side_needs(m, il) } else { [None; 3] };
+        let mut sides = [None; 3];
+        for i in 0..3 {
+            if let Some((idx, cap, _)) = needs[i] {
+                sides[i] = Some((idx, cap));
+                global_caps[i] = global_caps[i].max(cap);
             }
         }
-        stage_bytes = stage_bytes.max(b);
+        geoms.push((bytes, sides));
     }
+    let stage_section = geoms.iter().map(|(bytes, sides)| {
+        let mut worst = [None; 3];
+        for i in 0..3 { if let Some((idx, _)) = sides[i] { worst[i] = Some((idx, global_caps[i])); } }
+        stage_section_bytes(bytes, worst)
+    }).max().unwrap_or(0);
     let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
     let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
     let q = c.n_head * c.head_dim;
@@ -166,7 +252,8 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
         ints: 4 * chunk * k,
         tiles: 2 * n_tiles,
-        staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
+        ktiles: if c.is_moe() && klsb { 4 * n_tiles } else { 0 },
+        staging: if c.is_moe() { STAGE_GROUPS * stage_section } else { 0 },
     }
 }
 
@@ -190,6 +277,7 @@ impl Scratch {
             feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
             dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
             ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
+            ktiles: (p.ktiles > 0).then(|| gpu.zeros::<u64>(p.ktiles)).transpose()?,
             staging: gpu.zeros::<u8>(p.staging)?,
         })
     }
@@ -198,7 +286,7 @@ impl Scratch {
 
     pub fn bytes_for(m: &Model, chunk: usize) -> usize {
         let p = plan(m, chunk);
-        4 * (p.total + p.feat + p.dflash_feat + p.ints) + 8 * p.tiles + p.staging
+        4 * (p.total + p.feat + p.dflash_feat + p.ints) + 8 * p.tiles + 8 * p.ktiles + p.staging
     }
 
     pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::bytes_for(m, chunk) - Scratch::slab_bytes(m, chunk) }
@@ -219,6 +307,7 @@ impl Scratch {
             + self.dflash_feat.as_ref().map_or(0, Buf::len)
             + self.ints.len()
             + self.tiles.len()
+            + self.ktiles.as_ref().map_or(0, Buf::len)
             + self.staging.len()
     }
 }
@@ -791,8 +880,8 @@ impl GpuModel<'_> {
         // before their matrices. SAME_X never spans h and hr. Set per block in the loop: the MTP draft block (il =
         // n_layer) is stored plain (`config::Hadamard::from_gguf`).
         let file_dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
-        let klsb_prefill = self.m.w.g.klsb().is_some() && g.supports_klsb();
-        let cpu_enabled = (c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu)) || klsb_prefill;
+        let klsb_grouped = g.supports_klsb() && g.supports_klsb_grouped();
+        let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
         let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
@@ -804,8 +893,12 @@ impl GpuModel<'_> {
             if !early_enabled || il >= c.n_layer || t * c.n_expert_used < 4 * c.n_expert {
                 return Vec::new();
             }
-            // KLSB-backed experts run on the CPU exact path in prefill, so they are never staged.
-            if cache.layer(il).is_none_or(|lx| lx.mats.iter().any(|m| m.has_klsb_side())) { return Vec::new(); }
+            // A mixed sidecar layer (or one without the exact grouped kernel) stays on the CPU exact path: never stage it.
+            if let Some(lx) = cache.layer(il) {
+                let any = lx.mats.iter().any(|m| m.has_klsb_side());
+                let all = lx.mats.iter().all(|m| m.has_klsb_side());
+                if any && !(all && klsb_grouped) { return Vec::new(); }
+            }
             let mut cold: Vec<_> = if predicted { cache.cold_experts(il) }
                 else { (0..c.n_expert).filter(|&e| cache.slot(il, e) < 0).collect() };
             let window = (STAGE_GROUPS * STAGE) as f64 * utilization;
@@ -816,18 +909,12 @@ impl GpuModel<'_> {
         };
         let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<()> {
             let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
+            let (idx_off, rec_off) = stage_side_layout(&lx.mats);
+            let section_len = pf.staging.len() / STAGE_GROUPS;
             g.copy_beside(&mut || {
                 for (j, grp) in experts.chunks(STAGE).enumerate() {
-                    for (name, mat) in MATS.iter().zip(&lx.mats) {
-                        let w = model.w.layer(il, name)?;
-                        let mut i = 0;
-                        for run in grp.chunk_by(|a, b| *b == a + 1) {
-                            let slice = &w.data[run[0] * mat.bytes..(run[0] + run.len()) * mat.bytes];
-                            g.htod(slice, &pf.staging, j * pf.staging.len() / STAGE_GROUPS + STAGE * mat.off + i * mat.bytes)?;
-                            crate::weights::cold(slice);
-                            i += run.len();
-                        }
-                    }
+                    let grp: Vec<(usize, usize)> = grp.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+                    stage_group_upload(&**g, model, il, &lx.mats, &grp, j * section_len, &pf.staging, &idx_off, &rec_off)?;
                 }
                 Ok(())
             })
@@ -842,14 +929,20 @@ impl GpuModel<'_> {
             };
             let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
-            let klsb_layer = self.cache.as_ref().and_then(|c| c.layer(il)).is_some_and(|lx| lx.mats.iter().any(|m| m.has_klsb_side()));
-            let early = if klsb_layer {
+            let (klsb_layer, klsb_gpu) = self.cache.as_ref().and_then(|c| c.layer(il)).map_or((false, false), |lx| {
+                let any = lx.mats.iter().any(|m| m.has_klsb_side());
+                let all = lx.mats.iter().all(|m| m.has_klsb_side());
+                (any, any && all && klsb_grouped)
+            });
+            let klsb_fallback = klsb_layer && !klsb_gpu;
+            let early = if klsb_fallback {
                 ahead.take();
                 Vec::new()
             } else if let Some(experts) = ahead.take() {
                 experts
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
-                let experts = plan_early(cache, il, t, cpu_frac, early_utilization, false);
+                let early_frac = if klsb_gpu { 0.0 } else { cpu_frac };
+                let experts = plan_early(cache, il, t, early_frac, early_utilization, false);
                 stage_early(cache, il, &experts)?;
                 experts
             } else {
@@ -1178,8 +1271,9 @@ impl GpuModel<'_> {
                 }
                 Ffn::Moe { router, shared, bias } => {
                     let k = c.n_expert_used;
+                    let layer_cpu = cpu_enabled && !klsb_gpu;
                     let ids_d = pf.ints.addr();
-                    let read = if cpu_enabled && fixed_cpu_frac != Some(0.0) {
+                    let read = if (layer_cpu && fixed_cpu_frac != Some(0.0)) || klsb_fallback {
                         g.begin_prefill_read(&pf.slab, 4 * l.h, t * ne)?
                     } else { None };
                     // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
@@ -1213,7 +1307,7 @@ impl GpuModel<'_> {
                     if let Some((timer, cpu_time)) = pending_timing.take() {
                         self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
                     }
-                    let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
+                    let cpu_frac = if layer_cpu { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                     let cache = self.cache.as_mut().unwrap();
                     cache.record_prompt(il, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
@@ -1222,19 +1316,36 @@ impl GpuModel<'_> {
                     for e in 0..c.n_expert { off[e + 1] += off[e]; }
                     let lx = cache.layer(il).unwrap();
                     let wa = cache.mat_addrs(lx);
+                    let side = cache.side_addrs(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let (mut missed, cpu_experts): (Vec<usize>, Vec<usize>) = if klsb_layer {
-                        // Sidecar-backed experts run through the CPU exact path (`cpu_moe::expert_rows`).
-                        (Vec::new(), (0..c.n_expert).filter(used).collect())
+                        if klsb_gpu {
+                            // Sidecar-backed experts run on the exact GPU grouped kernel: resident slots stay in place,
+                            // misses stage with their record/index streams; the CPU exact path is never split in.
+                            ((0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect(), Vec::new())
+                        } else {
+                            // Mixed sidecar layer or a backend without the exact grouped kernel: CPU exact fallback.
+                            (Vec::new(), (0..c.n_expert).filter(used).collect())
+                        }
                     } else {
                         let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
-                        let probe_cpu = cpu_enabled && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
+                        let probe_cpu = layer_cpu && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
                         let cpu_experts = split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_cpu_frac.is_some(), probe_cpu);
-                        if cpu_enabled && fixed_cpu_frac.is_none() && (!missed.is_empty() || !cpu_experts.is_empty()) {
+                        if layer_cpu && fixed_cpu_frac.is_none() && (!missed.is_empty() || !cpu_experts.is_empty()) {
                             self.cpu_unsampled = if cpu_experts.is_empty() { self.cpu_unsampled + 1 } else { 0 };
                         }
                         (missed, cpu_experts)
                     };
+                    if klsb_layer {
+                        let used_experts = (0..c.n_expert).filter(used).count();
+                        if klsb_gpu {
+                            crate::backend::klsb_gpu_prof::add_prefill_gpu(used_experts, missed.len());
+                            #[cfg(test)]
+                            TEST_KLSB_PREFILL_GPU_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            crate::backend::klsb_gpu_prof::add_prefill_cpu(cpu_experts.len());
+                        }
+                    }
                     let row_ranges = pack_expert_rows(&off, &cpu_experts);
                     let mut fill: Vec<_> = row_ranges.iter().map(|r| r.start).collect();
                     let (mut xrow, mut inv) = (vec![0i32; t * k], vec![0i32; t * k]);
@@ -1305,21 +1416,41 @@ impl GpuModel<'_> {
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
                     let half = |j: usize| j % STAGE_GROUPS * pf.staging.len() / STAGE_GROUPS;  // section j's offset
+                    let (stage_idx_off, stage_rec_off) = stage_side_layout(&lx.mats);
                     let ne0 = early_runs.len();
-                    let npin: Option<Vec<u64>> = if *ZERO_COPY {
+                    // Zero-copy reads raw Q4_0 bytes from the registered file: never for a sidecar layer (its record
+                    // and index streams are not registered), which stages both weights and sidecars.
+                    let npin: Option<Vec<u64>> = if *ZERO_COPY && !klsb_layer {
                         MATS.iter().map(|name| self.m.w.layer(il, name).ok().and_then(|w| g.host_ptr(w.data))).collect()
                     } else { None };
-                    let slot_at = |j: usize, i: usize| lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64);
+                    let slot_at = |j: usize, i: usize| -> ExpertSlot {
+                        let (mut w, mut rec, mut idx) = ([0u64; 3], [0u64; 3], [0u64; 3]);
+                        for mi in 0..3 {
+                            let m = &lx.mats[mi];
+                            w[mi] = sp + (half(j) + STAGE * m.off + i * m.bytes) as u64;
+                            if m.has_klsb_side() {
+                                rec[mi] = sp + (half(j) + stage_rec_off[mi] + i * m.side_rec_cap) as u64;
+                                idx[mi] = sp + (half(j) + stage_idx_off[mi] + i * m.side_idx_bytes) as u64;
+                            }
+                        }
+                        ExpertSlot { e: 0, pos: i, w, rec, idx }
+                    };
                     // A run's expert addresses: its weights in the registered file (STRATA_ZERO_COPY_EXPERTS) or its
                     // staging slot. Only experts missed at this layer read in place; the early (pre-staged) ones stay
                     // in their slots.
-                    let run_at = |j: usize, run: &[(usize, usize)]| -> Vec<(usize, [u64; 3])> {
-                        run.iter().map(|&(e, i)| (e, match &npin {
-                            Some(b) if j >= ne0 => [0, 1, 2].map(|mi| b[mi] + (e * lx.mats[mi].bytes) as u64),
-                            _ => slot_at(j, i),
-                        })).collect()
+                    let run_at = |j: usize, run: &[(usize, usize)]| -> Vec<ExpertSlot> {
+                        run.iter().map(|&(e, i)| {
+                            let mut s = slot_at(j, i);
+                            s.e = e;
+                            if let Some(b) = &npin {
+                                if j >= ne0 {
+                                    for mi in 0..3 { s.w[mi] = b[mi] + (e * lx.mats[mi].bytes) as u64; }
+                                }
+                            }
+                            s
+                        }).collect()
                     };
-                    let staged: Vec<Vec<(usize, [u64; 3])>> = early_runs.iter().enumerate()
+                    let staged: Vec<Vec<ExpertSlot>> = early_runs.iter().enumerate()
                         .map(|(j, run)| run_at(j, run))
                         .chain(missed.chunks(STAGE).enumerate()
                             .map(|(jj, grp)| run_at(ne0 + jj, &grp.iter().enumerate().map(|(i, &e)| (e, i)).collect::<Vec<_>>())))
@@ -1330,15 +1461,31 @@ impl GpuModel<'_> {
                     // step two before it (`beside`), so each copy has two steps of GEMMs to hide behind.
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
-                    let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
+                    let res: Vec<ExpertSlot> = (0..c.n_expert).filter(used)
                         .filter(|e| cpu_experts.binary_search(e).is_err())
-                        .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, wa.map(|(w, st)| w + (s as usize * st) as u64))) }).collect();
-                    let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
+                        .filter_map(|e| {
+                            let s = cache.slot(il, e);
+                            (s >= 0).then(|| {
+                                let ss = s as usize;
+                                let mut w = [0u64; 3];
+                                let mut rec = [0u64; 3];
+                                let mut idx = [0u64; 3];
+                                for mi in 0..3 {
+                                    w[mi] = wa[mi].0 + (ss * wa[mi].1) as u64;
+                                    if side[mi].2 != 0 {
+                                        rec[mi] = side[mi].0 + (ss * side[mi].2) as u64;
+                                        idx[mi] = side[mi].1 + (ss * side[mi].2) as u64;
+                                    }
+                                }
+                                ExpertSlot { e, pos: 0, w, rec, idx }
+                            })
+                        }).collect();
+                    let total = res.iter().map(|r| off[r.e + 1] - off[r.e]).sum::<usize>().max(1);
                     let mut chunks = vec![Vec::new(); ns];
                     let mut acc = 0;
                     for &r in &res {
                         chunks[(acc * ns / total).min(ns - 1)].push(r);
-                        acc += off[r.0 + 1] - off[r.0];
+                        acc += off[r.e + 1] - off[r.e];
                     }
                     let mut chunks = chunks.into_iter();
                     let mut groups = vec![];
@@ -1351,31 +1498,51 @@ impl GpuModel<'_> {
                         steps.push((g0..groups.len(), (s < staged.len()).then_some(s)));
                     }
                     let mut tiles = Vec::new();
-                    let push = |tiles: &mut Vec<u64>, grp: &[(usize, [u64; 3])], mi: usize, base: usize| {
-                        let start = tiles.len() / 2;
-                        for &(e, w) in grp {
+                    let mut ktiles = Vec::new();
+                    let push = |tiles: &mut Vec<u64>, ktiles: &mut Vec<u64>, grp: &[ExpertSlot], mi: usize, base: usize| {
+                        let start = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
+                        for slot in grp {
+                            let e = slot.e;
                             for m0 in row_ranges[e].clone().step_by(GEMM_BM) {
-                                tiles.extend([w[mi], (m0 - base) as u64 | (GEMM_BM.min(row_ranges[e].end - m0) as u64) << 32]);
+                                let mc = (m0 - base) as u64 | (GEMM_BM.min(row_ranges[e].end - m0) as u64) << 32;
+                                if klsb_layer {
+                                    ktiles.extend([slot.w[mi], slot.rec[mi], slot.idx[mi], mc]);
+                                } else {
+                                    tiles.extend([slot.w[mi], mc]);
+                                }
                             }
                         }
-                        (start, tiles.len() / 2 - start)
+                        let end = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
+                        (start, end - start)
                     };
                     // Per step: the gate and up tiles of all its groups (one launch each: more blocks, less tail), then
                     // per group its down tiles and the slot rows lo..hi it covers. The down GEMM reads rows lo..hi of
                     // `ge` only, so its tiles count from lo and it quantizes just those rows.
                     let mut spans = Vec::new();
                     for (gs, _) in &steps {
-                        let gu = [0, 1].map(|mi| { let s = tiles.len() / 2; for gi in gs.clone() { push(&mut tiles, &groups[gi], mi, 0); } (s, tiles.len() / 2 - s) });
+                        let gu = [0, 1].map(|mi| {
+                            let s = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
+                            for gi in gs.clone() { push(&mut tiles, &mut ktiles, &groups[gi], mi, 0); }
+                            let end = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
+                            (s, end - s)
+                        });
                         let downs: Vec<_> = gs.clone().filter(|&gi| !groups[gi].is_empty()).map(|gi| {
                             let grp = &groups[gi];
-                            let (lo, hi) = (row_ranges[grp[0].0].start, row_ranges[grp[grp.len() - 1].0].end);
-                            (push(&mut tiles, grp, 2, lo), lo, hi)
+                            let (lo, hi) = (row_ranges[grp[0].e].start, row_ranges[grp[grp.len() - 1].e].end);
+                            (push(&mut tiles, &mut ktiles, grp, 2, lo), lo, hi)
                         }).collect();
                         spans.push((gu, downs));
                     }
-                    anyhow::ensure!(8 * tiles.len() <= pf.tiles.len(), "prefill tile list overflow");
-                    g.put(&tiles, &pf.tiles, 0)?;
+                    if klsb_layer {
+                        let kbuf = pf.ktiles.as_ref().context("prefill KLSB tile list missing")?;
+                        anyhow::ensure!(8 * ktiles.len() <= kbuf.len(), "prefill KLSB tile list overflow");
+                        g.put(&ktiles, kbuf, 0)?;
+                    } else {
+                        anyhow::ensure!(8 * tiles.len() <= pf.tiles.len(), "prefill tile list overflow");
+                        g.put(&tiles, &pf.tiles, 0)?;
+                    }
                     let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
+                    let ktp = |s: usize| pf.ktiles.as_ref().unwrap().addr() + 32 * s as u64;
                     let xrow_d = pf.ints.addr() + 4 * (n * k) as u64;
                     let [mg, mu, md] = lx.mats;
                     // Gyro files: the routed experts read the rotated h and the rotated SwiGLU output (`config::Hadamard`).
@@ -1390,20 +1557,8 @@ impl GpuModel<'_> {
                     if !early.is_empty() { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
                         if npin.is_some() { return Ok(()); }
-                        let grp = &staged[j];
-                        for (name, mat) in MATS.iter().zip(&lx.mats) {
-                            let w = self.m.w.layer(il, name)?;
-                            let mut i = 0;
-                            for run in grp.chunk_by(|a, b| b.0 == a.0 + 1) {
-                                let e = run[0].0;
-                                let slice = &w.data[e * mat.bytes..(e + run.len()) * mat.bytes];
-                                g.htod(slice, &pf.staging, half(j) + STAGE * mat.off + i * mat.bytes)?;
-                                // Release cold streamed prefill experts from OS page cache when the model exceeds RAM.
-                                crate::weights::cold(slice);
-                                i += run.len();
-                            }
-                        }
-                        Ok(())
+                        let grp: Vec<(usize, usize)> = staged[j].iter().map(|s| (s.e, s.pos)).collect();
+                        stage_group_upload(&**g, model, il, &lx.mats, &grp, half(j), &pf.staging, &stage_idx_off, &stage_rec_off)
                     };
                     // `beside` starts a step's copies after the GEMMs before it. They queue last, so the GEMMs need not
                     // wait for the host to stage them.
@@ -1423,14 +1578,24 @@ impl GpuModel<'_> {
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
                             g.beside(&mut || {
                                 if gu[0].1 > 0 {
-                                    g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
-                                    gate_flags |= SAME_X;
-                                    g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(gu[1].0), &tiles[2 * gu[1].0..2 * (gu[1].0 + gu[1].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | gate_flags)?;
+                                    if klsb_layer {
+                                        g.klsb_gemm_grouped(mg.rows, mg.cols, ktp(gu[0].0), &ktiles[4 * gu[0].0..4 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, mg.scale, gate_flags)?;
+                                        gate_flags |= SAME_X;
+                                        g.klsb_gemm_grouped(mu.rows, mu.cols, ktp(gu[1].0), &ktiles[4 * gu[1].0..4 * (gu[1].0 + gu[1].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, mu.scale, 1 | gate_flags)?;
+                                    } else {
+                                        g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
+                                        gate_flags |= SAME_X;
+                                        g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(gu[1].0), &tiles[2 * gu[1].0..2 * (gu[1].0 + gu[1].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | gate_flags)?;
+                                    }
                                 }
                                 for &((s0, n0), lo, hi) in downs {
                                     let ge = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
                                     if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
-                                    g.gemm_grouped(md.ty, md.rows, md.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
+                                    if klsb_layer {
+                                        g.klsb_gemm_grouped(md.rows, md.cols, ktp(s0), &ktiles[4 * s0..4 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, md.scale, 0)?;
+                                    } else {
+                                        g.gemm_grouped(md.ty, md.rows, md.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
+                                    }
                                 }
                                 if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; } }
                                 Ok(())
@@ -1468,10 +1633,12 @@ impl GpuModel<'_> {
                     }
                     // "mo" is zero: hc_write clears it after use.
                     let fx = if ly.hc.is_some() { at(l.mo) } else { x };
+                    let next_klsb = klsb_grouped && cache.layer(il + 1)
+                        .is_some_and(|lx| lx.mats.iter().all(|m| m.has_klsb_side()));
                     if early_enabled && c.hadamard.is_none()
                         && self.layers.get(il + 1 - self.first).is_some_and(|next| matches!(next.ffn, Ffn::Moe { .. }))
-                        && MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
-                        let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
+                        && (next_klsb || MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data)))) {
+                        let frac = if cpu_enabled && !next_klsb { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
                         stage_early(cache, il + 1, &experts)?;
                         ahead = Some(experts);
@@ -1881,6 +2048,330 @@ mod tests {
         let path = std::env::temp_dir().join(format!("strata_prefill_slots_{}_{}.gguf", tag, std::process::id()));
         std::fs::write(&path, &gg).unwrap();
         TempFile(path)
+    }
+
+    /// Synthetic Q4_0 bytes plus KLSB v2 record/index streams for `rows * cols` elements (a multiple of 256).
+    fn synthetic_klsb_records(rows: usize, cols: usize, mut seed: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let elems = rows * cols;
+        assert_eq!(elems % 256, 0);
+        let nblocks = elems / 256;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut q4 = vec![0u8; elems / 32 * 18];
+        for g in 0..elems / 32 {
+            let d = 0.03125f32 * (1.0 + (rnd() % 8) as f32 * 0.25);
+            let bits = half::f16::from_f32(d).to_bits();
+            q4[g * 18] = bits as u8;
+            q4[g * 18 + 1] = (bits >> 8) as u8;
+            for i in 0..16 { q4[g * 18 + 2 + i] = (rnd() & 0xFF) as u8; }
+        }
+        let mut rec_stream = Vec::new();
+        let mut idx_bytes = Vec::new();
+        for b in 0..nblocks {
+            let mut bmp = [0u8; 32];
+            let mut lo = [0u8; 256];
+            let mut pool: Vec<u16> = Vec::new();
+            for local in 0..256 {
+                let global = b * 256 + local;
+                let group = global / 32;
+                let p = global % 32;
+                let qb = &q4[group * 18..group * 18 + 18];
+                let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+                let qn = if p < 16 { qb[2 + p] & 0x0F } else { qb[2 + p - 16] >> 4 };
+                let anchor = crate::klsb::bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);
+                if rnd() % 11 == 0 {
+                    bmp[local >> 3] |= 1 << (7 - (local & 7));
+                    lo[local] = (rnd() & 0xFF) as u8;
+                    pool.push(0x3C00u16.wrapping_add((rnd() % 0x0800) as u16));
+                } else {
+                    lo[local] = (rnd() & 0xFF) as u8;
+                    let _ = anchor;
+                }
+            }
+            idx_bytes.extend_from_slice(&(rec_stream.len() as u64).to_le_bytes());
+            rec_stream.extend_from_slice(&bmp);
+            rec_stream.extend_from_slice(&lo);
+            for v in &pool { rec_stream.extend_from_slice(&v.to_le_bytes()); }
+        }
+        (q4, rec_stream, idx_bytes)
+    }
+
+    fn align_up(v: usize, a: usize) -> usize { v.div_ceil(a) * a }
+
+    /// Write a tiny qwen3moe whose three routed-expert tensors are Q4_0 with a matching KLSB v2 sidecar, and return
+    /// `(gguf, klsb)` paths. The directory is removed by the caller.
+    fn write_synthetic_klsb_moe_gguf(dir: &std::path::Path, tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        const N: usize = 64;
+        const NE: usize = 4;
+        let mut kvs = Vec::new();
+        let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+        let u = |b: &mut Vec<u8>, k: &str, v: u32| w_kv(b, k, 4, &v.to_le_bytes());
+        let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+        s(&mut kvs, "general.architecture", "qwen3moe");
+        s(&mut kvs, "tokenizer.ggml.model", "gpt2");
+        u(&mut kvs, "qwen3moe.block_count", 1);
+        u(&mut kvs, "qwen3moe.embedding_length", N as u32);
+        u(&mut kvs, "qwen3moe.feed_forward_length", N as u32);
+        u(&mut kvs, "qwen3moe.attention.head_count", 1);
+        u(&mut kvs, "qwen3moe.attention.head_count_kv", 1);
+        u(&mut kvs, "qwen3moe.attention.key_length", N as u32);
+        w_kv(&mut kvs, "qwen3moe.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+        u(&mut kvs, "qwen3moe.expert_count", NE as u32);
+        u(&mut kvs, "qwen3moe.expert_used_count", 2);
+        u(&mut kvs, "qwen3moe.expert_feed_forward_length", N as u32);
+
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut n_tensors = 0u64;
+        let mut fseed = 5u32;
+        let mut f32_data = |dims: &[u64], scale: f32| -> Vec<u8> {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let mut v = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                fseed = fseed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let x = if scale == 0.0 { 1.0 } else { scale * ((fseed >> 8) as f32 / 16777216.0 * 2.0 - 1.0) };
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+            v
+        };
+        let mut add = |name: &str, dims: &[u64], ty: u32, data: &[u8]| {
+            w_s(&mut hdr, name);
+            hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(ty.to_le_bytes());
+            let off = body.len();
+            hdr.extend((off as u64).to_le_bytes());
+            body.extend_from_slice(data);
+            while body.len() % 32 != 0 { body.push(0); }
+            n_tensors += 1;
+        };
+        let n = N as u64;
+        add("token_embd.weight", &[n, 8], 0, &f32_data(&[n, 8], 0.02));
+        add("output_norm.weight", &[n], 0, &f32_data(&[n], 0.0));
+        add("output.weight", &[n, 8], 0, &f32_data(&[n, 8], 0.02));
+        add("blk.0.attn_norm.weight", &[n], 0, &f32_data(&[n], 0.0));
+        add("blk.0.ffn_norm.weight", &[n], 0, &f32_data(&[n], 0.0));
+        add("blk.0.attn_q_norm.weight", &[n], 0, &f32_data(&[n], 0.0));
+        add("blk.0.attn_k_norm.weight", &[n], 0, &f32_data(&[n], 0.0));
+        add("blk.0.attn_q.weight", &[n, n], 0, &f32_data(&[n, n], 0.01));
+        add("blk.0.attn_k.weight", &[n, n], 0, &f32_data(&[n, n], 0.01));
+        add("blk.0.attn_v.weight", &[n, n], 0, &f32_data(&[n, n], 0.01));
+        add("blk.0.attn_output.weight", &[n, n], 0, &f32_data(&[n, n], 0.01));
+        add("blk.0.ffn_gate_inp.weight", &[n, NE as u64], 0, &f32_data(&[n, NE as u64], 0.01));
+
+        let mut entries: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
+        for (name, seed) in [
+            ("blk.0.ffn_gate_exps.weight", 0x1111_2222u64),
+            ("blk.0.ffn_up_exps.weight", 0x3333_4444u64),
+            ("blk.0.ffn_down_exps.weight", 0x5555_6666u64),
+        ] {
+            let (q4, rec, idx) = synthetic_klsb_records(N * NE, N, seed);
+            add(name, &[n, n, NE as u64], 2, &q4);
+            entries.push((name.to_string(), rec, idx));
+        }
+
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(n_tensors.to_le_bytes());
+        gg.extend(12u64.to_le_bytes());
+        gg.extend(kvs);
+        gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        gg.extend(body);
+
+        let dims = [n, n, NE as u64];
+        let entry_len = |name: &str| 4 + 8 + 8 * dims.len() + 48 + name.len();
+        let total_entry: usize = entries.iter().map(|(name, _, _)| entry_len(name)).sum();
+        let data_off = align_up(20 + total_entry, 256);
+        let mut placements = Vec::new();
+        let mut off = data_off;
+        for (_, rec, idx) in &entries {
+            off = align_up(off, 8);
+            let rec_off = off;
+            off += rec.len();
+            off = align_up(off, 8);
+            let idx_off = off;
+            off += idx.len();
+            placements.push((rec_off, idx_off));
+        }
+        let total = align_up(off, 8);
+        let mut file = Vec::new();
+        file.extend(b"KLSB");
+        file.extend(2u32.to_le_bytes());
+        file.extend((entries.len() as u32).to_le_bytes());
+        file.extend((data_off as u64).to_le_bytes());
+        for ((name, rec, _), (rec_off, idx_off)) in entries.iter().zip(&placements) {
+            file.extend((name.len() as u16).to_le_bytes());
+            file.extend([dims.len() as u8, 0]);
+            file.extend((n * n * NE as u64).to_le_bytes());
+            for &d in &dims { file.extend(d.to_le_bytes()); }
+            file.extend((*rec_off as u64).to_le_bytes());
+            file.extend((*idx_off as u64).to_le_bytes());
+            file.extend(0u64.to_le_bytes());
+            file.extend(0u64.to_le_bytes());
+            file.extend((rec.len() as u64).to_le_bytes());
+            file.extend(0u64.to_le_bytes());
+            file.extend(name.as_bytes());
+        }
+        assert!(file.len() <= data_off);
+        file.resize(data_off, 0);
+        for ((_, rec, idx), (rec_off, idx_off)) in entries.iter().zip(&placements) {
+            file.resize(*rec_off, 0);
+            file.extend_from_slice(rec);
+            file.resize(*idx_off, 0);
+            file.extend_from_slice(idx);
+        }
+        file.resize(total, 0);
+
+        let gguf = dir.join(format!("klsb_moe_{tag}_{}.gguf", std::process::id()));
+        let klsb = dir.join(format!("klsb_moe_{tag}_{}.klsb", std::process::id()));
+        std::fs::write(&gguf, &gg).unwrap();
+        std::fs::write(&klsb, &file).unwrap();
+        (gguf, klsb)
+    }
+
+    /// Exact grouped KLSB prefill against the CPU exact reference (`cpu_moe::expert_rows`) on a synthetic KLSB MoE
+    /// GGUF, multi-token and multi-expert, mixing resident cache slots with sidecar staging.
+    #[test]
+    fn klsb_moe_grouped_prefill_matches_cpu_exact() {
+        let dir = std::env::temp_dir().join(format!("strata_klsb_prefill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "grouped");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let Ok(gpu) = crate::backend::open(Some("cuda"), 0) else {
+            crate::say!("skipping synthetic KLSB MoE grouped prefill test: no CUDA device");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let g: &dyn Backend = &*gpu;
+        let cache = crate::expert_cache::ExpertCache::new(&m, g, 64 << 20, 0, 0..1).unwrap();
+        let lx = cache.layer(0).unwrap();
+        let mats = lx.mats;
+        let wa = cache.mat_addrs(lx);
+        let side = cache.side_addrs(lx);
+        assert!(mats.iter().all(|m| m.has_klsb_side()), "synthetic experts must be sidecar-backed");
+
+        // Experts 0,1 from cache slots; experts 2,3 copied into a staging section with the prefill layout.
+        let (stage_idx, stage_rec) = super::stage_side_layout(&mats);
+        let bytes = mats.map(|m| m.bytes);
+        let sides = mats.map(|m| m.has_klsb_side().then_some((m.side_idx_bytes, m.side_rec_cap)));
+        let staging_bytes = super::stage_section_bytes(&bytes, sides);
+        let staging = g.zeros::<u8>(staging_bytes).unwrap();
+        super::stage_group_upload(g, &m, 0, &mats, &[(2, 0), (3, 1)], 0, &staging, &stage_idx, &stage_rec).unwrap();
+        g.sync().unwrap();
+
+        let c = &m.cfg;
+        let (t, k, ne, ff) = (24usize, 2usize, c.n_embd, c.n_ff_exp);
+        let mut ids = Vec::with_capacity(t * k);
+        for ti in 0..t {
+            ids.push(0u32);
+            ids.push(((ti % 3) + 1) as u32);
+        }
+        let mut off = vec![0usize; c.n_expert + 1];
+        for &e in &ids { off[e as usize + 1] += 1; }
+        for e in 0..c.n_expert { off[e + 1] += off[e]; }
+        let row_ranges: Vec<_> = off.windows(2).map(|p| p[0]..p[1]).collect();
+        let mut fill: Vec<_> = row_ranges.iter().map(|r| r.start).collect();
+        let (mut xrow, mut inv) = (vec![0i32; t * k], vec![0i32; t * k]);
+        for (i, &e) in ids.iter().enumerate() {
+            let slot = &mut fill[e as usize];
+            xrow[*slot] = (i / k) as i32;
+            inv[i] = *slot as i32;
+            *slot += 1;
+        }
+        let hs: Vec<Vec<f32>> = (0..t).map(|ti| (0..ne).map(|j| (((ti * 17 + j * 29) % 101) as f32 - 50.0) * 0.011).collect()).collect();
+        let hs_flat: Vec<f32> = hs.iter().flat_map(|v| v.iter().copied()).collect();
+        let x_buf = g.zeros::<f32>(t * ne).unwrap();
+        g.put(&hs_flat, &x_buf, 0).unwrap();
+        let xrow_buf = g.zeros::<i32>(t * k).unwrap();
+        g.put(&xrow, &xrow_buf, 0).unwrap();
+
+        let slot_for = |e: usize| -> ([u64; 3], [u64; 3], [u64; 3]) {
+            let (mut w, mut rec, mut idx) = ([0u64; 3], [0u64; 3], [0u64; 3]);
+            for mi in 0..3 {
+                if e < 2 {
+                    let s = cache.slot(0, e) as usize;
+                    w[mi] = wa[mi].0 + (s * wa[mi].1) as u64;
+                    rec[mi] = side[mi].0 + (s * side[mi].2) as u64;
+                    idx[mi] = side[mi].1 + (s * side[mi].2) as u64;
+                } else {
+                    let p = e - 2;
+                    w[mi] = staging.addr() + (super::STAGE * mats[mi].off + p * mats[mi].bytes) as u64;
+                    rec[mi] = staging.addr() + (stage_rec[mi] + p * mats[mi].side_rec_cap) as u64;
+                    idx[mi] = staging.addr() + (stage_idx[mi] + p * mats[mi].side_idx_bytes) as u64;
+                }
+            }
+            (w, rec, idx)
+        };
+        let build_tiles = |mi: usize| -> Vec<u64> {
+            let mut out = Vec::new();
+            for e in 0..c.n_expert {
+                let r = row_ranges[e].clone();
+                if r.is_empty() { continue; }
+                let (w, rec, idx) = slot_for(e);
+                for m0 in r.clone().step_by(crate::backend::GEMM_BM) {
+                    let cnt = crate::backend::GEMM_BM.min(r.end - m0);
+                    out.extend([w[mi], rec[mi], idx[mi], m0 as u64 | ((cnt as u64) << 32)]);
+                }
+            }
+            out
+        };
+        let run = |mi: usize, x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, scale: f32, act: i32| {
+            let tiles = build_tiles(mi);
+            let tb = g.zeros::<u64>(tiles.len()).unwrap();
+            g.put(&tiles, &tb, 0).unwrap();
+            g.klsb_gemm_grouped(mats[mi].rows, mats[mi].cols, tb.addr(), &tiles, x, x_stride, t, xrow, y, y_stride, scale, act).unwrap();
+        };
+        let ge = g.zeros::<f32>(t * k * ff).unwrap();
+        let ye = g.zeros::<f32>(t * k * ne).unwrap();
+        run(0, x_buf.addr(), ne, xrow_buf.addr(), ge.addr(), ff, mats[0].scale, 0);
+        run(1, x_buf.addr(), ne, xrow_buf.addr(), ge.addr(), ff, mats[1].scale, 1);
+        run(2, ge.addr(), ff, 0, ye.addr(), ne, mats[2].scale, 0);
+        g.sync().unwrap();
+        let got: Vec<f32> = g.get(&ye, 0, t * k * ne).unwrap();
+        let pairs: Vec<(usize, usize, f32)> = ids.iter().enumerate().map(|(i, &e)| (i / k, e as usize, 0.0)).collect();
+        let want = crate::cpu_moe::expert_rows(&m, 0, &hs, &pairs);
+        assert_eq!(want.len(), t * k * ne);
+        for (i, w) in want.chunks_exact(ne).enumerate() {
+            let row = inv[i] as usize;
+            for r in 0..ne {
+                assert_eq!(got[row * ne + r].to_bits(), w[r].to_bits(), "pair {i} row {r}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end GPU prefill on the synthetic KLSB MoE GGUF reaches the exact grouped path (not CPU routing).
+    #[test]
+    fn klsb_moe_gpu_prefill_uses_exact_grouped_path() {
+        let dir = std::env::temp_dir().join(format!("strata_klsb_prefill_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "e2e");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let Ok(gpu) = crate::backend::open(Some("cuda"), 0) else {
+            crate::say!("skipping synthetic KLSB MoE prefill test: no CUDA device");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        super::TEST_KLSB_PREFILL_GPU_LAYERS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut gm = GpuModel::load(&m, gpu, 32, 4, 0, 0).unwrap();
+        gm.short = 1;
+        let logits = gm.prefill(&[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(logits.len(), m.cfg.n_vocab);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert!(super::TEST_KLSB_PREFILL_GPU_LAYERS.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+            "two prefill chunks should each route the KLSB MoE layer through the exact GPU kernel");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

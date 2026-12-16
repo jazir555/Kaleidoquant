@@ -1,0 +1,81 @@
+#version 460
+// Exact KLSB grouped prefill GEMM: tiles is a device array of four u64 per tile
+// [q4, rec, idx, m0 | cnt << 32]. Positions m0 .. m0+cnt read x row xrow[p] (or p) and write y row p.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "klsb.glsl"
+
+layout(push_constant) uniform P {
+    U64 tiles;
+    F32 x; uint x_stride;
+    I32 xrow;
+    F32 y; uint y_stride; uint rows; uint cols;
+    float scale; int act;
+} p;
+
+shared float ksh[8u * 8u * 32u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u, lane = tid & 31u;
+    uint t = gl_WorkGroupID.z;
+    U64 tp = U64(uint64_t(p.tiles) + uint64_t(t) * 32u);
+    uint64_t q4a = tp.v[0];
+    uint64_t reca = tp.v[1];
+    uint64_t idxa = tp.v[2];
+    uint64_t mc = tp.v[3];
+    uint m0 = uint(mc);
+    uint cnt = uint(mc >> 32u);
+    uint c0 = gl_WorkGroupID.y * 8u;
+    uint row = gl_WorkGroupID.x * 8u + warp;
+    bool live = row < p.rows && c0 < cnt;
+    uint num = live ? min(8u, cnt - c0) : 0u;
+    float acc[8];
+    [[unroll]] for (uint c = 0u; c < 8u; c++) acc[c] = 0.0;
+    if (live) {
+        uint ng = p.cols >> 5u;
+        uint64_t row_off = uint64_t(row) * uint64_t(ng) * 18u;
+        U8 rec = U8(reca);
+        U64 idx = U64(idxa);
+        for (uint g = 0u; g < ng; g++) {
+            U8 qb = U8(q4a + row_off + uint64_t(g) * 18u);
+            uint64_t sflat = uint64_t(row) * uint64_t(p.cols) + uint64_t(g) * 32u;
+            float wv = klsb_w_lane(qb, rec, idx, sflat, 0u, 0u, lane);
+            uint xo = g * 32u + lane;
+            [[unroll]] for (uint c = 0u; c < 8u; c++) {
+                if (c < num) {
+                    uint pos = m0 + c0 + c;
+                    uint xr = (uint64_t(p.xrow) != 0u) ? uint(p.xrow.v[pos]) : pos;
+                    F32 xrow = F32(uint64_t(p.x) + uint64_t(xr) * uint64_t(p.x_stride) * 4u);
+                    float xv = klsb_round_f32_to_bf16(xrow.v[xo]);
+                    precise float prod = wv * xv;
+                    precise float next = acc[c] + prod;
+                    acc[c] = next;
+                }
+            }
+        }
+        [[unroll]] for (uint c = 0u; c < 8u; c++)
+            if (c < num) ksh[(warp * 8u + c) * 32u + lane] = acc[c];
+    }
+    barrier();
+    if (live && lane == 0u) {
+        [[unroll]] for (uint c = 0u; c < 8u; c++) {
+            if (c < num) {
+                float pv[32];
+                [[unroll]] for (uint i = 0u; i < 32u; i++) pv[i] = ksh[(warp * 8u + c) * 32u + i];
+                float res = klsb_reduce_tree(pv);
+                precise float v = res * p.scale;
+                F32 yptr = F32(uint64_t(p.y) + (uint64_t(m0 + c0 + c) * uint64_t(p.y_stride) + uint64_t(row)) * 4u);
+                if (p.act == 0) yptr.v[0] = v;
+                else if (p.act == 1) {
+                    precise float sv = silu(yptr.v[0]);
+                    precise float ov = sv * v;
+                    yptr.v[0] = ov;
+                } else {
+                    precise float av = yptr.v[0] + v;
+                    yptr.v[0] = av;
+                }
+            }
+        }
+    }
+}

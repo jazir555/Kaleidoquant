@@ -5,6 +5,65 @@ use crate::quant::GgmlType;
 use crate::weights::Tensor;
 use std::any::Any;
 
+/// GPU-side exact-KLSB counters (`STRATA_KLSB_PROF=1`): sidecar upload bytes, mapped-host fallbacks, exact kernel
+/// launches/elements and prefill routing. Off unless enabled, and only touched at launch/upload boundaries.
+pub mod klsb_gpu_prof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::LazyLock;
+
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_KLSB_PROF").as_deref() == Ok("1"));
+    static SIDECAR_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+    static MAPPED_HOST_FALLBACK_BYTES: AtomicU64 = AtomicU64::new(0);
+    static EXACT_LAUNCHES: AtomicU64 = AtomicU64::new(0);
+    static EXACT_ELEMS: AtomicU64 = AtomicU64::new(0);
+    static PREFILL_GPU_LAYERS: AtomicU64 = AtomicU64::new(0);
+    static PREFILL_CPU_LAYERS: AtomicU64 = AtomicU64::new(0);
+    static PREFILL_GPU_EXPERTS: AtomicU64 = AtomicU64::new(0);
+    static PREFILL_CPU_EXPERTS: AtomicU64 = AtomicU64::new(0);
+    static PREFILL_GPU_MISSED: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub fn enabled() -> bool { *ENABLED }
+    #[inline] pub fn add_sidecar_upload(bytes: usize) { if *ENABLED { SIDECAR_UPLOAD_BYTES.fetch_add(bytes as u64, Relaxed); } }
+    #[inline] pub fn add_mapped_fallback(bytes: usize) { if *ENABLED { MAPPED_HOST_FALLBACK_BYTES.fetch_add(bytes as u64, Relaxed); } }
+    #[inline] pub fn add_exact_kernel(elems: u64) {
+        if *ENABLED {
+            EXACT_LAUNCHES.fetch_add(1, Relaxed);
+            EXACT_ELEMS.fetch_add(elems, Relaxed);
+        }
+    }
+    #[inline] pub fn add_prefill_gpu(experts: usize, missed: usize) {
+        if *ENABLED {
+            PREFILL_GPU_LAYERS.fetch_add(1, Relaxed);
+            PREFILL_GPU_EXPERTS.fetch_add(experts as u64, Relaxed);
+            PREFILL_GPU_MISSED.fetch_add(missed as u64, Relaxed);
+        }
+    }
+    #[inline] pub fn add_prefill_cpu(experts: usize) {
+        if *ENABLED {
+            PREFILL_CPU_LAYERS.fetch_add(1, Relaxed);
+            PREFILL_CPU_EXPERTS.fetch_add(experts as u64, Relaxed);
+        }
+    }
+    pub fn dump() -> String {
+        format!(
+            "klsb_gpu_prof enabled={} sidecar_upload_bytes={} mapped_host_fallback_bytes={} \
+             exact_launches={} exact_elems={} prefill_klsb_gpu_layers={} prefill_klsb_gpu_experts={} \
+             prefill_klsb_gpu_missed={} prefill_klsb_cpu_layers={} prefill_klsb_cpu_experts={}",
+            *ENABLED, SIDECAR_UPLOAD_BYTES.load(Relaxed), MAPPED_HOST_FALLBACK_BYTES.load(Relaxed),
+            EXACT_LAUNCHES.load(Relaxed), EXACT_ELEMS.load(Relaxed),
+            PREFILL_GPU_LAYERS.load(Relaxed), PREFILL_GPU_EXPERTS.load(Relaxed), PREFILL_GPU_MISSED.load(Relaxed),
+            PREFILL_CPU_LAYERS.load(Relaxed), PREFILL_CPU_EXPERTS.load(Relaxed),
+        )
+    }
+    pub fn print() { if *ENABLED { eprintln!("{}", dump()); } }
+    pub fn reset() {
+        for c in [&SIDECAR_UPLOAD_BYTES, &MAPPED_HOST_FALLBACK_BYTES, &EXACT_LAUNCHES, &EXACT_ELEMS,
+                  &PREFILL_GPU_LAYERS, &PREFILL_CPU_LAYERS, &PREFILL_GPU_EXPERTS, &PREFILL_CPU_EXPERTS,
+                  &PREFILL_GPU_MISSED] { c.store(0, Relaxed); }
+    }
+}
+
 /// Blocks per head in decode attention (positions split across them). Scratch sizes depend on it.
 pub const ATT_SPLITS: usize = 32;
 /// Splits of the one-head-per-block decode attention used below ATT_GQA_MIN positions.
@@ -736,6 +795,18 @@ pub trait Backend: Send {
                     x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, act)
     }
+    /// Whether `klsb_gemm_grouped` is available (CUDA): exact KLSB routed-expert prefill runs on the GPU.
+    fn supports_klsb_grouped(&self) -> bool { false }
+    /// Exact KLSB grouped prefill GEMM over sidecar-backed Q4_0 expert tiles: like `gemm_grouped`, but `tiles` is a
+    /// device array of four u64 per tile: `[q4, rec, idx, m0 | cnt << 32]`, where `rec`/`idx` are the slot's rebased
+    /// sidecar streams. `scale` applies at the end of each dot, `act` as in `gemm`.
+    #[allow(clippy::too_many_arguments)]
+    fn klsb_gemm_grouped(&self, _rows: usize, _cols: usize, _tiles: u64, _tiles_host: &[u64],
+                         _x: u64, _x_stride: usize, _n_x: usize, _xrow: u64, _y: u64, _y_stride: usize,
+                         _scale: f32, _act: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: exact KLSB grouped prefill GEMM not implemented", self.name())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                          scale: f32, qm: u64, mw: usize, sink: u64, win: usize, _pos: usize) -> anyhow::Result<()> {

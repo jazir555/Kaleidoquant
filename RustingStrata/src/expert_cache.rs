@@ -89,9 +89,27 @@ fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize) 
     Ok(Some(SideNeed { blocks: blocks as usize, idx_bytes: blocks as usize * 8, rec_cap }))
 }
 
-/// Upload one expert's KLSB record slice and rebased index into the sidecar sections of its pool slot.
-fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
-                      n_expert: usize, dst: &Buf, dst_off: usize) -> anyhow::Result<()> {
+/// Per-matrix expert sidecar need of layer `il` (index bytes, maximum record bytes, sidecar blocks): a non-fallible
+/// view of the geometry `ExpertCache::new_in` validates, for sizing prefill staging without a device or cache.
+pub(crate) fn klsb_layer_side_needs(m: &Model, il: usize) -> [Option<(usize, usize, usize)>; 3] {
+    let n = m.cfg.n_expert;
+    let mut out = [None; 3];
+    for (i, name) in MATS.iter().enumerate() {
+        let Ok(whole) = m.w.layer(il, name) else { continue };
+        let t = whole.expert(0, n);
+        if t.ty != GgmlType::Q4_0 { continue; }
+        let mat = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off: 0, bytes: t.data.len(), scale: t.scale, ..MAT_EMPTY };
+        if let Ok(Some(s)) = klsb_side_need(m, il, name, &mat, n) {
+            out[i] = Some((s.idx_bytes, s.rec_cap, s.blocks));
+        }
+    }
+    out
+}
+
+/// Upload one expert's KLSB record slice and rebased index at explicit destination offsets (pool slots or prefill
+/// staging sections).
+pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
+                                    n_expert: usize, dst: &Buf, idx_off: usize, rec_off: usize) -> anyhow::Result<()> {
     let whole = m.w.layer(il, name)?;
     let ks = m.klsb_slice(&whole).with_context(|| format!("klsb: sidecar slice missing for blk.{il}.{name}"))?;
     let elems = (mat.rows as u64) * (mat.cols as u64);
@@ -106,16 +124,25 @@ fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: 
     let rs = usize::try_from(start).context("klsb: record offset overflow")?;
     let re = usize::try_from(end).context("klsb: record end overflow")?;
     let rec = rec_all.get(rs..re).context("klsb: expert record slice out of range")?;
-    anyhow::ensure!(rec.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds pool capacity {}", rec.len(), mat.side_rec_cap);
+    anyhow::ensure!(rec.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds capacity {}", rec.len(), mat.side_rec_cap);
     let mut idx_buf = Vec::with_capacity(mat.side_blocks * 8);
     for i in 0..blocks {
         let v = klsb_idx_at(idx, b0 + i)?.checked_sub(start).context("klsb: expert index below record base")?;
         idx_buf.extend_from_slice(&v.to_le_bytes());
     }
-    anyhow::ensure!(idx_buf.len() <= mat.side_idx_bytes, "klsb: expert index exceeds pool capacity");
-    gpu.htod(rec, dst, dst_off + mat.side_rec_off)?;
-    gpu.htod(&idx_buf, dst, dst_off + mat.side_idx_off)?;
+    anyhow::ensure!(idx_buf.len() <= mat.side_idx_bytes, "klsb: expert index exceeds capacity");
+    anyhow::ensure!(rec_off.checked_add(rec.len()).is_some_and(|e| e <= dst.len()), "klsb: expert record exceeds destination buffer");
+    anyhow::ensure!(idx_off.checked_add(idx_buf.len()).is_some_and(|e| e <= dst.len()), "klsb: expert index exceeds destination buffer");
+    gpu.htod(rec, dst, rec_off)?;
+    gpu.htod(&idx_buf, dst, idx_off)?;
+    crate::backend::klsb_gpu_prof::add_sidecar_upload(rec.len() + idx_buf.len());
     Ok(())
+}
+
+/// Upload one expert's KLSB record slice and rebased index into the sidecar sections of its pool slot.
+fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
+                      n_expert: usize, dst: &Buf, dst_off: usize) -> anyhow::Result<()> {
+    upload_klsb_expert_at(m, gpu, il, name, mat, e, n_expert, dst, dst_off + mat.side_idx_off, dst_off + mat.side_rec_off)
 }
 
 pub struct LayerExperts {

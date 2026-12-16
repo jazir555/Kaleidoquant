@@ -1,0 +1,63 @@
+#version 460
+// Exact KLSB indexed-row GEMV: y[t * rows + i] = dot(W[ids[i]], x[t]) * scale.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "klsb.glsl"
+
+layout(push_constant) uniform P {
+    U8 q4; U8 rec; U64 idx;
+    uint64_t elem_base; uint64_t block_base;
+    I32 ids;
+    F32 x; uint x_stride; uint nt;
+    F32 y; uint rows; uint cols;
+    float scale;
+} p;
+
+shared float ksh[8u * 8u * 32u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u, lane = tid & 31u;
+    uint i = gl_WorkGroupID.x * 8u + warp;
+    uint t0 = gl_WorkGroupID.y * 8u;
+    uint num = (t0 < p.nt) ? min(8u, p.nt - t0) : 0u;
+    int rid = (i < p.rows) ? p.ids.v[i] : -1;
+    bool live = i < p.rows && rid >= 0 && num > 0u;
+    uint row = uint(rid);
+    float acc[8];
+    [[unroll]] for (uint c = 0u; c < 8u; c++) acc[c] = 0.0;
+    if (live) {
+        uint ng = p.cols >> 5u;
+        uint64_t row_off = uint64_t(row) * uint64_t(ng) * 18u;
+        for (uint g = 0u; g < ng; g++) {
+            U8 qb = U8(uint64_t(p.q4) + row_off + uint64_t(g) * 18u);
+            uint64_t sflat = uint64_t(row) * uint64_t(p.cols) + uint64_t(g) * 32u;
+            float wv = klsb_w_lane(qb, p.rec, p.idx, sflat, p.elem_base, p.block_base, lane);
+            uint xo = g * 32u + lane;
+            [[unroll]] for (uint c = 0u; c < 8u; c++) {
+                if (c < num) {
+                    F32 xrow = F32(uint64_t(p.x) + uint64_t(t0 + c) * uint64_t(p.x_stride) * 4u);
+                    float xv = klsb_round_f32_to_bf16(xrow.v[xo]);
+                    precise float prod = wv * xv;
+                    precise float next = acc[c] + prod;
+                    acc[c] = next;
+                }
+            }
+        }
+        [[unroll]] for (uint c = 0u; c < 8u; c++)
+            if (c < num) ksh[(warp * 8u + c) * 32u + lane] = acc[c];
+    }
+    barrier();
+    if (live && lane == 0u) {
+        [[unroll]] for (uint c = 0u; c < 8u; c++) {
+            if (c < num) {
+                float pv[32];
+                [[unroll]] for (uint j = 0u; j < 32u; j++) pv[j] = ksh[(warp * 8u + c) * 32u + j];
+                float res = klsb_reduce_tree(pv);
+                precise float v = res * p.scale;
+                F32 yptr = F32(uint64_t(p.y) + (uint64_t(t0 + c) * uint64_t(p.rows) + uint64_t(i)) * 4u);
+                yptr.v[0] = v;
+            }
+        }
+    }
+}

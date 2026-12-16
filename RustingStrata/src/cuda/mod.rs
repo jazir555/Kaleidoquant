@@ -20,14 +20,14 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 103] = [
+pub(crate) const KERNELS: [&str; 104] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
-    "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant",
+    "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant", "klsb_gemm_grouped",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -1384,6 +1384,7 @@ impl Gpu {
             Err(e) => {
                 static WARN: std::sync::Once = std::sync::Once::new();
                 WARN.call_once(|| crate::say!("klsb: dense sidecar buffer did not fit in VRAM ({e:#}); using mapped host memory"));
+                crate::backend::klsb_gpu_prof::add_mapped_fallback(bytes);
                 Backend::alloc_host(self, bytes.max(1))
             }
         }
@@ -1403,6 +1404,7 @@ impl Gpu {
             w.ptr, side.rec.addr(), side.idx.addr(), side.elem_base, side.block_base,
             x, x_stride as i32, nt as i32, y, y_stride as i32, w.rows as i32, w.cols as i32,
             w.scale, act & 3);
+        crate::backend::klsb_gpu_prof::add_exact_kernel((w.rows as u64) * (w.cols as u64) * nt as u64);
         Ok(())
     }
 }
@@ -2045,6 +2047,8 @@ impl Backend for Gpu {
 
     fn supports_klsb(&self) -> bool { true }
 
+    fn supports_klsb_grouped(&self) -> bool { true }
+
     fn attach_klsb(&self, gt: &mut GpuTensor, ks: &crate::klsb::KlsbSlice<'_>) -> anyhow::Result<()> {
         if gt.ty != GgmlType::Q4_0 || gt.rows == 0 || gt.cols == 0 { return Ok(()); }
         let elems = (gt.rows as u64).checked_mul(gt.cols as u64).context("KLSB tensor element count overflow")?;
@@ -2076,6 +2080,7 @@ impl Backend for Gpu {
             let v = idx_at(block_base + b)?.checked_sub(rec_start).context("klsb: index below record base")?;
             idx_host.extend_from_slice(&v.to_le_bytes());
         }
+        crate::backend::klsb_gpu_prof::add_sidecar_upload(rec_host.len() + idx_host.len());
         let rec_buf = self.klsb_alloc(rec_host.len()).context("klsb: dense sidecar record buffer")?;
         self.htod(rec_host, &rec_buf, 0)?;
         let idx_buf = self.klsb_alloc(idx_host.len()).context("klsb: dense sidecar index buffer")?;
@@ -2154,6 +2159,31 @@ impl Backend for Gpu {
         launch!(self, "klsb_moe_gemv", cfg(grid, (32 * WPB) as u32, 0),
             w, stride as i64, rec0, idx0, ids, x, x_stride as i32, xg as i32,
             y, rows as i32, cols as i32, scale);
+        crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * k as u64);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn klsb_gemm_grouped(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+                         x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
+                         scale: f32, act: i32) -> anyhow::Result<()> {
+        anyhow::ensure!(cols % 32 == 0, "klsb exact grouped gemm: {cols} columns is not a multiple of 32");
+        anyhow::ensure!(tiles_host.len() % 4 == 0, "klsb exact grouped gemm: tile list of {} words is not a multiple of 4", tiles_host.len());
+        let n_tiles = tiles_host.len() / 4;
+        if n_tiles == 0 || rows == 0 || cols == 0 { return Ok(()); }
+        let max_cnt = tiles_host.chunks_exact(4).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
+        const WPB: usize = 8;
+        const NTW: usize = 8;
+        let chunks = max_cnt.div_ceil(NTW);
+        if chunks == 0 { return Ok(()); }
+        anyhow::ensure!(n_tiles <= 65535 && chunks <= 65535, "klsb exact grouped gemm: {} tiles / {} chunks", n_tiles, chunks);
+        let mut c = cfg((rows.div_ceil(WPB) as u32, chunks as u32), (32 * WPB) as u32, 0);
+        c.grid_dim.2 = n_tiles as u32;
+        launch!(self, "klsb_gemm_grouped", c,
+            tiles, x, x_stride as i32, xrow, y, y_stride as i32,
+            rows as i32, cols as i32, scale, act & 3);
+        let positions: u64 = tiles_host.chunks_exact(4).map(|t| (t[3] >> 32) as u64).sum();
+        crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
     }
 
@@ -3100,6 +3130,7 @@ mod tests {
         let f_dequant = module.load_function("klsb_dequant").unwrap();
         let f_moe = module.load_function("klsb_moe_gemv").unwrap();
         let f_gemv_rows = module.load_function("klsb_gemv_rows").unwrap();
+        let f_grouped = module.load_function("klsb_gemm_grouped").unwrap();
         let stream = ctx.new_stream().unwrap();
         let up_bytes = |data: &[u8]| -> CudaSlice<u8> {
             let s = stream.alloc_zeros::<u8>(data.len().max(1)).unwrap();
@@ -3305,6 +3336,69 @@ mod tests {
                 assert_eq!(my[j * 2 + r].to_bits(), want.to_bits(), "moe j={j} r={r}");
             }
         }
+
+        // Exact grouped prefill GEMM: two expert tiles over 14 expert-sorted positions (one tile over a 8-token chunk,
+        // one partial), xrow mapping repeated tokens, padded x/y strides, act 0 then act 1 (SwiGLU over the gate).
+        let (gr_q4, gr_rec, gr_idx, gr_w) = synthetic_klsb(2, 256, 0xCCCC_0001);
+        let (gu_q4, gu_rec, gu_idx, gu_w) = synthetic_klsb(2, 256, 0xDDDD_0002);
+        let (gr_q4_d, gr_rec_d, gr_idx_d) = (up_bytes(&gr_q4), up_bytes(&gr_rec), up_bytes(&gr_idx));
+        let (gu_q4_d, gu_rec_d, gu_idx_d) = (up_bytes(&gu_q4), up_bytes(&gu_rec), up_bytes(&gu_idx));
+        let (nt_g, xg_s, yg_s, rows_g, cols_g) = (5usize, 264usize, 3usize, 2usize, 256usize);
+        let gx: Vec<f32> = (0..nt_g * xg_s).map(|i| ((i * 43 % 103) as f32 - 51.0) * 0.015).collect();
+        let gx_d = up_f32(&gx);
+        let xrows: Vec<i32> = vec![4, 0, 2, 1, 4, 3, 0, 2, 1, 3, 0, 4, 1, 2];
+        let xrows_d = up_ids(&xrows);
+        let gscale = 0.75f32;
+        let gptr = |s: &CudaSlice<u8>| s.device_ptr(&stream).0;
+        let mk_tiles = |q: [u64; 2], r: [u64; 2], i: [u64; 2]| -> Vec<u64> {
+            vec![
+                q[0], r[0], i[0], 0u64 | (9u64 << 32),
+                q[1], r[1], i[1], 9u64 | (5u64 << 32),
+            ]
+        };
+        let run_grouped = |tiles: &CudaSlice<u8>, x: &CudaSlice<f32>, y: &CudaSlice<f32>, act: i32| {
+            let (tp, xp, xr, yp) = (gptr(tiles), x.device_ptr(&stream).0, gptr(&xrows_d), y.device_ptr(&stream).0);
+            let (xs32, ys32, r32, c32) = (xg_s as i32, yg_s as i32, rows_g as i32, cols_g as i32);
+            let mut b = stream.launch_builder(&f_grouped);
+            let _ = b.arg(&tp).arg(&xp).arg(&xs32).arg(&xr).arg(&yp).arg(&ys32).arg(&r32).arg(&c32).arg(&gscale).arg(&act);
+            let mut gc = super::cfg((rows_g.div_ceil(8) as u32, 2), 256, 0);
+            gc.grid_dim.2 = 2;
+            unsafe { b.launch(gc) }.unwrap();
+            stream.synchronize().unwrap();
+        };
+        let gate_t = mk_tiles([gptr(&gr_q4_d), gptr(&gu_q4_d)], [gptr(&gr_rec_d), gptr(&gu_rec_d)], [gptr(&gr_idx_d), gptr(&gu_idx_d)]);
+        let gate_t_d = up_bytes(unsafe { std::slice::from_raw_parts(gate_t.as_ptr() as *const u8, gate_t.len() * 8) });
+        let y_gate_d = stream.alloc_zeros::<f32>(xrows.len() * yg_s).unwrap();
+        run_grouped(&gate_t_d, &gx_d, &y_gate_d, 0);
+        let y_gate = down_f32(&y_gate_d, xrows.len() * yg_s);
+        for p in 0..xrows.len() {
+            let w = if p < 9 { &gr_w } else { &gu_w };
+            let xr = crate::klsb::bf16_round_vec(&gx[xrows[p] as usize * xg_s..xrows[p] as usize * xg_s + cols_g]);
+            for r in 0..rows_g {
+                let want = crate::klsb::exact_dot_row(&w[r * cols_g..(r + 1) * cols_g], &xr) * gscale;
+                assert_eq!(y_gate[p * yg_s + r].to_bits(), want.to_bits(), "grouped act0 p={p} r={r}");
+            }
+        }
+        // act 1: up tile list swaps the two expert matrices; y starts as the gate result.
+        let up_t = mk_tiles([gptr(&gu_q4_d), gptr(&gr_q4_d)], [gptr(&gu_rec_d), gptr(&gr_rec_d)], [gptr(&gu_idx_d), gptr(&gr_idx_d)]);
+        let up_t_d = up_bytes(unsafe { std::slice::from_raw_parts(up_t.as_ptr() as *const u8, up_t.len() * 8) });
+        let y_up_d = up_f32(&y_gate);
+        run_grouped(&up_t_d, &gx_d, &y_up_d, 1);
+        let y_up = down_f32(&y_up_d, xrows.len() * yg_s);
+        for p in 0..xrows.len() {
+            let w = if p < 9 { &gu_w } else { &gr_w };
+            let xr = crate::klsb::bf16_round_vec(&gx[xrows[p] as usize * xg_s..xrows[p] as usize * xg_s + cols_g]);
+            for r in 0..rows_g {
+                let up = crate::klsb::exact_dot_row(&w[r * cols_g..(r + 1) * cols_g], &xr) * gscale;
+                let want = crate::ops::silu(y_gate[p * yg_s + r]) * up;
+                assert_eq!(y_up[p * yg_s + r].to_bits(), want.to_bits(), "grouped act1 p={p} r={r}");
+            }
+        }
+        // act 2 adds the partial sum over the tile list into y.
+        let y_add_d = up_f32(&y_gate);
+        run_grouped(&gate_t_d, &gx_d, &y_add_d, 2);
+        let y_add = down_f32(&y_add_d, xrows.len() * yg_s);
+        for i in 0..y_add.len() { assert_eq!(y_add[i].to_bits(), (y_gate[i] + y_gate[i]).to_bits(), "grouped act2 i={i}"); }
     }
 
     /// Full-backend path: `Gpu::new` loads the new kernels and `gemm_dense`/`moe_gemv_klsb` dispatch through the
@@ -3747,8 +3841,8 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 601);
-        assert_eq!(sm70.len(), 529);
+        assert_eq!(sm80.len(), 602);
+        assert_eq!(sm70.len(), 530);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -3762,7 +3856,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 577);
+        assert_eq!(tu11x.len(), 578);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -4200,6 +4294,7 @@ static LIVE_GPUS: AtomicUsize = AtomicUsize::new(0);
 impl Drop for Gpu {
     fn drop(&mut self) {
         if *KPROF { kprof_dump(); }
+        crate::backend::klsb_gpu_prof::print();
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
             for (p, _, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
