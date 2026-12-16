@@ -2,6 +2,8 @@
 //! Mirrors llama.cpp `llama_model_deepseek41::load_arch_hparams` / `load_arch_tensors`.
 
 pub mod chat;
+pub mod engram;
+pub mod engram_mphf;
 pub mod forward;
 pub mod mat;
 pub mod ops;
@@ -133,8 +135,10 @@ impl DsConfig {
             let pad_id = u("engram.pad_token_id")?;
             ensure!(pad_id < token_map.len() && layers.iter().all(|&l| l < n_layer) && layers.windows(2).all(|w| w[0] < w[1]),
                 "engram layers or pad token out of range");
-            Some(EngramConfig { layers, ngram, heads_per_ngram: hpn, head_dim: u("embedding_length_per_layer_input")?,
-                multipliers: mult, offsets, primes, pad_id, token_map })
+            let engram = EngramConfig { layers, ngram, heads_per_ngram: hpn, head_dim: u("embedding_length_per_layer_input")?,
+                multipliers: mult, offsets, primes, pad_id, token_map };
+            engram.validate_metadata(n_layer).context("engram metadata validation")?;
+            Some(engram)
         } else { None };
 
         let emb = g.tensors.get("token_embd.weight").context("missing token_embd.weight")?;
@@ -260,6 +264,11 @@ impl DsConfig {
                     // attn_output_a is stored 2-D [4096, 8192] (llama.cpp reshapes it to [4096, 1024, 8]); the Engram table only needs enough rows.
                     let ok = if name == "per_layer_token_embd.weight" { t.dims[0] == dims[0] && t.dims[1] >= dims[1] } else { t.dims == dims };
                     if !ok { errs.push(format!("{name}: dims {:?}, expected {:?}", t.dims, dims)); }
+                    if name == "per_layer_token_embd.weight" && ok && let Some(en) = &self.engram {
+                        if let Err(e) = en.validate_table(t.dims[1] as usize, t.dims[0] as usize) {
+                            errs.push(format!("{name}: {e:#}"));
+                        }
+                    }
                     if let Err(e) = crate::quant::GgmlType::from_u32(t.ty) { errs.push(format!("{name}: {e}")); }
                 }
             }

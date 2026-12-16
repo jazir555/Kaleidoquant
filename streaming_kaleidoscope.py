@@ -81,6 +81,22 @@ def _load_lib():
     lib.q12h_decode_chunk.argtypes = [vp, ctypes.c_int64, vp]
     lib.klsb_encode_chunk.restype = ctypes.c_int
     lib.klsb_encode_chunk.argtypes = [vp, vp, vp, ctypes.c_int64, vp, vp, vp, vp, vp, vp]
+    try:
+        lib.klsb_encode_chunk_v4.restype = ctypes.c_int
+        lib.klsb_encode_chunk_v4.argtypes = [
+            vp, vp, vp, ctypes.c_int64, ctypes.c_int64,
+            vp, ctypes.c_int64, vp, vp, vp, vp,
+        ]
+    except AttributeError:
+        pass
+    try:
+        lib.klsb_encode_chunk_v4_pool.restype = ctypes.c_int
+        lib.klsb_encode_chunk_v4_pool.argtypes = [
+            vp, vp, vp, ctypes.c_int64, ctypes.c_int64,
+            vp, ctypes.c_int64, vp, vp, vp, vp,
+        ]
+    except AttributeError:
+        pass
     return lib
 
 
@@ -510,8 +526,12 @@ _KLSB_MAGIC = b"KLSB"
 _KLSB_VERSION = 1
 _KLSB_VERSION_V2 = 2
 _KLSB_VERSION_V3 = 3
+_KLSB_VERSION_V4 = 4
 _KLSB_BLOCK = 256
 _KLSB_HDR = struct.Struct("<4sIIQ")
+_KLSB_V4_FLAG_BITMAP = 1
+_KLSB_V4_FLAG_COMPACT_POOL = 2
+_KLSB_COMPACT_POOL_HDR = 3
 
 
 def _bf16_floor_f32bits(u):
@@ -575,10 +595,13 @@ def _klsb_encode_chunk_c(u16, d4bits, q4flat):
 
 
 def _klsb_encode_chunk(u16, d4bits, q4flat):
-    try:
-        return _klsb_encode_chunk_c(u16, d4bits, q4flat)
-    except (AttributeError, OSError):
-        pass
+    # The v4 symbol marks an up-to-date accelerator that also fixes v2 lex deltas;
+    # stale DLLs (pre-v3 experimental bits-space encoder) fall back to numpy.
+    if hasattr(LIB, "klsb_encode_chunk_v4"):
+        try:
+            return _klsb_encode_chunk_c(u16, d4bits, q4flat)
+        except (AttributeError, OSError):
+            pass
     return _klsb_encode_chunk_np(u16, d4bits, q4flat)
 
 
@@ -600,6 +623,140 @@ def _klsb_encode_chunk_np(u16, d4bits, q4flat):
     cnts = esc.reshape(-1, _KLSB_BLOCK).sum(axis=1)
     hi_b = u16[esc].astype('<u2').tobytes() if bool(esc.any()) else b""
     return lo_b, bitmap, cnts, hi_b, n_oow
+
+
+def _klsb_compact_pool_bytes(vals):
+    vals = np.ascontiguousarray(vals, dtype='<u2').reshape(-1)
+    n = int(vals.size)
+    if n == 0:
+        return b""
+    hi = ((vals >> 8) & np.uint16(0x7f)).astype(np.uint32)
+    base = int(hi.min())
+    mx = int(hi.max())
+    width = 0 if mx == base else (mx - base).bit_length()
+    header = (n & 0x1ff) | ((width & 7) << 9) | ((base & 0x7f) << 12)
+    signs = ((vals >> 15) & np.uint16(1)).astype(np.uint8)
+    sign_b = np.packbits(signs, bitorder='little').tobytes()
+    if width:
+        deltas = (hi - np.uint32(base)).astype(np.uint32)
+        bits = ((deltas[:, None] >> np.arange(width, dtype=np.uint32)) & 1).astype(np.uint8).reshape(-1)
+        hi_b = np.packbits(bits, bitorder='little').tobytes()
+    else:
+        hi_b = b""
+    low_b = (vals & np.uint16(0xff)).astype(np.uint8).tobytes()
+    return header.to_bytes(3, "little") + sign_b + hi_b + low_b
+
+
+def _klsb_encode_chunk_v4_c(u16, d4bits, q4flat, m_real, compact_pool=False):
+    m = int(u16.size)
+    nb = m // 256
+    rec_cap = nb * 800
+    rec_out = np.empty(rec_cap, dtype=np.uint8)
+    rec_sizes = np.empty(nb, dtype=np.int64)
+    out_rec_bytes = ctypes.c_int64(0)
+    out_oow = ctypes.c_int64(0)
+    out_exc = ctypes.c_int64(0)
+    u16c = np.ascontiguousarray(u16, dtype=np.uint16)
+    d4c = np.ascontiguousarray(d4bits, dtype=np.uint16)
+    q4c = np.ascontiguousarray(q4flat, dtype=np.int32)
+    fn = LIB.klsb_encode_chunk_v4_pool if compact_pool else LIB.klsb_encode_chunk_v4
+    rc = fn(
+        _ptr(u16c), _ptr(d4c), _ptr(q4c), m, int(m_real),
+        _ptr(rec_out), rec_cap, _ptr(rec_sizes), ctypes.byref(out_rec_bytes),
+        ctypes.byref(out_oow), ctypes.byref(out_exc))
+    if rc != 0:
+        raise k.CodecError(f"KLSB v4 C encode failed rc={rc}")
+    nbytes = int(out_rec_bytes.value)
+    return rec_out[:nbytes].tobytes(), rec_sizes, int(out_oow.value), int(out_exc.value)
+
+
+def _klsb_encode_chunk_v4_np(u16, d4bits, q4flat, m_real, compact_pool=False):
+    m = int(u16.size)
+    nb = m // 256
+    if m % 256 != 0 or m_real % 32 != 0 or m_real > m:
+        raise k.CodecError("KLSB v4: invalid chunk dimensions")
+    if np.any(d4bits[: m_real // 32] & 0x8000):
+        raise k.CodecError("KLSB: negative d4 scale")
+    if np.any(((d4bits[: m_real // 32] >> 10) & 0x1F) == 0x1F):
+        raise k.CodecError("KLSB: non-finite d4 scale")
+    valid = np.arange(m, dtype=np.int64) < int(m_real)
+    ll, lh = _klsb_bounds(d4bits, q4flat)
+    d32 = np.repeat(d4bits.view('<f2').astype(np.float32), 32)
+    lo_f = (q4flat.astype(np.float32) - np.float32(0.5)) * d32
+    anchor_bits = (_bf16_ceil_f32bits(lo_f.view(np.uint32)) >> 16).astype(np.uint16)
+    lw = k.bf16_to_lex(u16)
+    off = (lw - ll).astype(np.int32)
+    q0 = (q4flat == 0) & valid
+    out_of_range = (off < 0) | (off > 255)
+    cross = ((anchor_bits & np.uint16(0x8000)) != 0) & (off >= 0) & (
+        off.astype(np.int64) > (anchor_bits & np.uint16(0x7fff)).astype(np.int64))
+    exc = (~q0) & valid & (out_of_range | cross)
+    esc = q0 | exc
+    n_oow = int((((lw < ll) | (lw > lh)) & valid).sum())
+    lo_full = np.zeros(m, dtype=np.uint8)
+    real_non = (~esc) & valid
+    lo_full[real_non] = (off[real_non] & 0xFF).astype(np.uint8)
+    esc2 = esc.reshape(nb, 256)
+    exc2 = exc.reshape(nb, 256)
+    q0c = q0.reshape(nb, 256).sum(axis=1).astype(np.int64)
+    excc = exc2.sum(axis=1).astype(np.int64)
+    nesc = q0c + excc
+    rec_sizes = 256 + q0c + 2 * excc
+    starts = np.concatenate(([0], np.cumsum(rec_sizes)[:-1])).astype(np.int64)
+    out = np.empty(int(rec_sizes.sum()), dtype=np.uint8)
+    if int(excc.sum()):
+        erows, ecols = np.nonzero(exc2)
+        erank = np.arange(erows.size, dtype=np.int64) - np.repeat(np.cumsum(excc) - excc, excc)
+        out[starts[erows] + erank] = ecols.astype(np.uint8)
+    sel = ~esc2
+    losizes = (256 - nesc).astype(np.int64)
+    rrows, rcols = np.nonzero(sel)
+    if rrows.size:
+        lrank = np.arange(rrows.size, dtype=np.int64) - np.repeat(np.cumsum(losizes) - losizes, losizes)
+        lo_vals = lo_full.reshape(nb, 256)[sel]
+        out[starts[rrows] + excc[rrows] + lrank] = lo_vals
+    if int(nesc.sum()):
+        u2 = u16.reshape(nb, 256)
+        vals = u2[esc2]
+        pbase = np.repeat((starts + 256 - q0c).astype(np.int64), nesc)
+        prank = np.arange(vals.size, dtype=np.int64) - np.repeat(np.cumsum(nesc) - nesc, nesc)
+        pb = pbase + 2 * prank
+        out[pb] = (vals & 0xFF).astype(np.uint8)
+        out[pb + 1] = (vals >> 8).astype(np.uint8)
+    if not compact_pool:
+        return out.tobytes(), rec_sizes, n_oow, int(excc.sum())
+    # Repack each q0 record's raw pool into the compact per-block pool payload.
+    new_sizes = np.empty(nb, dtype=np.int64)
+    new_starts = np.empty(nb, dtype=np.int64)
+    parts = []
+    pos = 0
+    u2 = u16.reshape(nb, 256)
+    for b in range(nb):
+        raw_st = int(starts[b])
+        prefix_len = 256 - int(q0c[b])
+        new_starts[b] = pos
+        prefix = out[raw_st:raw_st + prefix_len].tobytes()
+        if int(nesc[b]):
+            vals = u2[b][esc2[b]]
+            payload = _klsb_compact_pool_bytes(vals)
+        else:
+            payload = b""
+        parts.append(prefix)
+        parts.append(payload)
+        blen = prefix_len + len(payload)
+        new_sizes[b] = blen
+        pos += blen
+    return b"".join(parts), new_sizes, n_oow, int(excc.sum())
+
+
+def _klsb_encode_chunk_v4(u16, d4bits, q4flat, m_real, compact_pool=False):
+    if hasattr(LIB, "klsb_encode_chunk_v4"):
+        try:
+            if not compact_pool or hasattr(LIB, "klsb_encode_chunk_v4_pool"):
+                return _klsb_encode_chunk_v4_c(u16, d4bits, q4flat, m_real, compact_pool)
+        except (AttributeError, OSError):
+            pass
+    return _klsb_encode_chunk_v4_np(u16, d4bits, q4flat, m_real, compact_pool)
 
 
 def _klsb_selftest():
@@ -684,6 +841,70 @@ def _klsb_write_tensor_v2(fout, fq, fb, qinfo, binfo, qstart, bstart,
     return crc & 0xFFFFFFFF, rec_pos, idx_off, hi_total, tot_oow
 
 
+def _klsb_write_tensor_v4(fout, fq, fb, qinfo, binfo, qstart, bstart,
+                          rec_off, chunk_elems, compact_pool=False):
+    """v4 q==0-aware writer: packed records exc_pos|lo_compact|pool with per-tensor
+    u32 (or u64 fallback) index. Returns (crc, rec_bytes, idx_off, hi_bytes, n_oow, idx_width)."""
+    n = int(math.prod(qinfo["dims"]))
+    fq.seek(qstart + qinfo["offset"])
+    fb.seek(bstart + binfo["offset"])
+    crc = 0
+    done = 0
+    rec_pos = 0
+    hi_total = 0
+    tot_oow = 0
+    idx_chunks = []
+    fout.seek(rec_off)
+    while done < n:
+        m_real = min(chunk_elems, n - done)
+        m_pad = (m_real + 255) // 256 * 256
+        pad = m_pad - m_real
+        q4b = read_exact_into(fq, (m_real // 32) * 18)
+        raw = read_exact_into(fb, m_real * 2)
+        crc = zlib.crc32(raw, crc)
+        u16 = np.frombuffer(raw, dtype='<u2').copy()
+        d4bits, q4flat = _klsb_parse_q4(q4b, m_real)
+        if pad:
+            u16 = np.pad(u16, (0, pad))
+            d4bits = np.pad(d4bits, (0, pad // 32))
+            q4flat = np.pad(q4flat, (0, pad))
+        recs, rec_sizes, n_oow, _nexc = _klsb_encode_chunk_v4(
+            u16, d4bits, q4flat, m_real, compact_pool=compact_pool)
+        tot_oow += n_oow
+        nb = m_pad // 256
+        rec_sizes = np.asarray(rec_sizes, dtype=np.int64)
+        starts_rel = np.concatenate(([0], np.cumsum(rec_sizes)[:-1])).astype(np.uint64)
+        fout.write(recs)
+        idx_chunks.append(starts_rel + np.uint64(rec_pos))
+        rec_pos += len(recs)
+        if pad:
+            valid = np.arange(m_pad, dtype=np.int64) < m_real
+            q0c = int(((q4flat == 0) & valid).sum())
+        else:
+            q0c = int((q4flat == 0).sum())
+        hi_total += 2 * (q0c + _nexc)
+        done += m_real
+    idx_off = align_up(rec_off + rec_pos, 8)
+    fout.seek(idx_off)
+    idx_width = 4 if rec_pos <= 0xFFFFFFFF else 8
+    dtype = '<u4' if idx_width == 4 else '<u8'
+    for c in idx_chunks:
+        fout.write(c.astype(dtype).tobytes())
+    return crc & 0xFFFFFFFF, rec_pos, idx_off, hi_total, tot_oow, idx_width
+
+
+def _klsb_pack_entry_v4(name, dims, n, rec_off, idx_off, rec_bytes, crc, idx_width, flags=0):
+    nb = name.encode("utf-8")
+    out = bytearray()
+    out += struct.pack("<HBB", len(nb), len(dims), 0)
+    out += struct.pack("<Q", n)
+    for d in dims:
+        out += struct.pack("<Q", int(d))
+    out += struct.pack("<QQQQQQ", rec_off, idx_off, int(idx_width), int(flags), rec_bytes, crc)
+    out += nb
+    return bytes(out)
+
+
 def _klsb_pack_entry_v2(name, dims, n, rec_off, idx_off, rec_bytes, crc):
     nb = name.encode("utf-8")
     out = bytearray()
@@ -750,8 +971,11 @@ def _klsb_write_tensor(fout, fq, fb, qinfo, binfo, qstart, bstart,
     return crc & 0xFFFFFFFF, hi_pos, tot_oow
 
 
-def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None, version=1):
+def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
+               version=_KLSB_VERSION_V4, compact_pool=False):
     _klsb_selftest()
+    if compact_pool and version != _KLSB_VERSION_V4:
+        raise k.CodecError("--compact-pool is only supported for v4")
     t0 = time.time()
     with open(q4_path, "rb", buffering=0) as fq, open(bf16_path, "rb", buffering=0) as fb:
         qh = read_gguf_header(fq)
@@ -776,7 +1000,21 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None, ver
                 bt = bmap[name]
                 n = int(math.prod(qt["dims"]))
                 nblocks = (n + 255) // 256
-                if version in (2, 3):
+                if version == _KLSB_VERSION_V4:
+                    rec_off = align_up(cursor, 8)
+                    crc, rec_bytes, idx_off, hi_total, n_oow, idx_width = _klsb_write_tensor_v4(
+                        fout, fq, fb, qt, bt, qh["data_start"], bh["data_start"],
+                        rec_off, chunk_elems, compact_pool=compact_pool)
+                    if n_oow:
+                        print(f"[klsb] {name}: {n_oow} out-of-window elems (absolute escapes)", flush=True)
+                    flags = _KLSB_V4_FLAG_COMPACT_POOL if compact_pool else 0
+                    entry_blobs.append(_klsb_pack_entry_v4(name, qt["dims"], n, rec_off,
+                                                            idx_off, rec_bytes, crc, idx_width, flags))
+                    tot_elems += n
+                    tot_hi += hi_total
+                    tot_oow_all += n_oow
+                    cursor = align_up(idx_off + idx_width * nblocks, 8)
+                elif version in (2, 3):
                     rec_off = align_up(cursor, 8)
                     crc, rec_bytes, idx_off, hi_total, n_oow = _klsb_write_tensor_v2(
                         fout, fq, fb, qt, bt, qh["data_start"], bh["data_start"],
@@ -828,8 +1066,8 @@ def _klsb_read_header(f):
     if len(hdr) < _KLSB_HDR.size:
         raise k.CodecError("truncated KLSB header")
     magic, ver, n, data_off = _KLSB_HDR.unpack(hdr)
-    if magic != _KLSB_MAGIC or ver not in (_KLSB_VERSION, _KLSB_VERSION_V2, _KLSB_VERSION_V3):
-        raise k.CodecError("not a KLSB v1/v2/v3 sidecar")
+    if magic != _KLSB_MAGIC or ver not in (_KLSB_VERSION, _KLSB_VERSION_V2, _KLSB_VERSION_V3, _KLSB_VERSION_V4):
+        raise k.CodecError("not a KLSB v1/v2/v3/v4 sidecar")
     entries = []
     for _ in range(n):
         name_len, ndim, flags = struct.unpack("<HBB", f.read(4))
@@ -838,10 +1076,19 @@ def _klsb_read_header(f):
         f0, f1, f2, f3, f4, crc = struct.unpack("<QQQQQQ", f.read(48))
         name = f.read(name_len).decode("utf-8")
         e = dict(name=name, dims=list(dims), n=int(n_elems), ver=int(ver), crc=int(crc))
-        if ver in (2, 3):
+        if ver == _KLSB_VERSION_V4:
+            if f2 not in (4, 8):
+                raise k.CodecError(f"KLSB v4 tensor {name!r}: invalid index width {f2}")
+            if f3 & ~(_KLSB_V4_FLAG_BITMAP | _KLSB_V4_FLAG_COMPACT_POOL):
+                raise k.CodecError(f"KLSB v4 tensor {name!r}: unsupported flags {f3}")
+            e.update(rec_off=f0, idx_off=f1, rec_bytes=f4, idx_width=int(f2),
+                     flags=int(f3), bitmap_mode=bool(f3 & _KLSB_V4_FLAG_BITMAP),
+                     compact_pool=bool(f3 & _KLSB_V4_FLAG_COMPACT_POOL),
+                     lo_off=0, bmp_off=0, hi_off=0, hi_bytes=0)
+        elif ver in (2, 3):
             # f0=rec_off, f1=idx_off, f2=f3=0, f4=rec_bytes
             # (v3 = same record layout, bits-space delta semantics)
-            e.update(rec_off=f0, idx_off=f1, rec_bytes=f4, flags=0,
+            e.update(rec_off=f0, idx_off=f1, rec_bytes=f4, idx_width=8, flags=0,
                      lo_off=0, bmp_off=0, hi_off=0, hi_bytes=0)
         else:
             e.update(lo_off=f0, bmp_off=f1, idx_off=f2, hi_off=f3, hi_bytes=f4,
@@ -914,8 +1161,259 @@ def _klsb_decode_tensor_v2(fk, fq, entry, qinfo, qdata_start, chunk_elems):
         done += m_real
 
 
+def _klsb_decode_chunk_v4_compact(d4bits, q4flat, m_real, recbytes, starts_rel,
+                                  rec_lens, q0mode):
+    nb = int(starts_rel.size)
+    m_pad = nb * 256
+    valid = np.arange(m_pad, dtype=np.int64) < int(m_real)
+    rb_size = int(recbytes.size)
+    starts_rel = starts_rel.astype(np.int64)
+    rec_lens = rec_lens.astype(np.int64)
+    rec_ends = starts_rel + rec_lens
+    if np.any(starts_rel < 0) or np.any(rec_lens < 0) or np.any(rec_ends > rb_size):
+        raise k.CodecError("KLSB v4 compact pool: record range out of bounds")
+    if q0mode:
+        q0m = ((q4flat == 0) & valid).reshape(nb, 256)
+        q0c = q0m.sum(axis=1).astype(np.int64)
+        esc2 = np.zeros((nb, 256), dtype=bool)
+        esc_count = q0c.copy()
+        prefix_len = 256 - q0c
+    else:
+        if np.any(rec_lens < 32):
+            raise k.CodecError("KLSB v4 compact pool: bitmap record too short")
+        bmp_pos = (starts_rel[:, None] + np.arange(32, dtype=np.int64)).ravel()
+        bmp = recbytes[bmp_pos].reshape(nb, 32)
+        esc2 = np.unpackbits(bmp, axis=1).astype(bool)
+        esc_count = esc2.sum(axis=1).astype(np.int64)
+        if m_real < m_pad:
+            real_in_last = int(m_real) - (nb - 1) * 256
+            if real_in_last < 256 and bool(esc2[-1, real_in_last:].any()):
+                raise k.CodecError("KLSB v4 compact pool: escape bit beyond real elements")
+        prefix_len = 32 + (256 - esc_count)
+    if np.any(rec_lens < prefix_len):
+        raise k.CodecError("KLSB v4 compact pool: record shorter than prefix")
+    pool_start = starts_rel + prefix_len
+    empty = (esc_count == 0) & (rec_lens == prefix_len)
+    nonempty = ~empty
+    nesc = np.zeros(nb, dtype=np.int64)
+    width = np.zeros(nb, dtype=np.int64)
+    base = np.zeros(nb, dtype=np.int64)
+    if np.any(nonempty):
+        ps = pool_start[nonempty]
+        if np.any(ps + _KLSB_COMPACT_POOL_HDR > rb_size) or np.any(ps + _KLSB_COMPACT_POOL_HDR > rec_ends[nonempty]):
+            raise k.CodecError("KLSB v4 compact pool: truncated pool header")
+        h0 = recbytes[ps].astype(np.uint32)
+        h1 = recbytes[ps + 1].astype(np.uint32)
+        h2 = recbytes[ps + 2].astype(np.uint32)
+        h = h0 | (h1 << 8) | (h2 << 16)
+        if np.any((h >> 19) != 0):
+            raise k.CodecError("KLSB v4 compact pool: reserved header bits set")
+        ne = (h & np.uint32(0x1ff)).astype(np.int64)
+        wi = ((h >> np.uint32(9)) & np.uint32(7)).astype(np.int64)
+        ba = ((h >> np.uint32(12)) & np.uint32(0x7f)).astype(np.int64)
+        if np.any((ne == 0) | (ne > 256)):
+            raise k.CodecError("KLSB v4 compact pool: escape count out of range")
+        nesc[nonempty] = ne
+        width[nonempty] = wi
+        base[nonempty] = ba
+    if q0mode:
+        if np.any(nesc < q0c):
+            raise k.CodecError("KLSB v4 compact pool: escape count below q0 count")
+        if np.any(nesc != esc_count):
+            raise k.CodecError("KLSB v4 compact pool: q0 escape count mismatch")
+    else:
+        if np.any(nesc != esc_count):
+            raise k.CodecError("KLSB v4 compact pool: bitmap escape count mismatch")
+    plen = np.zeros(nb, dtype=np.int64)
+    has = nesc > 0
+    if np.any(has):
+        plen[has] = (_KLSB_COMPACT_POOL_HDR + (nesc[has] + 7) // 8
+                     + (nesc[has] * width[has] + 7) // 8 + nesc[has])
+    if np.any(rec_lens != prefix_len + plen):
+        raise k.CodecError("KLSB v4 compact pool: malformed record framing")
+    if q0mode:
+        nexc = nesc - q0c
+        if np.any(q0c + nexc > 256):
+            raise k.CodecError("KLSB v4 compact pool: escape count > 256")
+        esc2 = q0m.copy()
+        total_exc = int(nexc.sum())
+        if total_exc:
+            block_of = np.repeat(np.arange(nb, dtype=np.int64), nexc)
+            rank = np.arange(total_exc, dtype=np.int64) - np.repeat(np.cumsum(nexc) - nexc, nexc)
+            pos = recbytes[starts_rel[block_of] + rank].astype(np.int64)
+            if np.any(pos >= 256):
+                raise k.CodecError("KLSB v4 compact pool: malformed exception position")
+            esc2[block_of, pos] = True
+            if int(esc2.sum()) != int(q0c.sum() + nexc.sum()):
+                raise k.CodecError("KLSB v4 compact pool: malformed exception table")
+        exc = nexc
+        lo_base = starts_rel + exc
+    else:
+        exc = np.zeros(nb, dtype=np.int64)
+        lo_base = starts_rel + 32
+    losizes = 256 - esc_count
+    full_lo = np.zeros((nb, 256), dtype=np.uint8)
+    sel = ~esc2
+    rows, cols = np.nonzero(sel)
+    if rows.size:
+        lrank = np.arange(rows.size, dtype=np.int64) - np.repeat(np.cumsum(losizes) - losizes, losizes)
+        lo_pos = lo_base[rows] + lrank
+        if np.any(lo_pos < 0) or np.any(lo_pos >= rb_size):
+            raise k.CodecError("KLSB v4 compact pool: malformed compact lo range")
+        full_lo[rows, cols] = recbytes[lo_pos]
+    ll, _lh = _klsb_bounds(d4bits, q4flat)
+    lw = (ll + full_lo.reshape(-1).astype(np.int32)).astype(np.int32)
+    erows, ecols = np.nonzero(esc2)
+    if erows.size:
+        erank = np.arange(erows.size, dtype=np.int64) - np.repeat(np.cumsum(nesc) - nesc, nesc)
+        sign_len = (nesc + 7) // 8
+        hi_len = (nesc * width + 7) // 8
+        sign_pos = pool_start[erows] + _KLSB_COMPACT_POOL_HDR + (erank >> 3)
+        if np.any(sign_pos < 0) or np.any(sign_pos >= rb_size):
+            raise k.CodecError("KLSB v4 compact pool: sign bits out of range")
+        sign = ((recbytes[sign_pos].astype(np.uint32) >> (erank & 7).astype(np.uint32)) & 1)
+        w = width[erows]
+        bit = erank * w
+        hshift = (bit & 7).astype(np.uint32)
+        hi_pos0 = pool_start[erows] + _KLSB_COMPACT_POOL_HDR + sign_len[erows] + (bit >> 3)
+        need2 = (hshift + w.astype(np.uint32)) > 8
+        hi_pos1 = np.where(need2, hi_pos0 + 1, hi_pos0)
+        if np.any(hi_pos0 < 0) or np.any(hi_pos0 >= rb_size) or np.any(hi_pos1 < 0) or np.any(hi_pos1 >= rb_size):
+            raise k.CodecError("KLSB v4 compact pool: hi7 bits out of range")
+        word = recbytes[hi_pos0].astype(np.uint32) | (recbytes[hi_pos1].astype(np.uint32) << 8)
+        mask = np.where(w > 0, (np.uint32(1) << w.astype(np.uint32)) - np.uint32(1), np.uint32(0))
+        delta = np.where(w > 0, (word >> hshift) & mask, np.uint32(0)).astype(np.int64)
+        hi = base[erows] + delta
+        if np.any(hi > 0x7f):
+            raise k.CodecError("KLSB v4 compact pool: decoded hi7 out of range")
+        low_pos = pool_start[erows] + _KLSB_COMPACT_POOL_HDR + sign_len[erows] + hi_len[erows] + erank
+        if np.any(low_pos < 0) or np.any(low_pos >= rb_size):
+            raise k.CodecError("KLSB v4 compact pool: low bytes out of range")
+        low = recbytes[low_pos].astype(np.uint16)
+        pool_u16 = ((sign.astype(np.uint16) << 15)
+                    | (hi.astype(np.uint16) << 8)
+                    | low)
+        lw[erows * 256 + ecols] = k.bf16_to_lex(pool_u16)
+    return k.lex_to_bf16(lw)
+
+
+def _klsb_decode_chunk_v4(d4bits, q4flat, m_real, recbytes, starts_rel, rec_lens,
+                          q0mode, compact_pool=False):
+    if compact_pool:
+        return _klsb_decode_chunk_v4_compact(
+            d4bits, q4flat, m_real, recbytes, starts_rel, rec_lens, q0mode)
+    nb = int(starts_rel.size)
+    m_pad = nb * 256
+    valid = np.arange(m_pad, dtype=np.int64) < int(m_real)
+    if q0mode:
+        q0m = ((q4flat == 0) & valid).reshape(nb, 256)
+        q0c = q0m.sum(axis=1).astype(np.int64)
+        delta = rec_lens.astype(np.int64) - 256 - q0c
+        if np.any(delta < 0) or np.any((delta & 1) != 0):
+            raise k.CodecError("KLSB v4: malformed record framing (q0 compact)")
+        nexc = delta // 2
+        if np.any(q0c + nexc > 256):
+            raise k.CodecError("KLSB v4: malformed record framing (escape count > 256)")
+        esc2 = q0m.copy()
+        total_exc = int(nexc.sum())
+        if total_exc:
+            block_of = np.repeat(np.arange(nb, dtype=np.int64), nexc)
+            rank = np.arange(total_exc, dtype=np.int64) - np.repeat(np.cumsum(nexc) - nexc, nexc)
+            pos = recbytes[starts_rel[block_of] + rank].astype(np.int64)
+            if np.any(pos >= 256):
+                raise k.CodecError("KLSB v4: malformed exception position")
+            esc2[block_of, pos] = True
+            if int(esc2.sum()) != int(q0c.sum() + nexc.sum()):
+                raise k.CodecError("KLSB v4: malformed exception table (duplicate or q==0 position)")
+        esc_count = q0c + nexc
+        losizes = (256 - esc_count).astype(np.int64)
+        lo_base = starts_rel + nexc
+        pool_base = starts_rel + 256 - q0c
+    else:
+        bmp = recbytes[(starts_rel[:, None] + np.arange(32)).ravel()].reshape(nb, 32)
+        esc2 = np.unpackbits(bmp, axis=1).astype(bool)
+        esc_count = esc2.sum(axis=1).astype(np.int64)
+        if np.any(rec_lens.astype(np.int64) != 288 + esc_count):
+            raise k.CodecError("KLSB v4: malformed bitmap record framing")
+        if m_real < m_pad:
+            real_in_last = int(m_real) - (nb - 1) * 256
+            if real_in_last < 256 and bool(esc2[-1, real_in_last:].any()):
+                raise k.CodecError("KLSB v4: escape bit beyond real elements")
+        losizes = (256 - esc_count).astype(np.int64)
+        lo_base = starts_rel + 32
+        pool_base = starts_rel + 32 + losizes
+    full_lo = np.zeros((nb, 256), dtype=np.uint8)
+    sel = ~esc2
+    rows, cols = np.nonzero(sel)
+    if rows.size:
+        lrank = np.arange(rows.size, dtype=np.int64) - np.repeat(np.cumsum(losizes) - losizes, losizes)
+        lo_pos = lo_base[rows] + lrank
+        if np.any(lo_pos >= recbytes.size):
+            raise k.CodecError("KLSB v4: malformed compact lo range")
+        full_lo[rows, cols] = recbytes[lo_pos]
+    ll, _lh = _klsb_bounds(d4bits, q4flat)
+    lw = (ll + full_lo.reshape(-1).astype(np.int32)).astype(np.int32)
+    erows, ecols = np.nonzero(esc2)
+    if erows.size:
+        nesc = esc2.sum(axis=1).astype(np.int64)
+        erank = np.arange(erows.size, dtype=np.int64) - np.repeat(np.cumsum(nesc) - nesc, nesc)
+        ppos = pool_base[erows] + 2 * erank
+        if np.any(ppos + 1 >= recbytes.size):
+            raise k.CodecError("KLSB v4: malformed pool range")
+        pool_u16 = (recbytes[ppos].astype(np.uint16)
+                    | (recbytes[ppos + 1].astype(np.uint16) << 8))
+        lw[erows * 256 + ecols] = k.bf16_to_lex(pool_u16)
+    return k.lex_to_bf16(lw)
+
+
+def _klsb_decode_tensor_v4(fk, fq, entry, qinfo, qdata_start, chunk_elems):
+    n = entry["n"]
+    nblocks = (n + 255) // 256
+    idx_width = int(entry.get("idx_width", 8))
+    idx_dtype = '<u4' if idx_width == 4 else '<u8'
+    q0mode = not bool(entry.get("bitmap_mode", False))
+    fq.seek(qdata_start + qinfo["offset"])
+    done = 0
+    while done < n:
+        m_real = min(chunk_elems, n - done)
+        m_pad = (m_real + 255) // 256 * 256
+        pad = m_pad - m_real
+        q4b = read_exact_into(fq, (m_real // 32) * 18)
+        d4bits, q4flat = _klsb_parse_q4(q4b, m_real)
+        if pad:
+            d4bits = np.pad(d4bits, (0, pad // 32))
+            q4flat = np.pad(q4flat, (0, pad))
+        nb = m_pad // 256
+        b0 = done // 256
+        fk.seek(entry["idx_off"] + idx_width * b0)
+        idx = np.frombuffer(read_exact_into(fk, idx_width * nb), dtype=idx_dtype).astype(np.int64)
+        if b0 + nb < nblocks:
+            fk.seek(entry["idx_off"] + idx_width * (b0 + nb))
+            if idx_width == 4:
+                rec_end, = struct.unpack("<I", read_exact_into(fk, 4))
+            else:
+                rec_end, = struct.unpack("<Q", read_exact_into(fk, 8))
+        else:
+            rec_end = entry["rec_bytes"]
+        starts_rel = idx - idx[0]
+        fk.seek(entry["rec_off"] + int(idx[0]))
+        recbytes = np.frombuffer(read_exact_into(fk, int(rec_end - idx[0])), dtype=np.uint8)
+        ends = np.concatenate((starts_rel[1:], np.array([recbytes.size], dtype=np.int64)))
+        rec_lens = ends - starts_rel
+        if np.any(rec_lens < 0):
+            raise k.CodecError("KLSB v4: non-monotonic index")
+        u16 = _klsb_decode_chunk_v4(
+            d4bits, q4flat, m_real, recbytes, starts_rel, rec_lens, q0mode,
+            compact_pool=bool(entry.get("compact_pool", False)))
+        yield done, u16[:m_real]
+        done += m_real
+
+
 def _klsb_decode_tensor(fk, fq, entry, qinfo, qdata_start, chunk_elems):
     """Generator of (elem_offset, u16_array) chunks decoding one tensor."""
+    if entry.get("ver") == _KLSB_VERSION_V4:
+        yield from _klsb_decode_tensor_v4(fk, fq, entry, qinfo, qdata_start, chunk_elems)
+        return
     if entry.get("ver") in (2, 3):
         yield from _klsb_decode_tensor_v2(fk, fq, entry, qinfo, qdata_start, chunk_elems)
         return
@@ -1001,9 +1499,11 @@ def bench_klsb(q4_path, klsb_path, max_tensors=None, reps=1, chunk_elems=4 << 20
         if max_tensors:
             entries = entries[:max_tensors]
         elems = sum(e["n"] for e in entries)
-        sidecar_read = sum((e["rec_bytes"] + (8 * ((e["n"] + 255) // 256) if e.get("ver") == 2 else 0))
-                           if e.get("ver") in (2, 3)
-                           else (e["n"] + 36 * ((e["n"] + 255) // 256) + e["hi_bytes"]) for e in entries)
+        sidecar_read = sum(
+            (e["rec_bytes"] + int(e.get("idx_width", 8)) * ((e["n"] + 255) // 256))
+            if e.get("ver") in (2, 3, _KLSB_VERSION_V4)
+            else (e["n"] + 36 * ((e["n"] + 255) // 256) + e["hi_bytes"])
+            for e in entries)
         ck = 0
         dt_total = 0.0
         for _r in range(reps):
@@ -2394,7 +2894,10 @@ def main(argv=None):
     pkb.add_argument("-o", "--out", required=True)
     pkb.add_argument("--chunk-elems", type=int, default=4 << 20)
     pkb.add_argument("--only", default="")
+    pkb.add_argument("--v4", action="store_true", help="write v4 q==0-aware compact sidecar (default)")
+    pkb.add_argument("--compact-pool", action="store_true", help="compact v4 escape-pool payload (flag bit1)")
     pkb.add_argument("--v2", action="store_true", help="write interleaved-record v2 sidecar")
+    pkb.add_argument("--v1", action="store_true", help="write historical v1 sidecar")
     pkv = sub.add_parser("klsb-verify")
     pkv.add_argument("q4")
     pkv.add_argument("klsb")
@@ -2425,8 +2928,9 @@ def main(argv=None):
                           tile_elems=args.tile_elems, workers=args.workers)
     elif args.cmd == "klsb":
         only = {s for s in args.only.split(",") if s} or None
+        version = 1 if args.v1 else (2 if args.v2 else _KLSB_VERSION_V4)
         build_klsb(args.q4, args.bf16, args.out, chunk_elems=args.chunk_elems, only=only,
-                   version=2 if args.v2 else 1)
+                   version=version, compact_pool=args.compact_pool)
     elif args.cmd == "klsb-verify":
         only = {s for s in args.only.split(",") if s} or None
         return verify_klsb(args.q4, args.klsb, args.bf16, chunk_elems=args.chunk_elems,

@@ -494,6 +494,426 @@ impl Sampler {
     }
 }
 
+/// Outcome of one tree-verification step at a node: either a draft child matched the target
+/// (continue verifying below that child), or a token was emitted from the target/residual
+/// distribution (verification stops, and this token is the next committed token).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeAcceptStep {
+    Accept { token: u32 },
+    Emit { token: u32 },
+}
+
+/// Normalize a token distribution: merge duplicate tokens by summing their mass, drop non-finite or
+/// non-positive entries, divide by the total, and return entries sorted by token id (deterministic).
+pub fn dist_normalize(dist: &[(u32, f32)]) -> Vec<(u32, f32)> {
+    use std::collections::BTreeMap;
+    let mut merged: BTreeMap<u32, f64> = BTreeMap::new();
+    for &(token, prob) in dist {
+        if prob.is_finite() && prob > 0.0 {
+            *merged.entry(token).or_insert(0.0) += prob as f64;
+        }
+    }
+    let total: f64 = merged.values().sum();
+    if !total.is_finite() || total <= 0.0 { return Vec::new(); }
+    merged.into_iter().filter_map(|(token, w)| {
+        let p = (w / total) as f32;
+        (p > 0.0 && p.is_finite()).then_some((token, p))
+    }).collect()
+}
+
+/// The most likely token of a distribution. Ties go to the lower token id; non-finite or
+/// non-positive entries are ignored. Matches [`argmax`] over a dense vocabulary.
+pub fn dist_argmax(dist: &[(u32, f32)]) -> Option<u32> {
+    let mut best: Option<(u32, f32)> = None;
+    for &(token, prob) in dist {
+        if !prob.is_finite() || prob <= 0.0 { continue; }
+        best = match best {
+            None => Some((token, prob)),
+            Some((bt, bp)) => match prob.total_cmp(&bp) {
+                std::cmp::Ordering::Greater => Some((token, prob)),
+                std::cmp::Ordering::Equal if token < bt => Some((token, prob)),
+                _ => Some((bt, bp)),
+            },
+        };
+    }
+    best.map(|(t, _)| t)
+}
+
+/// Normalized Leviathan residual `max(p - q, 0)`, where `p` is the target distribution and `q` the
+/// proposal distribution (missing tokens have q = 0). Empty when p == q (rejection impossible).
+/// Entries are sorted by token id.
+pub fn residual_dist(target: &[(u32, f32)], proposal: &[(u32, f32)]) -> Vec<(u32, f32)> {
+    use std::collections::BTreeMap;
+    let p = dist_normalize(target);
+    let q = dist_normalize(proposal);
+    let mut union: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
+    for (t, w) in p { union.entry(t).or_insert((0.0, 0.0)).0 = w as f64; }
+    for (t, w) in q { union.entry(t).or_insert((0.0, 0.0)).1 = w as f64; }
+    let mut raw: Vec<(u32, f64)> = Vec::new();
+    let mut total = 0.0f64;
+    for (t, (pv, qv)) in union {
+        let r = pv - qv;
+        if r > 0.0 { raw.push((t, r)); total += r; }
+    }
+    if total <= 0.0 || !total.is_finite() { return Vec::new(); }
+    raw.into_iter().filter_map(|(t, r)| {
+        let w = (r / total) as f32;
+        (w > 0.0 && w.is_finite()).then_some((t, w))
+    }).collect()
+}
+
+/// Draw a token from `dist` using `uniform` in [0, 1). The distribution is normalized and walked in
+/// ascending token-id order, making the result deterministic for a given uniform and input.
+pub fn sample_dist(dist: &[(u32, f32)], uniform: f64) -> Option<u32> {
+    let norm = dist_normalize(dist);
+    if norm.is_empty() { return None; }
+    let u = if uniform.is_finite() { uniform.clamp(0.0, 1.0 - f64::EPSILON) } else { 0.0 };
+    let mut r = u;
+    for (i, &(token, p)) in norm.iter().enumerate() {
+        if i + 1 == norm.len() { return Some(token); }
+        r -= p as f64;
+        if r < 0.0 { return Some(token); }
+    }
+    norm.last().map(|e| e.0)
+}
+
+/// Greedy tree step at one node: take the target argmax. If a draft child has that token,
+/// accept it (verification continues below that child); otherwise emit the target token.
+pub fn tree_greedy_step(target: &[(u32, f32)], children: &[(u32, f32)]) -> Option<TreeAcceptStep> {
+    let token = dist_argmax(target)?;
+    let matched = children.iter().any(|&(t, q)| t == token && q.is_finite() && q > 0.0);
+    Some(if matched { TreeAcceptStep::Accept { token } } else { TreeAcceptStep::Emit { token } })
+}
+
+/// One sampled tree step preserving the target distribution.
+///
+/// `children` are `(token, proposal weight)` for the draft tree children of this node. Weights are
+/// normalized over the available children to form a conditional proposal `q'` over the tree
+/// branches (any positive finite weights work, so mixed drafters and truncated top-m proposals are
+/// supported). A child is drawn from `q'`, then accepted with `min(1, p(child) / q'(child))`;
+/// on rejection a token is drawn from the normalized residual `max(p - q', 0)` with `q' = 0`
+/// outside the children. This preserves the exact target marginal at this prefix; conditional
+/// continuation below an accepted child uses that child's own target distribution, so sibling
+/// branches never contaminate each other's conditionals.
+///
+/// The three uniforms are consumed in this order: child choice, acceptance test, residual draw
+/// (the residual draw is only consumed on rejection). If there are no usable children the step
+/// emits a token sampled from the target.
+pub fn tree_sampled_step<F: FnMut() -> f64>(
+    target: &[(u32, f32)],
+    children: &[(u32, f32)],
+    rng: &mut F,
+) -> Option<TreeAcceptStep> {
+    use std::collections::BTreeMap;
+    let p_norm = dist_normalize(target);
+    if p_norm.is_empty() { return None; }
+    let p_map: BTreeMap<u32, f32> = p_norm.iter().copied().collect();
+
+    let mut q_raw: BTreeMap<u32, f64> = BTreeMap::new();
+    for &(token, prob) in children {
+        if prob.is_finite() && prob > 0.0 {
+            *q_raw.entry(token).or_insert(0.0) += prob as f64;
+        }
+    }
+    if q_raw.is_empty() {
+        return sample_dist(&p_norm, rng()).map(|token| TreeAcceptStep::Emit { token });
+    }
+    let q_total: f64 = q_raw.values().sum();
+    if !q_total.is_finite() || q_total <= 0.0 {
+        return sample_dist(&p_norm, rng()).map(|token| TreeAcceptStep::Emit { token });
+    }
+    let q_norm: Vec<(u32, f32)> = q_raw.into_iter().filter_map(|(t, w)| {
+        let p = (w / q_total) as f32;
+        (p > 0.0 && p.is_finite()).then_some((t, p))
+    }).collect();
+    let chosen = sample_dist(&q_norm, rng())?;
+    let q_child = q_norm.iter().find(|(t, _)| *t == chosen).map(|(_, p)| *p).unwrap_or(0.0);
+    let p_child = p_map.get(&chosen).copied().unwrap_or(0.0);
+    let accept = if q_child <= 0.0 { 0.0 } else { (p_child / q_child).min(1.0) };
+    let u_accept = rng();
+    if u_accept < accept as f64 {
+        return Some(TreeAcceptStep::Accept { token: chosen });
+    }
+    let residual = residual_dist(&p_norm, &q_norm);
+    let pick = if residual.is_empty() {
+        sample_dist(&p_norm, rng())
+    } else {
+        sample_dist(&residual, rng())
+    };
+    pick.map(|token| TreeAcceptStep::Emit { token })
+}
+
+/// One node step of the target-sampling-match tree law.
+///
+/// At the current prefix we draw a token directly from the (normalized) target distribution and
+/// compare it against the tokens of the available draft-tree children. If a child carries that
+/// token we accept it and verification descends below that child; otherwise the sampled target
+/// token is emitted as the bonus token and verification stops. A node without usable children
+/// therefore samples a bonus token directly from its target distribution.
+///
+/// This differs from [`tree_sampled_step`]'s Leviathan child-q law: `tree_sampled_step` samples a
+/// child from the normalized proposal `q'` over tree branches and accepts with `min(1, p/q')`,
+/// drawing from the residual `max(p - q', 0)` on rejection. The target-sampling-match law never
+/// uses draft weights to draw the token or a residual; it is a direct target sample matched
+/// against child tokens. Both preserve the exact target marginal at every prefix (conditioned on
+/// the accepted prefix), and siblings remain isolated because only the chosen child's target is
+/// used below it.
+///
+/// `rng` is a uniform sample source in `[0, 1)`; exactly one uniform is consumed per call via
+/// [`sample_dist`]. The target distribution should already be the effective, truncated target
+/// distribution (top-k/top-p/min-p applied by the sampler); see [`tree_sampling_eligible`].
+pub fn tree_sampled_target_step<F: FnMut() -> f64>(
+    target: &[(u32, f32)],
+    children: &[(u32, f32)],
+    rng: &mut F,
+) -> Option<TreeAcceptStep> {
+    let p_norm = dist_normalize(target);
+    if p_norm.is_empty() { return None; }
+    let token = sample_dist(&p_norm, rng())?;
+    let matched = children.iter().any(|&(t, q)| t == token && q.is_finite() && q > 0.0);
+    Some(if matched { TreeAcceptStep::Accept { token } } else { TreeAcceptStep::Emit { token } })
+}
+
+/// Structured reason why tree verification cannot use the target-sampling-match law (or the
+/// greedy one-hot special case) with a particular sampler/request configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeSamplingIneligibilityReason {
+    InvalidTemperature,
+    PresencePenalty,
+    FrequencyPenalty,
+    RepetitionPenalty,
+    Dry,
+    LogitBias,
+    Grammar,
+    MinNewTokens,
+    TopPOutOfRange,
+    MinPOutOfRange,
+}
+
+impl TreeSamplingIneligibilityReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            TreeSamplingIneligibilityReason::InvalidTemperature => "temperature",
+            TreeSamplingIneligibilityReason::PresencePenalty => "presence_penalty",
+            TreeSamplingIneligibilityReason::FrequencyPenalty => "frequency_penalty",
+            TreeSamplingIneligibilityReason::RepetitionPenalty => "repetition_penalty",
+            TreeSamplingIneligibilityReason::Dry => "dry",
+            TreeSamplingIneligibilityReason::LogitBias => "logit_bias",
+            TreeSamplingIneligibilityReason::Grammar => "grammar",
+            TreeSamplingIneligibilityReason::MinNewTokens => "min_new_tokens",
+            TreeSamplingIneligibilityReason::TopPOutOfRange => "top_p",
+            TreeSamplingIneligibilityReason::MinPOutOfRange => "min_p",
+        }
+    }
+}
+
+/// Structured eligibility failure returned by [`tree_sampling_eligible`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeSamplingIneligibility {
+    pub field: &'static str,
+    pub reason: TreeSamplingIneligibilityReason,
+    pub message: String,
+}
+
+impl TreeSamplingIneligibility {
+    pub fn code(&self) -> &'static str { self.reason.code() }
+}
+
+impl std::fmt::Display for TreeSamplingIneligibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for TreeSamplingIneligibility {}
+
+fn tree_ineligible(
+    field: &'static str,
+    reason: TreeSamplingIneligibilityReason,
+    detail: impl AsRef<str>,
+) -> TreeSamplingIneligibility {
+    TreeSamplingIneligibility {
+        field,
+        reason,
+        message: format!("tree verification does not support {field}: {}", detail.as_ref()),
+    }
+}
+
+/// Sampler parameters/constraints relevant to tree-verification eligibility.
+///
+/// `logit_bias` and `grammar` summarize the request-level [`crate::grammar::Constraint`];
+/// `min_new_tokens` is the request-level minimum-length control (not stored on [`Sampler`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeSamplingParams {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub presence: f32,
+    pub frequency: f32,
+    pub repeat: f32,
+    pub dry_mult: f32,
+    pub logit_bias: bool,
+    pub grammar: bool,
+    pub min_new_tokens: u32,
+    pub vocab_size: Option<usize>,
+}
+
+impl TreeSamplingParams {
+    /// Parameters for a greedy sampler (temperature 0, neutral penalties, no request limits).
+    pub fn greedy() -> Self { Self::neutral(0.0) }
+
+    /// Neutral penalties/constraints at the given temperature.
+    pub fn neutral(temp: f32) -> Self {
+        TreeSamplingParams {
+            temp,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            presence: 0.0,
+            frequency: 0.0,
+            repeat: 1.0,
+            dry_mult: 0.0,
+            logit_bias: false,
+            grammar: false,
+            min_new_tokens: 0,
+            vocab_size: None,
+        }
+    }
+
+    /// Extract the tree-relevant controls from a live [`Sampler`]. The sampler's `limit` merges
+    /// grammar and logit bias, so it is represented by `logit_bias`/`grammar` rejection.
+    pub fn from_sampler(sampler: &Sampler) -> Self {
+        let has_limit = sampler.limit.is_some();
+        TreeSamplingParams {
+            temp: sampler.temp,
+            top_k: sampler.top_k,
+            top_p: sampler.top_p,
+            min_p: sampler.min_p,
+            presence: sampler.presence,
+            frequency: sampler.frequency,
+            repeat: sampler.repeat,
+            dry_mult: sampler.dry_mult,
+            logit_bias: has_limit,
+            grammar: has_limit,
+            min_new_tokens: 0,
+            vocab_size: None,
+        }
+    }
+}
+
+impl From<&Sampler> for TreeSamplingParams {
+    fn from(sampler: &Sampler) -> Self { TreeSamplingParams::from_sampler(sampler) }
+}
+
+impl From<Sampler> for TreeSamplingParams {
+    fn from(sampler: Sampler) -> Self { TreeSamplingParams::from_sampler(&sampler) }
+}
+
+impl From<&mut Sampler> for TreeSamplingParams {
+    fn from(sampler: &mut Sampler) -> Self { TreeSamplingParams::from_sampler(sampler) }
+}
+
+impl From<&TreeSamplingParams> for TreeSamplingParams {
+    fn from(params: &TreeSamplingParams) -> Self { params.clone() }
+}
+
+/// Validate tree-verification eligibility for sampler parameters/constraints.
+///
+/// Initially supported configurations:
+/// - greedy (`temp == 0`) with neutral penalties/constraints;
+/// - neutral `temp > 0` with valid top-k/top-p/min-p truncation parameters (`top_p in (0, 1]`,
+///   `min_p in [0, 1]`, any `top_k` where 0 disables top-k). Truncation is a per-prefix function
+///   of the target logits, so the effective target distribution remains exact for the
+///   target-sampling-match law.
+///
+/// Rejected configurations return a structured [`TreeSamplingIneligibility`] naming the field:
+/// non-neutral presence/frequency/repetition penalties, active DRY, grammar/logit-bias
+/// constraints, positive `min_new_tokens`, invalid temperature, and out-of-range top-p/min-p.
+pub fn tree_sampling_eligible<I: Into<TreeSamplingParams>>(
+    input: I,
+) -> Result<(), TreeSamplingIneligibility> {
+    let p = input.into();
+    if p.logit_bias {
+        return Err(tree_ineligible(
+            "logit_bias",
+            TreeSamplingIneligibilityReason::LogitBias,
+            "logit_bias constraints are not supported",
+        ));
+    }
+    if p.grammar {
+        return Err(tree_ineligible(
+            "grammar",
+            TreeSamplingIneligibilityReason::Grammar,
+            "grammar constraints are not supported",
+        ));
+    }
+    if p.min_new_tokens > 0 {
+        return Err(tree_ineligible(
+            "min_new_tokens",
+            TreeSamplingIneligibilityReason::MinNewTokens,
+            format!("positive minimum length {}", p.min_new_tokens),
+        ));
+    }
+    if !p.presence.is_finite() || p.presence != 0.0 {
+        return Err(tree_ineligible(
+            "presence_penalty",
+            TreeSamplingIneligibilityReason::PresencePenalty,
+            format!("presence_penalty must be 0, got {}", p.presence),
+        ));
+    }
+    if !p.frequency.is_finite() || p.frequency != 0.0 {
+        return Err(tree_ineligible(
+            "frequency_penalty",
+            TreeSamplingIneligibilityReason::FrequencyPenalty,
+            format!("frequency_penalty must be 0, got {}", p.frequency),
+        ));
+    }
+    if !p.repeat.is_finite() || p.repeat != 1.0 {
+        return Err(tree_ineligible(
+            "repetition_penalty",
+            TreeSamplingIneligibilityReason::RepetitionPenalty,
+            format!("repetition_penalty must be 1, got {}", p.repeat),
+        ));
+    }
+    if !p.dry_mult.is_finite() || p.dry_mult != 0.0 {
+        return Err(tree_ineligible(
+            "dry_multiplier",
+            TreeSamplingIneligibilityReason::Dry,
+            format!("DRY requires dry_multiplier 0, got {}", p.dry_mult),
+        ));
+    }
+    if !p.temp.is_finite() || p.temp < 0.0 {
+        return Err(tree_ineligible(
+            "temperature",
+            TreeSamplingIneligibilityReason::InvalidTemperature,
+            format!("temperature must be a finite nonnegative number, got {}", p.temp),
+        ));
+    }
+    if p.temp > 0.0 {
+        if !p.top_p.is_finite() || p.top_p <= 0.0 || p.top_p > 1.0 {
+            return Err(tree_ineligible(
+                "top_p",
+                TreeSamplingIneligibilityReason::TopPOutOfRange,
+                format!("top_p must be in (0, 1], got {}", p.top_p),
+            ));
+        }
+        if !p.min_p.is_finite() || p.min_p < 0.0 || p.min_p > 1.0 {
+            return Err(tree_ineligible(
+                "min_p",
+                TreeSamplingIneligibilityReason::MinPOutOfRange,
+                format!("min_p must be in [0, 1], got {}", p.min_p),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Boolean convenience wrapper around [`tree_sampling_eligible`].
+pub fn is_tree_sampling_eligible<I: Into<TreeSamplingParams>>(input: I) -> bool {
+    tree_sampling_eligible(input).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +1036,188 @@ mod tests {
         bad_topk[0].1 = f32::NAN;
         let mut s_clean = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, ..Sampler::greedy() };
         assert_eq!(s_clean.pick_topk(&bad_topk).unwrap(), None);
+    }
+
+    #[test]
+    fn tree_ops_residual_and_sampled_step_preserve_distribution() {
+        // dist_normalize merges duplicates, drops invalid entries, sorts by token.
+        let d = [(2u32, 0.25f32), (1, 0.5), (2, 0.25), (3, f32::NAN), (4, 0.0)];
+        let n = dist_normalize(&d);
+        assert_eq!(n.len(), 2);
+        assert_eq!(n[0].0, 1);
+        assert_eq!(n[1].0, 2);
+        assert!((n[1].1 - 0.5).abs() < 1e-6);
+        // Residual: p={1:.5,2:.5}, q={1:.25,2:.75} -> positive {1:.25} normalized {1:1}.
+        let p = [(1u32, 0.5f32), (2, 0.5)];
+        let q = [(1u32, 0.25f32), (2, 0.75)];
+        let r = residual_dist(&p, &q);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, 1);
+        assert!((r[0].1 - 1.0).abs() < 1e-6);
+        // Greedy match vs mismatch.
+        let children = [(1u32, 0.4f32), (2, 0.6)];
+        assert_eq!(tree_greedy_step(&p, &children), Some(TreeAcceptStep::Accept { token: 1 }));
+        let p2 = [(2u32, 0.4f32), (3, 0.6)];
+        assert_eq!(tree_greedy_step(&p2, &children), Some(TreeAcceptStep::Emit { token: 3 }));
+        // Sampled step with a single child normalizes q to 1: acceptance prob = p(child).
+        // Use a scripted RNG: child choice u=0 (select child 1), accept u=0.3 -> 0.3 < p(1)=0.2FALSE
+        // Actually p(child1)=0.2, so u=0.3 rejects and residual draw u=0.2 picks token 2.
+        let p3 = [(1u32, 0.2f32), (2, 0.4f32), (3, 0.4)];
+        let child = [(1u32, 0.1f32)];
+        let mut draws = [0.0f64, 0.3, 0.2].into_iter();
+        let step = tree_sampled_step(&p3, &child, &mut || draws.next().unwrap());
+        assert_eq!(step, Some(TreeAcceptStep::Emit { token: 2 }));
+        // u=0.1 < 0.2 accepts child 1.
+        let mut draws = [0.0f64, 0.1].into_iter();
+        let step = tree_sampled_step(&p3, &child, &mut || draws.next().unwrap());
+        assert_eq!(step, Some(TreeAcceptStep::Accept { token: 1 }));
+        // No children: samples target directly; u=0.9 picks token 3.
+        let step = tree_sampled_step(&p3, &[], &mut || 0.9);
+        assert_eq!(step, Some(TreeAcceptStep::Emit { token: 3 }));
+        // Monte Carlo exactness for q={1:.25,2:.75}, p={1:.5,2:.5}.
+        let mut count1 = 0usize;
+        let trials = 20000usize;
+        let mut rng = crate::spec_tree::TreeRng::new(42);
+        for _ in 0..trials {
+            let ch = [(1u32, 0.25f32), (2, 0.75f32)];
+            let st = tree_sampled_step(&p, &ch, &mut || rng.uniform()).unwrap();
+            if matches!(st, TreeAcceptStep::Accept { token: 1 } | TreeAcceptStep::Emit { token: 1 }) {
+                count1 += 1;
+            }
+            // Emit{2} also counts as token 2 output.
+        }
+        let p1 = count1 as f64 / trials as f64;
+        assert!((p1 - 0.5).abs() < 0.025, "p1={p1}");
+    }
+
+    #[test]
+    fn tree_ops_sampled_target_step_matches_or_emits_bonus() {
+        // Root match: one-hot target 1 with child 1 and 2 accepts child 1.
+        let target_match = [(1u32, 1.0f32)];
+        let children = [(1u32, 0.5f32), (2, 0.5)];
+        let mut calls = 0usize;
+        let mut rng = || { calls += 1; 0.9 };
+        let step = tree_sampled_target_step(&target_match, &children, &mut rng);
+        assert_eq!(step, Some(TreeAcceptStep::Accept { token: 1 }));
+        assert_eq!(calls, 1);
+
+        // Root mismatch: target 3 is not among the children -> emit 3 as bonus.
+        let target_mismatch = [(3u32, 1.0f32)];
+        let step = tree_sampled_target_step(&target_mismatch, &children, &mut || 0.0);
+        assert_eq!(step, Some(TreeAcceptStep::Emit { token: 3 }));
+
+        // Middle-node mismatch: target {1:.25, 2:.75}, only child 1; u=0.5 samples 2 -> emit.
+        let target_mid = [(1u32, 1.0f32), (2, 3.0)];
+        let child1 = [(1u32, 0.7f32)];
+        let step = tree_sampled_target_step(&target_mid, &child1, &mut || 0.5);
+        assert_eq!(step, Some(TreeAcceptStep::Emit { token: 2 }));
+        // u=0.1 samples token 1 -> accept.
+        let step = tree_sampled_target_step(&target_mid, &child1, &mut || 0.1);
+        assert_eq!(step, Some(TreeAcceptStep::Accept { token: 1 }));
+
+        // Leaf (no children): sample the target directly and emit as bonus.
+        let target_leaf = [(1u32, 0.5f32), (2, 0.5)];
+        let step = tree_sampled_target_step(&target_leaf, &[], &mut || 0.6);
+        assert_eq!(step, Some(TreeAcceptStep::Emit { token: 2 }));
+        // Zero-probability child entries do not count as matches.
+        let zero_child = [(2u32, 0.0f32)];
+        let step = tree_sampled_target_step(&target_leaf, &zero_child, &mut || 0.6);
+        assert_eq!(step, Some(TreeAcceptStep::Emit { token: 2 }));
+        // Empty/invalid target yields None.
+        assert_eq!(tree_sampled_target_step(&[], &children, &mut || 0.0), None);
+
+        // Exact single-node probabilities over a 20-cell midpoint uniform grid.
+        let grid = 20usize;
+        let count = |target: &[(u32, f32)], children: &[(u32, f32)], want: u32, accept: bool| {
+            let mut n = 0usize;
+            for k in 0..grid {
+                let u = (k as f64 + 0.5) / grid as f64;
+                let step = tree_sampled_target_step(target, children, &mut || u).unwrap();
+                let matches = match (step, accept) {
+                    (TreeAcceptStep::Accept { token }, true) => token == want,
+                    (TreeAcceptStep::Emit { token }, false) => token == want,
+                    _ => false,
+                };
+                if matches { n += 1; }
+            }
+            n as f64 / grid as f64
+        };
+        let root_target = [(1u32, 0.4f32), (2, 0.3), (3, 0.3)];
+        let root_children = [(1u32, 0.6f32), (2, 0.4)];
+        assert!((count(&root_target, &root_children, 1, true) - 0.4).abs() < 1e-12);
+        assert!((count(&root_target, &root_children, 2, true) - 0.3).abs() < 1e-12);
+        assert!((count(&root_target, &root_children, 3, false) - 0.3).abs() < 1e-12);
+        // Sibling isolation: under accepted 1, only node 1's children are candidates.
+        let node1_target = [(11u32, 0.5f32), (12, 0.25), (13, 0.25)];
+        let node1_children = [(11u32, 0.5f32), (12, 0.5)];
+        assert!((count(&node1_target, &node1_children, 11, true) - 0.5).abs() < 1e-12);
+        assert!((count(&node1_target, &node1_children, 12, true) - 0.25).abs() < 1e-12);
+        assert!((count(&node1_target, &node1_children, 13, false) - 0.25).abs() < 1e-12);
+        // Under accepted 2, its own target/children are used independently.
+        let node2_target = [(21u32, 0.6f32), (22, 0.4)];
+        let node2_children = [(21u32, 0.8f32), (22, 0.2)];
+        assert!((count(&node2_target, &node2_children, 21, true) - 0.6).abs() < 1e-12);
+        assert!((count(&node2_target, &node2_children, 22, true) - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tree_ops_sampling_eligibility_allows_neutral_and_rejects_unsupported_controls() {
+        let greedy = Sampler::greedy();
+        assert_eq!(tree_sampling_eligible(&greedy), Ok(()));
+        assert!(is_tree_sampling_eligible(&greedy));
+        let neutral = Sampler { temp: 0.8, top_k: 40, top_p: 0.9, min_p: 0.05, ..Sampler::greedy() };
+        assert_eq!(tree_sampling_eligible(&neutral), Ok(()));
+        assert!(is_tree_sampling_eligible(TreeSamplingParams::neutral(1.0)));
+        assert!(is_tree_sampling_eligible(TreeSamplingParams::greedy()));
+        let params = TreeSamplingParams { temp: 0.7, top_k: 64, top_p: 0.95, min_p: 0.1, ..TreeSamplingParams::neutral(0.7) };
+        assert_eq!(tree_sampling_eligible(&params), Ok(()));
+
+        // Temperature validation.
+        for bad_temp in [-0.1f32, f32::NAN, f32::INFINITY] {
+            let bad = Sampler { temp: bad_temp, ..Sampler::greedy() };
+            let err = tree_sampling_eligible(&bad).unwrap_err();
+            assert_eq!(err.reason, TreeSamplingIneligibilityReason::InvalidTemperature);
+            assert_eq!(err.field, "temperature");
+        }
+
+        // Non-neutral penalties/DRY are rejected with structured fields.
+        let cases = [
+            (Sampler { presence: 0.1, ..Sampler::greedy() }, "presence_penalty", TreeSamplingIneligibilityReason::PresencePenalty),
+            (Sampler { frequency: -0.1, ..Sampler::greedy() }, "frequency_penalty", TreeSamplingIneligibilityReason::FrequencyPenalty),
+            (Sampler { repeat: 1.1, ..Sampler::greedy() }, "repetition_penalty", TreeSamplingIneligibilityReason::RepetitionPenalty),
+            (Sampler { dry_mult: 0.5, ..Sampler::greedy() }, "dry_multiplier", TreeSamplingIneligibilityReason::Dry),
+            (Sampler { temp: 0.7, top_p: 0.0, ..Sampler::greedy() }, "top_p", TreeSamplingIneligibilityReason::TopPOutOfRange),
+            (Sampler { temp: 0.7, top_p: 1.5, ..Sampler::greedy() }, "top_p", TreeSamplingIneligibilityReason::TopPOutOfRange),
+            (Sampler { temp: 0.7, min_p: -0.1, ..Sampler::greedy() }, "min_p", TreeSamplingIneligibilityReason::MinPOutOfRange),
+            (Sampler { temp: 0.7, min_p: 1.2, ..Sampler::greedy() }, "min_p", TreeSamplingIneligibilityReason::MinPOutOfRange),
+        ];
+        for (sampler, field, reason) in cases {
+            let err = tree_sampling_eligible(&sampler).unwrap_err();
+            assert_eq!(err.field, field);
+            assert_eq!(err.reason, reason);
+            assert_eq!(err.code(), reason.code());
+            assert!(!err.to_string().is_empty());
+            assert!(!is_tree_sampling_eligible(&sampler));
+        }
+
+        // Request-level constraints in TreeSamplingParams.
+        let mut p = TreeSamplingParams::neutral(0.7);
+        p.logit_bias = true;
+        let err = tree_sampling_eligible(&p).unwrap_err();
+        assert_eq!(err.reason, TreeSamplingIneligibilityReason::LogitBias);
+        assert_eq!(err.field, "logit_bias");
+        let mut p = TreeSamplingParams::neutral(0.7);
+        p.grammar = true;
+        let err = tree_sampling_eligible(p).unwrap_err();
+        assert_eq!(err.reason, TreeSamplingIneligibilityReason::Grammar);
+        assert_eq!(err.field, "grammar");
+        let mut p = TreeSamplingParams::neutral(0.7);
+        p.min_new_tokens = 1;
+        let err = tree_sampling_eligible(&p).unwrap_err();
+        assert_eq!(err.reason, TreeSamplingIneligibilityReason::MinNewTokens);
+        assert_eq!(err.field, "min_new_tokens");
+        // Error is a std::error::Error with Display.
+        let e: &dyn std::error::Error = &err;
+        assert!(e.to_string().contains("min_new_tokens"));
     }
 }

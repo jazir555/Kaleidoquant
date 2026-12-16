@@ -20,7 +20,7 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 104] = [
+pub(crate) const KERNELS: [&str; 108] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
@@ -28,6 +28,7 @@ pub(crate) const KERNELS: [&str; 104] = [
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
     "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant", "klsb_gemm_grouped",
+    "swiglu2", "klsb_bf16_moe_gemv_multi", "klsb_moe_gemv_host", "klsb_bf16_down_combine",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -2104,8 +2105,12 @@ impl Backend for Gpu {
 
     fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) }
 
+    /// Exact path note: `prequant_gemm_x` quantizes x to Q8 for the lossy int8 tensor-core GEMM (`gemm`/`gemm_grouped`
+    /// with integer weights). The exact KLSB dense/decoded-BF16 path and float (F32/BF16) GEMMs never read that Q8
+    /// buffer (they round x to BF16 per dot in-kernel, `klsb_bf16*` / `gemm_*_f16`), so quantizing x here is both
+    /// unnecessary and a lossy side copy. The no-op is verified by tests with junk xq: bits stay exact.
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
-        if w.has_klsb() { return Ok(()); }
+        if w.has_klsb() || matches!(w.ty, GgmlType::F32 | GgmlType::BF16) { return Ok(()); }
         let mut q8 = self.q8.lock().unwrap();
         self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
         Ok(())
@@ -2120,12 +2125,14 @@ impl Backend for Gpu {
         let e = ks.entry;
         let elem_base = ks.elem_base;
         let (block_base, nblocks) = crate::backend::klsb_slice_geometry(ks, gt.rows, gt.cols)?;
-        let range = ks.klsb.validated_block_range(e, block_base, nblocks)?;
-        crate::backend::klsb_gpu_prof::add_sidecar_upload(range.rec.len() + range.idx.len());
-        let rec_buf = self.klsb_alloc(range.rec.len()).context("klsb: dense sidecar record buffer")?;
-        self.htod(range.rec, &rec_buf, 0)?;
-        let idx_buf = self.klsb_alloc(range.idx.len()).context("klsb: dense sidecar index buffer")?;
-        self.htod(&range.idx, &idx_buf, 0)?;
+        let (rec_start, rec_end, idx_bytes) = crate::expert_cache::klsb_validated_upload(ks, block_base, nblocks)?;
+        let rec_s = ks.klsb.rec_slice(e).context("klsb: record slice unavailable after validation")?;
+        let rec = &rec_s[rec_start..rec_end];
+        crate::backend::klsb_gpu_prof::add_sidecar_upload(rec.len() + idx_bytes.len());
+        let rec_buf = self.klsb_alloc(rec.len()).context("klsb: dense sidecar record buffer")?;
+        self.htod(rec, &rec_buf, 0)?;
+        let idx_buf = self.klsb_alloc(idx_bytes.len()).context("klsb: dense sidecar index buffer")?;
+        self.htod(&idx_bytes, &idx_buf, 0)?;
         if gt.klsb_decoded {
             // Expert slot placement: decode directly into the caller's preallocated BF16 view (kept in `klsb.rec`).
             let dst = gt.klsb.as_ref().context("klsb: missing preallocated decode destination")?.rec.clone();
@@ -2222,11 +2229,17 @@ impl Backend for Gpu {
             anyhow::ensure!(xg > 0, "klsb exact BF16 moe_gemv: xg is 0");
             let pair = rec0 != 0 || idx0 != 0;
             let (w2, y2) = if pair { (rec0 as i64, idx0 as i64) } else { (0i64, 0i64) };
-            let grid = (rows.div_ceil(8 * 2) as u32, k as u32, if pair { 2 } else { 1 });
-            let lc = LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            launch!(self, "klsb_bf16_moe_gemv", lc,
-                w, stride as i64, ids, x, x_stride as i32, xg as i32,
-                y, rows as i32, cols as i32, scale, w2, y2);
+            let lc = LaunchConfig { grid_dim: (rows.div_ceil(8 * 2) as u32, k as u32, if pair { 2 } else { 1 }), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            if k > xg {
+                // Multi-token verify: positions that hit the same decoded slot share one weight read.
+                launch!(self, "klsb_bf16_moe_gemv_multi", lc,
+                    w, stride as i64, ids, x, x_stride as i32, xg as i32,
+                    y, rows as i32, cols as i32, scale, w2, y2, k as i32);
+            } else {
+                launch!(self, "klsb_bf16_moe_gemv", lc,
+                    w, stride as i64, ids, x, x_stride as i32, xg as i32,
+                    y, rows as i32, cols as i32, scale, w2, y2);
+            }
             let mult = if pair { 2 } else { 1 };
             crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * (k as u64) * mult);
             return Ok(());
@@ -2243,6 +2256,40 @@ impl Backend for Gpu {
             y, rows as i32, cols as i32, scale);
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * k as u64);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemv_klsb_host(&self, rows: usize, cols: usize, w: u64, w_stride: usize, rec: u64, idx: u64,
+                          elems: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
+                          y: u64, scale: f32) -> anyhow::Result<()> {
+        if k == 0 || rows == 0 { return Ok(()); }
+        anyhow::ensure!(cols % 32 == 0 && xg > 0, "klsb exact host moe_gemv: bad geometry {rows}x{cols} xg={xg}");
+        const WPB: usize = 8;
+        let lc = LaunchConfig { grid_dim: (rows.div_ceil(WPB) as u32, k as u32, 1), block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
+        launch!(self, "klsb_moe_gemv_host", lc,
+            w, w_stride as i64, rec, idx, elems, ids, x, x_stride as i32, xg as i32,
+            y, rows as i32, cols as i32, scale);
+        crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * k as u64);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_down_combine_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
+                             rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
+                             ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
+                             step: u64, t: usize) -> anyhow::Result<()> {
+        if ty == GgmlType::BF16 && rec0 == 0 && idx0 == 0 && rows > 0 && t > 0 && cols % 32 == 0 {
+            const WPB: usize = 8;
+            let lc = LaunchConfig { grid_dim: (rows.div_ceil(WPB) as u32, t as u32, 1), block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
+            launch!(self, "klsb_bf16_down_combine", lc,
+                w, stride as i64, slots, ge, cols as i32, wh, xout, sh, sg, mb, y_off as i32, step,
+                k as i32, t as i32, rows as i32, cols as i32, scale);
+            crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * (t * k) as u64);
+            let _ = ye;
+            return Ok(());
+        }
+        self.moe_gemv_klsb(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale)?;
+        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2459,6 +2506,12 @@ impl Backend for Gpu {
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "swiglu", Self::grid(n), g, u, n as i32);
         Ok(())
+    }
+    fn swiglu2(&self, a: (u64, u64, usize), b: (u64, u64, usize)) -> anyhow::Result<bool> {
+        let n = a.2.max(b.2);
+        if n == 0 { return Ok(true); }
+        launch!(self, "swiglu2", Self::grid(n), a.0, a.1, a.2 as i32, b.0, b.1, b.2 as i32);
+        Ok(true)
     }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
@@ -3205,7 +3258,8 @@ mod tests {
             "#define STRATA_HIP 0\n\
              typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long long u64;\n\
              __device__ __forceinline__ float h2f(u16 h) {{ float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h)); return f; }}\n\
-             __device__ __forceinline__ float silu(float x) {{ return x / (1.0f + expf(-x)); }}\n{}",
+             __device__ __forceinline__ float silu(float x) {{ return x / (1.0f + expf(-x)); }}\n\
+             __device__ __forceinline__ float sigmoid(float x) {{ return 1.0f / (1.0f + expf(-x)); }}\n{}",
             &kernels[pos..]);
         let cubin = super::nvrtc::cubin(&src, arch).expect("truncated KLSB kernels compile");
         let module = ctx.load_module(cudarc::nvrtc::Ptx::from_binary(cubin)).unwrap();
@@ -3513,6 +3567,13 @@ mod tests {
                 assert_eq!(y[t * ys + r].to_bits(), want.to_bits(), "backend dense t={t} r={r}");
             }
         }
+        // `prequant_gemm_x` is a no-op on the exact KLSB/float path: quantizing x to Q8 would only feed the lossy
+        // int8 GEMMs, which exact dense/decoded-BF16 never read. Re-running dense with the same x keeps the bits.
+        b.prequant_gemm_x(&w, nt, x_buf.addr(), xs).unwrap();
+        let y_buf2 = b.zeros::<f32>(nt * ys).unwrap();
+        b.gemm_dense(&w, nt, x_buf.addr(), xs, y_buf2.addr(), ys, 0).unwrap();
+        let y2: Vec<f32> = b.get(&y_buf2, 0, nt * ys).unwrap();
+        for i in 0..nt * ys { assert_eq!(y[i].to_bits(), y2[i].to_bits(), "prequant_gemm_x changed exact dense i={i}"); }
 
         // Sidecar-backed a/b: gemvq2_silu must decline (no fused float path on Q4_0/sidecar), and the fallback
         // gemvq2 pair is the exact per-row path bit-equal to exact_dot_row; hc_silu then gives silu(y * sc).
@@ -3774,6 +3835,152 @@ mod tests {
             assert_eq!(yp_got_g[i].to_bits(), y_got_g[i].to_bits(), "bf16 moe paired gate i={i}");
             assert_eq!(yp_got_u[i].to_bits(), y_got_u[i].to_bits(), "bf16 moe paired up i={i}");
         }
+    }
+
+    /// Exact verify reuse (multi-position grouped over decoded BF16 slots), fused exact down+combine, exact host
+    /// share kernel and shared+routed SwiGLU fusion against the CPU reference / unfused launches.
+    #[test]
+    fn klsb_verify_reuse_down_combine_host_and_swiglu2_match_exact_reference() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping KLSB fusion test: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (rows, cols) = (2usize, 256usize);
+        let (_, _, _, w_a) = synthetic_klsb(rows, cols, 0xA001);
+        let (_, _, _, w_b) = synthetic_klsb(rows, cols, 0xB002);
+        let bits = |w: &[f32]| -> Vec<u8> {
+            w.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        };
+        let mbytes = rows * cols * 2;
+        let stride = 4096usize;
+        let mut slots = vec![0u8; 2 * stride];
+        slots[..mbytes].copy_from_slice(&bits(&w_a));
+        slots[stride..stride + mbytes].copy_from_slice(&bits(&w_b));
+        let slots_buf = b.alloc(slots.len()).unwrap();
+        b.htod(&slots, &slots_buf, 0).unwrap();
+        let w0 = slots_buf.addr();
+
+        // Multi-token verify: 3 tokens x 2 experts, repeated slots across tokens.
+        let (nt, k, scale) = (3usize, 2usize, 0.75f32);
+        let kt = nt * k;
+        let ids: Vec<i32> = vec![1, 0, 0, 1, 1, 0];
+        let ids_buf = b.zeros::<i32>(kt).unwrap();
+        b.put(&ids, &ids_buf, 0).unwrap();
+        let xs = cols + 5;
+        let x: Vec<f32> = (0..nt * xs).map(|i| ((i * 29 % 101) as f32 - 50.0) * 0.017).collect();
+        let xbuf = b.zeros::<f32>(nt * xs).unwrap();
+        b.put(&x, &xbuf, 0).unwrap();
+        let ybuf = b.zeros::<f32>(kt * rows).unwrap();
+        b.moe_gemv_klsb(GgmlType::BF16, rows, cols, w0, stride, 0, 0, ids_buf.addr(), kt,
+                        xbuf.addr(), xs, k, ybuf.addr(), scale).unwrap();
+        let got = b.get::<f32>(&ybuf, 0, kt * rows).unwrap();
+        let y_per = b.zeros::<f32>(kt * rows).unwrap();
+        for t in 0..nt {
+            b.moe_gemv_klsb(GgmlType::BF16, rows, cols, w0, stride, 0, 0,
+                ids_buf.addr() + (t * k * 4) as u64, k,
+                xbuf.addr() + (t * xs * 4) as u64, xs, k,
+                y_per.addr() + (t * k * rows * 4) as u64, scale).unwrap();
+        }
+        let per = b.get::<f32>(&y_per, 0, kt * rows).unwrap();
+        for j in 0..kt {
+            let w = if ids[j] == 0 { &w_a } else { &w_b };
+            let xr = crate::klsb::bf16_round_vec(&x[(j / k) * xs..(j / k) * xs + cols]);
+            for r in 0..rows {
+                let want = crate::klsb::exact_dot_row(&w[r * cols..(r + 1) * cols], &xr) * scale;
+                assert_eq!(got[j * rows + r].to_bits(), want.to_bits(), "multi moe j={j} r={r}");
+                assert_eq!(got[j * rows + r].to_bits(), per[j * rows + r].to_bits(), "multi vs per-token j={j} r={r}");
+            }
+        }
+
+        // Fused exact down + weighted combine equals the two-launch exact path bit for bit (with and without shared).
+        let ge: Vec<f32> = (0..kt * cols).map(|i| ((i * 37 % 97) as f32 - 48.0) * 0.011).collect();
+        let ge_buf = b.zeros::<f32>(kt * cols).unwrap();
+        b.put(&ge, &ge_buf, 0).unwrap();
+        let wh: Vec<f32> = (0..kt).map(|j| 0.2 + 0.03 * j as f32).collect();
+        let wh_buf = b.zeros::<f32>(kt).unwrap();
+        b.put(&wh, &wh_buf, 0).unwrap();
+        let step = [0i32, 9i32];
+        let step_buf = b.zeros::<i32>(2).unwrap();
+        b.put(&step, &step_buf, 0).unwrap();
+        let x0: Vec<f32> = (0..nt * rows).map(|i| (i as f32) * 0.05 - 0.4).collect();
+        let sh: Vec<f32> = (0..nt * rows).map(|i| ((i * 7 % 13) as f32) * 0.031 - 0.2).collect();
+        let sg: Vec<f32> = vec![0.3, -0.2, 1.1];
+        let sh_buf = b.zeros::<f32>(nt * rows).unwrap();
+        b.put(&sh, &sh_buf, 0).unwrap();
+        let sg_buf = b.zeros::<f32>(nt).unwrap();
+        b.put(&sg, &sg_buf, 0).unwrap();
+        let ye = b.zeros::<f32>(kt * rows).unwrap();
+        for shared in [false, true] {
+            let xf = b.zeros::<f32>(nt * rows).unwrap();
+            let xr_buf = b.zeros::<f32>(nt * rows).unwrap();
+            b.put(&x0, &xf, 0).unwrap();
+            b.put(&x0, &xr_buf, 0).unwrap();
+            let (shp, sgp) = if shared { (sh_buf.addr(), sg_buf.addr()) } else { (0, 0) };
+            b.moe_down_combine_klsb(GgmlType::BF16, rows, cols, w0, stride, 0, 0, ids_buf.addr(), k,
+                ge_buf.addr(), xf.addr(), ye.addr(), 0.5, wh_buf.addr(), shp, sgp, 0, 0,
+                step_buf.addr(), nt).unwrap();
+            let yref = b.zeros::<f32>(kt * rows).unwrap();
+            b.moe_gemv_klsb(GgmlType::BF16, rows, cols, w0, stride, 0, 0, ids_buf.addr(), kt,
+                ge_buf.addr(), cols, 1, yref.addr(), 0.5).unwrap();
+            b.moe_combine(xr_buf.addr(), yref.addr(), wh_buf.addr(), k, shp, sgp, 0, 0,
+                step_buf.addr(), ids_buf.addr(), rows, nt).unwrap();
+            let (gf, gr) = (b.get::<f32>(&xf, 0, nt * rows).unwrap(), b.get::<f32>(&xr_buf, 0, nt * rows).unwrap());
+            for i in 0..nt * rows {
+                assert_eq!(gf[i].to_bits(), gr[i].to_bits(), "fused down+combine shared={shared} i={i}");
+            }
+        }
+
+        // Host-share exact kernel: raw whole-entry record/index streams and whole registered world tensor.
+        let (hq4, hrec, hidx, hweights) = synthetic_klsb(4, 256, 0x5151);
+        let q4b = b.alloc(hq4.len()).unwrap(); b.htod(&hq4, &q4b, 0).unwrap();
+        let recb = b.alloc(hrec.len()).unwrap(); b.htod(&hrec, &recb, 0).unwrap();
+        let idxb = b.alloc(hidx.len()).unwrap(); b.htod(&hidx, &idxb, 0).unwrap();
+        let hids = vec![1i32, -1, 0, 1];
+        let hids_buf = b.zeros::<i32>(4).unwrap(); b.put(&hids, &hids_buf, 0).unwrap();
+        let hx: Vec<f32> = (0..2 * cols).map(|i| ((i * 43 % 103) as f32 - 51.0) * 0.016).collect();
+        let hx_buf = b.zeros::<f32>(2 * cols).unwrap(); b.put(&hx, &hx_buf, 0).unwrap();
+        let yinit = vec![-7.0f32; 4 * rows];
+        let hy = b.zeros::<f32>(4 * rows).unwrap(); b.put(&yinit, &hy, 0).unwrap();
+        let elems = 2 * cols; // rows x cols per expert
+        let wstride = hq4.len() / 2;
+        b.moe_gemv_klsb_host(rows, cols, q4b.addr(), wstride, recb.addr(), idxb.addr(), elems as u64,
+            hids_buf.addr(), 4, hx_buf.addr(), cols, 2, hy.addr(), 0.75).unwrap();
+        let hgot = b.get::<f32>(&hy, 0, 4 * rows).unwrap();
+        for j in 0..4usize {
+            if hids[j] < 0 {
+                for r in 0..rows { assert_eq!(hgot[j * rows + r].to_bits(), (-7.0f32).to_bits(), "host skip j={j} r={r}"); }
+                continue;
+            }
+            let e = hids[j] as usize;
+            let xr = crate::klsb::bf16_round_vec(&hx[(j / 2) * cols..(j / 2) * cols + cols]);
+            for r in 0..rows {
+                let elem0 = e * elems + r * cols;
+                let want = crate::klsb::exact_dot_row(&hweights[elem0..elem0 + cols], &xr) * 0.75;
+                assert_eq!(hgot[j * rows + r].to_bits(), want.to_bits(), "host moe j={j} r={r}");
+            }
+        }
+
+        // Fused shared + routed SwiGLU in one launch equals two swiglu launches bit for bit.
+        let (n0, n1) = (37usize, 23usize);
+        let g0: Vec<f32> = (0..n0).map(|i| (i as f32) * 0.07 - 1.1).collect();
+        let u0: Vec<f32> = (0..n0).map(|i| 1.3 - (i as f32) * 0.05).collect();
+        let g1: Vec<f32> = (0..n1).map(|i| 0.9 - (i as f32) * 0.09).collect();
+        let u1: Vec<f32> = (0..n1).map(|i| -0.7 + (i as f32) * 0.04).collect();
+        let b0 = b.zeros::<f32>(n0).unwrap(); b.put(&g0, &b0, 0).unwrap();
+        let b1 = b.zeros::<f32>(n0).unwrap(); b.put(&u0, &b1, 0).unwrap();
+        let b2 = b.zeros::<f32>(n1).unwrap(); b.put(&g1, &b2, 0).unwrap();
+        let b3 = b.zeros::<f32>(n1).unwrap(); b.put(&u1, &b3, 0).unwrap();
+        let (r0, r1, r2, r3) = (b.zeros::<f32>(n0).unwrap(), b.zeros::<f32>(n0).unwrap(),
+            b.zeros::<f32>(n1).unwrap(), b.zeros::<f32>(n1).unwrap());
+        b.put(&g0, &r0, 0).unwrap(); b.put(&u0, &r1, 0).unwrap();
+        b.put(&g1, &r2, 0).unwrap(); b.put(&u1, &r3, 0).unwrap();
+        assert!(b.swiglu2((b0.addr(), b1.addr(), n0), (b2.addr(), b3.addr(), n1)).unwrap());
+        b.swiglu(r0.addr(), r1.addr(), n0).unwrap();
+        b.swiglu(r2.addr(), r3.addr(), n1).unwrap();
+        let fg0 = b.get::<f32>(&b0, 0, n0).unwrap();
+        let fg1 = b.get::<f32>(&b2, 0, n1).unwrap();
+        let rg0 = b.get::<f32>(&r0, 0, n0).unwrap();
+        let rg1 = b.get::<f32>(&r2, 0, n1).unwrap();
+        for i in 0..n0 { assert_eq!(fg0[i].to_bits(), rg0[i].to_bits(), "swiglu2 first i={i}"); }
+        for i in 0..n1 { assert_eq!(fg1[i].to_bits(), rg1[i].to_bits(), "swiglu2 second i={i}"); }
     }
 
     const SRC: &str = "extern \"C\" __global__ void k(float* x){x[0]=1.0f;}";

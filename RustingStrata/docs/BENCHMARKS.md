@@ -687,44 +687,78 @@ each file.
 
 Caveats: two runs a cell. The first run of a cell includes warm-up, which gives the wide ranges.
 
-## KLSB runtime defaults and tuning guidance
+## KLSB runtime defaults, tuning probes and optimization knobs
 
-The exact KLSB path (Q4_0 GGUF + KLSB sidecar) has conservative runtime defaults so RAM and VRAM go to the
-working set rather than competing caches. The real-model numbers in [KLSB.md](KLSB.md) were measured before
-these defaults changed; treat the percentages below as guidance from the follow-up survey, not as a restatement
-of those tables.
+**Benchmark status:** the real-model exact-KLSB numbers in [KLSB.md](KLSB.md) (GPU exact 2.05 tok/s, CPU exact
+1.10 tok/s, grouped-prefill counters) are **pre-change** measurements from before the Wave 2a/2b and v4 work.
+Real-model post-change benchmarks are **pending final integration**; no new benchmark numbers are claimed here.
+The test counts reported by the implementation work (RTX 4070 SUPER, isolated copy) are in [KLSB.md](KLSB.md)
+and [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
-- **Exact BF16 CPU cache**: off by default (`0` MiB). `--klsb-cache-mb MB` or `STRATA_KLSB_CACHE_MB=MB` opts in;
-  `0` explicitly disables it (the flag wins over the env). Budgets are capped by the `--max-ram`/`--ram-margin`
-  room after model allocations and `--cache-ram`. The old default (available RAM - 6 GiB) could hold ~3000
-  experts (~6.29 MB each), competing with the OS page cache for the 105 GB Q4+sidecar pair; use a small explicit
-  budget (1-2 GiB) only when routing reuses a hot set. A sidecar larger than available RAM prints a warning.
-- **Prefill chunk**: KLSB exact runs default to `--chunk 64` (calibrated values only when smaller; an explicit
-  `--chunk` always wins). On the RTX 4070 SUPER 12 GB survey, `--chunk 64` cut the prefill scratch from 1347 MB
-  at chunk 4096, leaving 960 expert slots instead of 760, raising decode expert hit rate from 54.2% to 64.8%
-  (about +5-11% decode) with identical full-prompt results.
-- **CPU threads**: GPU/fast-CPU/KLSB exact runs count physical cores, and on hybrid Windows CPUs the topology
-  check selects performance cores (8 P-cores on the i7-12700KF instead of 12 physical including 4 E-cores).
-  `--threads 8` can pin the count; explicit `--threads` and calibration values override the default.
-- **Speculation**: exact KLSB enables `ngram-mod` speculation by default (parent n_match 24, n_min 48, n_max 64)
-  so multi-token verify shares CPU expert weight reads; `--no-spec` or `STRATA_NO_SPEC=1` opts out. Explicit
-  `--spec-type`/`--spec-default` flags win, and MTP/DFlash/standalone draft behavior is unchanged. Greedy and
-  sampled token distributions remain exact.
-- **Profiling**: `STRATA_KLSB_PROF=1` prints the `klsb_prof` dump at `generate`/`bench`/`serve` finish
-  (`dense_mv`, `dense_mm`, `moe`, `reconstruct`, `fill`, dot/reconstruct times, CPU busy/wait split, exact share,
-  sidecar and cache budget) alongside the existing `klsb_gpu_prof` line on GPU runs.
+The exact KLSB path (Q4_0 GGUF + KLSB sidecar) keeps conservative runtime defaults so RAM and VRAM go to the
+working set rather than competing caches. Use the probes below to measure changes on a specific machine; record
+the device, build flags (`RUSTFLAGS="-C target-cpu=native"` for release CPU work), profile/cache state and
+actual generated token counts.
+
+### Defaults and knobs
+
+| Area | Default | Knob / opt-out | Expected effect / note |
+|---|---|---|---|
+| CPU exact BF16 cache | No routing profile: off (`0`). With a profile: `min(available RAM / 8, 1024 MiB)`, capped by `--max-ram`/`--ram-margin` room after model allocations and `--cache-ram`; `0` when <4 GiB free | `--klsb-cache-mb MB` (flag wins) or `STRATA_KLSB_CACHE_MB=N`; `0` disables/bypasses even with a profile; `--fixed-experts`/`STRATA_FIXED_EXPERTS` disables the profile default | Holds a bounded hot set (~6.29 MB per exact BF16 expert) without starving the OS page cache for the Q4+sidecar pair. Explicit budgets admit lazily: first touch streams/bypasses, second touch admits. A sidecar larger than RAM prints a thrash warning. |
+| CPU profile preload | Preloads hottest nonresident experts in descending profile count up to the budget when a profile and nonzero cache exist | `STRATA_KLSB_PRELOAD=0` opts out; `=1` also preloads with an explicit budget | Trades bounded startup time for fewer cold reads during generation; pinned preloaded entries are skipped by eviction. |
+| CPU sidecar prefetch | Record/index prefetch ranges for missed experts; Windows prefetch on a background thread | Cached BF16 matrices skip the Q4 range | Reduces cold-read stalls; avoids Windows `PrefetchVirtualMemory` stalling expert workers. |
+| CPU threads / affinity | Physical cores; hybrid Windows selects P-cores (8 on i7-12700KF) and pins the Windows Rayon pool to P-cores at above-normal priority when the count fits | `--threads N`; `--pin` (non-hybrid Windows / Linux) | Keeps memory-bound CPU exact work off E-cores; explicit counts above P-cores stay unpinned rather than shrunk. |
+| Prefill chunk | `64` for KLSB exact (calibrated only when smaller); explicit `--chunk`/`dynamic` wins | `--chunk N`, `--chunk dynamic` | On the 12 GB survey, chunk 64 cut prefill scratch 1347 MB -> 960 slots (hit 54.2% -> 64.8%, about +5-11% decode) with identical full-prompt results. Pre-change measurement. |
+| Long-prompt chunk adaptation | Exact sidecar prompts with >1 chunk adapt hot-expert placement between chunks (`STRATA_PF_ADAPT`: every chunk for <=4 chunks, else every 4) | `STRATA_PF_ADAPT=N`, `0` disables | Avoids re-staging the sidecar stream every chunk while letting later chunks use placement learned from earlier chunks. |
+| Speculation | Exact KLSB enables `ngram-mod` (n_match 24, n_min 48, n_max 64) by default when no explicit spec mode/draft | `--no-spec`, `STRATA_NO_SPEC=1`, `STRATA_SPEC=0`; explicit `--spec-type`/`--spec-default` | Multi-token verify shares CPU expert weight reads and enables multi-position reuse on decoded CUDA slots; greedy/sampled distributions stay exact. |
+| Dense KLSB decode | Dense KLSB tensors decode to BF16 on CUDA after upload | `STRATA_KLSB_DENSE=0` keeps dense tensors compressed | Releases compressed dense buffers once decoded; compressed mode is the fallback if decode allocation fails. |
+| CUDA expert slots | Decoded BF16 slots by default on CUDA with exact grouped path | `STRATA_KLSB_EXPERT_BF16=0` keeps compressed exact slots | Removes per-slot record/index sections and enables BF16 exact kernels (`klsb_bf16`, `klsb_bf16_pair`, `klsb_bf16_moe_gemv_multi`, `klsb_bf16_down_combine`). Mixed/subset sidecar models stay compressed. |
+| Prefill upload validation cache | 64 MiB LRU cache of per-expert/range validation + rebased index | `STRATA_KLSB_UPLOAD_CACHE_MB=N` | Avoids re-scanning sidecar blocks and rebuilding rebased indices on repeated staging/prefill uploads. |
+| CPU-exact prefill miss split | Enabled by default for sidecar models on the exact grouped GPU path; adaptive `cpu_frac` seeded at 0.5 | `STRATA_KLSB_PREFILL_CPU=0` disables; `STRATA_KLSB_PREFILL_CPU_FRAC=0..1` seeds the fraction | Splits missed experts between GPU staging and the CPU exact worker instead of staging every sidecar stream over PCIe; CPU-cached experts route CPU first. |
+| KLSB host-share | Off unless `--host-share`/`STRATA_KLSB_HOST_SHARE` threshold (>=2) is set; sidecar staging budget 512 MiB | `--host-share N`, `STRATA_KLSB_HOST_SHARE=N` (0 disables KLSB share), `STRATA_KLSB_HOST_SHARE_MB=MB` | Copies host-shared layers' sidecar record/index slices into pinned registered staging and runs exact `klsb_moe_gemv_host` over PCIe; unstaged/budget-exhausted layers stay on the CPU exact worker. Needs pinned arena/anonymous spans; v2 8-byte index only. |
+| Adaptive cache swap thresholds | `ratio=1.2`, `bias=1.0`; swapped-slot L2 prefetch on | `STRATA_ADAPT_RATIO`, `STRATA_ADAPT_BIAS`, `STRATA_ADAPT_PREFETCH=0`; `STRATA_ADAPT_EVERY` (8; serve 16), `STRATA_ADAPT_SWAPS` (64; serve 16) | Lower ratio/bias promotes routing-heat changes sooner (more churn); `ADAPT_PREFETCH=0` disables the performance-only L2 hint for swapped-in slots. |
+| Profiling | Off | `STRATA_KLSB_PROF=1` | Prints `klsb_prof` (dense/matmul/MoE/reconstruct, fill, dot/reconstruct times, cache hits/misses/evictions/admissions/preloads/bypass/resident/pinned, sidecar/cache budget, CPU busy/wait) and `klsb_gpu_prof` (uploads, exact launches/elems, prefill GPU/CPU expert counts). |
+
+`STRATA_MAP_EXPERTS=1` is disabled for KLSB: exact reconstruction needs the sidecar record/index mmap, which is
+not exposed as registerable ranges yet (needs a sidecar-mapping registration API); KLSB logs that the setting is
+ignored and uses device pools or KLSB host-share staging. GPU v4 support is still pending; GPU kernels consume v2
+record layouts.
+
+### Probe matrix (record results before promoting changes)
+
+Run each pair on the same machine, profile files and page-cache conditions; keep `STRATA_KLSB_PROF=1` output.
+
+| Probe | Command / setting | Compare against | What to record |
+|---|---|---|---|
+| `verbose` | `--gpu --klsb ...` with `STRATA_KLSB_PROF=1`, default cache/spec | Same with `--no-spec` | Load/slot log, hit rate, tok/s, exact launches/elems, prefill GPU/CPU counts |
+| `dense0` | `STRATA_KLSB_DENSE=0` | Default decoded BF16 dense | Decode/prefill tok/s, VRAM, `sidecar_upload_bytes` |
+| `expert_bf16_off` | `STRATA_KLSB_EXPERT_BF16=0` | Default decoded BF16 CUDA slots | Decode tok/s, slot bytes/VRAM, expert hit rate |
+| `chunk64` | `--chunk 64` vs `--chunk 4096` or calibrated | Same profile/VRAM | Prefill tok/s, slot count/hit rate, logits/token identity |
+| `prefill_cpu` | `STRATA_KLSB_PREFILL_CPU=0` vs default; `STRATA_KLSB_PREFILL_CPU_FRAC` seeds | Same prompt/profile | Prefill tok/s, `prefill_klsb_gpu_experts`/`prefill_klsb_cpu_experts`/`missed`, sidecar upload bytes |
+| `cache_policy` | Profile default vs `STRATA_KLSB_CACHE_MB=0` vs small explicit budget (1-2 GiB); `STRATA_KLSB_PRELOAD=0` | Same profile/routing | Decode tok/s, cache stats (hits/misses/evictions/preloads/bypass), startup time, RAM/page-cache behavior |
+| `threads8` | `--threads 8` vs default | Hybrid Windows CPU/GPU expert work | Worker count, affinity log, busy/wait, tok/s |
+| `upload_cache` | `STRATA_KLSB_UPLOAD_CACHE_MB=0` vs 64 vs larger | Repeated prefill/slot churn | Prefill time, validation/staging CPU time, upload bytes |
+| `host_share` | `--host-share N` / `STRATA_KLSB_HOST_SHARE=N` with `STRATA_KLSB_HOST_SHARE_MB` and `--arena` | CPU exact misses without host-share | Decode tok/s, staged sidecar MiB, fallback layer count |
+| `adapt` | `STRATA_ADAPT_RATIO`/`BIAS`, `STRATA_ADAPT_PREFETCH=0`, `STRATA_ADAPT_EVERY/SWAPS` | Defaults (1.2/1.0, prefetch on, 8/64) | Hit rate over a reply, swaps, tok/s |
+| `kprof` | CPU exact with `STRATA_KLSB_PROF=1` | `--klsb-cache-mb 0` or `--no-spec` | `dense_mv`/`dense_mm`/`moe`/`reconstruct`/`fill`, dot/reconstruct split, wall/busy/wait, cache stats |
 
 Common command lines for the exact sidecar:
 
 ```bash
-# CPU exact, 8 P-cores, automatic ngram-mod speculation, no BF16 cache
+# CPU exact, 8 P-cores, automatic ngram-mod speculation, cache off (no profile)
 rustingstrata generate --model Qwen4-35B-A3B-Q4_0.gguf \
-  --klsb Qwen4-35B-A3B-engram.v2.klsb --prompt "The capital of France is" -n 64 --temp 0 --threads 8
+  --klsb Qwen4-35B-A3B-engram.v2.klsb --prompt "The capital of France is" -n 64 --temp 0 \
+  --threads 8 --klsb-cache-mb 0
 
 # GPU exact, small chunk by default, opt-in 1 GiB BF16 cache and profiling
 STRATA_KLSB_CACHE_MB=1024 STRATA_KLSB_PROF=1 \
   rustingstrata bench --gpu --model Qwen4-35B-A3B-Q4_0.gguf \
   --klsb Qwen4-35B-A3B-engram.v2.klsb --pp 512 --tg 64 --reps 2
+
+# GPU prefill miss split probe
+STRATA_KLSB_PREFILL_CPU=0 STRATA_KLSB_PROF=1 \
+  rustingstrata generate --gpu --model Qwen4-35B-A3B-Q4_0.gguf \
+  --klsb Qwen4-35B-A3B-engram.v2.klsb --prompt "The capital of France is" -n 4 --temp 0
 ```
 
 ## Not yet measured

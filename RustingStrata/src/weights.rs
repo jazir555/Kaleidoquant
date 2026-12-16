@@ -692,6 +692,200 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
     }
 }
 
+/// Explicit table read-mode policy. `Auto` resolves from environment, file system, RAM fit and
+/// platform; the other variants let a caller choose a mode per table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TableReadMode {
+    #[default]
+    Auto,
+    /// Positioned reads through the OS page cache (`pread`/`preadv`).
+    Pread,
+    /// `O_DIRECT` reads past the page cache (Linux; falls back to [`TableReadMode::Pread`] where unavailable).
+    Direct,
+    /// The memory-mapped table view.
+    Mmap,
+}
+
+impl TableReadMode {
+    /// Whether this mode is the resolved `O_DIRECT` mode.
+    pub fn is_direct(self) -> bool { self == TableReadMode::Direct }
+
+    /// Whether this mode reads through the page cache and may be prewarmed.
+    pub fn uses_page_cache(self) -> bool { !self.is_direct() }
+}
+
+/// Unified environment configuration for table reads and page-cache prewarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableReadConfig {
+    /// `STRATA_DIRECT_ROWS`: `Some(true)` forces direct reads, `Some(false)` disables them, and
+    /// `None` keeps the default ZFS + model-does-not-fit-RAM policy.
+    pub direct_rows: Option<bool>,
+    /// `STRATA_PRELOAD_PLE` opt-in (set, non-empty and not `0`).
+    pub preload_ple: bool,
+}
+
+impl TableReadConfig {
+    /// Parse the table-read environment once for a policy resolution.
+    pub fn from_env() -> Self {
+        Self {
+            direct_rows: std::env::var("STRATA_DIRECT_ROWS").ok().map(|v| v != "0"),
+            preload_ple: std::env::var_os("STRATA_PRELOAD_PLE")
+                .is_some_and(|v| !v.is_empty() && v != "0"),
+        }
+    }
+}
+
+/// Resolved table read mode plus page-cache hint compatibility. Direct reads never request
+/// page-cache prewarm, and the PLE preload opt-in is suppressed for a direct table so the two
+/// policies cannot fight over the same reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableReadPolicy {
+    /// Mode requested by the caller.
+    pub requested: TableReadMode,
+    /// Effective mode, never [`TableReadMode::Auto`].
+    pub mode: TableReadMode,
+    /// Parsed `STRATA_DIRECT_ROWS` override.
+    pub direct_rows: Option<bool>,
+    /// Effective `STRATA_PRELOAD_PLE` opt-in (false when `mode` is direct).
+    pub preload_ple: bool,
+    /// Whether page-cache advice/prewarm (`will_need`, `fadvise(WILLNEED)`, PLE preload) is valid.
+    pub page_cache_prewarm: bool,
+}
+
+impl TableReadPolicy {
+    /// Pure policy resolution. `fits_ram` and `is_zfs` are used only for the `Auto` default;
+    /// `direct_supported` is whether the platform implements `O_DIRECT` (Linux).
+    pub fn resolve(
+        requested: TableReadMode,
+        config: TableReadConfig,
+        fits_ram: bool,
+        is_zfs: bool,
+        direct_supported: bool,
+    ) -> TableReadPolicy {
+        let mode = match requested {
+            TableReadMode::Auto => match config.direct_rows {
+                Some(true) if direct_supported => TableReadMode::Direct,
+                Some(_) => TableReadMode::Pread,
+                None if direct_supported && !fits_ram && is_zfs => TableReadMode::Direct,
+                None => TableReadMode::Pread,
+            },
+            TableReadMode::Direct if direct_supported => TableReadMode::Direct,
+            TableReadMode::Direct => TableReadMode::Pread,
+            TableReadMode::Pread => TableReadMode::Pread,
+            TableReadMode::Mmap => TableReadMode::Mmap,
+        };
+        let page_cache_prewarm = mode.uses_page_cache();
+        TableReadPolicy {
+            requested,
+            mode,
+            direct_rows: config.direct_rows,
+            preload_ple: config.preload_ple && page_cache_prewarm,
+            page_cache_prewarm,
+        }
+    }
+
+    /// Resolve `requested` for a table file at `path` using the current environment.
+    pub fn for_path(path: &std::path::Path, requested: TableReadMode) -> TableReadPolicy {
+        let config = TableReadConfig::from_env();
+        let auto_zfs = requested == TableReadMode::Auto && config.direct_rows.is_none();
+        let (fits, zfs) = if auto_zfs {
+            let fits = fits_ram();
+            let zfs = if fits { false } else { is_zfs_path(path) };
+            (fits, zfs)
+        } else {
+            (false, false)
+        };
+        Self::resolve(requested, config, fits, zfs, cfg!(target_os = "linux"))
+    }
+
+    /// Whether the resolved mode permits page-cache prewarm/advice.
+    pub fn prewarm_hint(&self) -> bool { self.page_cache_prewarm }
+
+    /// Whether the effective mode is direct/O_DIRECT.
+    pub fn is_direct(&self) -> bool { self.mode == TableReadMode::Direct }
+
+    /// Whether `STRATA_PRELOAD_PLE` remains enabled after direct-mode suppression.
+    pub fn preload_ple(&self) -> bool { self.preload_ple }
+}
+
+/// The directory mount file system type of `path` is ZFS.
+fn is_zfs_path(path: &std::path::Path) -> bool {
+    let (Ok(p), Ok(m)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return false };
+    fs_type_in(&p, &m) == Some("zfs")
+}
+
+/// Whether `STRATA_PRELOAD_PLE` is opted in, before table-mode suppression.
+pub fn preload_ple_asked() -> bool { TableReadConfig::from_env().preload_ple }
+
+/// Best-effort page-cache prewarm of `[offset, offset + len)` of `file` using
+/// `posix_fadvise(POSIX_FADV_WILLNEED)` on 64-bit Linux. Safe no-op returning `false` on other
+/// platforms, empty ranges, overflow, or advice failure.
+pub fn prewarm_file_range(file: &std::fs::File, offset: u64, len: u64) -> bool {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        use std::os::fd::AsRawFd;
+        const POSIX_FADV_WILLNEED: i32 = 3;
+        const CHUNK: u64 = 16 << 20;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        if len == 0 { return false; }
+        let Some(end) = offset.checked_add(len) else { return false };
+        if end > i64::MAX as u64 { return false; }
+        let mut at = offset;
+        while at < end {
+            let n = (end - at).min(CHUNK);
+            let rc = unsafe { posix_fadvise(file.as_raw_fd(), at as i64, n as i64, POSIX_FADV_WILLNEED) };
+            if rc != 0 { return false; }
+            at += n;
+        }
+        true
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let _ = (file, offset, len);
+        false
+    }
+}
+
+/// Open `path` read-only and prewarm `[offset, offset + len)` into the page cache. Safe no-op
+/// returning `false` where file-range advice is unavailable or the file cannot be opened.
+pub fn prewarm_path_range(path: &std::path::Path, offset: u64, len: u64) -> bool {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        if len == 0 { return false; }
+        let Ok(f) = std::fs::File::open(path) else { return false };
+        prewarm_file_range(&f, offset, len)
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let _ = (path, offset, len);
+        false
+    }
+}
+
+/// Policy-aware page-cache prewarm of a mapped range using the existing [`will_need`] advice
+/// (`PrefetchVirtualMemory` on Windows, `MADV_WILLNEED` elsewhere). A no-op returning `false`
+/// when the policy resolved to direct/O_DIRECT, so direct reads are never mixed with page-cache
+/// prewarm assumptions.
+pub fn prewarm_mapped_range(b: &[u8], policy: &TableReadPolicy) -> bool {
+    if !policy.prewarm_hint() || b.is_empty() { return false; }
+    will_need(b.as_ptr() as usize, b.len());
+    true
+}
+
+/// Policy-aware file-range prewarm (`prewarm_path_range`) that is a safe no-op when the policy
+/// resolved to direct/O_DIRECT.
+pub fn prewarm_path_for_policy(
+    path: &std::path::Path,
+    offset: u64,
+    len: u64,
+    policy: &TableReadPolicy,
+) -> bool {
+    if !policy.prewarm_hint() || len == 0 { return false; }
+    prewarm_path_range(path, offset, len)
+}
+
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
 /// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
@@ -701,17 +895,111 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
 
+/// One table-relative range for [`DirectRows::read_many`]. `offset` is relative to the table base
+/// passed to [`DirectRows::open`], and exactly `dest.len()` bytes are read into `dest`.
+#[derive(Debug)]
+pub struct ReadRange<'a> {
+    pub offset: u64,
+    pub dest: &'a mut [u8],
+}
+
+impl<'a> ReadRange<'a> {
+    pub fn new(offset: u64, dest: &'a mut [u8]) -> Self { ReadRange { offset, dest } }
+}
+
+/// Source of page-aligned windows for batch reads. Unix uses `preadv`; Windows uses positioned
+/// `seek_read` in ascending file-offset order (overlapped offset I/O without a shared cursor).
+#[cfg(unix)]
+fn read_span_at(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    #[cfg(target_pointer_width = "64")]
+    {
+        use std::os::unix::io::AsRawFd;
+        #[repr(C)]
+        struct IoVec { base: *mut std::ffi::c_void, len: usize }
+        unsafe extern "C" {
+            fn preadv(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64) -> isize;
+        }
+        let off = i64::try_from(offset)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
+        let len = buf.len().min(isize::MAX as usize);
+        if len == 0 { return Ok(0); }
+        let iov = IoVec { base: buf.as_mut_ptr().cast(), len };
+        loop {
+            let n = unsafe { preadv(f.as_raw_fd(), &iov, 1, off) };
+            if n >= 0 { return Ok(n as usize); }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+            return Err(err);
+        }
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        use std::os::unix::fs::FileExt;
+        let len = buf.len().min(isize::MAX as usize);
+        f.read_at(&mut buf[..len], offset)
+    }
+}
+
+#[cfg(windows)]
+fn read_span_at(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    let len = buf.len().min(isize::MAX as usize);
+    f.seek_read(&mut buf[..len], offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_span_at(_: &std::fs::File, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn read_span_until_required(
+    f: &std::fs::File,
+    offset: u64,
+    buf: &mut [u8],
+    required: usize,
+) -> std::io::Result<()> {
+    if required > buf.len() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "required bytes exceed span buffer"));
+    }
+    let mut done = 0usize;
+    while done < required {
+        let n = read_span_at(f, offset + done as u64, &mut buf[done..])?;
+        if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+        done += n;
+        if done < required
+            && let Ok(md) = f.metadata()
+            && md.len() < offset.saturating_add(required as u64)
+        {
+            // Avoid an unaligned follow-up read on O_DIRECT after a short read at EOF.
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(())
+}
+
 impl DirectRows {
     /// For the table at byte `at` of `path`, `row` bytes a row.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn open(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
-        let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
-            Some("0") => false,
-            Some(_) => true,
-            None => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
-                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
+        Self::open_with_mode(path, at, row, TableReadMode::Auto)
+    }
+
+    /// Open a direct-read table when `mode` resolves to [`TableReadMode::Direct`]. `Auto` uses
+    /// the unified [`TableReadPolicy`] (`STRATA_DIRECT_ROWS`, ZFS + RAM fit); an explicit
+    /// `Direct` opts this table in regardless of the environment override.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn open_with_mode(
+        path: &std::path::Path,
+        at: u64,
+        row: usize,
+        mode: TableReadMode,
+    ) -> Option<DirectRows> {
+        let policy = TableReadPolicy::for_path(path, mode);
+        let requested_direct = match mode {
+            TableReadMode::Direct => cfg!(target_os = "linux"),
+            TableReadMode::Auto => policy.mode == TableReadMode::Direct,
+            TableReadMode::Pread | TableReadMode::Mmap => false,
         };
-        if !on { return None; }
+        if !requested_direct || policy.mode != TableReadMode::Direct { return None; }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -753,6 +1041,150 @@ impl DirectRows {
         #[cfg(not(unix))]
         { let _ = (r, buf); Err(std::io::ErrorKind::Unsupported.into()) }
     }
+
+    /// Read independent table-relative ranges, coalescing overlapping/adjacent 4 KiB windows
+    /// into page-aligned scratch spans and issuing one `preadv` per span on Unix (or positioned
+    /// `seek_read` in ascending file-offset order on Windows). Byte-for-byte identical to repeated
+    /// [`DirectRows::read`] for the covered ranges, including partial reads, `EINTR`, and
+    /// unexpected-EOF errors. Offsets/lengths that overflow the file-offset range return
+    /// `InvalidInput` before any I/O.
+    pub fn read_many(&self, ranges: &mut [ReadRange<'_>]) -> std::io::Result<()> {
+        let mut scratch = Vec::new();
+        self.read_many_with_scratch(ranges, &mut scratch)
+    }
+
+    /// Like [`DirectRows::read_many`], reusing `scratch` for the page-aligned buffers across calls.
+    pub fn read_many_with_scratch(
+        &self,
+        ranges: &mut [ReadRange<'_>],
+        scratch: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        const PAGE: u64 = 4096;
+        const PAGESZ: usize = 4096;
+        if ranges.is_empty() { return Ok(()); }
+        struct Plan { idx: usize, a: u64, end: u64, required_end: u64, start_in: usize, len: usize }
+        struct Span { a: u64, end: u64, required: usize, start_idx: usize, end_idx: usize, scratch_off: usize }
+        let invalid = |msg: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+        let mut plans = Vec::with_capacity(ranges.len());
+        for (idx, r) in ranges.iter().enumerate() {
+            let len = r.dest.len();
+            if len == 0 { continue; }
+            let len64 = u64::try_from(len).map_err(|_| invalid("range length exceeds u64"))?;
+            let off = self.at.checked_add(r.offset).ok_or_else(|| invalid("table offset overflow"))?;
+            let end = off.checked_add(len64).ok_or_else(|| invalid("table end overflow"))?;
+            if end > i64::MAX as u64 { return Err(invalid("table range exceeds off_t")); }
+            let a = off & !(PAGE - 1);
+            let end_page = end.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
+                .ok_or_else(|| invalid("page-rounded range overflow"))?;
+            if end_page > i64::MAX as u64 { return Err(invalid("page-rounded range exceeds off_t")); }
+            let window = usize::try_from(end_page - a).map_err(|_| invalid("window too large"))?;
+            let start_in = usize::try_from(off - a).map_err(|_| invalid("alignment offset too large"))?;
+            let need = start_in.checked_add(len).ok_or_else(|| invalid("required bytes overflow"))?;
+            if need > window { return Err(invalid("range window too small")); }
+            plans.push(Plan { idx, a, end: end_page, required_end: end, start_in, len });
+        }
+        if plans.is_empty() { return Ok(()); }
+        plans.sort_by_key(|p| (p.a, p.end, p.idx));
+        let mut spans: Vec<Span> = Vec::new();
+        let mut total = 0usize;
+        let mut i = 0usize;
+        while i < plans.len() {
+            let start_idx = i;
+            let a = plans[i].a;
+            let mut end = plans[i].end;
+            let mut required_end = plans[i].required_end;
+            i += 1;
+            while i < plans.len() && plans[i].a <= end {
+                end = end.max(plans[i].end);
+                required_end = required_end.max(plans[i].required_end);
+                i += 1;
+            }
+            let span_len = usize::try_from(end - a).map_err(|_| invalid("span too large"))?;
+            let required = usize::try_from(required_end - a).map_err(|_| invalid("required span too large"))?;
+            let scratch_off = total;
+            total = total.checked_add(span_len).ok_or_else(|| invalid("scratch size overflow"))?;
+            spans.push(Span { a, end, required, start_idx, end_idx: i, scratch_off });
+        }
+        let total_alloc = total.checked_add(PAGESZ).ok_or_else(|| invalid("scratch size overflow"))?;
+        scratch.clear();
+        scratch.resize(total_alloc, 0);
+        let mis = (scratch.as_ptr() as usize) & (PAGESZ - 1);
+        let align_off = if mis == 0 { 0 } else { PAGESZ - mis };
+        let end_align = align_off.checked_add(total).ok_or_else(|| invalid("scratch alignment overflow"))?;
+        if end_align > scratch.len() { return Err(invalid("scratch alignment out of bounds")); }
+        for span in &spans {
+            let span_len = usize::try_from(span.end - span.a).map_err(|_| invalid("span too large"))?;
+            let base = align_off + span.scratch_off;
+            read_span_until_required(&self.f, span.a, &mut scratch[base..base + span_len], span.required)?;
+            for p in &plans[span.start_idx..span.end_idx] {
+                let rel = usize::try_from(p.a - span.a).map_err(|_| invalid("range offset too large"))?
+                    .checked_add(p.start_in).ok_or_else(|| invalid("range offset overflow"))?;
+                let end_rel = rel.checked_add(p.len).ok_or_else(|| invalid("range length overflow"))?;
+                if end_rel > span_len { return Err(invalid("range outside span")); }
+                ranges[p.idx].dest.copy_from_slice(&scratch[base + rel..base + end_rel]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a list of table-relative `(offset, len)` ranges concatenated into `out`. `out.len()`
+    /// must equal the sum of the lengths.
+    pub fn read_many_contig(
+        &self,
+        ranges: &[(u64, usize)],
+        out: &mut [u8],
+    ) -> std::io::Result<()> {
+        let mut scratch = Vec::new();
+        self.read_many_contig_with_scratch(ranges, out, &mut scratch)
+    }
+
+    /// Like [`DirectRows::read_many_contig`], reusing `scratch` across calls.
+    pub fn read_many_contig_with_scratch(
+        &self,
+        ranges: &[(u64, usize)],
+        out: &mut [u8],
+        scratch: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        let invalid = |msg: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+        let total = ranges.iter().try_fold(0usize, |a, &(_, len)| a.checked_add(len))
+            .ok_or_else(|| invalid("total range length overflow"))?;
+        if total != out.len() { return Err(invalid("output length does not match ranges")); }
+        let mut rest = out;
+        let mut reqs = Vec::with_capacity(ranges.len());
+        for &(offset, len) in ranges {
+            let (head, tail) = rest.split_at_mut(len);
+            rest = tail;
+            reqs.push(ReadRange::new(offset, head));
+        }
+        self.read_many_with_scratch(&mut reqs, scratch)
+    }
+
+    /// Read equal-length table rows by index in one batch, written consecutively into `out`
+    /// (`out.len() == rows.len() * self.row`). Rows need not be sorted or unique.
+    pub fn read_rows(&self, rows: &[usize], out: &mut [u8]) -> std::io::Result<()> {
+        let mut scratch = Vec::new();
+        self.read_rows_with_scratch(rows, out, &mut scratch)
+    }
+
+    /// Like [`DirectRows::read_rows`], reusing `scratch` across calls.
+    pub fn read_rows_with_scratch(
+        &self,
+        rows: &[usize],
+        out: &mut [u8],
+        scratch: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        let invalid = |msg: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+        let total = rows.len().checked_mul(self.row).ok_or_else(|| invalid("row total length overflow"))?;
+        if out.len() != total { return Err(invalid("output length does not match rows")); }
+        let row64 = u64::try_from(self.row).map_err(|_| invalid("row length exceeds u64"))?;
+        let mut ranges = Vec::with_capacity(rows.len());
+        for &r in rows {
+            let r64 = u64::try_from(r).map_err(|_| invalid("row index exceeds u64"))?;
+            let offset = r64.checked_mul(row64).ok_or_else(|| invalid("row offset overflow"))?;
+            ranges.push((offset, self.row));
+        }
+        self.read_many_contig_with_scratch(&ranges, out, scratch)
+    }
 }
 
 #[test]
@@ -778,24 +1210,85 @@ fn btrfs_compression_reads_super_options() {
     assert!(!on("/mnt/m/a.gguf") && !on("/mnt/x/a.gguf"));
 }
 
+#[cfg(test)]
+static TABLE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+struct TableEnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(test)]
+impl TableEnvGuard {
+    fn new(keys: &[&'static str]) -> Self {
+        let lock = TABLE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+        Self { _lock: lock, prev }
+    }
+
+    fn set(&self, key: &'static str, value: Option<&str>) {
+        // SAFETY: mutation is serialized by TABLE_ENV_LOCK for tests using this guard.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TableEnvGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.prev.drain(..) {
+            // SAFETY: restored while still holding TABLE_ENV_LOCK.
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn direct_rows_read_what_the_file_holds() {
     let path = std::env::temp_dir().join(format!("strata-direct-{}", std::process::id()));
     let bytes: Vec<u8> = (0..19_017u32).map(|i| (i * 7 % 251) as u8).collect();
     std::fs::write(&path, &bytes).unwrap();
-    // SAFETY: tests that read this variable run in no other thread of this binary.
-    unsafe { std::env::set_var("STRATA_DIRECT_ROWS", "1") };
+    let env = TableEnvGuard::new(&["STRATA_DIRECT_ROWS"]);
+    env.set("STRATA_DIRECT_ROWS", Some("1"));
     // A table at an odd offset with rows that cross pages; the last row ends 4 bytes before EOF.
     let (at, row) = (13u64, 1000usize);
     let d = DirectRows::open(&path, at, row);
-    unsafe { std::env::remove_var("STRATA_DIRECT_ROWS") };
+    drop(env);
     // tmpfs has no O_DIRECT before Linux 6.6; then there is nothing to check.
     if let Some(d) = d {
         let mut buf = Vec::new();
-        for r in [0, 3, 4, 18] {
+        let rows = [0, 3, 4, 18];
+        for &r in &rows {
             let o = at as usize + r * row;
             assert_eq!(d.read(r, &mut buf).unwrap(), &bytes[o..o + row], "row {r}");
+        }
+        let mut rows_out = vec![0u8; rows.len() * row];
+        let mut scratch = Vec::new();
+        d.read_rows_with_scratch(&rows, &mut rows_out, &mut scratch).unwrap();
+        for (i, &r) in rows.iter().enumerate() {
+            let o = at as usize + r * row;
+            assert_eq!(&rows_out[i * row..(i + 1) * row], &bytes[o..o + row], "batch row {r}");
+        }
+        let ranges = [(500u64, 7usize), (0, 1), (999, 2002), (3, 1)];
+        let total: usize = ranges.iter().map(|&(_, len)| len).sum();
+        let mut out = vec![0u8; total];
+        d.read_many_contig_with_scratch(&ranges, &mut out, &mut scratch).unwrap();
+        let mut pos = 0;
+        for &(off, len) in &ranges {
+            let o = at as usize + off as usize;
+            assert_eq!(&out[pos..pos + len], &bytes[o..o + len], "range {off}+{len}");
+            pos += len;
         }
     }
     std::fs::remove_file(&path).ok();
@@ -1432,4 +1925,317 @@ fn sgemm_nt_rejects_short_output_slice() {
     let w = vec![0f32; 16];
     let mut out = vec![0f32; 10];
     sgemm_nt(&x, &w, &mut out, 4, 4, 4, 4, 1.0);
+}
+
+#[cfg(test)]
+mod table_read_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("strata-{tag}-{}-{n}", std::process::id()))
+    }
+
+    fn direct_rows_from_file(path: &std::path::Path, at: u64, row: usize) -> DirectRows {
+        DirectRows { f: std::fs::File::open(path).unwrap(), at, row }
+    }
+
+    #[test]
+    fn read_many_matches_single_read_and_file_bytes() {
+        let path = temp_path("read-many-parity");
+        let bytes: Vec<u8> = (0..19_017u32).map(|i| (i * 11 % 253) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let (at, row) = (13u64, 1000usize);
+        let d = direct_rows_from_file(&path, at, row);
+        let rows = [0usize, 3, 4, 18, 0, 18];
+        let mut rows_out = vec![0u8; rows.len() * row];
+        let mut scratch = Vec::new();
+        d.read_rows_with_scratch(&rows, &mut rows_out, &mut scratch).unwrap();
+        for (i, &r) in rows.iter().enumerate() {
+            let o = at as usize + r * row;
+            assert_eq!(&rows_out[i * row..(i + 1) * row], &bytes[o..o + row], "row {r}");
+        }
+        #[cfg(unix)]
+        {
+            let mut single = Vec::new();
+            for (i, &r) in rows.iter().enumerate() {
+                assert_eq!(d.read(r, &mut single).unwrap(), &rows_out[i * row..(i + 1) * row], "single row {r}");
+            }
+        }
+
+        let ranges = [
+            (0u64, 1usize), (7, 4095), (1000, 1000), (4095, 3),
+            (4096, 17), (18000, 1004), (100, 0), (5, 4096),
+        ];
+        let mut dests: Vec<Vec<u8>> = ranges.iter().map(|&(_, len)| vec![0xA5u8; len]).collect();
+        {
+            let mut reqs: Vec<ReadRange<'_>> =
+                ranges.iter().zip(dests.iter_mut()).map(|(&(off, _), dst)| ReadRange::new(off, dst.as_mut_slice())).collect();
+            d.read_many_with_scratch(&mut reqs, &mut scratch).unwrap();
+        }
+        for (i, &(off, len)) in ranges.iter().enumerate() {
+            let o = at as usize + off as usize;
+            assert_eq!(&dests[i][..len], &bytes[o..o + len], "range {off}+{len}");
+        }
+
+        // Reuse the same aligned scratch buffer for a contiguous batch covering overlapping rows.
+        let contig_ranges = [(999u64, 2usize), (0, 1), (500, 7), (3, 4094), (18000, 1004)];
+        let total: usize = contig_ranges.iter().map(|&(_, len)| len).sum();
+        let mut out = vec![0u8; total];
+        d.read_many_contig_with_scratch(&contig_ranges, &mut out, &mut scratch).unwrap();
+        let mut pos = 0;
+        for &(off, len) in &contig_ranges {
+            let o = at as usize + off as usize;
+            assert_eq!(&out[pos..pos + len], &bytes[o..o + len], "contig range {off}+{len}");
+            pos += len;
+        }
+        // Read tall unaligned ranges after scratch reuse.
+        let mut one = vec![0u8; 37];
+        d.read_many_contig(&[(7, 37)], &mut one).unwrap();
+        assert_eq!(one, &bytes[at as usize + 7..at as usize + 44]);
+
+        // Concurrent readers keep independent results while sharing the DirectRows handle.
+        std::thread::scope(|s| {
+            for t in 0usize..4 {
+                let d = &d;
+                let bytes = &bytes;
+                s.spawn(move || {
+                    let mut scratch = Vec::new();
+                    let mut local = vec![0u8; 4 * row];
+                    for i in 0..24usize {
+                        let rs = [
+                            (t * 5 + i) % 19,
+                            (t * 7 + i + 3) % 19,
+                            (t * 11 + i + 1) % 19,
+                            (t * 3 + i + 17) % 19,
+                        ];
+                        d.read_rows_with_scratch(&rs, &mut local, &mut scratch).unwrap();
+                        for (k, r) in rs.into_iter().enumerate() {
+                            let o = at as usize + r * row;
+                            assert_eq!(&local[k * row..(k + 1) * row], &bytes[o..o + row]);
+                        }
+                    }
+                });
+            }
+        });
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn read_many_reports_eof_overflow_and_shape_errors() {
+        let path = temp_path("read-many-errors");
+        let bytes: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let (at, row) = (13u64, 1000usize);
+        let d = direct_rows_from_file(&path, at, row);
+
+        // Completely past EOF.
+        let mut out = vec![0u8; row];
+        assert_eq!(d.read_rows(&[19], &mut out).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        // Row 9 ends 13 bytes past EOF (truncated).
+        assert_eq!(d.read_rows(&[9], &mut out).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        // The same truncation through read_many.
+        let mut short = vec![0xFFu8; 1000];
+        {
+            let mut reqs = [ReadRange::new(9010, short.as_mut_slice())];
+            assert_eq!(d.read_many(&mut reqs).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        }
+
+        // Overflow in any request is rejected before any destination is modified.
+        let mut good = vec![0xEEu8; 4];
+        let mut bad = vec![0x55u8; 4];
+        let kind = {
+            let mut reqs = [
+                ReadRange::new(0, good.as_mut_slice()),
+                ReadRange::new(u64::MAX, bad.as_mut_slice()),
+            ];
+            d.read_many(&mut reqs).unwrap_err().kind()
+        };
+        assert_eq!(kind, ErrorKind::InvalidInput);
+        assert_eq!(good, vec![0xEEu8; 4]);
+        assert_eq!(bad, vec![0x55u8; 4]);
+        let kind = {
+            let mut reqs = [ReadRange::new(u64::MAX - 4, bad.as_mut_slice())];
+            d.read_many(&mut reqs).unwrap_err().kind()
+        };
+        assert_eq!(kind, ErrorKind::InvalidInput);
+        if usize::BITS >= 64 {
+            assert_eq!(d.read_rows(&[usize::MAX], &mut out).unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        assert_eq!(d.read_rows(&[0, 1], &mut [0u8; 10]).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(d.read_many_contig(&[(0, 1)], &mut [0u8; 2]).unwrap_err().kind(), ErrorKind::InvalidInput);
+
+        // Empty work succeeds without touching scratch or destinations.
+        d.read_rows(&[], &mut []).unwrap();
+        let mut empty: [u8; 0] = [];
+        let mut reqs = [ReadRange::new(0, &mut empty[..])];
+        d.read_many(&mut reqs).unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn table_read_policy_resolves_modes_and_prewarm() {
+        let auto_none = TableReadConfig { direct_rows: None, preload_ple: false };
+        let normal = TableReadPolicy::resolve(TableReadMode::Auto, auto_none, true, false, true);
+        assert_eq!(normal.mode, TableReadMode::Pread);
+        assert!(normal.prewarm_hint());
+        assert!(normal.page_cache_prewarm);
+        assert_eq!(normal.requested, TableReadMode::Auto);
+
+        let zfs_no_fit = TableReadPolicy::resolve(TableReadMode::Auto, auto_none, false, true, true);
+        assert_eq!(zfs_no_fit.mode, TableReadMode::Direct);
+        assert!(zfs_no_fit.is_direct());
+        assert!(!zfs_no_fit.prewarm_hint());
+
+        let zfs_fit = TableReadPolicy::resolve(TableReadMode::Auto, auto_none, true, true, true);
+        assert_eq!(zfs_fit.mode, TableReadMode::Pread);
+
+        let ple_on = TableReadConfig { direct_rows: None, preload_ple: true };
+        let zfs_ple = TableReadPolicy::resolve(TableReadMode::Auto, ple_on, false, true, true);
+        assert_eq!(zfs_ple.mode, TableReadMode::Direct);
+        assert!(!zfs_ple.preload_ple(), "direct reads must not assume page-cache prewarm");
+        assert!(!zfs_ple.prewarm_hint());
+        let normal_ple = TableReadPolicy::resolve(TableReadMode::Auto, ple_on, false, false, true);
+        assert_eq!(normal_ple.mode, TableReadMode::Pread);
+        assert!(normal_ple.preload_ple());
+        assert!(normal_ple.prewarm_hint());
+
+        let force_direct = TableReadConfig { direct_rows: Some(true), preload_ple: false };
+        assert_eq!(
+            TableReadPolicy::resolve(TableReadMode::Auto, force_direct, true, false, true).mode,
+            TableReadMode::Direct
+        );
+        let force_pread = TableReadConfig { direct_rows: Some(false), preload_ple: false };
+        assert_eq!(
+            TableReadPolicy::resolve(TableReadMode::Auto, force_pread, false, true, true).mode,
+            TableReadMode::Pread
+        );
+        // Explicit per-table modes override the Auto environment default.
+        assert_eq!(
+            TableReadPolicy::resolve(TableReadMode::Pread, force_direct, false, true, true).mode,
+            TableReadMode::Pread
+        );
+        assert_eq!(
+            TableReadPolicy::resolve(TableReadMode::Mmap, force_direct, false, true, true).mode,
+            TableReadMode::Mmap
+        );
+        assert_eq!(
+            TableReadPolicy::resolve(TableReadMode::Direct, force_pread, false, true, true).mode,
+            TableReadMode::Direct
+        );
+        // Platforms without O_DIRECT fall back to page-cache positioned reads.
+        let unsupported = TableReadPolicy::resolve(TableReadMode::Direct, force_direct, false, true, false);
+        assert_eq!(unsupported.mode, TableReadMode::Pread);
+        assert!(unsupported.prewarm_hint());
+        assert_eq!(
+            TableReadPolicy::resolve(TableReadMode::Auto, force_direct, false, false, false).mode,
+            TableReadMode::Pread
+        );
+    }
+
+    #[test]
+    fn table_read_config_parses_env_serialized() {
+        let env = TableEnvGuard::new(&["STRATA_DIRECT_ROWS", "STRATA_PRELOAD_PLE"]);
+        env.set("STRATA_DIRECT_ROWS", Some("0"));
+        env.set("STRATA_PRELOAD_PLE", Some("0"));
+        let c = TableReadConfig::from_env();
+        assert_eq!(c.direct_rows, Some(false));
+        assert!(!c.preload_ple);
+        assert!(!preload_ple_asked());
+
+        env.set("STRATA_DIRECT_ROWS", Some("1"));
+        env.set("STRATA_PRELOAD_PLE", Some("1"));
+        let c = TableReadConfig::from_env();
+        assert_eq!(c.direct_rows, Some(true));
+        assert!(c.preload_ple);
+        assert!(preload_ple_asked());
+
+        // Existing parsing: any non-"0" direct value enables it; empty PLE value disables it.
+        env.set("STRATA_DIRECT_ROWS", Some(""));
+        env.set("STRATA_PRELOAD_PLE", Some(""));
+        let c = TableReadConfig::from_env();
+        assert_eq!(c.direct_rows, Some(true));
+        assert!(!c.preload_ple);
+
+        env.set("STRATA_DIRECT_ROWS", None);
+        env.set("STRATA_PRELOAD_PLE", None);
+        let c = TableReadConfig::from_env();
+        assert_eq!(c.direct_rows, None);
+        assert!(!c.preload_ple);
+    }
+
+    #[test]
+    fn table_read_policy_for_path_uses_unified_env_serialized() {
+        let path = temp_path("read-policy");
+        let bytes = vec![0x3Cu8; 8192];
+        std::fs::write(&path, &bytes).unwrap();
+        let env = TableEnvGuard::new(&["STRATA_DIRECT_ROWS", "STRATA_PRELOAD_PLE"]);
+        env.set("STRATA_DIRECT_ROWS", Some("1"));
+        env.set("STRATA_PRELOAD_PLE", Some("1"));
+        let auto = TableReadPolicy::for_path(&path, TableReadMode::Auto);
+        if cfg!(target_os = "linux") {
+            assert_eq!(auto.mode, TableReadMode::Direct);
+            assert!(!auto.prewarm_hint());
+            assert!(!auto.preload_ple());
+        } else {
+            assert_eq!(auto.mode, TableReadMode::Pread);
+            assert!(auto.prewarm_hint());
+            assert!(auto.preload_ple());
+        }
+        let pread = TableReadPolicy::for_path(&path, TableReadMode::Pread);
+        assert_eq!(pread.mode, TableReadMode::Pread);
+        assert!(pread.prewarm_hint());
+        assert!(pread.preload_ple());
+        let mmap = TableReadPolicy::for_path(&path, TableReadMode::Mmap);
+        assert_eq!(mmap.mode, TableReadMode::Mmap);
+        assert!(mmap.prewarm_hint());
+        // Pread/Mmap tables never open a DirectRows handle, even with STRATA_DIRECT_ROWS=1.
+        assert!(DirectRows::open_with_mode(&path, 0, 4096, TableReadMode::Pread).is_none());
+        assert!(DirectRows::open_with_mode(&path, 0, 4096, TableReadMode::Mmap).is_none());
+
+        env.set("STRATA_DIRECT_ROWS", Some("0"));
+        env.set("STRATA_PRELOAD_PLE", Some("1"));
+        let off = TableReadPolicy::for_path(&path, TableReadMode::Auto);
+        assert_eq!(off.mode, TableReadMode::Pread);
+        assert!(off.prewarm_hint());
+        assert!(off.preload_ple());
+        assert!(DirectRows::open(&path, 0, 4096).is_none());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn prewarm_helpers_are_safe_noops_and_respect_policy() {
+        let path = temp_path("prewarm");
+        let bytes = vec![0x5Au8; 10_000];
+        std::fs::write(&path, &bytes).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let supported = cfg!(all(target_os = "linux", target_pointer_width = "64"));
+        assert!(!prewarm_file_range(&f, 0, 0));
+        assert!(!prewarm_path_range(&path, 0, 0));
+        assert!(!prewarm_file_range(&f, u64::MAX, 2));
+        assert!(!prewarm_file_range(&f, i64::MAX as u64, 2));
+        assert_eq!(prewarm_file_range(&f, 0, bytes.len() as u64), supported);
+        assert_eq!(prewarm_path_range(&path, 0, bytes.len() as u64), supported);
+        let missing = path.with_extension("missing");
+        assert!(!prewarm_path_range(&missing, 0, 100));
+
+        let config = TableReadConfig { direct_rows: Some(false), preload_ple: true };
+        let pread = TableReadPolicy::resolve(TableReadMode::Auto, config, false, false, true);
+        let direct = TableReadPolicy::resolve(TableReadMode::Direct, config, false, false, true);
+        assert!(pread.prewarm_hint());
+        assert!(pread.preload_ple());
+        assert!(!direct.prewarm_hint());
+        assert!(!direct.preload_ple());
+
+        let mapped = vec![0u8; 8192];
+        assert!(prewarm_mapped_range(&mapped, &pread));
+        assert!(!prewarm_mapped_range(&mapped, &direct));
+        assert!(!prewarm_mapped_range(&[], &pread));
+        assert!(!prewarm_path_for_policy(&path, 0, bytes.len() as u64, &direct));
+        assert_eq!(prewarm_path_for_policy(&path, 0, bytes.len() as u64, &pread), supported);
+        assert!(!prewarm_path_for_policy(&path, 0, 0, &pread));
+        std::fs::remove_file(&path).ok();
+    }
 }

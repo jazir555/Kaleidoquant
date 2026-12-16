@@ -1,0 +1,210 @@
+# Engram / PLE status (vLLM Engram + Engram-Nine)
+
+Status of the Engram/PLE workstream referencing vLLM Engram/PLE (arXiv:2601.16531v2) and Engram-Nine as of
+2026-12-16. Master tracker: [IMPLEMENTATION.md](IMPLEMENTATION.md).
+
+## Completed Wave 3a host integration
+
+- **Tokenizer Engram compression** (`src/tokenizer.rs`): vLLM normalizer pipeline (NFKC, NFD, strip accents,
+  lowercase, whitespace collapse, lone-space sentinel), `EngramTokenMap`, compressed-vocab-size validation and a
+  shared metadata key reader (`checkpoint_engram_compressed_vocab_size`) covering unprefixed, `{arch}.`,
+  `{arch}.ple.`, `{arch}.engram.`, `engram.` and `tokenizer.ggml.*` key forms.
+- **Shared exact hash/mask helpers** (`src/deepseek/engram.rs`): collision-preserving XOR/multiply hash, head-row
+  offsets, per-checkpoint mask policies, prime/disjoint/table-bounds validation and observation-only diagnostics.
+  Qwen4Exp PLE now uses these helpers through `mask_and_hash_rows` with the `qwen4exp(eos_hash)` policy.
+- **Qwen4Exp PLE tokenizer compression** (`src/model.rs`): when GGUF metadata declares an Engram compressed vocab
+  size, `Model::load` builds `EngramTokenMap` through `Tokenizer::from_gguf` / `build_engram_token_map` and validates
+  the declared size; raw token ids are mapped to compressed ids for PLE hashing while raw ids still drive EOS class
+  and `prev` history semantics. A stored `engram.token_map` / `{arch}.engram.token_map` / `ple.token_map` remains
+  authoritative and skips tokenizer-map construction. Without either metadata key, hashing keeps the historical
+  raw-id behavior. Building/validating the map never changes ordinary tokenization.
+- **Strict layout validation gate** (`src/model.rs`): shared `validate_head_layout` (prime bucket counts, disjoint
+  per-head ranges, table bounds) runs when metadata declares a vLLM Engram layout (`engram.token_map`,
+  `ple.token_map`, `ple.layers`, `engram.pad_token_id`), when `general.file_type` marks a real converted GGUF, or
+  when `STRATA_ENGRAM_STRICT_LAYOUT=1` is set. Minimal synthetic Qwen4Exp fixtures (only `qwen4exp.ple.head_*` with
+  `general.architecture`) keep the historical non-prime `[8, 8]` fixture accepted; tests for compression and stored
+  maps use valid prime/disjoint layouts. The gate is documented in code at `engram_strict_layout_declared`.
+- **Image/non-ngram policy audit**: the Qwen4Exp policy keeps `image_current`/`image_history` and
+  `non_ngram_current`/`non_ngram_history` as ordinary Keep ids, preserving the historical `model.rs` text-only
+  behavior (image placeholder ids are not remapped). A unit test asserts that policy explicitly.
+- **Bounded exact host PLE row cache** (`src/model.rs`, `model::ple_cache`): LRU cache keyed by
+  `(table address, row index)` storing exact post-dequantized/pre-scaled f32 bits (KLSB rows are exact
+  BF16-widened reconstructions; F32/quantized rows are exact `Tensor::row_of` outputs). Default budget is a
+  conservative 64 MiB, configurable with `--ple-cache-mb MB` / `STRATA_PLE_CACHE_MB` (`0` disables and keeps the
+  legacy synchronous path). Stats expose hits/misses/inserts/evictions/bypasses/prefetch counters, resident bytes and
+  entry count via `Model::ple_cache_stats`. Cold rows use KLSB `reconstruct_row_f32` (parallel for large batches) or
+  the new `DirectRows::read_rows_with_scratch` batch API (`read_many`/`preadv` on Unix, positioned reads on Windows)
+  with per-row map fallback on error; no `weights.rs` change is needed for Qwen4 PLE.
+- **Deterministic prefetch hooks** (`src/model.rs`): known prompt/verify chunks call `prefetch_ple_rows` before batch
+  reads when `--ple-prefetch` / `STRATA_PLE_PREFETCH` is enabled (default on; `false`/`0` disables). Public hint APIs
+  `prefetch_ple_rows(rows)`, `prefetch_ple_tokens(prev, candidate_ids)` and `prefetch_ple_sequence(prev, tokens)`
+  load missing rows into the bounded cache without mutating `prev`/state or diagnostics hash counts. Prefetch is
+  hint-only: tests assert bit-identical PLE embeddings, logits and state with prefetch on/off; when the batch would
+  exceed the cache capacity the hint skips rather than thrash.
+- **Optional Qwen4 PLE diagnostics** (`src/model.rs`, `src/main.rs`): `STRATA_ENGRAM_DIAG=1`,
+  `STRATA_ENGRAM_ROUTE_STRATA=1`, `STRATA_ENGRAM_ALPHA_BUCKETS=N` and CLI `--engram-diagnostics`,
+  `--engram-route-strata`, `--engram-alpha-buckets N` enable observation-only shared `EngramDiagnostics` wiring.
+  PLE hashing records hash lookups/collision counters per masked suffix; row reads record hot/cold/mixed route masks
+  from cache hits vs cold reads; `ple_mix_taps` records per-layer gate/alpha stats and the alpha histogram without
+  changing the gate arithmetic; perplexity scores NLL by route stratum and prints the route-stratified summary.
+  Diagnostics are off by default with no extra sync or output/logit changes; tests compare on/off bits.
+- **Engram-Nine MPHF opt-in guard** (`src/model.rs`, `src/main.rs`): `--engram-mphf PATH` /
+  `STRATA_ENGRAM_MPHF_PATH=FILE` validates an artifact with `EngramTwoTier::from_bytes` (header magic/version,
+  checksum, internal metadata) and reports the header through `Model::engram_mphf_status` /
+  `EngramMphfStatus::summary`. Any read/parse/checksum/metadata failure disables the tier fail-safely and keeps cold
+  collision-preserving rows; the default colliding multi-head hash is unchanged. Qwen4Exp PLE lookup stays on the
+  cold multi-head hash because an MPHF key maps to one `RowId` whereas Qwen4 PLE needs all `(order, head)` rows;
+  the MPHF hot-tier row semantics remain scoped to DeepSeek/Hy4 (`STRATA_ENGRAM_MPHF`).
+
+## Existing DeepSeek/Hy4/Wave 3c core (preserved)
+
+- **Wave 3a**: tokenizer compression tests, shared exact hash/mask/policy helpers, prime/disjoint validation,
+  DeepSeek host-only PLE table fix (`Mat::load_host` + `validate_table`), Hy4 host table validation, and
+  observation-only diagnostics wiring in DeepSeek/Hy4 forward.
+- **Wave 3c**: experimental opt-in MPHF hot tier with fingerprint membership and cold fallback
+  (`src/deepseek/engram_mphf.rs`); `STRATA_ENGRAM_MPHF=1` remains off by default. Study findings recorded in the
+  module header: no consistent validation-loss improvement and roughly 11-12% throughput cost, so the default
+  colliding multi-head hash is retained.
+
+## Status table
+
+| Item | Status | Location / note |
+|---|---|---|
+| Tokenizer Engram compression pipeline + `EngramTokenMap` + compressed vocab validation | Implemented (Wave 3a) | `src/tokenizer.rs`; shared key reader `checkpoint_engram_compressed_vocab_size` |
+| Shared exact hash/mask/policy helpers, prime/disjoint validation, head/table bounds | Implemented (Wave 3a) | `src/deepseek/engram.rs`; wired into DeepSeek/Hy4 and now Qwen4Exp PLE |
+| Qwen4Exp PLE shared-helper + tokenizer compression + strict gate | Implemented | `src/model.rs` (`PleTokenIds`, `ple_rows_inner`, `engram_strict_layout_declared`, load validation) |
+| DeepSeek host-only PLE table fix + table bounds validation | Implemented (Wave 3a) | `src/deepseek/forward.rs` `Mat::load_host`/`validate_table`; Hy4 `host_mat` |
+| Host PLE exact row cache + stats/bytes | Implemented | `model::ple_cache::RowCache`, `Model::ple_read_inner`, `Model::ple_cache_stats`; default 64 MiB, `--ple-cache-mb` / `STRATA_PLE_CACHE_MB` |
+| DirectRows batch `preadv`/`read_many` cold PLE reads | Implemented (host side) | `Model::ple_load_rows_direct_batch` uses `DirectRows::read_rows_with_scratch`; map fallback preserved |
+| Deterministic PLE prefetch hooks (chunks + candidate token ids) | Implemented (host side) | `Model::prefetch_ple_rows/tokens/sequence`, auto chunk hint in `ple_batch`; `--ple-prefetch` / `STRATA_PLE_PREFETCH=0` |
+| Route-stratified diagnostics (observation-only, off by default) | Implemented | Shared `EngramDiagnostics` wired to Qwen4 PLE hashing, cache routes, alpha/gates and perplexity summary; DeepSeek/Hy4 wiring preserved |
+| Optional feature-gated MPHF hot tier + fingerprint membership + cold fallback | Implemented, experimental/off by default | DeepSeek/Hy4 `src/deepseek/engram_mphf.rs`; Qwen4 PLE `--engram-mphf` guard validates/fails safe but does not replace multi-head rows |
+| Deterministic host index precompute | Queued | PLE rows are still computed per token/step (hash-only; GPU-side index precompute not wired) |
+| `preadv` / disk offload for host tables | Partially implemented | DirectRows `read_rows`/`preadv` used for PLE cold reads; general chunked disk-offload index/prewarm remains queued |
+| Pinned / UVA hot tiles | Queued | No PLE/Engram hot-tile allocator; host cache holds ordinary process f32 rows |
+| Side-stream prefetch | Queued | Prefetch hooks are deterministic synchronous cache warming; GPU side-stream overlap remains queued |
+| Graph-safe fixed/double buffers | Queued | No graph-safe PLE/Engram input buffering yet |
+| Prewarm of hot table rows | Queued | `STRATA_PRELOAD_PLE` still warms a separate PLE shard file into page cache; profile-driven row prewarm not wired |
+| Speculative multi-path PLE prefetch | Host hook ready, integration queued | `prefetch_ple_tokens(prev, candidate_ids)` exposes the hook; TreeGraft/speculative callers and GPU integration remain |
+| KLSB row decode cache for PLE/Engram tables | Implemented for PLE host reads | `ple_cache` stores exact reconstructed rows; DeepSeek/Hy4 host tables use their existing paths |
+| GPU offload prefetch for PLE/Engram | Queued | Next: pinned/UVA hot tiles, side-stream prefetch, fixed/double graph-safe buffers; see `docs/IMPLEMENTATION.md` §5 probes |
+| DP/TP sharding, whole-table pinning, training-time experiments | N/A | Single-GPU inference-only scope |
+
+## Implementation notes and exactness invariants
+
+### Qwen4Exp PLE hashing/masking (`src/model.rs`, `src/deepseek/engram.rs`)
+
+- `Model::ple_rows` delegates to `ple_rows_inner`: current and history raw token ids are classified (`Eos` when equal
+  to the raw EOS id) and mapped to hash values by `PleTokenIds` (`Raw`, `Tokenizer(EngramTokenMap)`, or
+  `Stored(Vec<i64>)`). `mask_and_hash_rows` with `EngramMaskPolicy::qwen4exp(eos_hash)` produces the masked suffix
+  and all `(ngram order, head)` rows in the historical order. `prev` advances identically (`[token, old_prev0]`).
+- The Qwen4Exp policy fills sequence-start and EOS history with the EOS hash value (compressed EOS when compression is
+  active) and blocks older history; current EOS is hashed as EOS; current unmapped uses the policy pad; image and
+  non-ngram classes remain Keep. Raw fixtures are bit-identical to `deepseek::engram::qwen4exp_rows`; tests cover
+  raw, tokenizer-compressed, and stored-map cases.
+- Compression metadata keys are read by `tokenizer::checkpoint_engram_compressed_vocab_size` (unprefixed, `{arch}.`,
+  `{arch}.ple.`, `{arch}.engram.`, `engram.`, `ple.`, and `tokenizer.ggml.*` compressed-vocab forms). A size mismatch
+  is a hard error because every hash multiplier derives from that size; tables are never silently rehashed.
+- Stored token map keys checked: `{arch}.engram.token_map`, `{arch}.ple.engram.token_map`, `{arch}.ple.token_map`,
+  `engram.token_map`, `tokenizer.ggml.engram.token_map`. Negative stored values are unmapped and hash as the policy
+  pad/EOS. When a stored map is present it wins over tokenizer compression metadata.
+
+### Host PLE row cache and prefetch (`src/model.rs`)
+
+- Cache entries key `(table data address, row id)` and hold exact `Vec<f32>` payloads; LRU ordering uses a stamp map,
+  and eviction trims by payload bytes. Disabling the cache (`budget == 0`) takes the legacy path.
+- Cold reads: KLSB uses `KlsbSlice::reconstruct_row_f32` (scale applied in the same order; parallel for large batches),
+  non-KLSB uses `DirectRows::read_rows_with_scratch` for the whole unique miss batch, dequantizing with
+  `Tensor::row_of`; if the batch call fails, per-row `DirectRows::read` / mapped `Tensor::row` fallback runs with the
+  original log message. Duplicate rows within a batch are read once and copied to each position.
+- `Model::ple_cache_stats` reports `budget_bytes`, `resident_bytes`, `entries`, `hits`, `misses`, `evictions`,
+  `inserts`, `bypassed`, and prefetch counters (`prefetch_calls`, `prefetch_rows`, `prefetch_hits`,
+  `prefetch_inserted`, `prefetch_evictions`).
+- Prefetch never advances `prev`, never records diagnostics hash lookups and never changes arithmetic; tests check
+  exact bit parity of `ple_embed`, `step`/`prefill` logits and PLE history with prefetch/cache on/off.
+- `--ple` sharding and `STRATA_PRELOAD_PLE` behavior in `gguf.rs` are unchanged: `--ple` still supplies the table
+  shard and `STRATA_PRELOAD_PLE` still only warms that shard file into evictable page cache.
+
+### Diagnostics and MPHF guard (`src/model.rs`, `src/main.rs`)
+
+- Env/CLI gates: `STRATA_ENGRAM_DIAG=1` or `--engram-diagnostics`; `STRATA_ENGRAM_ROUTE_STRATA=1` or
+  `--engram-route-strata`; `STRATA_ENGRAM_ALPHA_BUCKETS=1..64` or `--engram-alpha-buckets N` (default 5).
+- Diagnostics record route masks from PLE cache reads (all-hit = HOT, all-miss = COLD, mixed = MIXED), hash
+  lookup/collision rows using `suffix_key_digest`, per-PLE-layer gate/alpha stats from `ple_mix_taps`, and in the
+  perplexity path NLL by the most recent lookup route. `Model::engram_ple_diagnostics_report` formats the summary;
+  `perplexity` prints it only when diagnostics are enabled. Enabling/disabling diagnostics does not alter logits,
+  tokens, PLE history or cache contents.
+- `--engram-mphf PATH` / `STRATA_ENGRAM_MPHF_PATH` (`Model::configure_engram_mphf`) validates with
+  `EngramTwoTier::from_bytes`, records header summary, and falls back fail-safely on any error. Valid artifacts are
+  reported but marked `applied: false` because Qwen4Exp PLE multi-head rows are incompatible with one-key-to-one-row
+  MPHF lookup; the default collision-preserving hash is never changed. `STRATA_ENGRAM_MPHF=1` remains the
+  DeepSeek/Hy4 opt-in.
+- Perplexity/eval summary hook: `main.rs` calls `Model::record_engram_ple_nll` per scored token and prints
+  `Model::engram_ple_diagnostics_report()` after the PPL line when diagnostics are on. CPU and GPU main-engine paths
+  both hold the `Model`, so the hook covers both without touching GPU code.
+
+## Tests and commands
+
+Commands:
+
+```
+cargo test --lib model::tests -- --test-threads=1
+cargo test --lib tokenizer
+cargo test --lib deepseek
+cargo test --lib hy4
+cargo test --test engram_deepseek
+cargo check --lib --bin rustingstrata
+```
+
+New Qwen4 PLE tests in `src/model.rs`:
+
+- `qwen4exp_ple_rows_match_shared_helper_and_strict_gate`: raw fixture parity with `qwen4exp_rows`, strict composite
+  rejection with a real-checkpoint marker, and image/non-ngram Keep policy.
+- `qwen4exp_tokenizer_compression_and_stored_map_match_shared_helper`: compressed tokenizer size validation and rows
+  equal to shared masked-hash oracle; stored token map authoritative even with conflicting declared size.
+- `qwen4exp_ple_row_cache_hits_misses_eviction_and_exact_parity`: hit/miss/insert/eviction/resident bytes stats,
+  budget shrink eviction, exact bits vs uncached for `ple_read`/`ple_embed`/step logits and PLE state.
+- `qwen4exp_ple_prefetch_is_a_hint_only`: prefetch stats/hit behavior, non-mutation, bit-identical embeddings/logits/
+  state for manual candidate/row hints and automatic prompt-chunk prefetch.
+- `qwen4exp_engram_diagnostics_are_observation_only`: diagnostics off/on bit parity, route/hash/alpha/histogram/NLL
+  counters and report contents, configured alpha bucket count.
+- `qwen4exp_engram_mphf_guard_fails_safe_without_changing_rows`: invalid/valid/corrupt artifact guard, fail-safe
+  status fields and unchanged logits.
+- `src/main.rs`: `qwen4_ple_and_engram_flags_parse` covers `--ple-cache-mb`, `--ple-prefetch`, `--engram-diagnostics`,
+  `--engram-route-strata`, `--engram-alpha-buckets` range validation and `--engram-mphf`.
+- Existing Wave 3a/3c tests remain: tokenizer compression/normalization, `deepseek::engram` fixture/mask/validation/
+  diagnostics, `engram_mphf` artifact tests, `tests/engram_deepseek.rs`.
+
+## Benchmark notes and environment knobs
+
+- `STRATA_PLE_CACHE_MB` (default 64): host exact PLE row cache budget; `--ple-cache-mb` wins; `0` disables. Cold
+  misses on a mapped table are served by the same page cache; warm rows remove repeated quantize/dequantize/KLSB
+  reconstruction and page-fault work per token. Expected decode speedup is largest on storage-bound PLE tables and
+  multi-PLE/multi-token verify chunks where the 16 rows/token repeat across tokens; no real-model benchmark was run
+  in this host-integration pass.
+- `STRATA_PLE_PREFETCH` (default on): deterministic hint-only prefetch for known chunks/candidate tokens; disable with
+  `--ple-prefetch false` or `STRATA_PLE_PREFETCH=0`. Host prefetch is synchronous cache warming; side-stream/GPU overlap
+  remains queued.
+- `STRATA_ENGRAM_DIAG`, `STRATA_ENGRAM_ROUTE_STRATA`, `STRATA_ENGRAM_ALPHA_BUCKETS`, `--engram-diagnostics`,
+  `--engram-route-strata`, `--engram-alpha-buckets`: off by default, observation-only; must not be left on for
+  throughput measurements.
+- `STRATA_ENGRAM_STRICT_LAYOUT=1`: forces strict head-layout validation for minimal synthetic fixtures.
+- `STRATA_ENGRAM_MPHF_PATH`, `--engram-mphf`: validate/check a hot-tier artifact fail-safely; not applied to Qwen4
+  PLE multi-head rows. `STRATA_ENGRAM_MPHF=1`: experimental DeepSeek/Hy4 opt-in, off by default (~11-12% expected
+  throughput cost per the cited study; default colliding multi-head hash retained).
+- `STRATA_PRELOAD_PLE` and `--ple`: unchanged separate-shard page-cache preload and sharding behavior.
+- Existing host-table protection: DeepSeek uses `Mat::load_host` + `validate_table` and `random_access`; Hy4 uses
+  `host_mat`; Qwen4 PLE applies `random_access` to the table and now caches rows on the host.
+
+## Remaining GPU offload / prefetch integration steps
+
+1. **Pinned/UVA hot tiles**: allocate pinned host memory or device-mapped UVA tiles for the hottest PLE rows/tiles
+   and feed `prefetch_ple_rows` into that allocator (the host `ple_cache` is ordinary process RAM today).
+2. **GPU side-stream prefetch**: issue prefetch of candidate/next-token PLE rows from `prefetch_ple_tokens` and GPU
+   speculative/verify paths on a side stream; current prefetch hooks are synchronous host-side hints only.
+3. **GPU graph-safe fixed/double PLE buffers**: add stable input/output buffers and bindings so graph capture can use
+   the row cache/prefetch path without host-pointer churn; no `gpu_model*` files were changed in this pass.
+4. **Deterministic host index precompute / speculative multi-path**: call `prefetch_ple_tokens` from TreeGraft /
+   speculative verify for candidate token lists and optionally precompute per-chunk row indices for GPU batching.
+5. **Profile-driven row prewarm**: derive hot PLE row indices from a saved routing/profile trace and preload the
+   bounded cache at startup; `STRATA_PRELOAD_PLE` today only reads the shard into page cache.

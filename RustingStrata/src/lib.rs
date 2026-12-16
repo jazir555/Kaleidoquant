@@ -17,6 +17,8 @@ pub mod klsb;
 pub mod quant;
 pub mod weights;
 pub mod ops;
+pub mod spec_tree;
+pub mod solospec;
 pub mod sampling;
 pub mod grammar;
 pub mod tokenizer;

@@ -1,8 +1,9 @@
 # Kaleidoscope KLSB sidecar (lossless Q4)
 
-A Q4_0 GGUF can be paired with a KLSB v2 sidecar to get bit-exact BF16 weights and
-llama.cpp-exact dot products without changing the primary model file. The Q4_0
-file stays the loaded model; the sidecar is mmap'd read-only.
+A Q4_0 GGUF can be paired with a KLSB sidecar (v2 or the current v4 default;
+v1 is conversion input only) to get bit-exact BF16 weights and llama.cpp-exact
+dot products without changing the primary model file. The Q4_0 file stays the
+loaded model; the sidecar is mmap'd read-only.
 
 Full on-disk format, reconstruction math, reference-order dot rules and design
 history: [KLSB_FORMAT.md](KLSB_FORMAT.md). Documentation index:
@@ -76,9 +77,12 @@ on the development machine; it is not run by default.
   sections in the expert pools), `klsb_gemm_grouped` (exact grouped MoE
   prefill), `klsb_dequant`. Dense sidecar buffers are uploaded per tensor
   (mapped host fallback if VRAM/margin refuses them). Sidecar-backed dense
-  SwiGLU writes f32 activations instead of quantized ones. Mapped experts /
-  host-share are disabled when KLSB is active. CUDA/HIP compile the KLSB
-  kernels from `kernels.cu` (`STRATA_HIP` guards); Vulkan uses dedicated
+  SwiGLU writes f32 activations instead of quantized ones. `STRATA_MAP_EXPERTS`
+  is disabled for KLSB (the Q4/record/index mapping needs a sidecar mapping
+  registration API); `--host-share` has a KLSB exact pinned-staging path
+  (`STRATA_KLSB_HOST_SHARE` / `STRATA_KLSB_HOST_SHARE_MB`). GPU kernels still
+  consume v2 record layouts; v4 GPU parity remains pending. CUDA/HIP compile
+  the KLSB kernels from `kernels.cu` (`STRATA_HIP` guards); Vulkan uses dedicated
   GLSL compute shaders with `NoContraction` and committed SPIR-V. HIP runtime
   is not exercised on NVIDIA-only machines. Vulkan exact kernels are validated
   bit-exactly on NVIDIA Vulkan and, as a second implementation, on Mesa
@@ -168,30 +172,53 @@ allocation fails, the compressed exact path remains active. Set
 `STRATA_KLSB_DENSE=0` to keep all dense tensors compressed. Expert slots on
 the GPU retain their compressed representation.
 
-For CPU expert work, the CLI can cache decoded BF16 matrices on demand. Each
-miss still validates the records as it decodes. Cached weights can be used
-across tokens and prompts in the same process. The CPU cache is separate
-from the conversation state cache. The exact BF16 experts are ~6.29 MB each,
-slightly larger than the paired Q4+sidecar bytes (~5.95 MB), and a large
-anonymous cache competes with the OS page cache that serves the 105 GB
-Q4+sidecar pair. It is therefore opt-in/off by default (`0` MiB); an explicit
-budget is capped by the remaining `--max-ram` or `--ram-margin` room after
-model allocations and `--cache-ram`. The cache grows as matrices are used; a
-matrix that cannot fit takes the streaming exact path.
+For CPU expert work, the CLI can cache decoded BF16 matrices. Each decoded
+matrix still validates the records, and cached weights are reused across
+tokens and prompts in the same process. The CPU cache is separate from the
+conversation state cache. The exact BF16 experts are ~6.29 MB each, slightly
+larger than the paired Q4+sidecar bytes (~5.95 MB), and a large anonymous
+cache competes with the OS page cache that serves the 105 GB Q4+sidecar pair.
+An explicit budget is capped by the remaining `--max-ram` or `--ram-margin`
+room after model allocations and `--cache-ram`.
 
-- `--klsb-cache-mb MB` or `STRATA_KLSB_CACHE_MB` sets the CPU weight budget
-  in MiB within the host cap (the flag wins; set either to `0` to disable the
-  cache, which is also the default). A 1-2 GiB explicit budget holds a useful
-  hot set without starving the page cache; the earlier largest-fit default
-  (~available RAM - 6 GiB, ~3000 experts on a 32 GB machine) was mostly
-  counterproductive.
+- **Default policy**: with no saved routing profile the cache stays off
+  (`0` MiB): a cold expert's dot is computed row-wise from the sidecar/Q4
+  through the row-rounded exact path, never materializing its full 2 MiB
+  BF16 matrix. A one-off expert therefore reads nothing extra into anonymous
+  RAM. When a `profile-{arch}-{n_layer}x{n_expert}-{n_tensors}.f32` routing
+  profile exists, the default budget is conservative: `min(available RAM / 8,
+  1024 MiB)`, further capped by the host RAM room, and `0` when less than
+  4 GiB of RAM is available. The profile's hottest nonresident experts are
+  preloaded and pinned in descending count order until that budget is full,
+  trading bounded startup time for fewer cold reads during generation. This
+  default has no effect with `--fixed-experts` (also `STRATA_FIXED_EXPERTS=1`).
+- **Explicit flags**: `--klsb-cache-mb MB` or `STRATA_KLSB_CACHE_MB=N` sets
+  the CPU weight budget in MiB within the host cap (the flag wins; `0`
+  disables the cache even with a profile). A 1-2 GiB explicit budget holds a
+  useful hot set without starving the page cache; the earlier largest-fit
+  default (~available RAM - 6 GiB, ~3000 experts on a 32 GB machine) was
+  mostly counterproductive. Explicit budget with no profile enables lazy
+  caching: the first touch of a cold matrix is deferred (bypass/streaming
+  path), and a second touch admits it into the cache, so one-off experts do
+  not allocate or materialize a full matrix.
+- **Pinning and eviction**: profile-hot preloaded entries are pinned and
+  skipped by the clock eviction; unpinned reuse entries use second-chance
+  (referenced) eviction and heat is bumped on hits. A matrix evicted or too
+  large streams through the same row-wise exact path; a matrix that cannot
+  fit never fills.
+- **Preload control**: `STRATA_KLSB_PRELOAD=0` disables the default profile
+  preload (useful for startup-sensitive runs); `STRATA_KLSB_PRELOAD=1` keeps
+  the earlier explicit opt-in behavior and also preloads when a budget was
+  explicitly set. Preloading requires a profile and a nonzero cache budget.
 - When the sidecar file is larger than available RAM, the loader prints a
-  warning: page-cache thrash is expected, so leaving the BF16 cache off (or
-  small) is usually better. The profile line also reports the sidecar size.
-- `STRATA_KLSB_PRELOAD=1` fills an explicitly enabled CPU cache at GPU model
-  load using the saved routing profile, skipping experts already on the GPU.
-  This trades startup time for fewer cold reads during generation. It requires
-  a profile and has no effect with `--fixed-experts`.
+  warning: page-cache thrash is expected, so keeping the BF16 cache off (or
+  small) is usually better.
+- **Materialization and statistics**: admitted matrices are decoded directly
+  into `u16` BF16 bit patterns via the cached exact reconstruction API; cold
+  bypass dots reconstruct only a row tile into thread-local scratch. The
+  cache exposes hits, misses, evictions, admissions/deferred/rejected
+  admissions, preloaded matrices/bytes, matrix fills/bytes, bypass rows/calls,
+  resident/pinned bytes and capacity under `STRATA_KLSB_PROF=1`.
 
 ### Runtime defaults and profiling (this machine and general)
 
@@ -201,22 +228,163 @@ matrix that cannot fit takes the streaming exact path.
   prefill scratch was 1347 MB and left 760 expert slots; `--chunk 64` leaves
   room for 960 slots (hit rate 54.2% -> 64.8%, about +5-11% decode) while
   producing the same full prompt result.
-- **Threads**: memory-bound CPU exact/GPU expert work defaults to physical
-  cores, and on hybrid Windows CPUs topology detection selects the
+- **Threads and affinity**: memory-bound CPU exact/GPU expert work defaults to
+  physical cores, and on hybrid Windows CPUs topology detection selects the
   performance cores (`8` on the i7-12700KF instead of `12` including the 4
-  E-cores). `--threads 8` pins it explicitly; other CPU reference runs keep
-  logical cores. Linux/macOS keep their existing physical-core detection.
+  E-cores). The dedicated Windows Rayon expert pool pins its workers to those
+  P-cores and raises them to above-normal priority when the requested thread
+  count fits the P-cores; `--threads 8` pins the count explicitly and a count
+  above the P-cores is left unpinned instead of being shrunk. Non-hybrid
+  Windows uses affinity only with `--pin`; `--pin` remains opt-in on Linux
+  (reserving the first core for the GPU driver thread) and macOS keeps its
+  existing behavior. Other CPU reference runs keep logical cores.
 - **Speculation**: see the CPU speculation section above; exact KLSB enables
   `ngram-mod` by default, `--no-spec` (or `STRATA_NO_SPEC=1`) disables it,
   and MTP/DFlash behavior is unchanged.
 - **Profiling**: with `STRATA_KLSB_PROF=1`, `generate`/`bench`/`serve` runner
   finish prints the `klsb_prof` dump (the existing `dense_mv`, `dense_mm`,
   `moe`, and `reconstruct` counters plus `fill` calls/elems/time, dot time,
-  reconstruct time, sidecar/cache-budget sizes and CPU busy/wait split) and a
-  `KLSB CPU exact profile` line with the CPU exact share, alongside the
-  existing `klsb_gpu_prof` output on GPU runs. Cache hit/miss stats are owned
-  by the sidecar expert cache and are not exposed by its current API; the
-  dump marks them `na`.
+  reconstruct time, sidecar/cache-budget sizes, CPU busy/wait split, and the
+  CPU expert cache's `cache_hits`/`cache_misses`/`cache_evictions`/`preloads`/
+  `matrix_fills`/`bypass`/resident/pinned stats) and a `KLSB CPU exact
+  profile` line with the CPU exact share, alongside the existing
+  `klsb_gpu_prof` output on GPU runs. Worker busy/wait is included in the
+  `cpu wall_ms/busy_ms/wait_ms` fields.
+
+## Latest exact-path optimizations and knobs
+
+Status snapshot for the CPU/GPU exact-path work in the working tree. Test
+numbers quoted below are **reported from the implementation work** (RTX 4070
+SUPER, isolated copy) and were not re-run by this documentation sync.
+
+### CPU exact path (Wave 2a + CPU fallback)
+
+- **Profile-aware BF16 cache by default**: with a saved routing profile the
+  default exact CPU BF16 cache budget is `min(available RAM / 8, 1024 MiB)`
+  (0 when less than 4 GiB is available), capped by the `--max-ram` /
+  `--ram-margin` room after model allocations and `--cache-ram`. Without a
+  profile the default is off; `--fixed-experts` / `STRATA_FIXED_EXPERTS`
+  disables the profile-aware default. `STRATA_KLSB_PRELOAD=0` opts out of the
+  automatic profile preload (startup-sensitive runs); `=1` keeps explicit
+  preload behavior and also preloads when a budget was explicitly set.
+- **Cache budget knobs / bypass**: `--klsb-cache-mb MB` (flag wins) or
+  `STRATA_KLSB_CACHE_MB=N` overrides the budget; `0` disables the cache
+  (bypass) even with a profile. Explicit budgets admit lazily: first touch of a
+  cold matrix is deferred to the row-wise/bypass exact path and a second touch
+  admits it. Bypass dots reconstruct only a row tile into thread-local scratch;
+  admitted matrices decode directly to `u16` BF16 bits (`Matrix::new_pinned`
+  entries are pinned and skipped by eviction; reuse entries use second-chance
+  eviction). A matrix that cannot fit never fills.
+- **Sidecar record/index prefetch**: missed experts queue record/index byte
+  ranges (`KlsbSlice::expert_sidecar_ranges`, including framing neighbours)
+  through `weights::will_need`; on Windows `PrefetchVirtualMemory` runs on a
+  shared background `weights::Prefetch` thread instead of stalling an expert
+  worker, avoiding the measured 25-30% MTP 2/3 regression. Cached BF16
+  matrices skip the Q4 range.
+- **Windows P-core worker affinity / priority**: hybrid topology detection
+  selects P-cores (8 on the i7-12700KF instead of 12 physical including
+  E-cores); the dedicated Windows Rayon expert pool pins workers to P-cores
+  and raises them to above-normal priority when the requested count fits the
+  P-cores. `--threads 8` sets the count explicitly; a count above the P-cores
+  is left unpinned rather than shrunk. Non-hybrid Windows uses affinity only
+  with `--pin`.
+- **Profiler cache stats**: `STRATA_KLSB_PROF=1` prints cache hits/misses/
+  evictions, admissions deferred/rejected, preloads/MiB, matrix fills/MiB,
+  bypass rows/calls, resident/pinned MiB and capacity in `klsb_prof`
+  (`KlsbCacheStats`; `src/model.rs`, `src/klsb/experts.rs`).
+- **Fused/dispatch work**: single on-pool work-claim gate/up/down dispatch
+  with inline SwiGLU, multi-token row reuse, direct cached `u16` reconstruct,
+  and deferred/bypass admission are wired; `--no-fused` forces the two-pass
+  path.
+
+### GPU exact path (Wave 2b follow-up, CUDA/HIP/Vulkan)
+
+- **Decoded BF16 CUDA expert slots by default**: on CUDA with the exact
+  grouped path available, expert slots are decoded into BF16 regions (no
+  per-slot sidecar record/index sections), enabling the BF16 exact kernels.
+  `STRATA_KLSB_EXPERT_BF16=0` opts out and keeps compressed exact slots. Mixed
+  or subset sidecar models keep compressed slots. Dense KLSB tensors also
+  decode to BF16 by default (`STRATA_KLSB_DENSE=0` keeps them compressed).
+- **Dense BF16 kernels**: `klsb_bf16` pre-rounds `x` to BF16 once per
+  block/chunk in shared memory and reuses it across rows, with two rows per
+  warp (`KLSB_BF16_RPW=2`), separate `__fadd_rn`/`__fmul_rn` and the exact
+  reduction tree; `del`/`act` 0/1/2 match the exact modes. `klsb_bf16_pair`
+  serves exact paired gate/up `gemvq2` and fused `gemvq2_silu`.
+- **Verify reuse and fusions**: multi-position verify uses
+  `klsb_bf16_moe_gemv_multi` so positions hitting the same decoded slot share
+  one weight read (output/order/reduction identical to the per-position
+  kernel); `swiglu2` fuses shared + routed SwiGLU in one launch (bit-identical
+  to two `swiglu` calls); `klsb_bf16_down_combine` fuses exact BF16 down GEMV
+  and weighted combine (fallback runs the two exact launches with identical
+  bits).
+- **Prefill upload-validation cache**: `KlsbUploadCache` caches per-expert/
+  range sidecar validation and its rebased index (bounded LRU,
+  `STRATA_KLSB_UPLOAD_CACHE_MB`, default 64 MiB), reused by prefill staging
+  and slot uploads; `upload_klsb_expert_at` records sidecar upload bytes in
+  `klsb_gpu_prof`.
+- **CPU-exact prefill miss split**: for sidecar models on the exact grouped
+  GPU path, misses are split by default between GPU staging and the CPU exact
+  worker (adaptive `cpu_frac`, seeded by `STRATA_KLSB_PREFILL_CPU_FRAC`,
+  default 0.5 for KLSB) so not every missed expert's Q4/record/index stream
+  is staged over PCIe; experts already decoded in the KLSB CPU cache route to
+  the CPU first. `STRATA_KLSB_PREFILL_CPU=0` disables the split. Mixed/subset
+  sidecar layers stay on the CPU exact fallback.
+- **Long-prompt chunk adaptation**: exact KLSB runs keep the default prefill
+  chunk of 64 (`--chunk N`/`dynamic` still wins). For long exact sidecar
+  prompts (`nchunks > 1`), hot-expert placement adapts between chunks by
+  default via `STRATA_PF_ADAPT` (every chunk for up to 4 chunks, otherwise
+  every 4), because re-staging the sidecar stream every chunk dominates;
+  `STRATA_PF_ADAPT=N` overrides it and `0` disables.
+- **KLSB host-share pinned staging**: `--host-share` / `STRATA_KLSB_HOST_SHARE`
+  (threshold override; 0 disables the KLSB share) with `--arena`/anonymous
+  model spans copies host-shared layers' sidecar record and index slices into
+  a bounded pinned staging buffer (`STRATA_KLSB_HOST_SHARE_MB`, default
+  512 MiB), registers it with the device, and runs the exact
+  `klsb_moe_gemv_host` kernel over Q4 + pinned sidecar streams in place over
+  PCIe. Layers whose sidecar is not staged or whose budget is exhausted stay
+  on the CPU exact worker. Currently v2 8-byte index only.
+- **Adaptive cache thresholds / prefetch**: swap promotion uses
+  `swap_wins(hot, cold, ratio, bias)` with `STRATA_ADAPT_RATIO` (default 1.2)
+  and `STRATA_ADAPT_BIAS` (default 1.0); `STRATA_ADAPT_PREFETCH=0` disables
+  the swapped-in slot L2 prefetch (on by default where supported). Related
+  knobs: `STRATA_ADAPT_EVERY` (default 8; serve 16), `STRATA_ADAPT_SWAPS`
+  (default 64; serve 16).
+- **Slot accounting log**: load/prefill/VRAM logs report resident experts and
+  slot bytes/MiB (`GPU memory: ... plus N of M experts on the GPU in X MB`),
+  `expert traffic: ... N slots at X MB/slot` at detail level, and prefill
+  buffer resizes report `expert slots N -> M` and free VRAM; `vram` resizes
+  report `expert cache A -> B MB (N of M slots)`.
+- **Why `STRATA_MAP_EXPERTS` is disabled for KLSB**: KLSB experts cannot be
+  read in place through the raw Q4 file mapping because exact reconstruction
+  needs the sidecar record/index streams, which are a separate mmap not
+  exposed as registerable ranges by `klsb.rs`. Supporting mapped experts
+  needs a sidecar-mapping registration API; until then KLSB logs that
+  `STRATA_MAP_EXPERTS` is ignored and uses device pools (or host-share
+  staging).
+- **Known remaining GPU gap**: GPU kernels still consume v2 record layouts;
+  v4 q0/compact-pool GPU upload and kernels (CUDA/HIP/Vulkan grouped prefill)
+  remain pending. HIP runtime is not exercised on NVIDIA-only machines.
+
+### KLSB v4 summary
+
+- **Layout**: v4 uses q==0-aware compact records by default (Q4 `q==0` is the
+  base escape set derived from the paired Q4_0 GGUF; the 32-byte bitmap and
+  duplicated `lo` bytes are removed; sparse exception table + compact `lo` +
+  absolute `u16` pool). Explicit-bitmap compact records support sidecar-only
+  conversion (`--compact-pool` optionally compresses the v4 escape pool; flag
+  bit1).
+- **Index**: per-tensor mixed width — `u32` offsets when the tensor's record
+  stream fits in 4 GiB, `u64` fallback (e.g. `per_layer_token_embd.weight`).
+- **Tooling**: `klsb_tool build` defaults to v4 (`--v2` writes v2);
+  `klsb_tool convert` defaults to v4 explicit-bitmap compact records (`--v2`
+  keeps v1->v2); `verify`/`info` accept v2 and v4 (including bitmap mode and
+  compact pool).
+- **Measured real slice**: v4 record size is 12.7% smaller and GPU slot size
+  13.5% smaller on the measured slice than v2. CPU hot paths read v2 and v4
+  bit-identically; GPU v4 support is still pending (see above).
+- **Status**: v4 core is implemented; resumed follow-up work (q12h CPU hot-loop
+  parity, host-helper, compact-pool refinements) is still in progress. Format
+  details: [KLSB_FORMAT.md](KLSB_FORMAT.md).
 
 ### Comparing with Unsloth
 
@@ -284,7 +452,15 @@ cargo test --lib klsb                 # format, decode, exact dot, CPU/GPU exact
 cargo test --lib cpu_moe::tests       # CPU MoE wrappers incl. KLSB mixed path
 cargo test --lib expert_cache
 cargo test --lib gpu_model::prefill::tests
+cargo test --lib gpu_model::host_share::tests
+cargo test --test backend
 ```
+
+Reported Wave 2b/CPU implementation results (RTX 4070 SUPER, isolated copy;
+**not re-run in this documentation sync**): `klsb` 46 passed / 3 ignored,
+`expert_cache` 13, `prefill` 13, `backend` 17 passed / 1 ignored,
+`gpu_model` 23, `host_share` 3. A transient CUDA WIP state can make
+CUDA-filtered KLSB tests fail; re-verify after CUDA edits settle.
 
 Vulkan exact-path checks:
 
@@ -378,10 +554,12 @@ if feature detection is false.)
   switches to `VulkanMemoryModel`). `tests/backend.rs::spirv_is_fresh` runs the
   script via `sh` and compares all bytes; all 95 outputs pass
   `spirv-val --target-env vulkan1.3`.
-- Sidecar format is v2 only at runtime (`Klsb::open` rejects other versions).
-  The parent `kaleido_accel.c` currently contains experimental v3
-  magnitude/bits-space delta code; its artifacts are not accepted by
-  RustingStrata. Convert v1 sidecars with `klsb_tool convert`.
+- Sidecar format is v2 or v4 at runtime (`Klsb::open` accepts both and rejects
+  other versions). `klsb_tool build` and `convert` default to v4; pass `--v2`
+  for the legacy v2 layout. The parent `kaleido_accel.c` currently contains
+  experimental v3 magnitude/bits-space delta code; its artifacts are not
+  accepted by RustingStrata. Convert v1 sidecars with `klsb_tool convert`.
+  GPU kernels still consume v2 layouts; v4 GPU parity is pending.
 - Alternate forward engines that upload `GpuTensor` outside `GpuModel`
   (DeepSeek/Inkling/Vision helpers) do not attach dense sidecars.
 
@@ -391,21 +569,25 @@ if feature detection is false.)
 sidecars without Python (`cargo build --release --bin klsb_tool`):
 
 ```
-klsb_tool build   --q4 <q4.gguf> --bf16 <bf16.gguf> --out <path.klsb> [--only <name>[,<name>...]]...
+klsb_tool build   --q4 <q4.gguf> --bf16 <bf16.gguf> --out <path.klsb> [--only <name>[,<name>...]]... [--v2] [--compact-pool]
 klsb_tool verify  --q4 <q4.gguf> --bf16 <bf16.gguf> --klsb <sidecar.klsb> [--only <name>[,<name>...]]...
-klsb_tool convert --in <v1.klsb> --out <v2.klsb> [--only <name>[,<name>...]]...
+klsb_tool convert --in <v1.klsb> --out <v4.klsb> [--only <name>[,<name>...]]... [--v2] [--compact-pool]
 klsb_tool info    --klsb <path.klsb>
 ```
 
-- `build` reproduces the Python `klsb --v2` encoder byte-for-byte (Q4_0 tensors
-  in GGUF file order, 256-element records, u64 relative idx, zlib CRC-32 over
-  the raw BF16 tensor bytes). `--only` builds a partial sidecar for spot checks.
+- `build` defaults to v4 q==0-aware compact records (Q4_0 tensors in GGUF file
+  order, 256-element records, per-tensor `u32`/`u64` index, zlib CRC-32 over
+  the raw BF16 tensor bytes); `--v2` writes v2 bit-for-bit (u64 relative idx)
+  and `--compact-pool` compresses v4 escape pools. `--only` builds a partial
+  sidecar for spot checks.
 - `verify` streams Q4 + sidecar, reconstructs exact BF16 bits, compares against
-  the BF16 GGUF, validates idx monotonicity/bounds/record framing and CRC.
-- `convert` rewrites v1 streams into v2 interleaved records without
-  recomputing windows; `--only` selects entries. Input must be v1.
+  the BF16 GGUF, validates idx monotonicity/bounds/record framing and CRC;
+  accepts v2 and v4 (including bitmap mode and compact pool).
+- `convert` defaults to v4 explicit-bitmap compact records (u32 index when the
+  tensor record stream fits in 4 GiB) without recomputing windows; `--v2`
+  keeps the historical v1->v2 rewrite. Input must be v1.
 - `info` prints version, entries, dims, offsets, record/index byte counts and
-  totals for v1 or v2 sidecars.
+  totals for v1, v2 or v4 sidecars.
 - No full tensor is loaded: work is done in bounded 256-block chunks and the
   per-tensor index is staged in a temporary file while records are written.
 

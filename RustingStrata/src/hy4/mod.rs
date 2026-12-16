@@ -78,7 +78,9 @@ impl Hy4Config {
                 .collect::<anyhow::Result<_>>()?;
             let pad_id = u("engram.pad_token_id")?;
             ensure!(pad_id < token_map.len() && token_map[pad_id] >= 0, "engram pad token is not mapped");
-            Some(EngramConfig { layers, ngram, heads_per_ngram: hpn, head_dim: u("embedding_length_per_layer_input")?, multipliers: mult, offsets, primes, pad_id, token_map })
+            let engram = EngramConfig { layers, ngram, heads_per_ngram: hpn, head_dim: u("embedding_length_per_layer_input")?, multipliers: mult, offsets, primes, pad_id, token_map };
+            engram.validate_metadata(n_layer).context("engram metadata validation")?;
+            Some(engram)
         } else {
             None
         };

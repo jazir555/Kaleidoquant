@@ -9509,3 +9509,191 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
         }
     }
 }
+
+// Exact shared + routed SwiGLU in one launch. Each element performs the same silu(g) * u as two `swiglu` launches
+// (bit for bit, the same order and operation), and independent sets keep their exact index order.
+extern "C" __global__ void swiglu2(float* __restrict__ g0, const float* __restrict__ u0, int n0,
+                                   float* __restrict__ g1, const float* __restrict__ u1, int n1) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n0) g0[i] = silu(g0[i]) * u0[i];
+    if (i < n1) g1[i] = silu(g1[i]) * u1[i];
+}
+
+// Exact BF16 MoE decode over multiple routed positions: positions that share a decoded expert slot load each weight
+// once and apply it to every matching token. Output layout, order and reduction are exactly those of
+// `klsb_bf16_moe_gemv` (one output row per position j at y[(size_t)j * rows + row]); `ids[j] < 0` is a miss, and the
+// first position of each slot owns the work. `w2`/`y2` select the paired second matrix as in `klsb_bf16_moe_gemv`.
+#define KLSB_VERIFY_TILE 4
+extern "C" __global__ void klsb_bf16_moe_gemv_multi(const u8* __restrict__ w, long long stride,
+                                                    const int* __restrict__ ids, const float* __restrict__ x,
+                                                    int x_stride, int xg, float* __restrict__ y,
+                                                    int rows, int cols, float scale, long long w2, long long y2,
+                                                    int npos) {
+    __shared__ float xsh[KLSB_VERIFY_TILE * KLSB_BF16_TILE];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int j = (int)blockIdx.y;
+    if (j >= npos) return;
+    int slot = ids[j];
+    if (slot < 0) return;
+    for (int p = 0; p < j; p++) if (ids[p] == slot) return;
+    int z = (int)blockIdx.z;
+    const u16* base = (const u16*)((const u8*)w + (size_t)slot * (size_t)stride + (z ? w2 : 0));
+    float* yb = (float*)((u8*)y + (z ? y2 : 0));
+    int i0 = (int)blockIdx.x * (KLSB_WPB * KLSB_BF16_RPW) + warp;
+    const u16* wr[KLSB_BF16_RPW];
+    int oi[KLSB_BF16_RPW];
+    bool ok[KLSB_BF16_RPW];
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        int i = i0 + r * KLSB_WPB;
+        oi[r] = i;
+        ok[r] = i < rows;
+        wr[r] = base + (size_t)(ok[r] ? i : 0) * (size_t)cols;
+    }
+    int p = 0;
+    while (p < npos) {
+        int ps[KLSB_VERIFY_TILE];
+        int m = 0;
+        while (p < npos && m < KLSB_VERIFY_TILE) {
+            if (ids[p] == slot) ps[m++] = p;
+            p++;
+        }
+        if (m == 0) break;
+        float acc[KLSB_BF16_RPW][KLSB_VERIFY_TILE];
+#pragma unroll
+        for (int r = 0; r < KLSB_BF16_RPW; r++)
+#pragma unroll
+            for (int c = 0; c < KLSB_VERIFY_TILE; c++) acc[r][c] = 0.0f;
+        for (int c0 = 0; c0 < cols; c0 += KLSB_BF16_TILE) {
+            int n = min(KLSB_BF16_TILE, cols - c0);
+            for (int c = 0; c < m; c++) {
+                const float* xr = x + (size_t)(ps[c] / xg) * (size_t)x_stride + c0;
+                float* dst = xsh + c * KLSB_BF16_TILE;
+                for (int e = threadIdx.x; e < n; e += blockDim.x) dst[e] = klsb_round_f32_to_bf16(xr[e]);
+            }
+            __syncthreads();
+            for (int c = lane; c < n; c += 32) {
+                float xv[KLSB_VERIFY_TILE];
+                for (int mm = 0; mm < m; mm++) xv[mm] = xsh[mm * KLSB_BF16_TILE + c];
+#pragma unroll
+                for (int r = 0; r < KLSB_BF16_RPW; r++) {
+                    float wv = __uint_as_float((u32)wr[r][c0 + c] << 16);
+#pragma unroll
+                    for (int mm = 0; mm < KLSB_VERIFY_TILE; mm++) {
+                        if (mm < m) acc[r][mm] = klsb_fadd(klsb_fmul(wv, xv[mm]), acc[r][mm]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int r = 0; r < KLSB_BF16_RPW; r++)
+#pragma unroll
+            for (int mm = 0; mm < KLSB_VERIFY_TILE; mm++) {
+                if (mm < m) {
+                    float res = klsb_reduce_tree(acc[r][mm]);
+                    if (ok[r] && lane == 0) yb[(size_t)ps[mm] * (size_t)rows + oi[r]] = klsb_fmul(res, scale);
+                }
+            }
+    }
+}
+
+// Exact Q4_0 + sidecar decode GEMV over host-mapped expert tensors (`--host-share`): `ids[j]` is the expert id of
+// position j (-1 elsewhere), `w` is one matrix's whole registered tensor base (`w_stride` bytes per expert), and
+// `rec`/`idx`/`elems` describe the whole sidecar entry (`elems` elements per expert). Reads the pinned host pages over
+// PCIe in place, reconstructing the exact BF16 weight bits per group with the same order as `klsb_moe_gemv`.
+extern "C" __global__ void klsb_moe_gemv_host(const u8* __restrict__ w, long long w_stride,
+                                              const u8* __restrict__ rec, const u8* __restrict__ idx,
+                                              unsigned long long elems, const int* __restrict__ ids,
+                                              const float* __restrict__ x, int x_stride, int xg,
+                                              float* __restrict__ y, int rows, int cols, float scale) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row = (int)blockIdx.x * KLSB_WPB + warp;
+    int j = (int)blockIdx.y;
+    int e = ids[j];
+    if (e < 0 || row >= rows) return;
+    const u8* q4row = w + (size_t)e * (size_t)w_stride + (size_t)row * (size_t)(cols >> 5) * 18;
+    const u64* idx64 = (const u64*)idx;
+    const float* xr = x + (size_t)(j / xg) * (size_t)x_stride;
+    int ng = cols >> 5;
+    if (!(cols & 255)) {
+        const u64* row_idx = idx64 + (size_t)e * (size_t)(elems >> 8) + (size_t)row * (size_t)(cols >> 8);
+        float v = klsb_dot_blocks(q4row, rec, row_idx, xr, cols >> 8, lane);
+        if (lane == 0) y[(size_t)j * rows + row] = klsb_fmul(v, scale);
+        return;
+    }
+    float acc = 0.0f;
+    int prefix = 0;
+    u64 base = (u64)e * (u64)elems;
+    for (int g = 0; g < ng; g++) {
+        const u8* qb = q4row + (size_t)g * 18;
+        u64 sflat = base + (u64)row * (u64)cols + (u64)g * 32;
+        float wv = klsb_w_lane(qb, rec, idx64, sflat, 0, 0, lane, g, prefix);
+        size_t xo = (size_t)g * 32 + lane;
+        float xv = klsb_round_f32_to_bf16(xr[xo]);
+        acc = klsb_fadd(klsb_fmul(wv, xv), acc);
+    }
+    float res = klsb_reduce_tree(acc);
+    if (lane == 0) y[(size_t)j * rows + row] = klsb_fmul(res, scale);
+}
+
+// Exact BF16 down GEMV + weighted combine in one launch (`moe_down_combine` for decoded KLSB expert slots). The
+// per-expert dot uses the exact `klsb_bf16_moe_gemv` order; each output element then accumulates the weighted slot
+// values in j order and adds shared / CPU / x exactly as `moe_combine` (no ye write/read, one kernel).
+extern "C" __global__ void klsb_bf16_down_combine(const u8* __restrict__ w, long long stride,
+                                                   const int* __restrict__ slots, const float* __restrict__ x,
+                                                   int x_stride, const float* __restrict__ wh,
+                                                   float* __restrict__ xout, const float* __restrict__ sh,
+                                                   const float* __restrict__ sg, const unsigned int* __restrict__ mb,
+                                                   int y_off, const int* __restrict__ step, int k, int T,
+                                                   int rows, int cols, float scale) {
+    __shared__ float xsh[KLSB_BF16_TILE];
+    __shared__ int miss;
+    unsigned int seq = step[1];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row = (int)blockIdx.x * KLSB_WPB + warp;
+    int tt = (int)blockIdx.y;
+    if (threadIdx.x == 0) {
+        int m = 0;
+        if (mb) for (int j = 0; j < k; j++) if (slots[(size_t)tt * k + j] < 0) m = 1;
+        if (m) {
+            unsigned int spins = 0;
+            while (((volatile const unsigned int*)mb)[16] != seq) {
+                __nanosleep(100);
+                if (++spins == (1u << 27)) __trap();
+            }
+            __threadfence_system();
+        }
+        miss = m;
+    }
+    __syncthreads();
+    bool ok = row < rows;
+    float y = 0.0f;
+    for (int j = 0; j < k; j++) {
+        int slot = slots[(size_t)tt * k + j];
+        float wt = wh[(size_t)tt * k + j];
+        if (slot < 0 || wt == 0.0f) continue;
+        const u16* wr = (const u16*)(w + (size_t)slot * (size_t)stride) + (size_t)(ok ? row : 0) * (size_t)cols;
+        const float* xr = x + (size_t)(tt * k + j) * (size_t)x_stride;
+        float acc = 0.0f;
+        for (int c0 = 0; c0 < cols; c0 += KLSB_BF16_TILE) {
+            int n = min(KLSB_BF16_TILE, cols - c0);
+            for (int e = threadIdx.x; e < n; e += blockDim.x) xsh[e] = klsb_round_f32_to_bf16(xr[c0 + e]);
+            __syncthreads();
+            if (ok) {
+                for (int c = lane; c < n; c += 32) {
+                    float wv = __uint_as_float((u32)wr[c0 + c] << 16);
+                    acc = klsb_fadd(klsb_fmul(wv, xsh[c]), acc);
+                }
+            }
+            __syncthreads();
+        }
+        float res = klsb_reduce_tree(acc);
+        if (ok && lane == 0) y += wt * klsb_fmul(res, scale);
+    }
+    if (ok && lane == 0) {
+        if (miss) y += __uint_as_float(((volatile const unsigned int*)mb)[y_off + (size_t)tt * rows + row]);
+        if (sh) y += (sg ? sigmoid(sg[tt]) : 1.0f) * sh[(size_t)tt * rows + row];
+        xout[(size_t)tt * rows + row] += y;
+    }
+}

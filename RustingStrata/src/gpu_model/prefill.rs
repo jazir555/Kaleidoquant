@@ -111,21 +111,28 @@ fn stage_section_bytes(bytes: &[usize; 3], sides: [Option<(usize, usize)>; 3]) -
 }
 
 /// Sidecar offsets within one staging section for a layer's expert matrices (`0` where a matrix has no sidecar).
-fn stage_side_layout(mats: &[Mat; 3]) -> ([usize; 3], [usize; 3]) {
+fn stage_side_layout(mats: &[Mat; 3], sides: [Option<(usize, usize)>; 3]) -> ([usize; 3], [usize; 3]) {
     let mut off = 0usize;
     for m in mats { off = (off + m.bytes).next_multiple_of(16); }
     let mut o = STAGE * off;
     let (mut idx_off, mut rec_off) = ([0usize; 3], [0usize; 3]);
     for i in 0..3 {
-        if mats[i].has_klsb_side() {
+        if let Some((idx, cap)) = sides[i] {
             o = o.next_multiple_of(8);
             idx_off[i] = o;
-            o += STAGE * mats[i].side_idx_bytes;
+            o += STAGE * idx;
             rec_off[i] = o;
-            o += STAGE * mats[i].side_rec_cap;
+            o += STAGE * cap;
         }
     }
     (idx_off, rec_off)
+}
+
+/// Per-layer source sidecar geometry used by prefill staging: decoded BF16 slots carry no sidecar sections, so the
+/// staging layout always comes from the model tensors' sidecar entries.
+fn source_sides(m: &Model, il: usize) -> ([Option<(usize, usize, usize)>; 3], [Option<(usize, usize)>; 3]) {
+    let needs = if m.w.g.klsb().is_some() { crate::expert_cache::klsb_layer_side_needs(m, il) } else { [None; 3] };
+    (needs, needs.map(|o| o.map(|(idx, cap, _)| (idx, cap))))
 }
 
 /// Copy one staged group `(expert, slot position)` into a staging section: Q4 runs stay one `htod` each, and each
@@ -133,6 +140,7 @@ fn stage_side_layout(mats: &[Mat; 3]) -> ([usize; 3], [usize; 3]) {
 #[allow(clippy::too_many_arguments)]
 fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)], section: usize,
                       staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3]) -> anyhow::Result<()> {
+    let (needs, _) = source_sides(m, il);
     for (mi, (name, mat)) in MATS.iter().zip(mats).enumerate() {
         let w = m.w.layer(il, name)?;
         let mut k = 0usize;
@@ -146,11 +154,15 @@ fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], gr
             crate::weights::cold(slice);
             k = end;
         }
-        if mat.has_klsb_side() {
+        if let Some((idx_bytes, rec_cap, blocks)) = needs[mi] {
+            let mut src = *mat;
+            src.side_idx_bytes = idx_bytes;
+            src.side_rec_cap = rec_cap;
+            src.side_blocks = blocks;
             for &(e, pos) in grp {
-                crate::expert_cache::upload_klsb_expert_at(m, g, il, name, mat, e, m.cfg.n_expert, staging,
-                    section + idx_off[mi] + pos * mat.side_idx_bytes,
-                    section + rec_off[mi] + pos * mat.side_rec_cap)?;
+                crate::expert_cache::upload_klsb_expert_at(m, g, il, name, &src, e, m.cfg.n_expert, staging,
+                    section + idx_off[mi] + pos * idx_bytes,
+                    section + rec_off[mi] + pos * rec_cap)?;
             }
         }
     }
@@ -370,9 +382,14 @@ impl GpuModel<'_> {
         // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
         self.kv_reserve(self.pos + tokens.len())?;
         // STRATA_PF_ADAPT=N: place the hot experts after every N-th chunk of a long prompt, not only after all of it,
-        // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
-        let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        // so the later chunks run with the placement the first ones showed. Exact sidecar prompts default to
+        // adapting between chunks (the staged stream is large and re-staging hot experts every chunk dominates);
+        // other models keep 0 (off) unless the env requests it.
         let nchunks = tokens.len().div_ceil(chunk);
+        let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| if self.m.w.g.klsb().is_some() && nchunks > 1 && self.next.is_none() {
+                if nchunks <= 4 { 1 } else { 4 }
+            } else { 0 });
         if self.pipe_ok(every, nchunks) {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
@@ -881,7 +898,12 @@ impl GpuModel<'_> {
         // n_layer) is stored plain (`config::Hadamard::from_gguf`).
         let file_dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
         let klsb_grouped = g.supports_klsb() && g.supports_klsb_grouped();
-        let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
+        // Exact KLSB misses can be split to the CPU exact worker (the existing `cpu_frac` adaptive balance, or
+        // `moe.cpu_frac`) instead of staging every missed expert's Q4/record/index stream over PCIe. Enabled by
+        // default for sidecar models with the exact grouped GPU path; `STRATA_KLSB_PREFILL_CPU=0` disables.
+        let klsb_prefill_cpu = self.m.w.g.klsb().is_some() && klsb_grouped
+            && std::env::var("STRATA_KLSB_PREFILL_CPU").map_or(true, |v| v != "0");
+        let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu || klsb_prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
         let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
@@ -895,8 +917,8 @@ impl GpuModel<'_> {
             }
             // A mixed sidecar layer (or one without the exact grouped kernel) stays on the CPU exact path: never stage it.
             if let Some(lx) = cache.layer(il) {
-                let any = lx.mats.iter().any(|m| m.has_klsb_side());
-                let all = lx.mats.iter().all(|m| m.has_klsb_side());
+                let any = lx.mats.iter().any(|m| m.klsb_source());
+                let all = lx.mats.iter().all(|m| m.klsb_source());
                 if any && !(all && klsb_grouped) { return Vec::new(); }
             }
             let mut cold: Vec<_> = if predicted { cache.cold_experts(il) }
@@ -909,7 +931,8 @@ impl GpuModel<'_> {
         };
         let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<()> {
             let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
-            let (idx_off, rec_off) = stage_side_layout(&lx.mats);
+            let (_, sides) = source_sides(model, il);
+            let (idx_off, rec_off) = stage_side_layout(&lx.mats, sides);
             let section_len = pf.staging.len() / STAGE_GROUPS;
             g.copy_beside(&mut || {
                 for (j, grp) in experts.chunks(STAGE).enumerate() {
@@ -930,8 +953,8 @@ impl GpuModel<'_> {
             let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let (klsb_layer, klsb_gpu) = self.cache.as_ref().and_then(|c| c.layer(il)).map_or((false, false), |lx| {
-                let any = lx.mats.iter().any(|m| m.has_klsb_side());
-                let all = lx.mats.iter().all(|m| m.has_klsb_side());
+                let any = lx.mats.iter().any(|m| m.klsb_source());
+                let all = lx.mats.iter().all(|m| m.klsb_source());
                 (any, any && all && klsb_grouped)
             });
             let klsb_fallback = klsb_layer && !klsb_gpu;
@@ -941,7 +964,7 @@ impl GpuModel<'_> {
             } else if let Some(experts) = ahead.take() {
                 experts
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
-                let early_frac = if klsb_gpu { 0.0 } else { cpu_frac };
+                let early_frac = cpu_frac;
                 let experts = plan_early(cache, il, t, early_frac, early_utilization, false);
                 stage_early(cache, il, &experts)?;
                 experts
@@ -1062,6 +1085,8 @@ impl GpuModel<'_> {
                     g.gemm_dense(qkv, t, hm, ne, at(l.a), channels, bf)?;
                     // The qkv GEMM above already quantized `h`; when it did not (IQ2_XS, or a shape the int8 GEMM
                     // skips), prepare it now so beta, alpha and the gate can all reuse one copy.
+                    // Exact KLSB/float GEMMs never read the int8 activation buffer (`Backend::prequant_gemm_x` is a
+                    // documented no-op there), so this only prepares the int8 DeltaNet gate on quantized files.
                     if dense.is_none() { g.prequant_gemm_x(gate, t, h, ne)?; }
                     match rows {
                         // A row a slot: each its own conv state, in row order.
@@ -1271,7 +1296,7 @@ impl GpuModel<'_> {
                 }
                 Ffn::Moe { router, shared, bias } => {
                     let k = c.n_expert_used;
-                    let layer_cpu = cpu_enabled && !klsb_gpu;
+                    let layer_cpu = cpu_enabled;
                     let ids_d = pf.ints.addr();
                     let read = if (layer_cpu && fixed_cpu_frac != Some(0.0)) || klsb_fallback {
                         g.begin_prefill_read(&pf.slab, 4 * l.h, t * ne)?
@@ -1318,19 +1343,30 @@ impl GpuModel<'_> {
                     let wa = cache.mat_addrs(lx);
                     let side = cache.side_addrs(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
-                    let (mut missed, cpu_experts): (Vec<usize>, Vec<usize>) = if klsb_layer {
-                        if klsb_gpu {
-                            // Sidecar-backed experts run on the exact GPU grouped kernel: resident slots stay in place,
-                            // misses stage with their record/index streams; the CPU exact path is never split in.
-                            ((0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect(), Vec::new())
-                        } else {
-                            // Mixed sidecar layer or a backend without the exact grouped kernel: CPU exact fallback.
-                            (Vec::new(), (0..c.n_expert).filter(used).collect())
-                        }
+                    let (mut missed, cpu_experts): (Vec<usize>, Vec<usize>) = if klsb_layer && !klsb_gpu {
+                        // Mixed sidecar layer or a backend without the exact grouped kernel: CPU exact fallback.
+                        (Vec::new(), (0..c.n_expert).filter(used).collect())
                     } else {
+                        // Resident slots stay in place; missed experts split between exact GPU staging and the exact
+                        // CPU worker (for KLSB too, so a fraction avoids staging every missed expert's sidecar).
+                        // Experts already decoded in the KLSB CPU exact cache run there first: their bits are warm
+                        // in RAM and need no Q4/record/index staging copy or GPU reconstruction.
                         let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
+                        let mut cached_cpu = Vec::new();
+                        if klsb_gpu {
+                            missed.retain(|&e| {
+                                if crate::expert_cache::klsb_expert_cached(model, il, e, c.n_expert) {
+                                    cached_cpu.push(e);
+                                    false
+                                } else { true }
+                            });
+                        }
                         let probe_cpu = layer_cpu && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
-                        let cpu_experts = split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_cpu_frac.is_some(), probe_cpu);
+                        let mut cpu_experts = split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_cpu_frac.is_some(), probe_cpu);
+                        if !cached_cpu.is_empty() {
+                            cpu_experts.extend(cached_cpu);
+                            cpu_experts.sort_unstable();
+                        }
                         if layer_cpu && fixed_cpu_frac.is_none() && (!missed.is_empty() || !cpu_experts.is_empty()) {
                             self.cpu_unsampled = if cpu_experts.is_empty() { self.cpu_unsampled + 1 } else { 0 };
                         }
@@ -1340,6 +1376,9 @@ impl GpuModel<'_> {
                         let used_experts = (0..c.n_expert).filter(used).count();
                         if klsb_gpu {
                             crate::backend::klsb_gpu_prof::add_prefill_gpu(used_experts, missed.len());
+                            if !cpu_experts.is_empty() {
+                                crate::backend::klsb_gpu_prof::add_prefill_cpu(cpu_experts.len());
+                            }
                             #[cfg(test)]
                             TEST_KLSB_PREFILL_GPU_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         } else {
@@ -1416,7 +1455,8 @@ impl GpuModel<'_> {
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
                     let half = |j: usize| j % STAGE_GROUPS * pf.staging.len() / STAGE_GROUPS;  // section j's offset
-                    let (stage_idx_off, stage_rec_off) = stage_side_layout(&lx.mats);
+                    let (src_needs, src_sides) = if klsb_layer { source_sides(model, il) } else { ([None; 3], [None; 3]) };
+                    let (stage_idx_off, stage_rec_off) = stage_side_layout(&lx.mats, src_sides);
                     let ne0 = early_runs.len();
                     // Zero-copy reads raw Q4_0 bytes from the registered file: never for a sidecar layer (its record
                     // and index streams are not registered), which stages both weights and sidecars.
@@ -1428,9 +1468,9 @@ impl GpuModel<'_> {
                         for mi in 0..3 {
                             let m = &lx.mats[mi];
                             w[mi] = sp + (half(j) + STAGE * m.off + i * m.bytes) as u64;
-                            if m.has_klsb_side() {
-                                rec[mi] = sp + (half(j) + stage_rec_off[mi] + i * m.side_rec_cap) as u64;
-                                idx[mi] = sp + (half(j) + stage_idx_off[mi] + i * m.side_idx_bytes) as u64;
+                            if let Some((idx_bytes, rec_cap, _)) = src_needs[mi] {
+                                rec[mi] = sp + (half(j) + stage_rec_off[mi] + i * rec_cap) as u64;
+                                idx[mi] = sp + (half(j) + stage_idx_off[mi] + i * idx_bytes) as u64;
                             }
                         }
                         ExpertSlot { e: 0, pos: i, w, rec, idx }
@@ -1634,11 +1674,11 @@ impl GpuModel<'_> {
                     // "mo" is zero: hc_write clears it after use.
                     let fx = if ly.hc.is_some() { at(l.mo) } else { x };
                     let next_klsb = klsb_grouped && cache.layer(il + 1)
-                        .is_some_and(|lx| lx.mats.iter().all(|m| m.has_klsb_side()));
+                        .is_some_and(|lx| lx.mats.iter().all(|m| m.klsb_source()));
                     if early_enabled && c.hadamard.is_none()
                         && self.layers.get(il + 1 - self.first).is_some_and(|next| matches!(next.ffn, Ffn::Moe { .. }))
                         && (next_klsb || MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data)))) {
-                        let frac = if cpu_enabled && !next_klsb { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
+                        let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
                         stage_early(cache, il + 1, &experts)?;
                         ahead = Some(experts);
@@ -2256,12 +2296,10 @@ mod tests {
         let mats = lx.mats;
         let wa = cache.mat_addrs(lx);
         let side = cache.side_addrs(lx);
-        assert!(mats.iter().all(|m| m.has_klsb_side()), "synthetic experts must be sidecar-backed");
-
-        // Experts 0,1 from cache slots; experts 2,3 copied into a staging section with the prefill layout.
-        let (stage_idx, stage_rec) = super::stage_side_layout(&mats);
+        assert!(mats.iter().all(|m| m.klsb_source()), "synthetic experts must be sidecar-backed");
+        let (_, sides) = super::source_sides(&m, 0);
+        let (stage_idx, stage_rec) = super::stage_side_layout(&mats, sides);
         let bytes = mats.map(|m| m.bytes);
-        let sides = mats.map(|m| m.has_klsb_side().then_some((m.side_idx_bytes, m.side_rec_cap)));
         let staging_bytes = super::stage_section_bytes(&bytes, sides);
         let staging = g.zeros::<u8>(staging_bytes).unwrap();
         super::stage_group_upload(g, &m, 0, &mats, &[(2, 0), (3, 1)], 0, &staging, &stage_idx, &stage_rec).unwrap();
@@ -2303,9 +2341,10 @@ mod tests {
                     idx[mi] = side[mi].1 + (s * side[mi].2) as u64;
                 } else {
                     let p = e - 2;
+                    let (sid, scap) = sides[mi].expect("source sidecar geometry");
                     w[mi] = staging.addr() + (super::STAGE * mats[mi].off + p * mats[mi].bytes) as u64;
-                    rec[mi] = staging.addr() + (stage_rec[mi] + p * mats[mi].side_rec_cap) as u64;
-                    idx[mi] = staging.addr() + (stage_idx[mi] + p * mats[mi].side_idx_bytes) as u64;
+                    rec[mi] = staging.addr() + (stage_rec[mi] + p * scap) as u64;
+                    idx[mi] = staging.addr() + (stage_idx[mi] + p * sid) as u64;
                 }
             }
             (w, rec, idx)
@@ -2365,12 +2404,43 @@ mod tests {
         };
         super::TEST_KLSB_PREFILL_GPU_LAYERS.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut gm = GpuModel::load(&m, gpu, 32, 4, 0, 0).unwrap();
+        {
+            let cache = gm.cache.as_ref().expect("KLSB MoE model has an expert cache");
+            let lx = cache.layer(0).unwrap();
+            assert!(lx.mats.iter().all(|m| m.decoded_bf16() && !m.has_klsb_side() && m.klsb_source()),
+                "CUDA KLSB slots are decoded BF16 with no sidecar layout");
+            assert_eq!(cache.side_addrs(lx), [(0, 0, 0); 3], "decoded slots carry no record/index buffers");
+            let expected = lx.mats.iter().map(|m| m.bf16_off + m.bf16_bytes).max().unwrap().next_multiple_of(16);
+            let slot_bytes = cache.mat_addrs(lx)[0].1;
+            assert_eq!(slot_bytes, expected, "slot stride is exactly the three BF16 matrices");
+            assert_eq!(cache.slot_bytes_total(), cache.slots() * slot_bytes, "capacity accounting matches slots");
+        }
         gm.short = 1;
         let logits = gm.prefill(&[1, 2, 3, 4, 5, 6]).unwrap();
         assert_eq!(logits.len(), m.cfg.n_vocab);
         assert!(logits.iter().all(|v| v.is_finite()));
         assert!(super::TEST_KLSB_PREFILL_GPU_LAYERS.load(std::sync::atomic::Ordering::Relaxed) >= 2,
             "two prefill chunks should each route the KLSB MoE layer through the exact GPU kernel");
+        drop(gm);
+        // Zero VRAM slots force every routed expert through the exact miss split (CPU exact worker + staged GPU
+        // grouped path); the result must stay bit-identical to the fully resident decode.
+        let had = std::env::var_os("STRATA_EXPERT_MB");
+        unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
+        let gpu2 = match crate::backend::open(Some("cuda"), 0) {
+            Ok(g) => g,
+            Err(_) => {
+                match had { Some(v) => unsafe { std::env::set_var("STRATA_EXPERT_MB", v) }, None => unsafe { std::env::remove_var("STRATA_EXPERT_MB") } }
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let mut gm2 = GpuModel::load(&m, gpu2, 32, 4, 0, 0).unwrap();
+        match had { Some(v) => unsafe { std::env::set_var("STRATA_EXPERT_MB", v) }, None => unsafe { std::env::remove_var("STRATA_EXPERT_MB") } }
+        gm2.short = 1;
+        let logits2 = gm2.prefill(&[1, 2, 3, 4, 5, 6]).unwrap();
+        for (i, (a, b)) in logits.iter().zip(&logits2).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "CPU/GPU miss split logits[{i}]: {a} vs {b}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

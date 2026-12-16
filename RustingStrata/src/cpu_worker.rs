@@ -127,10 +127,12 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
-        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
+        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes. On Windows
+        // hybrid CPUs the dedicated expert pool also prefers P-cores when the thread count fits them.
         let mut threads = rayon::current_num_threads();
-        let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
-        if let Some(c) = &cores { threads = c.len(); pin_host(); }
+        let cores = worker_cores(threads, m.w.g.moe.pin, &mut threads);
+        #[cfg(target_os = "linux")]
+        if cores.is_some() && m.w.g.moe.pin { pin_host(); }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
             .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
@@ -324,20 +326,128 @@ impl CpuWorker {
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
 /// check, so a request the GPU never sends costs no core (#141).
+#[cfg(target_os = "linux")]
 fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
 
+#[cfg(target_os = "linux")]
 fn first_sibling(cpu: usize) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
         .trim().split([',', '-']).next()?.parse().ok()
 }
 
 /// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
+#[cfg(target_os = "linux")]
 fn pin_cores(n: usize) -> Option<Vec<usize>> {
-    if !cfg!(target_os = "linux") { return None; }
     let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
         .filter(|&c| first_sibling(c) == Some(c)).collect();
     (cores.len() > n).then(|| cores[1..=n].to_vec())
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct WinCore {
+    efficiency: u8,
+    group: u16,
+    mask: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_core_affinity_info(buf: &[u8]) -> Vec<WinCore> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while let Some(size) = buf.get(off + 4..off + 8).map(|b| u32::from_ne_bytes(b.try_into().unwrap()) as usize) {
+        if size < 8 {
+            break;
+        }
+        let Some(end) = off.checked_add(size).filter(|&end| end <= buf.len()) else { break };
+        if size >= 48 {
+            let efficiency = buf[off + 9];
+            let gcount = u16::from_ne_bytes([buf[off + 30], buf[off + 31]]) as usize;
+            let count = if gcount == 0 { 1 } else { gcount };
+            let room = ((size - 32) / 16).max(1);
+            for g in 0..count.min(room) {
+                let base = off + 32 + g * 16;
+                if base + 16 > end {
+                    break;
+                }
+                let mask = u64::from_ne_bytes(buf[base..base + 8].try_into().unwrap());
+                let group = u16::from_ne_bytes([buf[base + 8], buf[base + 9]]);
+                out.push(WinCore { efficiency, group, mask });
+            }
+        }
+        off = end;
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn selected_performance_cpus(records: &[WinCore]) -> Option<(Vec<usize>, bool)> {
+    let max_eff = records.iter().map(|r| r.efficiency).max()?;
+    let hybrid = records.iter().any(|r| r.efficiency != max_eff);
+    let mut cpus = Vec::new();
+    for r in records.iter().filter(|r| r.efficiency == max_eff && r.group == 0 && r.mask != 0) {
+        let cpu = r.mask.trailing_zeros() as usize;
+        if cpu < usize::BITS as usize && !cpus.contains(&cpu) {
+            cpus.push(cpu);
+        }
+    }
+    cpus.sort_unstable();
+    (!cpus.is_empty()).then_some((cpus, hybrid))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_affinity_plan(records: &[WinCore], threads: usize, pin: bool) -> Option<Vec<usize>> {
+    if threads == 0 {
+        return None;
+    }
+    let (mut cpus, hybrid) = selected_performance_cpus(records)?;
+    if !pin && (!hybrid || threads > cpus.len()) {
+        return None;
+    }
+    cpus.truncate(threads.min(cpus.len()));
+    (!cpus.is_empty()).then_some(cpus)
+}
+
+#[cfg(windows)]
+fn windows_core_records() -> Vec<WinCore> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(relation: u32, buf: *mut u8, len: *mut u32) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len as usize];
+    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } == 0 {
+        return Vec::new();
+    }
+    buf.truncate((len as usize).min(buf.len()));
+    parse_core_affinity_info(&buf)
+}
+
+#[cfg(target_os = "linux")]
+fn worker_cores(threads: usize, pin: bool, out: &mut usize) -> Option<Vec<usize>> {
+    if !pin {
+        return None;
+    }
+    let cores = pin_cores(threads.min(n_cores().saturating_sub(1)).max(1));
+    if let Some(c) = &cores {
+        *out = c.len();
+    }
+    cores
+}
+
+#[cfg(windows)]
+fn worker_cores(threads: usize, pin: bool, _out: &mut usize) -> Option<Vec<usize>> {
+    let records = windows_core_records();
+    windows_affinity_plan(&records, threads, pin)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn worker_cores(_threads: usize, _pin: bool, _out: &mut usize) -> Option<Vec<usize>> { None }
 
 fn set_affinity(cpus: &[usize]) {
     #[cfg(target_os = "linux")]
@@ -347,13 +457,35 @@ fn set_affinity(cpus: &[usize]) {
         for &c in cpus { if c < 1024 { set[c / 64] |= 1 << (c % 64); } }
         sched_setaffinity(0, 128, set.as_ptr());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadAffinityMask(thread: *mut core::ffi::c_void, mask: usize) -> usize;
+            fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+        }
+        let mut mask = 0usize;
+        for &c in cpus {
+            if c < usize::BITS as usize {
+                mask |= 1usize << c;
+            }
+        }
+        if mask != 0 {
+            let thread = GetCurrentThread();
+            if SetThreadAffinityMask(thread, mask) != 0 {
+                SetThreadPriority(thread, 1);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = cpus;
 }
 
 fn pin_to(cpu: usize) { set_affinity(&[cpu]); }
 
 /// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.
+#[cfg(target_os = "linux")]
 fn pin_host() {
     let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
     let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
@@ -513,6 +645,54 @@ mod tests {
     fn tail_keep_breaks_weight_ties_by_position() {
         let v = words(&[(1, 0.25, -1), (2, 0.25, -1), (3, 0.25, -1), (4, 0.25, -1)]);
         assert_eq!(tail_keep(&v, 4, 4, 2), [true, true, false, false]);
+    }
+
+    fn core_rec(efficiency: u8, group: u16, mask: u64) -> Vec<u8> {
+        let mut r = vec![0u8; 48];
+        r[4..8].copy_from_slice(&48u32.to_ne_bytes());
+        r[9] = efficiency;
+        r[30..32].copy_from_slice(&1u16.to_ne_bytes());
+        r[32..40].copy_from_slice(&mask.to_ne_bytes());
+        r[40..42].copy_from_slice(&group.to_ne_bytes());
+        r
+    }
+
+    #[test]
+    fn windows_hybrid_topology_parses_p_cores_and_respects_threads() {
+        let mut buf = Vec::new();
+        for cpu in 0..8u64 {
+            buf.extend(core_rec(1, 0, (1u64 << cpu) | (1u64 << (cpu + 16))));
+        }
+        for cpu in 8..12u64 {
+            buf.extend(core_rec(0, 0, 1u64 << cpu));
+        }
+        let records = parse_core_affinity_info(&buf);
+        assert_eq!(records.len(), 12);
+        let (cpus, hybrid) = selected_performance_cpus(&records).unwrap();
+        assert!(hybrid);
+        assert_eq!(cpus, (0..8).collect::<Vec<_>>());
+        assert_eq!(windows_affinity_plan(&records, 8, false), Some((0..8).collect()));
+        assert_eq!(windows_affinity_plan(&records, 4, false), Some(vec![0, 1, 2, 3]));
+        assert_eq!(windows_affinity_plan(&records, 12, false), None, "--threads over P-cores stays unpinned");
+        assert_eq!(windows_affinity_plan(&records, 12, true), Some((0..8).collect()));
+        let truncated = &buf[..buf.len() - 5];
+        assert_eq!(parse_core_affinity_info(truncated).len(), 11);
+    }
+
+    #[test]
+    fn windows_non_hybrid_affinity_is_opt_in_and_keeps_physical_cores() {
+        let mut buf = Vec::new();
+        for cpu in [0u64, 2, 4, 6, 8, 10] {
+            buf.extend(core_rec(0, 0, (1u64 << cpu) | (1u64 << (cpu + 1))));
+        }
+        let records = parse_core_affinity_info(&buf);
+        let (cpus, hybrid) = selected_performance_cpus(&records).unwrap();
+        assert!(!hybrid);
+        assert_eq!(cpus, vec![0, 2, 4, 6, 8, 10]);
+        assert_eq!(windows_affinity_plan(&records, 6, false), None);
+        assert_eq!(windows_affinity_plan(&records, 6, true), Some(cpus.clone()));
+        assert_eq!(windows_affinity_plan(&records, 4, true), Some(vec![0, 2, 4, 6]));
+        assert_eq!(windows_affinity_plan(&[], 4, true), None);
     }
 
     #[test]

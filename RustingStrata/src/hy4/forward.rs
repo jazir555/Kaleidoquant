@@ -4,6 +4,10 @@
 //! ponytail: the attention scores and the Engram projection of a chunk still run on the CPU one position at a time;
 //! a GPU kernel for the scores is the next step when prompt speed matters more.
 use super::Hy4Config;
+use crate::deepseek::engram::{
+    EngramDiagnostics, EngramRouteMeta, EngramTokenClass, EngramTokenInput, engram_diagnostics_from_env,
+    mask_and_hash_rows, suffix_key_digest,
+};
 use crate::deepseek::mat::{Mat, matvec_many, matvec_many_opt, matvec_rows, vec_f32};
 use crate::deepseek::ops::{Rope, hc_collapse, rms_norm, rms_norm_w, swiglu_clamp};
 use crate::gguf::Gguf;
@@ -28,6 +32,13 @@ struct Engram<'a> {
     kv_b: Vec<f32>,
     lookup_norm: Vec<f32>,
     pre_gamma: Vec<f32>,
+}
+
+/// One Engram application's route metadata and lookup details for the optional diagnostics hook.
+struct EngramFetch {
+    meta: EngramRouteMeta,
+    row_ids: Vec<u64>,
+    key: u64,
 }
 
 enum Ffn<'a> {
@@ -102,6 +113,8 @@ pub struct Hy4Model<'a> {
     cpu_share: std::cell::Cell<f32>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    /// Route-stratified Engram diagnostics (observation-only, off unless `STRATA_ENGRAM_DIAG` is enabled).
+    pub engram_diag: Option<EngramDiagnostics>,
 }
 
 /// A table that is only read row by row: never uploaded (the Engram table is 36 GB).
@@ -311,12 +324,17 @@ impl<'a> Hy4Model<'a> {
                 swa: cfg.swa[il],
             });
         }
+        let engram_tab = if let Some(en) = &cfg.engram {
+            let tab = host_mat(g, "per_layer_token_embd.weight")?;
+            en.validate_table(tab.rows, tab.cols)?;
+            Some(tab)
+        } else { None };
         Ok(Hy4Model {
             tok_embd: host_mat(g, "token_embd.weight")?,
             out_hc: hcw("output_hc")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
-            engram_tab: if cfg.engram.is_some() { Some(host_mat(g, "per_layer_token_embd.weight")?) } else { None },
+            engram_tab,
             keys: vec![vec![]; cfg.n_layer],
             idx_open: vec![vec![]; cfg.n_layer],
             idx_pools: vec![vec![]; cfg.n_layer],
@@ -325,7 +343,13 @@ impl<'a> Hy4Model<'a> {
             cfg,
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            engram_diag: engram_diagnostics_from_env(),
         })
+    }
+
+    /// Enable or clear the observation-only Engram route diagnostics.
+    pub fn set_engram_diagnostics(&mut self, enabled: bool) {
+        self.engram_diag = enabled.then(EngramDiagnostics::new);
     }
 
     pub fn reset(&mut self) {
@@ -459,32 +483,41 @@ impl<'a> Hy4Model<'a> {
         normed(&o, &l.post_attn_norm).chunks_exact(l.out.rows).map(|r| r.to_vec()).collect()
     }
 
-    fn engram(&self, il: usize, e: usize, pos: usize, x: &mut [f32]) {
+    fn engram(&self, il: usize, e: usize, pos: usize, x: &mut [f32]) -> EngramFetch {
         let (en, l, tab) = (self.cfg.engram.as_ref().unwrap(), self.layers[il].engram.as_ref().unwrap(), self.engram_tab.as_ref().unwrap());
         let n = self.cfg.n_embd;
-        let cid = |t: u32| -> i64 { en.token_map.get(t as usize).map_or(-1, |&c| c as i64) };
-        let c0 = cid(self.toks[pos]);
-        // A token without a compressed id gets no Engram signal at all.
-        if c0 >= 0 {
-            let (ng, nh, hd) = (en.ngram, en.heads_per_ngram, en.head_dim);
-            let ncol = (ng - 1) * nh;
-            // Context tokens before the sequence start or without a compressed id read as the pad id.
-            let mut toks = vec![en.token_map[en.pad_id] as u64; ng];
-            toks[0] = c0 as u64;
-            for s in 1..ng.min(pos + 1) {
-                let c = cid(self.toks[pos - s]);
-                if c >= 0 { toks[s] = c as u64; }
+        let policy = en.mask_policy_hy4().expect("validated Engram token_map pad id");
+        let map_c = |t: u32| -> EngramTokenInput {
+            match en.token_map.get(t as usize).copied().and_then(|c| (c >= 0).then_some(c as u64)) {
+                Some(v) => EngramTokenInput::mapped_class(v, EngramTokenClass::Normal),
+                None => EngramTokenInput::unmapped(),
             }
-            let mult = &en.multipliers[e * ng..];
-            let mut rolling = toks[0].wrapping_mul(mult[0]);
+        };
+        let current = map_c(self.toks[pos]);
+        let mut history = Vec::with_capacity(en.ngram - 1);
+        for s in 1..en.ngram {
+            history.push(if pos < s { None } else { Some(map_c(self.toks[pos - s])) });
+        }
+        let masked = mask_and_hash_rows(
+            &policy, current, &history, en.ngram,
+            en.layer_multipliers(e), en.layer_offsets(e), en.layer_primes(e), en.heads_per_ngram,
+        ).expect("validated Engram layout");
+        let mut fetch = EngramFetch {
+            meta: if masked.masked.emitted {
+                EngramRouteMeta::cold(en.layers[e], e, pos, masked.rows.len())
+            } else {
+                EngramRouteMeta::skipped(en.layers[e], e, pos)
+            },
+            row_ids: masked.rows,
+            key: suffix_key_digest(&masked.masked.values),
+        };
+        // A token without a compressed id gets no Engram signal at all.
+        if masked.masked.emitted {
+            let hd = en.head_dim;
+            let ncol = en.n_cols();
             let mut rows = vec![0f32; ncol * hd];
-            for o in 1..ng {
-                rolling ^= toks[o].wrapping_mul(mult[o]);
-                for h in 0..nh {
-                    let col = (o - 1) * nh + h;
-                    let id = rolling % en.primes[e * ncol + col] + en.offsets[e * ncol + col];
-                    tab.row_into(id as usize, &mut rows[col * hd..(col + 1) * hd]);
-                }
+            for (col, &id) in fetch.row_ids.iter().enumerate() {
+                tab.row_into(id as usize, &mut rows[col * hd..(col + 1) * hd]);
             }
             self.tr("engram_rows", il as i32, &rows);
             let mut r = vec![0f32; ncol * hd];
@@ -501,15 +534,19 @@ impl<'a> Hy4Model<'a> {
             let mut signal = vec![0f32; n];
             rms_norm_w(&kv[4 * n..], &l.pre_gamma, ENGRAM_EPS, &mut signal);
             let (mut xn, mut kn) = (vec![0f32; n], vec![0f32; n]);
+            let mut gate_sum = 0f32;
             for s in 0..4 {
                 rms_norm(&x[s * n..(s + 1) * n], ENGRAM_EPS, &mut xn);
                 rms_norm(&kv[s * n..(s + 1) * n], ENGRAM_EPS, &mut kn);
                 let d = (0..n).map(|j| xn[j] * kn[j] * l.gate[s * n + j]).sum::<f32>() / (n as f32).sqrt();
                 let gate = sigmoid(d.signum() * d.abs().max(1e-6).sqrt());
+                gate_sum += gate;
                 for j in 0..n { x[s * n + j] += signal[j] * (gate + l.hc_scale[s * n + j]); }
             }
+            fetch.meta.alpha = Some(gate_sum / 4.0);
         }
         self.tr("engram_out", il as i32, x);
+        fetch
     }
 
     fn attention(&mut self, il: usize, cur: &[f32], pos: usize) -> Vec<f32> {
@@ -762,7 +799,15 @@ impl<'a> Hy4Model<'a> {
         for il in 0..self.cfg.n_layer {
             let t = std::time::Instant::now();
             if let Some(e) = self.cfg.engram_index(il) {
-                for (i, x) in xs.iter_mut().enumerate() { self.engram(il, e, p0 + i, x); }
+                let mut fetches = Vec::with_capacity(xs.len());
+                for (i, x) in xs.iter_mut().enumerate() { fetches.push(self.engram(il, e, p0 + i, x)); }
+                if let Some(diag) = self.engram_diag.as_mut() {
+                    for fetch in fetches {
+                        let emitted = fetch.meta.emitted;
+                        diag.record_route(fetch.meta);
+                        if emitted { diag.record_hash_rows(il, fetch.key, &fetch.row_ids); }
+                    }
+                }
             }
             let (hs, posts) = self.hc_in_rows(il, &xs, &self.layers[il].hc_attn, &self.layers[il].attn_norm);
             for ((x, post), y) in xs.iter_mut().zip(&posts).zip(self.attention_batch(il, &hs, p0)) { add(x, &y, post); }
@@ -811,7 +856,14 @@ impl<'a> Hy4Model<'a> {
         let (mut cur, mut h) = (vec![0f32; n], vec![0f32; n]);
         let (mut t_attn, mut t_ffn) = (0f64, 0f64);
         for il in 0..self.cfg.n_layer {
-            if let Some(e) = self.cfg.engram_index(il) { self.engram(il, e, pos, &mut x); }
+            if let Some(e) = self.cfg.engram_index(il) {
+                let fetch = self.engram(il, e, pos, &mut x);
+                if let Some(diag) = self.engram_diag.as_mut() {
+                    let emitted = fetch.meta.emitted;
+                    diag.record_route(fetch.meta);
+                    if emitted { diag.record_hash_rows(il, fetch.key, &fetch.row_ids); }
+                }
+            }
             let t = std::time::Instant::now();
             let post = self.hc_in(il, &x, &self.layers[il].hc_attn, &mut cur);
             rms_norm_w(&cur, &self.layers[il].attn_norm, self.cfg.eps, &mut h);

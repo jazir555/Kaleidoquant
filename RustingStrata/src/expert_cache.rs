@@ -6,7 +6,9 @@ use crate::backend::{Backend, Buf, GpuTensor, KlsbSide};
 use crate::model::Model;
 use crate::quant::GgmlType;
 use anyhow::Context;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
 const KEEP: f32 = 0.95;
@@ -31,16 +33,20 @@ pub struct Mat {
     /// Decoded BF16 layout in the slot (when nonzero): offset and bytes of this matrix.
     pub bf16_off: usize,
     pub bf16_bytes: usize,
+    /// Whether the source tensor is sidecar-backed even when the slot layout is decoded BF16 (no record/index
+    /// sections in the slot; prefill staging still uploads the source sidecar for missed experts).
+    pub klsb_src: bool,
 }
 
 pub(crate) const MAT_EMPTY: Mat = Mat {
     ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0, scale: 1.0,
     side_idx_off: 0, side_rec_off: 0, side_idx_bytes: 0, side_rec_cap: 0, side_blocks: 0,
-    bf16_off: 0, bf16_bytes: 0,
+    bf16_off: 0, bf16_bytes: 0, klsb_src: false,
 };
 
 impl Mat {
     pub fn has_klsb_side(&self) -> bool { self.side_idx_bytes != 0 }
+    pub fn klsb_source(&self) -> bool { self.klsb_src || self.has_klsb_side() }
     pub fn decoded_bf16(&self) -> bool { self.bf16_bytes != 0 }
 }
 
@@ -111,8 +117,134 @@ pub(crate) fn klsb_layer_side_needs(m: &Model, il: usize) -> [Option<(usize, usi
     out
 }
 
+/// Per-expert sidecar validation result and its rebased index. Validating all blocks of a sidecar entry and
+/// rebuilding the rebased u64 index is done once per expert/range and reused by later staging uploads.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct KlsbRangeKey {
+    idx_ptr: usize,
+    idx_len: usize,
+    rec_ptr: usize,
+    rec_len: usize,
+    rec_off: u64,
+    idx_off: u64,
+    rec_bytes: u64,
+    nblocks: u64,
+    block_start: u64,
+    block_count: u64,
+    fingerprint: u64,
+}
+
+struct CachedKlsbRange {
+    rec_start: usize,
+    rec_end: usize,
+    idx: Arc<[u8]>,
+    tick: u64,
+}
+
+struct KlsbUploadCache {
+    map: HashMap<KlsbRangeKey, CachedKlsbRange>,
+    order: VecDeque<(KlsbRangeKey, u64)>,
+    bytes: usize,
+    tick: u64,
+    cap: usize,
+}
+
+impl KlsbUploadCache {
+    fn new() -> Self {
+        let cap = std::env::var("STRATA_KLSB_UPLOAD_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(64usize << 20, |mb| mb << 20);
+        Self { map: HashMap::new(), order: VecDeque::new(), bytes: 0, tick: 0, cap }
+    }
+
+    fn evict_to(&mut self, extra: usize) {
+        while self.bytes.saturating_add(extra) > self.cap {
+            let Some((key, tick)) = self.order.pop_front() else { break };
+            if self.map.get(&key).is_some_and(|v| v.tick == tick) {
+                if let Some(old) = self.map.remove(&key) {
+                    self.bytes = self.bytes.saturating_sub(old.idx.len());
+                }
+            }
+        }
+    }
+}
+
+static KLSB_UPLOAD_CACHE: LazyLock<Mutex<KlsbUploadCache>> = LazyLock::new(|| Mutex::new(KlsbUploadCache::new()));
+
+fn klsb_range_fingerprint(ks: &crate::klsb::KlsbSlice<'_>, idx_s: &[u8], rec_s: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ks.entry.name.hash(&mut h);
+    ks.entry.n_elems.hash(&mut h);
+    for s in [idx_s, rec_s] {
+        s.len().hash(&mut h);
+        let head = s.len().min(64);
+        s[..head].hash(&mut h);
+        let tail = s.len().min(64);
+        s[s.len() - tail..].hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Validate (and cache) one expert matrix's sidecar block range: returns `(rec_start, rec_end, rebased_idx)` into
+/// the entry's record slice plus the rebased u64 index stream. Subsequent calls for the same entry/expert/range skip
+/// re-scanning every block and rebuilding the index vector.
+pub(crate) fn klsb_validated_upload(
+    ks: &crate::klsb::KlsbSlice<'_>,
+    block_start: u64,
+    block_count: u64,
+) -> anyhow::Result<(usize, usize, Arc<[u8]>)> {
+    let e = ks.entry;
+    let idx_s = ks.klsb.idx_slice(e).with_context(|| format!("klsb: index slice unavailable for {}", e.name))?;
+    let rec_s = ks.klsb.rec_slice(e).with_context(|| format!("klsb: record slice unavailable for {}", e.name))?;
+    let key = KlsbRangeKey {
+        idx_ptr: idx_s.as_ptr() as usize,
+        idx_len: idx_s.len(),
+        rec_ptr: rec_s.as_ptr() as usize,
+        rec_len: rec_s.len(),
+        rec_off: e.rec_off,
+        idx_off: e.idx_off,
+        rec_bytes: e.rec_bytes,
+        nblocks: e.nblocks,
+        block_start,
+        block_count,
+        fingerprint: klsb_range_fingerprint(ks, idx_s, rec_s),
+    };
+    if let Some((rec_start, rec_end, idx)) = {
+        let mut cache = KLSB_UPLOAD_CACHE.lock().unwrap();
+        let tick = cache.tick.wrapping_add(1);
+        let hit = cache.map.get_mut(&key).map(|hit| {
+            hit.tick = tick;
+            (hit.rec_start, hit.rec_end, hit.idx.clone())
+        });
+        if hit.is_some() {
+            cache.tick = tick;
+            cache.order.push_back((key.clone(), tick));
+        }
+        hit
+    } {
+        return Ok((rec_start, rec_end, idx));
+    }
+    let range = ks.klsb.validated_block_range(e, block_start, block_count)?;
+    let rec_start = usize::try_from(range.rec_start).context("klsb: record start offset overflow")?;
+    let rec_end = usize::try_from(range.rec_end).context("klsb: record end offset overflow")?;
+    anyhow::ensure!(rec_start <= rec_end && rec_end <= rec_s.len(), "klsb: validated record range out of bounds");
+    let idx: Arc<[u8]> = Arc::from(range.idx);
+    if idx.len() <= KLSB_UPLOAD_CACHE.lock().unwrap().cap {
+        let mut cache = KLSB_UPLOAD_CACHE.lock().unwrap();
+        if !cache.map.contains_key(&key) {
+            cache.evict_to(idx.len());
+            cache.tick = cache.tick.wrapping_add(1);
+            let tick = cache.tick;
+            cache.bytes += idx.len();
+            cache.map.insert(key.clone(), CachedKlsbRange { rec_start, rec_end, idx: idx.clone(), tick });
+            cache.order.push_back((key, tick));
+        }
+    }
+    Ok((rec_start, rec_end, idx))
+}
+
 /// Upload one expert's KLSB record slice and rebased index at explicit destination offsets (pool slots or prefill
-/// staging sections).
+/// staging sections). Validation and index rebasing are cached per entry/expert range.
 pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
                                     n_expert: usize, dst: &Buf, idx_off: usize, rec_off: usize) -> anyhow::Result<()> {
     let whole = m.w.layer(il, name)?;
@@ -123,10 +255,10 @@ pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, nam
     let blocks = elems / 256;
     let b0 = e as u64 * blocks;
     anyhow::ensure!(e < n_expert && mat.side_blocks as u64 == blocks, "klsb: expert {e} geometry mismatch");
-    let range = ks.klsb.validated_block_range(ks.entry, b0, blocks)
+    let (rec_start, rec_end, idx_buf) = klsb_validated_upload(&ks, b0, blocks)
         .with_context(|| format!("klsb: malformed sidecar for expert {e} of blk.{il}.{name} (blocks {b0}..{})", b0 + blocks))?;
-    let rec = range.rec;
-    let idx_buf = range.idx;
+    let rec_s = ks.klsb.rec_slice(ks.entry).context("klsb: record slice unavailable after validation")?;
+    let rec = &rec_s[rec_start..rec_end];
     anyhow::ensure!(rec.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds capacity {}", rec.len(), mat.side_rec_cap);
     anyhow::ensure!(idx_buf.len() <= mat.side_idx_bytes, "klsb: expert index exceeds capacity");
     anyhow::ensure!(rec_off.checked_add(rec.len()).is_some_and(|e| e <= dst.len()), "klsb: expert record exceeds destination buffer");
@@ -141,6 +273,18 @@ pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, nam
 fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
                       n_expert: usize, dst: &Buf, dst_off: usize) -> anyhow::Result<()> {
     upload_klsb_expert_at(m, gpu, il, name, mat, e, n_expert, dst, dst_off + mat.side_idx_off, dst_off + mat.side_rec_off)
+}
+
+/// Whether all three sidecar-backed matrices of expert `e` are already decoded in the KLSB CPU exact BF16 cache.
+/// Prefill may route such a missed expert to the CPU exact worker instead of staging its Q4/sidecar streams.
+pub(crate) fn klsb_expert_cached(m: &Model, il: usize, e: usize, n_expert: usize) -> bool {
+    for name in MATS {
+        let Ok(whole) = m.w.layer(il, name) else { return false };
+        let Some(ks) = m.klsb_slice(&whole) else { return false };
+        let t = whole.expert(e, n_expert);
+        if !ks.expert_cached(t.rows * t.cols) { return false; }
+    }
+    true
 }
 
 /// Reconstruct one expert matrix as exact BF16 bits on the host (fallback when no transient Q4 buffer fits in VRAM).
@@ -168,9 +312,9 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
             gpu.attach_klsb(&mut gt, &ks)
         }
         Err(_) => {
-            let (bb, nb) = crate::backend::klsb_slice_geometry(&ks, mat.rows, mat.cols)?;
-            ks.klsb.validated_block_range(ks.entry, bb, nb)?;
-            let bytes = decode_klsb_expert_cpu(&ks, mat.rows, mat.cols);
+        let (bb, nb) = crate::backend::klsb_slice_geometry(&ks, mat.rows, mat.cols)?;
+        klsb_validated_upload(&ks, bb, nb)?;
+        let bytes = decode_klsb_expert_cpu(&ks, mat.rows, mat.cols);
             anyhow::ensure!(bytes.len() == mat.bf16_bytes, "klsb: decoded BF16 size mismatch");
             gpu.htod(&bytes, dst, dst_off)
         }
@@ -332,6 +476,26 @@ pub struct ExpertCache {
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
     arena: bool,
+    /// Small device buffer for prefetching swapped-in experts' slots into L2 while the next work queues.
+    prefetch_ids: Option<Buf>,
+}
+
+/// A missed expert must be clearly hotter than a resident to take its slot. The older 1.5x + 2 bias left short
+/// generations stuck with their load-time placement; a lower score promotes routing-heat changes sooner while the
+/// tie bias still avoids churn from noise.
+const SWAP_RATIO_DEFAULT: f32 = 1.2;
+const SWAP_BIAS_DEFAULT: f32 = 1.0;
+
+fn swap_wins(hot: f32, cold: f32, ratio: f32, bias: f32) -> bool {
+    hot.is_finite() && cold.is_finite() && hot >= ratio * cold + bias
+}
+
+fn swap_thresholds() -> (f32, f32) {
+    fn get(name: &str, default: f32) -> f32 {
+        std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 1.0).unwrap_or(default)
+    }
+    (get("STRATA_ADAPT_RATIO", SWAP_RATIO_DEFAULT), get("STRATA_ADAPT_BIAS", SWAP_BIAS_DEFAULT))
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -445,7 +609,7 @@ impl ExpertCache {
         struct PoolProto { key: (usize, [usize; 3]), cap: [usize; 3], count: usize, slot_bytes: usize }
         struct LayerProto { pid: usize, base_off: usize, mats: [Mat; 3], sides: [Option<SideNeed>; 3] }
         let klsb_on = gpu.supports_klsb() && m.w.g.klsb().is_some();
-        let decoded = klsb_on && gpu.name() == "cuda" && gpu.supports_klsb_grouped()
+        let decoded_requested = klsb_on && gpu.name() == "cuda" && gpu.supports_klsb_grouped()
             && std::env::var("STRATA_KLSB_EXPERT_BF16").as_deref() != Ok("0");
         let mut pool_protos: Vec<PoolProto> = Vec::new();
         let mut protos: Vec<Option<LayerProto>> = Vec::with_capacity(n_layers);
@@ -459,6 +623,17 @@ impl ExpertCache {
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
             let base_off = off;
+            let mut sides = [None; 3];
+            if klsb_on {
+                for i in 0..3 {
+                    if mats[i].ty == GgmlType::Q4_0 {
+                        sides[i] = klsb_side_need(m, il, MATS[i], &mats[i], n)?;
+                    }
+                }
+            }
+            // Decoded BF16 slots carry only BF16 matrices (no sidecar): decode only when all three matrices are
+            // sidecar-backed Q4_0. A mixed/subset sidecar model keeps the compressed exact slot layout below.
+            let decoded = decoded_requested && sides.iter().all(Option::is_some);
             let mut bf16_base = 0usize;
             if decoded {
                 for i in 0..3 {
@@ -469,15 +644,9 @@ impl ExpertCache {
                     bf16_base = (bf16_base + bytes).next_multiple_of(16);
                 }
             }
-            let mut sides = [None; 3];
-            if klsb_on {
-                for i in 0..3 {
-                    if mats[i].ty == GgmlType::Q4_0 {
-                        sides[i] = klsb_side_need(m, il, MATS[i], &mats[i], n)?;
-                    }
-                }
-            }
-            let key = (if decoded { bf16_base } else { base_off }, sides.map(|s| s.map_or(0, |x| x.idx_bytes)));
+            // Layout of a decoded slot is just the three BF16 matrices: no record/index sections and no side capacity.
+            let key = (if decoded { bf16_base } else { base_off },
+                       if decoded { [0; 3] } else { sides.map(|s| s.map_or(0, |x| x.idx_bytes)) });
             let pid = pool_protos.iter().position(|p| {
                 if p.key != key { return false; }
                 let mut cap = p.cap;
@@ -503,12 +672,10 @@ impl ExpertCache {
             let pool = &pool_protos[p.pid];
             let mut mats = p.mats;
             if p.mats[0].decoded_bf16() {
+                // Decoded slots have no record/index sections; `klsb_src` records that the source tensors are
+                // sidecar-backed so prefill staging still uploads the source sidecar for missed experts.
                 for i in 0..3 {
-                    if let Some(s) = p.sides[i] {
-                        mats[i].side_idx_bytes = s.idx_bytes;
-                        mats[i].side_rec_cap = pool.cap[i];
-                        mats[i].side_blocks = s.blocks;
-                    }
+                    mats[i].klsb_src = p.sides[i].is_some();
                 }
             } else {
                 let mut o = p.base_off;
@@ -524,6 +691,7 @@ impl ExpertCache {
                         mats[i].side_idx_bytes = s.idx_bytes;
                         mats[i].side_rec_cap = pool.cap[i];
                         mats[i].side_blocks = s.blocks;
+                        mats[i].klsb_src = true;
                     }
                 }
                 debug_assert_eq!(o.next_multiple_of(16), pool.slot_bytes);
@@ -550,7 +718,11 @@ impl ExpertCache {
 
         let host = if map_wanted(m) {
             if klsb_on {
-                crate::say!("expert pages: KLSB sidecar active, the experts use device pools with their records (STRATA_MAP_EXPERTS ignored)");
+                // KLSB experts cannot be read in place through the raw Q4 file mapping: their exact BF16
+                // reconstruction needs the sidecar record/index streams, which are a separate mmap not exposed as
+                // registerable ranges by `klsb.rs`. They stay in exact decoded-BF16 device pools (with CPU exact
+                // miss routing); supporting `STRATA_MAP_EXPERTS` here needs a sidecar-mapping registration API.
+                crate::say!("expert pages: KLSB sidecar active, the experts use device pools with their decoded BF16 slots (STRATA_MAP_EXPERTS ignored)");
                 None
             } else {
                 map_experts(m, gpu, &layers, crate::weights::fits_ram())?
@@ -590,8 +762,11 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
+        let prefetch_ids = if gpu.moe_prefetch_supported() && std::env::var("STRATA_ADAPT_PREFETCH").as_deref() != Ok("0") {
+            Some(gpu.zeros::<i32>(n.max(1))?)
+        } else { None };
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped };
+            arena: arena.is_some() && !mapped, prefetch_ids };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -602,8 +777,9 @@ impl ExpertCache {
     fn fill(&mut self, m: &Model, gpu: &dyn Backend, load: bool) -> anyhow::Result<()> {
         debug_assert!(!self.mapped, "a mapped cache has no pools to fill");
         let n = self.n_expert;
+        let heat = |i: usize, me: &Self| me.counts[i] + 0.01 * me.long[i];
         let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
+        order.sort_by(|&a, &b| heat(b, self).total_cmp(&heat(a, self)).then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
         let mut room: Vec<usize> = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
@@ -633,7 +809,7 @@ impl ExpertCache {
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
         }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
-        if load && std::env::var("STRATA_KLSB_PRELOAD").as_deref() == Ok("1")
+        if load && std::env::var("STRATA_KLSB_PRELOAD").as_deref() != Ok("0")
             && let Some(side) = m.w.g.klsb()
             && side.expert_cache_free() > 0
         {
@@ -1023,26 +1199,45 @@ impl ExpertCache {
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
+        let (ratio, bias) = swap_thresholds();
+        let mut swapped: Vec<Vec<i32>> = vec![Vec::new(); self.layers.len()];
         for p in 0..self.pools.len() {
+            let heat = |i: usize, me: &Self| me.counts[i] + 0.01 * me.long[i];
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
-            smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
+            smallest(&mut hot, max_swaps, |&a, &b| heat(b, self).total_cmp(&heat(a, self)));
             let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
-            smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
+            let heat_slot = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] + 0.01 * me.long[il * n + e] };
+            smallest(&mut cold, max_swaps, |&a, &b| heat_slot(a, self).total_cmp(&heat_slot(b, self)));
             let mut touched = Vec::new();
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
+                if !swap_wins(heat(h, self), heat_slot(slot, self), ratio, bias) { break; }
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
                 self.place(m, gpu, h / n, h % n, slot, false, Pages::Cold)?;
                 touched.extend([oil, h / n]);
+                swapped[h / n].push((h % n) as i32);
                 self.swaps += 1;
             }
             touched.sort();
             touched.dedup();
-            for il in touched { self.sync_table(gpu, il)?; }
+            for &il in &touched {
+                self.sync_table(gpu, il)?;
+            }
+            // Slot prefetch for the swapped-in experts (performance only): once the tables are synced, hint their
+            // lines into L2 so the first token that routes them reads from cache instead of cold slots.
+            if let Some(buf) = &self.prefetch_ids {
+                for &il in &touched {
+                    let ids = &mut swapped[il];
+                    if ids.is_empty() || ids.len() * 4 > buf.len() { continue; }
+                    if let Some((table, base, stride, bytes)) = self.prefetch_geom(il) {
+                        gpu.put(ids, buf, 0)?;
+                        gpu.moe_prefetch(buf.addr(), ids.len(), table, base, stride, bytes)?;
+                    }
+                    ids.clear();
+                }
+            }
         }
         Ok(())
     }
@@ -1308,7 +1503,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false, prefetch_ids: None };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1342,7 +1537,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false, prefetch_ids: None,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
@@ -1425,6 +1620,15 @@ mod tests {
     }
 
     #[test]
+    fn swap_threshold_promotes_heat_sooner_but_still_needs_a_gain() {
+        let (r, b) = (SWAP_RATIO_DEFAULT, SWAP_BIAS_DEFAULT);
+        assert!(swap_wins(10.0, 6.0, r, b), "hot vs cold clear win");
+        assert!(!swap_wins(6.0, 6.0, r, b), "equal heat does not churn");
+        assert!(!swap_wins(7.0, 6.0, r, b), "small noisy gain stays below threshold");
+        assert!(swap_wins(10.0, f32::NAN, r, b) == false, "non-finite scores never swap");
+    }
+
+    #[test]
     fn prefill_protect_blends_gently_and_preserves_hot_decode_counts() {
         let mut c = fake(1, 4, 2, None);
         // Hot decode experts 0 and 1, then a huge prompt hitting cold experts 2 and 3.
@@ -1466,6 +1670,17 @@ mod tests {
         let stub = StubPin::new(|_| Ok(false), vec![]);
         upload_klsb_expert_at(&m, &stub, 0, name, &mat, 0, 2, &dst, 0, need.idx_bytes).unwrap();
         upload_klsb_expert_at(&m, &stub, 0, name, &mat, 1, 2, &dst, 0, need.idx_bytes).unwrap();
+        {
+            let whole = m.w.layer(0, name).unwrap();
+            let ks = m.klsb_slice(&whole).unwrap();
+            let blocks = need.blocks as u64;
+            KLSB_UPLOAD_CACHE.lock().unwrap().map.clear();
+            let (a0, a1, idx0) = klsb_validated_upload(&ks, 0, blocks).unwrap();
+            let (b0, b1, idx1) = klsb_validated_upload(&ks, 0, blocks).unwrap();
+            assert_eq!((a0, a1), (b0, b1));
+            assert!(Arc::ptr_eq(&idx0, &idx1), "second validation reuses the cached rebased index");
+            assert_eq!(KLSB_UPLOAD_CACHE.lock().unwrap().map.len(), 1, "range cached once per expert");
+        }
 
         let raw = std::fs::read(&kpath).unwrap();
         let k = g.klsb().unwrap();

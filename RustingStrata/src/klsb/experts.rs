@@ -2,50 +2,308 @@
 //! to a single sidecar and stores unscaled bits, never activations or dot products.
 
 use super::{Klsb, KlsbSlice, bf16_bits_to_f32, exact_tree};
+use crate::model::Model;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
-// Whole Q4 tensor address, element offset within it, element count. The attached
-// GGUF owns the mapping for the lifetime of this cache.
 type Key = (usize, u64, usize);
 type Slot = Arc<OnceLock<Box<[u16]>>>;
+
+static FORCE_PRELOAD: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("STRATA_KLSB_PRELOAD").as_deref() == Ok("1")
+});
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub capacity_bytes: u64,
+    pub resident_bytes: u64,
+    pub pinned_bytes: u64,
+    pub pinned_matrices: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub admissions: u64,
+    pub admission_deferred: u64,
+    pub admission_rejected: u64,
+    pub preloads: u64,
+    pub preload_bytes: u64,
+    pub matrix_fills: u64,
+    pub matrix_fill_bytes: u64,
+    pub bypass_rows: u64,
+    pub bypass_calls: u64,
+}
+
+static G_CAPACITY: AtomicU64 = AtomicU64::new(0);
+static G_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static G_PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
+static G_PINNED_MATRICES: AtomicU64 = AtomicU64::new(0);
+static G_HITS: AtomicU64 = AtomicU64::new(0);
+static G_MISSES: AtomicU64 = AtomicU64::new(0);
+static G_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static G_ADMISSIONS: AtomicU64 = AtomicU64::new(0);
+static G_ADMISSION_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static G_ADMISSION_REJECTED: AtomicU64 = AtomicU64::new(0);
+static G_PRELOADS: AtomicU64 = AtomicU64::new(0);
+static G_PRELOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static G_MATRIX_FILLS: AtomicU64 = AtomicU64::new(0);
+static G_MATRIX_FILL_BYTES: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_ROWS: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn bump(counter: &AtomicU64, n: u64) {
+    if n != 0 {
+        counter.fetch_add(n, Relaxed);
+    }
+}
+
+#[inline]
+fn drop_global(counter: &AtomicU64, n: u64) {
+    if n != 0 {
+        counter.fetch_sub(n, Relaxed);
+    }
+}
+
+fn reset_global(capacity: u64) {
+    for c in [
+        &G_RESIDENT, &G_PINNED_BYTES, &G_PINNED_MATRICES, &G_HITS, &G_MISSES, &G_EVICTIONS,
+        &G_ADMISSIONS, &G_ADMISSION_DEFERRED, &G_ADMISSION_REJECTED, &G_PRELOADS, &G_PRELOAD_BYTES,
+        &G_MATRIX_FILLS, &G_MATRIX_FILL_BYTES, &G_BYPASS_ROWS, &G_BYPASS_CALLS,
+    ] {
+        c.store(0, Relaxed);
+    }
+    G_CAPACITY.store(capacity, Relaxed);
+}
+
+pub(crate) fn reset_cache_counters() {
+    for c in [
+        &G_HITS, &G_MISSES, &G_EVICTIONS, &G_ADMISSIONS, &G_ADMISSION_DEFERRED, &G_ADMISSION_REJECTED,
+        &G_PRELOADS, &G_PRELOAD_BYTES, &G_MATRIX_FILLS, &G_MATRIX_FILL_BYTES, &G_BYPASS_ROWS,
+        &G_BYPASS_CALLS,
+    ] {
+        c.store(0, Relaxed);
+    }
+}
+
+pub(crate) fn cache_stats() -> CacheStats {
+    CacheStats {
+        capacity_bytes: G_CAPACITY.load(Relaxed),
+        resident_bytes: G_RESIDENT.load(Relaxed),
+        pinned_bytes: G_PINNED_BYTES.load(Relaxed),
+        pinned_matrices: G_PINNED_MATRICES.load(Relaxed),
+        hits: G_HITS.load(Relaxed),
+        misses: G_MISSES.load(Relaxed),
+        evictions: G_EVICTIONS.load(Relaxed),
+        admissions: G_ADMISSIONS.load(Relaxed),
+        admission_deferred: G_ADMISSION_DEFERRED.load(Relaxed),
+        admission_rejected: G_ADMISSION_REJECTED.load(Relaxed),
+        preloads: G_PRELOADS.load(Relaxed),
+        preload_bytes: G_PRELOAD_BYTES.load(Relaxed),
+        matrix_fills: G_MATRIX_FILLS.load(Relaxed),
+        matrix_fill_bytes: G_MATRIX_FILL_BYTES.load(Relaxed),
+        bypass_rows: G_BYPASS_ROWS.load(Relaxed),
+        bypass_calls: G_BYPASS_CALLS.load(Relaxed),
+    }
+}
+
+struct Entry {
+    slot: Slot,
+    referenced: bool,
+    pinned: bool,
+    heat: f32,
+}
 
 pub(super) struct Cache {
     capacity: usize,
     free: usize,
-    slots: HashMap<Key, (Slot, bool)>,
+    slots: HashMap<Key, Entry>,
     clock: VecDeque<Key>,
+    probation: HashMap<Key, u8>,
+    stats: CacheStats,
 }
 
 impl Cache {
-    fn reserve(&mut self, key: Key) -> Option<Slot> {
-        if let Some((slot, referenced)) = self.slots.get_mut(&key) {
-            *referenced = true;
-            return Some(slot.clone());
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            free: capacity,
+            slots: HashMap::new(),
+            clock: VecDeque::new(),
+            probation: HashMap::new(),
+            stats: CacheStats { capacity_bytes: capacity as u64, ..CacheStats::default() },
         }
-        let bytes = key.2.checked_mul(2)?;
-        if bytes > self.capacity { return None; }
-        // Second chance. A matrix in a live batch cannot be evicted or counted
-        // as free. If the batch is larger than the cache, stream the remainder.
-        let mut tries = self.clock.len() * 2;
+    }
+
+    fn clear_probation(&mut self) {
+        self.probation.clear();
+    }
+
+    fn clear_slots(&mut self) {
+        self.slots.clear();
+        self.clock.clear();
+        self.probation.clear();
+    }
+
+    fn reconfigure(&mut self, capacity: usize) {
+        self.clear_slots();
+        self.capacity = capacity;
+        self.free = capacity;
+        self.stats = CacheStats { capacity_bytes: capacity as u64, ..CacheStats::default() };
+        reset_global(capacity as u64);
+    }
+
+    fn disable(&mut self) {
+        self.clear_slots();
+        self.capacity = 0;
+        self.free = 0;
+        self.stats = CacheStats::default();
+        reset_global(0);
+    }
+
+    #[inline]
+    fn hit(&mut self, key: &Key) {
+        self.stats.hits += 1;
+        bump(&G_HITS, 1);
+        if let Some(e) = self.slots.get_mut(key) {
+            e.referenced = true;
+            e.heat = (e.heat + 1.0).min(f32::MAX);
+        }
+    }
+
+    #[inline]
+    fn miss(&mut self) {
+        self.stats.misses += 1;
+        bump(&G_MISSES, 1);
+    }
+
+    #[inline]
+    fn deferred(&mut self) {
+        self.stats.admission_deferred += 1;
+        bump(&G_ADMISSION_DEFERRED, 1);
+    }
+
+    #[inline]
+    fn rejected(&mut self) {
+        self.stats.admission_rejected += 1;
+        bump(&G_ADMISSION_REJECTED, 1);
+    }
+
+    fn make_room(&mut self, bytes: usize) -> bool {
+        if bytes > self.capacity {
+            return false;
+        }
+        let mut tries = self.slots.len().saturating_mul(2).saturating_add(2);
         while self.free < bytes {
-            if tries == 0 { return None; }
+            if tries == 0 {
+                return false;
+            }
             tries -= 1;
-            let old = self.clock.pop_front()?;
-            let (slot, referenced) = self.slots.get_mut(&old).unwrap();
-            if std::mem::take(referenced) || Arc::strong_count(slot) > 1 {
+            let Some(old) = self.clock.pop_front() else { return false };
+            let Some(entry) = self.slots.get_mut(&old) else { continue };
+            if entry.pinned {
+                self.clock.push_back(old);
+                continue;
+            }
+            if std::mem::take(&mut entry.referenced) || Arc::strong_count(&entry.slot) > 1 {
                 self.clock.push_back(old);
             } else {
+                let old_bytes = old.2.saturating_mul(2);
                 self.slots.remove(&old);
-                self.free += old.2 * 2;
+                self.free += old_bytes;
+                self.stats.evictions += 1;
+                self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(old_bytes as u64);
+                bump(&G_EVICTIONS, 1);
+                drop_global(&G_RESIDENT, old_bytes as u64);
             }
         }
+        true
+    }
+
+    fn insert(&mut self, key: Key, bytes: usize, pinned: bool, heat: f32, preload: bool) -> Slot {
         self.free -= bytes;
         self.clock.push_back(key);
         let slot = Arc::new(OnceLock::new());
-        self.slots.insert(key, (slot.clone(), false));
-        Some(slot)
+        self.slots.insert(key, Entry { slot: slot.clone(), referenced: false, pinned, heat });
+        self.stats.resident_bytes += bytes as u64;
+        bump(&G_RESIDENT, bytes as u64);
+        if pinned {
+            self.stats.pinned_bytes += bytes as u64;
+            self.stats.pinned_matrices += 1;
+            bump(&G_PINNED_BYTES, bytes as u64);
+            bump(&G_PINNED_MATRICES, 1);
+        }
+        if preload {
+            self.stats.preloads += 1;
+            self.stats.preload_bytes += bytes as u64;
+            bump(&G_PRELOADS, 1);
+            bump(&G_PRELOAD_BYTES, bytes as u64);
+        } else {
+            self.stats.admissions += 1;
+            bump(&G_ADMISSIONS, 1);
+        }
+        slot
+    }
+
+    fn reserve(&mut self, key: Key) -> Option<Slot> {
+        if self.capacity == 0 {
+            return None;
+        }
+        if self.slots.contains_key(&key) {
+            self.hit(&key);
+            return self.slots.get(&key).map(|e| e.slot.clone());
+        }
+        self.miss();
+        let bytes = key.2.checked_mul(2)?;
+        if bytes > self.capacity {
+            self.rejected();
+            return None;
+        }
+        if self.probation.remove(&key).is_none() {
+            self.probation.insert(key, 1);
+            self.deferred();
+            return None;
+        }
+        if !self.make_room(bytes) {
+            self.rejected();
+            return None;
+        }
+        Some(self.insert(key, bytes, false, 1.0, false))
+    }
+
+    fn preload_reserve(&mut self, key: Key, heat: f32) -> Option<Slot> {
+        if self.capacity == 0 {
+            return None;
+        }
+        if self.slots.contains_key(&key) {
+            let bytes = key.2.saturating_mul(2) as u64;
+            let entry = self.slots.get_mut(&key).unwrap();
+            entry.referenced = true;
+            entry.heat = entry.heat.max(heat);
+            let slot = entry.slot.clone();
+            if !entry.pinned {
+                entry.pinned = true;
+                self.stats.pinned_bytes += bytes;
+                self.stats.pinned_matrices += 1;
+                bump(&G_PINNED_BYTES, bytes);
+                bump(&G_PINNED_MATRICES, 1);
+            }
+            return Some(slot);
+        }
+        let bytes = key.2.checked_mul(2)?;
+        if bytes > self.capacity || !self.make_room(bytes) {
+            self.rejected();
+            return None;
+        }
+        Some(self.insert(key, bytes, true, heat, true))
+    }
+
+    #[cfg(test)]
+    fn heat(&self, key: Key) -> Option<f32> {
+        self.slots.get(&key).map(|e| e.heat)
     }
 }
 
@@ -53,9 +311,14 @@ impl Klsb {
     /// Set once, before running the model. Zero keeps streaming all CPU rows.
     pub fn set_expert_cache(&self, bytes: usize) {
         if bytes > 0 {
-            self.experts.get_or_init(|| Mutex::new(Cache {
-                capacity: bytes, free: bytes, slots: HashMap::new(), clock: VecDeque::new(),
-            }));
+            if let Some(cache) = self.experts.get() {
+                cache.lock().unwrap().reconfigure(bytes);
+            } else {
+                reset_global(bytes as u64);
+                let _ = self.experts.set(Mutex::new(Cache::new(bytes)));
+            }
+        } else if let Some(cache) = self.experts.get() {
+            cache.lock().unwrap().disable();
         }
     }
 
@@ -109,6 +372,144 @@ impl KlsbSlice<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RoutingProfile {
+    pub n_layer: usize,
+    pub n_expert: usize,
+    pub counts: Vec<f32>,
+}
+
+impl RoutingProfile {
+    pub(crate) fn parse(bytes: &[u8], n_layer: usize, n_expert: usize) -> Option<Self> {
+        let count = n_layer.checked_mul(n_expert)?;
+        if n_layer == 0 || n_expert == 0 || bytes.len() < count.checked_mul(4)? {
+            return None;
+        }
+        let counts = bytes.chunks_exact(4).take(count)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        Some(Self { n_layer, n_expert, counts })
+    }
+
+    pub(crate) fn ranked(&self) -> Vec<(usize, usize, f32)> {
+        let mut out = Vec::new();
+        for il in 0..self.n_layer {
+            for e in 0..self.n_expert {
+                let count = self.counts[il * self.n_expert + e];
+                if count.is_finite() && count > 0.0 {
+                    out.push((il, e, count));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        out
+    }
+}
+
+pub(crate) fn profile_path(m: &Model) -> PathBuf {
+    let c = &m.cfg;
+    crate::expert_cache::cache_dir().join(format!(
+        "profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert, n = m.w.g.tensors.len()
+    ))
+}
+
+pub(crate) fn profile_has_routing(m: &Model) -> bool {
+    if std::env::var_os("STRATA_FIXED_EXPERTS").is_some() {
+        return false;
+    }
+    let count = match m.cfg.n_layer.checked_mul(m.cfg.n_expert).and_then(|n| n.checked_mul(4)) {
+        Some(n) => n,
+        None => return false,
+    };
+    let Ok(bytes) = std::fs::read(profile_path(m)) else { return false };
+    if bytes.len() < count { return false; }
+    bytes.chunks_exact(4).take(m.cfg.n_layer * m.cfg.n_expert)
+        .any(|b| { let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]); v.is_finite() && v > 0.0 })
+}
+
+pub(crate) struct PreloadReport {
+    pub path: PathBuf,
+    pub experts: usize,
+    pub matrices: usize,
+    pub bytes: u64,
+}
+
+pub(crate) fn preload_from_profile(
+    m: &Model,
+    resident: Option<&dyn Fn(usize, usize) -> bool>,
+) -> anyhow::Result<Option<PreloadReport>> {
+    if std::env::var_os("STRATA_FIXED_EXPERTS").is_some() {
+        return Ok(None);
+    }
+    let path = profile_path(m);
+    let Ok(bytes) = std::fs::read(&path) else { return Ok(None) };
+    let Some(profile) = RoutingProfile::parse(&bytes, m.cfg.n_layer, m.cfg.n_expert) else { return Ok(None) };
+    preload_with_profile(m, &profile, path, resident)
+}
+
+pub(crate) fn preload_with_profile(
+    m: &Model,
+    profile: &RoutingProfile,
+    path: PathBuf,
+    resident: Option<&dyn Fn(usize, usize) -> bool>,
+) -> anyhow::Result<Option<PreloadReport>> {
+    let Some(side) = m.w.g.klsb() else { return Ok(None) };
+    if side.expert_cache_free() == 0 {
+        return Ok(None);
+    }
+    if let Some(cache) = side.experts.get() {
+        cache.lock().unwrap().clear_probation();
+    }
+    let n_expert = m.cfg.n_expert;
+    let before = side.expert_cache_free();
+    let mut mats = Vec::new();
+    let mut experts = 0usize;
+    'experts: for (il, e, heat) in profile.ranked() {
+        if il >= m.cfg.n_layer || e >= n_expert || !m.cfg.is_moe_layer(il) {
+            continue;
+        }
+        if resident.is_some_and(|f| f(il, e)) {
+            continue;
+        }
+        let mut need = 0usize;
+        let mut desc = Vec::new();
+        for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+            let Ok(whole) = m.w.layer(il, name) else { continue };
+            let t = whole.expert(e, n_expert);
+            let Some(ks) = m.klsb_slice(&t) else { continue };
+            let Some(len) = t.rows.checked_mul(t.cols) else { continue };
+            if len == 0 {
+                continue;
+            }
+            let Some(bytes) = len.checked_mul(2) else { continue };
+            if !ks.expert_cached(len) {
+                need = need.saturating_add(bytes);
+            }
+            desc.push((ks, len));
+        }
+        if desc.is_empty() {
+            continue;
+        }
+        if need > side.expert_cache_free() {
+            break 'experts;
+        }
+        for (ks, len) in desc {
+            let mat = Matrix::new_pinned(ks, len, heat);
+            if !mat.admitted() {
+                break 'experts;
+            }
+            mats.push(mat);
+        }
+        experts += 1;
+    }
+    let matrices = mats.len();
+    if mats.is_empty() {
+        return Ok(None);
+    }
+    fill_missing(mats.iter());
+    let after = side.expert_cache_free();
+    Ok(Some(PreloadReport { path, experts, matrices, bytes: before.saturating_sub(after) as u64 }))
+}
+
 pub(crate) struct Matrix<'a> {
     slice: KlsbSlice<'a>,
     len: usize,
@@ -118,17 +519,31 @@ pub(crate) struct Matrix<'a> {
 impl<'a> Matrix<'a> {
     pub(crate) fn new(slice: KlsbSlice<'a>, len: usize) -> Self {
         let key = (slice.q4.as_ptr() as usize, slice.elem_base, len);
-        let slot = slice.klsb.experts.get().and_then(|cache| cache.lock().unwrap().reserve(key));
+        let slot = slice.klsb.experts.get().and_then(|cache| {
+            let mut cache = cache.lock().unwrap();
+            if *FORCE_PRELOAD && !cache.slots.contains_key(&key) {
+                cache.preload_reserve(key, 0.0)
+            } else {
+                cache.reserve(key)
+            }
+        });
         Self { slice, len, slot }
+    }
+
+    pub(crate) fn new_pinned(slice: KlsbSlice<'a>, len: usize, heat: f32) -> Self {
+        let key = (slice.q4.as_ptr() as usize, slice.elem_base, len);
+        let slot = slice.klsb.experts.get().and_then(|cache| cache.lock().unwrap().preload_reserve(key, heat));
+        Self { slice, len, slot }
+    }
+
+    pub(crate) fn admitted(&self) -> bool {
+        self.slot.is_some()
     }
 
     pub(crate) fn cold(&self) -> bool {
         self.slot.as_ref().is_some_and(|s| s.get().is_none())
     }
 
-    // Called before the broadcast to the row workers. Decode distinct matrices
-    // concurrently, outside the cache lock. The existing decoder checks record
-    // boundaries and bitmap lengths before the slot becomes visible.
     pub(crate) fn fill(&self) {
         let Some(slot) = &self.slot else { return };
         slot.get_or_init(|| {
@@ -137,13 +552,21 @@ impl<'a> Matrix<'a> {
             if let Some(rec) = s.expert_records(self.len) {
                 prefetch_records(rec);
             }
+            let t0 = Instant::now();
             let mut bits = vec![0u16; self.len];
             const CHUNK: usize = 4096;
-            let mut row = [0f32; CHUNK];
             for (i, dst) in bits.chunks_mut(CHUNK).enumerate() {
                 let base = s.elem_base + (i * CHUNK) as u64;
-                s.klsb.reconstruct_f32_cached(s.entry, s.q4, base, &mut row[..dst.len()]);
-                for (d, a) in dst.iter_mut().zip(&row) { *d = (a.to_bits() >> 16) as u16; }
+                s.klsb.reconstruct_bf16_bits(s.entry, s.q4, base, dst);
+            }
+            let elapsed = t0.elapsed();
+            crate::model::klsb_prof::add_fill(self.len, elapsed);
+            bump(&G_MATRIX_FILLS, 1);
+            bump(&G_MATRIX_FILL_BYTES, self.len as u64);
+            if let Some(cache) = s.klsb.experts.get() {
+                let mut c = cache.lock().unwrap();
+                c.stats.matrix_fills += 1;
+                c.stats.matrix_fill_bytes += self.len as u64;
             }
             bits.into_boxed_slice()
         });
@@ -152,6 +575,8 @@ impl<'a> Matrix<'a> {
     pub(crate) fn dot(&self, r: usize, cols: usize, xs: &[f32], stride: usize,
                       tokens: &[usize], out: &mut [f32], scale: f32) {
         let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
+            bump(&G_BYPASS_ROWS, 1);
+            bump(&G_BYPASS_CALLS, 1);
             return self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, out, scale);
         };
         let row = &bits[r * cols..(r + 1) * cols];
@@ -163,6 +588,8 @@ impl<'a> Matrix<'a> {
     pub(crate) fn dot_flat(&self, r: usize, cols: usize, xs: &[f32], out: &mut [f32], scale: f32) {
         assert_eq!(xs.len(), out.len() * cols);
         let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
+            bump(&G_BYPASS_ROWS, 1);
+            bump(&G_BYPASS_CALLS, 1);
             return self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, out.len(), out, scale);
         };
         let row = &bits[r * cols..(r + 1) * cols];
@@ -242,17 +669,183 @@ mod tests {
 
     #[test]
     fn bounded_cache_keeps_in_flight_weights_and_reuses_hits() {
-        let mut c = Cache { capacity: 128, free: 128, slots: HashMap::new(), clock: VecDeque::new() };
+        let mut c = Cache::new(128);
+        assert!(c.reserve((1, 0, 32)).is_none());
+        assert_eq!(c.stats.admission_deferred, 1);
         let a = c.reserve((1, 0, 32)).unwrap();
+        assert!(c.reserve((1, 0, 32)).is_some());
+        assert_eq!(c.stats.hits, 1);
+        assert_eq!(c.stats.admissions, 1);
+        assert!(c.reserve((1, 32, 32)).is_none());
+        assert_eq!(c.stats.admission_deferred, 2);
         let b = c.reserve((1, 32, 32)).unwrap();
-        assert!(Arc::ptr_eq(&a, &c.reserve((1, 0, 32)).unwrap()));
+        assert!(Arc::ptr_eq(&b, &c.reserve((1, 32, 32)).unwrap()));
+        assert_eq!(c.stats.admissions, 2);
+        assert_eq!(c.free, 0);
         assert!(c.reserve((2, 0, 32)).is_none());
+        assert_eq!(c.stats.admission_deferred, 3);
         drop(b);
-        assert!(c.reserve((2, 0, 32)).is_some());
-        assert!(c.reserve((1, 0, 65)).is_none());
+        let c2 = c.reserve((2, 0, 32)).unwrap();
+        assert_eq!(c.stats.evictions, 1);
+        assert_eq!(c.stats.resident_bytes, 128);
+        assert_eq!(c.stats.admissions, 3);
         assert_eq!(c.free, 0);
         assert_eq!(c.slots.len(), 2);
         assert!(Arc::ptr_eq(&a, &c.reserve((1, 0, 32)).unwrap()));
+        assert!(c.reserve((1, 0, 65)).is_none());
+        assert!(c.stats.admission_rejected >= 1);
+        assert_eq!(c.stats.resident_bytes, 128);
+        assert!(c.heat((1, 0, 32)).unwrap() >= 2.0);
+        assert!(Arc::ptr_eq(&c2, &c.reserve((2, 0, 32)).unwrap()));
+    }
+
+    #[test]
+    fn probation_bypass_and_zero_capacity_do_not_materialize_once_off() {
+        let mut c = Cache::new(256);
+        assert!(c.reserve((9, 0, 32)).is_none());
+        assert_eq!(c.stats.misses, 1);
+        assert_eq!(c.stats.admission_deferred, 1);
+        assert!(c.slots.is_empty());
+        assert_eq!(c.stats.matrix_fills, 0);
+        let mut off = Cache::new(0);
+        assert!(off.reserve((9, 0, 32)).is_none());
+        assert_eq!(off.stats.misses, 0);
+        assert_eq!(off.free, 0);
+    }
+
+    #[test]
+    fn pinned_profile_entries_are_not_evicted_and_preload_counts_bytes() {
+        let mut c = Cache::new(128);
+        let p = c.preload_reserve((1, 0, 32), 10.0).unwrap();
+        assert!(c.reserve((1, 32, 32)).is_none());
+        let a = c.reserve((1, 32, 32)).unwrap();
+        assert_eq!(c.stats.preloads, 1);
+        assert_eq!(c.stats.preload_bytes, 64);
+        assert_eq!(c.stats.pinned_bytes, 64);
+        assert_eq!(c.stats.admission_deferred, 1);
+        assert!(c.reserve((2, 0, 32)).is_none());
+        drop(a);
+        let b = c.reserve((2, 0, 32)).unwrap();
+        assert!(c.slots.contains_key(&(1, 0, 32)));
+        assert!(!c.slots.contains_key(&(1, 32, 32)));
+        assert!(c.slots.contains_key(&(2, 0, 32)));
+        assert!(Arc::ptr_eq(&p, &c.preload_reserve((1, 0, 32), 5.0).unwrap()));
+        assert_eq!(c.stats.preloads, 1);
+        assert_eq!(c.stats.pinned_bytes, 64);
+        assert_eq!(c.stats.hits, 0);
+        assert_eq!(c.slots.len(), 2);
+        assert_eq!(c.free, 0);
+        drop(b);
+    }
+
+    #[test]
+    fn routing_profile_orders_positive_counts_and_handles_bad_files() {
+        let mut raw = Vec::new();
+        for v in [0.0f32, 2.5, 10.0, 2.5, f32::NAN, -1.0] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let p = RoutingProfile::parse(&raw, 2, 3).unwrap();
+        let ranked = p.ranked();
+        assert_eq!(ranked, vec![(0, 2, 10.0), (0, 1, 2.5), (1, 0, 2.5)]);
+        assert!(RoutingProfile::parse(&raw[..20], 2, 3).is_none());
+        assert!(RoutingProfile::parse(&raw, 0, 3).is_none());
+    }
+
+    fn test_model(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, crate::gguf::Gguf) {
+        use crate::cpu_moe::klsb_test_util;
+        use crate::quant::GgmlType;
+        let dir = std::env::temp_dir().join(format!("strata-klsb-experts-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.gguf");
+        let kpath = dir.join("m.klsb");
+        klsb_test_util::make_moe_gguf(&path, 256, 128, 4, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = crate::gguf::Gguf::open(&path).unwrap();
+        klsb_test_util::write_klsb_for_q4(&kpath, &g, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"]);
+        g.attach_klsb(&kpath).unwrap();
+        (dir, path, kpath, g)
+    }
+
+    #[test]
+    fn cold_row_tiled_dot_matches_cached_and_existing_bits() {
+        let (dir, path, kpath, g) = test_model("parity");
+        let m = Model::load(&g).unwrap();
+        let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
+        let e = t.expert(2, 4);
+        let Some(ks) = m.klsb_slice(&e) else { panic!("no klsb gate slice") };
+        let cols = e.cols;
+        let rows = e.rows;
+        let len = rows * cols;
+        let x0: Vec<f32> = (0..cols).map(|i| ((i * 17 + 3) % 89) as f32 / 44.0 - 1.0).collect();
+        let x1: Vec<f32> = (0..cols).map(|i| ((i * 29 + 11) % 79) as f32 / 39.0 - 1.0).collect();
+        let mut xb = vec![0f32; cols];
+        let mut xb1 = vec![0f32; cols];
+        crate::klsb::bf16_round_into(&x0, &mut xb);
+        crate::klsb::bf16_round_into(&x1, &mut xb1);
+        let mut want_single = vec![0f32; 1];
+        ks.exact_dot_row_multi_bf16(0, cols, &[&xb], &mut want_single, e.scale);
+        let mut want_pair = vec![0f32; 2];
+        ks.exact_dot_row_multi_bf16(0, cols, &[&xb, &xb1], &mut want_pair, e.scale);
+        let xflat = [xb.as_slice(), xb1.as_slice()].concat();
+
+        reset_global(0);
+        let cold = Matrix::new(ks, len);
+        assert!(!cold.admitted());
+        fill_missing(std::iter::once(&cold));
+        assert_eq!(cache_stats().matrix_fills, 0);
+        let mut out1 = vec![0f32; 1];
+        cold.dot(0, cols, &xb, cols, &[0], &mut out1, e.scale);
+        assert_eq!(out1[0].to_bits(), want_single[0].to_bits());
+        let mut out2 = vec![0f32; 2];
+        cold.dot_flat(0, cols, &xflat, &mut out2, e.scale);
+        assert_eq!(out2[0].to_bits(), want_pair[0].to_bits());
+        assert_eq!(out2[1].to_bits(), want_pair[1].to_bits());
+        assert_eq!(cache_stats().matrix_fills, 0);
+        assert_eq!(cache_stats().bypass_rows, 2);
+        assert_eq!(cache_stats().resident_bytes, 0);
+
+        g.klsb().unwrap().set_expert_cache(len * 2);
+        let warm1 = Matrix::new(ks, len);
+        assert!(!warm1.admitted());
+        let warm2 = Matrix::new(ks, len);
+        assert!(warm2.admitted());
+        fill_missing(std::iter::once(&warm2));
+        assert_eq!(cache_stats().matrix_fills, 1);
+        assert_eq!(cache_stats().matrix_fill_bytes, len as u64);
+        let _warm3 = Matrix::new(ks, len);
+        let _warm4 = Matrix::new(ks, len);
+        let mut got1 = vec![0f32; 1];
+        warm2.dot(0, cols, &xb, cols, &[0], &mut got1, e.scale);
+        assert_eq!(got1[0].to_bits(), want_single[0].to_bits());
+        let mut got2 = vec![0f32; 2];
+        warm2.dot_flat(0, cols, &xflat, &mut got2, e.scale);
+        assert_eq!(got2[0].to_bits(), want_pair[0].to_bits());
+        assert_eq!(got2[1].to_bits(), want_pair[1].to_bits());
+        assert_eq!(cache_stats().admission_deferred, 1);
+        assert_eq!(cache_stats().hits, 2);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preload_profile_pins_hottest_fitting_experts() {
+        let (dir, path, kpath, g) = test_model("preload");
+        let m = Model::load(&g).unwrap();
+        g.klsb().unwrap().set_expert_cache(256 * 128 * 2 * 3);
+        let raw = [1.0f32, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let profile = RoutingProfile::parse(&raw.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), 1, 4).unwrap();
+        let report = preload_with_profile(&m, &profile, PathBuf::new(), None).unwrap().unwrap();
+        assert_eq!(report.experts, 1);
+        assert_eq!(report.matrices, 3);
+        let s = cache_stats();
+        assert_eq!(s.preloads, 3);
+        assert_eq!(s.pinned_matrices, 3);
+        assert_eq!(s.matrix_fills, 3);
+        assert_eq!(s.resident_bytes, (256 * 128 * 2 * 3) as u64);
+        assert_eq!(s.pinned_bytes, s.resident_bytes);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -4,10 +4,248 @@
 //! All drafting runs on the CPU in microseconds with zero VRAM overhead, producing draft token sequences that
 //! `GpuModel::ngram_spec_step` verifies in a single batched forward pass on the GPU.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+
+use crate::spec_tree::{
+    Candidate, DraftContext, DraftSource, DraftSourceKind, DraftTree, GraftConfig, NodeId, SourceId,
+};
+
+/// Default stable id for candidates produced by [`NgramDrafter`] / [`NgramDraftSource`].
+pub const NGRAM_DEFAULT_SOURCE_ID: SourceId = 1;
+/// Default candidate cap used by direct [`NgramDrafter`] candidate queries (effectively unlimited;
+/// TreeGraft's `GraftConfig::top_m` is applied by the tree/adapter).
+pub const NGRAM_DEFAULT_MAX_CANDIDATES: usize = usize::MAX;
+
+/// Stable metadata describing how a candidate distribution was produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NgramCandidateMeta {
+    pub source: SourceId,
+    pub kind: DraftSourceKind,
+    pub spec_type: Option<SpecType>,
+    /// N-gram / suffix order used for this query (0 when no match).
+    pub order: usize,
+    /// Matched context length (order for simple/map/mod/cache, chosen suffix order for suffix).
+    pub matched_n: usize,
+    /// Confidence heuristic from the active n-gram/cache lookup (or the top normalized probability).
+    pub confidence: f32,
+    pub candidate_count: usize,
+    pub max_candidates: usize,
+}
+
+impl NgramCandidateMeta {
+    pub fn source_name(&self) -> &'static str {
+        self.spec_type.map_or("none", SpecType::as_str)
+    }
+}
+
+/// A scored candidate set plus metadata. Candidate probabilities are normalized over the returned
+/// (possibly top-m truncated) tokens and ordered deterministically by probability descending then
+/// token id ascending.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NgramCandidateSet {
+    pub candidates: Vec<Candidate>,
+    pub meta: NgramCandidateMeta,
+}
+
+/// Internal raw candidate result; `Some` means the source matched (even if final token filtering
+/// left an empty candidate list, mirroring linear draft truncation stopping type fallback).
+#[derive(Clone, Debug)]
+struct RawCandidates {
+    pairs: Vec<(u32, f32)>,
+    order: usize,
+    matched_n: usize,
+    confidence: f32,
+}
+
+fn finalize_candidate_weights(
+    mut weights: BTreeMap<u32, f64>,
+    order: usize,
+    matched_n: usize,
+    confidence_hint: Option<f32>,
+    n_vocab: usize,
+    max_candidates: usize,
+    required_top: Option<u32>,
+) -> RawCandidates {
+    if let Some(top) = required_top
+        && weights.contains_key(&top)
+    {
+        let max_other = weights
+            .iter()
+            .filter(|(t, _)| **t != top)
+            .map(|(_, w)| *w)
+            .fold(0.0f64, f64::max);
+        if let Some(w) = weights.get_mut(&top)
+            && *w <= max_other
+        {
+            *w = max_other * 1.5 + f64::EPSILON;
+        }
+    }
+    let mut entries: Vec<(u32, f64)> = weights
+        .into_iter()
+        .filter(|(_, w)| w.is_finite() && *w > 0.0)
+        .collect();
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if let Some(top) = required_top
+        && let Some(pos) = entries.iter().position(|(t, _)| *t == top)
+        && pos > 0
+    {
+        let e = entries.remove(pos);
+        entries.insert(0, e);
+    }
+    if let Some(&(top_token, _)) = entries.first()
+        && n_vocab > 0
+        && (top_token as usize) >= n_vocab
+    {
+        return RawCandidates { pairs: Vec::new(), order, matched_n, confidence: 0.0 };
+    }
+    let filtered: Vec<(u32, f64)> = entries
+        .into_iter()
+        .filter(|(t, _)| n_vocab == 0 || (*t as usize) < n_vocab)
+        .collect();
+    let sum: f64 = filtered.iter().map(|x| x.1).sum();
+    let mut pairs: Vec<(u32, f32)> = if sum > 0.0 && sum.is_finite() {
+        filtered
+            .into_iter()
+            .filter_map(|(t, w)| {
+                let p = (w / sum) as f32;
+                (p > 0.0 && p.is_finite()).then_some((t, p))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if max_candidates < pairs.len() {
+        pairs.truncate(max_candidates);
+    }
+    if !pairs.is_empty() {
+        let s: f32 = pairs.iter().map(|x| x.1).sum();
+        if s.is_finite() && s > 0.0 {
+            for p in &mut pairs {
+                p.1 /= s;
+            }
+        }
+    }
+    let confidence = confidence_hint
+        .filter(|c| c.is_finite())
+        .unwrap_or_else(|| pairs.first().map(|x| x.1).unwrap_or(0.0));
+    RawCandidates { pairs, order, matched_n, confidence }
+}
+
+/// Build a next-token candidate list from a repeated-suffix n-gram match (`ngram_simple_draft_eos`
+/// semantics). Weights decay by recency of matching occurrences so the linear drafter's most-recent
+/// match always remains the top candidate while alternative continuations are exposed deterministically.
+fn simple_context_candidates(
+    context: &[u32],
+    size_n: usize,
+    size_m: usize,
+    draft_max: usize,
+    eos: &[u32],
+    n_vocab: usize,
+    max_candidates: usize,
+) -> Option<RawCandidates> {
+    if context.len() < 2 || draft_max == 0 {
+        return None;
+    }
+    let tokens = &context[..context.len() - 1];
+    let sampled = *context.last()?;
+    let draft = ngram_simple_draft_eos(tokens, sampled, size_n, size_m, draft_max, eos);
+    if draft.is_empty() {
+        return None;
+    }
+    let top_token = draft[0];
+    let n = size_n.max(1);
+    let m = size_m.max(1);
+    let cur_len = tokens.len();
+    if cur_len <= n + 1 {
+        return Some(finalize_candidate_weights(
+            BTreeMap::new(),
+            n,
+            n,
+            None,
+            n_vocab,
+            max_candidates,
+            Some(top_token),
+        ));
+    }
+    let pat_prefix = &tokens[cur_len + 1 - n..cur_len];
+    let first_tok = if n == 1 { sampled } else { pat_prefix[0] };
+    let start_j = cur_len - n - 1;
+
+    let mut match_pos = 0usize;
+    let mut fallback_pos = 0usize;
+    for j in (1..=start_j).rev() {
+        if tokens[j + n - 1] == sampled
+            && tokens[j] == first_tok
+            && tokens[j..j + n - 1] == *pat_prefix
+        {
+            let avail = cur_len.saturating_sub(j + n);
+            let take = m.min(avail).min(draft_max);
+            if !eos.is_empty() && tokens[j + n..j + n + take].iter().any(|t| eos.contains(t)) {
+                if fallback_pos == 0 {
+                    fallback_pos = j;
+                }
+                continue;
+            }
+            match_pos = j;
+            break;
+        }
+    }
+    let selected_clean = match_pos != 0;
+    if match_pos == 0 {
+        match_pos = fallback_pos;
+    }
+    if match_pos == 0 {
+        return Some(finalize_candidate_weights(
+            BTreeMap::new(),
+            n,
+            n,
+            None,
+            n_vocab,
+            max_candidates,
+            Some(top_token),
+        ));
+    }
+    let selected_is_clean = selected_clean;
+    let mut weights: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut rank = 0u32;
+    for j in (1..=start_j).rev() {
+        if !(tokens[j + n - 1] == sampled
+            && tokens[j] == first_tok
+            && tokens[j..j + n - 1] == *pat_prefix)
+        {
+            continue;
+        }
+        let avail = cur_len.saturating_sub(j + n);
+        if avail == 0 {
+            continue;
+        }
+        let take = m.min(avail).min(draft_max);
+        let eos_cross = !eos.is_empty() && tokens[j + n..j + n + take].iter().any(|t| eos.contains(t));
+        if eos_cross == selected_is_clean {
+            continue;
+        }
+        let next = tokens[j + n];
+        let w = 0.5f64.powi(rank.min(1074) as i32);
+        *weights.entry(next).or_insert(0.0) += w;
+        rank = rank.saturating_add(1);
+    }
+    if weights.is_empty() {
+        weights.insert(top_token, 1.0);
+    }
+    Some(finalize_candidate_weights(
+        weights,
+        n,
+        n,
+        None,
+        n_vocab,
+        max_candidates,
+        Some(top_token),
+    ))
+}
 
 pub const LLAMA_TOKEN_NULL: i32 = -1;
 pub const LLAMA_NGRAM_MIN: usize = 1;
@@ -490,6 +728,178 @@ impl NgramMap {
             }
         }
     }
+
+    /// Immutable next-token candidate query mirroring [`NgramMap::draft`] matching without mutating
+    /// the keys/key-map/history state. Candidate weights use recency-decayed occurrence counts so
+    /// the token the linear drafter would propose first stays the deterministic top candidate.
+    fn candidate_distribution(
+        &self,
+        context: &[u32],
+        draft_max: usize,
+        n_vocab: usize,
+        max_candidates: usize,
+    ) -> Option<RawCandidates> {
+        let l = context.len();
+        if l < 2 || draft_max == 0 {
+            return None;
+        }
+        let inp = &context[..l - 1];
+        let cur_len = inp.len();
+        let n = self.size_key;
+        let m = self.size_value;
+        if cur_len < 2 * n + m || n == 0 || n > l {
+            return None;
+        }
+        let key_tokens = &context[l - n..l];
+        let key = key_tokens.to_vec();
+
+        let reset_needed = self.idx_last_check > cur_len || self.size_last_begin > cur_len;
+        let (size_last_begin, key_map_last_idx, use_key_map) = if reset_needed {
+            (cur_len, 0usize, false)
+        } else {
+            (self.size_last_begin, self.key_map_last_idx, !self.key_map.is_empty())
+        };
+
+        let mut match_pos = 0usize;
+        if use_key_map {
+            let idx_hash = (ngram_map_hash(&key) as usize) % self.key_map.len();
+            let idx_key = self.key_map[idx_hash] as usize;
+            if idx_key != 0 && idx_key + n + m + 1 < cur_len && inp[idx_key..idx_key + n] == key[..] {
+                match_pos = idx_key;
+            }
+        }
+        if match_pos == 0 && size_last_begin > n + m + 1 {
+            let hi = size_last_begin - n - m - 1;
+            if hi >= 1 {
+                for j in (key_map_last_idx + 1..=hi).rev() {
+                    if j + n <= inp.len() && inp[j..j + n] == key[..] {
+                        match_pos = j;
+                        break;
+                    }
+                }
+            }
+        }
+        if match_pos == 0 && cur_len > n + m + 1 {
+            let hi = cur_len - n - m - 1;
+            let lo = size_last_begin.max(key_map_last_idx);
+            if hi > lo {
+                for j in (lo + 1..=hi).rev() {
+                    if inp[j..j + n] == key[..] {
+                        match_pos = j;
+                        break;
+                    }
+                }
+            }
+        }
+        if match_pos == 0 || match_pos + n >= cur_len {
+            return None;
+        }
+        let existing_key = self.keys.iter().find(|k| {
+            k.key_idx + n <= inp.len() && inp[k.key_idx..k.key_idx + n] == key[..]
+        });
+        let top_token = inp[match_pos + n];
+        let avail = cur_len - (match_pos + n);
+
+        if self.key_only {
+            let n_accepted = existing_key
+                .map(|k| k.values[0].n_accepted.max(0) as usize)
+                .unwrap_or(m);
+            let n_draft = m.min(n_accepted).min(draft_max).min(avail);
+            if n_draft == 0 {
+                return None;
+            }
+        } else {
+            let occurrence_count = (0..=match_pos)
+                .filter(|&i| {
+                    i + n + m <= cur_len && inp[i..i + n] == key[..]
+                })
+                .count();
+            let effective_hits = existing_key
+                .map(|k| k.key_num.saturating_add(1))
+                .unwrap_or(1)
+                .max(occurrence_count.min(u16::MAX as usize) as u16);
+            if effective_hits < self.min_hits {
+                return None;
+            }
+            let mut groups: Vec<(Vec<u32>, u32)> = Vec::new();
+            for i in 0..=match_pos {
+                if i + n + m > cur_len || inp[i..i + n] != key[..] {
+                    continue;
+                }
+                let cont = &inp[i + n..i + n + m];
+                if let Some((_, count)) = groups.iter_mut().find(|(c, _)| c.as_slice() == cont) {
+                    *count = count.saturating_add(1);
+                } else {
+                    groups.push((cont.to_vec(), 1));
+                }
+            }
+            let mut slot_max = 0usize;
+            let mut max_occur = 0u32;
+            for (i, (_, count)) in groups.iter().enumerate() {
+                if *count > max_occur {
+                    max_occur = *count;
+                    slot_max = i;
+                }
+            }
+            let sum_occur: u32 = groups
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != slot_max)
+                .map(|(_, (_, c))| *c)
+                .sum();
+            if sum_occur > 0 && max_occur < 2 * sum_occur {
+                return None;
+            }
+            let n_accepted = if let Some(k) = existing_key {
+                let dominant_seq = groups.get(slot_max).map(|(c, _)| c.as_slice());
+                let matching_slot = dominant_seq.and_then(|seq| {
+                    k.values.iter().find(|v| {
+                        v.value_idx != 0
+                            && v.value_idx + m <= inp.len()
+                            && &inp[v.value_idx..v.value_idx + m] == seq
+                    })
+                });
+                if let Some(v) = matching_slot {
+                    v.n_accepted.max(0) as usize
+                } else {
+                    let best = k
+                        .values
+                        .iter()
+                        .max_by_key(|v| v.value_num)
+                        .map(|v| v.n_accepted.max(0) as usize)
+                        .unwrap_or(m);
+                    best
+                }
+            } else {
+                m
+            };
+            let n_draft = m.min(n_accepted).min(draft_max).min(avail);
+            if n_draft == 0 {
+                return None;
+            }
+        }
+
+        let mut weights: BTreeMap<u32, f64> = BTreeMap::new();
+        let mut rank = 0u32;
+        for j in (1..=match_pos).rev() {
+            if j + n >= cur_len || inp[j..j + n] != key[..] {
+                continue;
+            }
+            let w = 0.5f64.powi(rank.min(1074) as i32);
+            *weights.entry(inp[j + n]).or_insert(0.0) += w;
+            rank = rank.saturating_add(1);
+        }
+        weights.entry(top_token).or_insert(1.0);
+        Some(finalize_candidate_weights(
+            weights,
+            n,
+            n,
+            None,
+            n_vocab,
+            max_candidates,
+            Some(top_token),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -612,6 +1022,44 @@ impl NgramMod {
                 self.n_low = 0;
             }
         }
+    }
+
+    /// Immutable mirror of [`NgramMod::draft`] that never inserts into the table. Any recent-history
+    /// updates the mutable draft would perform are kept in a small local overlay.
+    pub fn probe_draft(&self, prompt: &[u32], sampled: u32, draft_max: usize) -> Vec<u32> {
+        let cur_len = prompt.len();
+        let n = self.n;
+        let max_len = self.n_max.min(draft_max);
+        if cur_len < n || max_len == 0 {
+            return Vec::new();
+        }
+        let mut overlay: HashMap<usize, i32> = HashMap::new();
+        if self.i_last + 32 < cur_len && cur_len > n {
+            for i in self.i_last..cur_len - n {
+                overlay.insert(self.idx(&prompt[i..=i + n]), prompt[i + n] as i32);
+            }
+        }
+        let lookup = |window: &[u32]| -> i32 {
+            let idx = self.idx(window);
+            overlay
+                .get(&idx)
+                .copied()
+                .unwrap_or_else(|| self.entries.get(idx).copied().unwrap_or(Self::EMPTY))
+        };
+        let mut buf = Vec::with_capacity(n + max_len);
+        buf.extend_from_slice(&prompt[cur_len + 1 - n..cur_len]);
+        buf.push(sampled);
+        for i in 0..max_len {
+            let tok = lookup(&buf[i..i + n]);
+            if tok == Self::EMPTY {
+                if i < self.n_min.min(max_len) {
+                    return Vec::new();
+                }
+                break;
+            }
+            buf.push(tok as u32);
+        }
+        buf[n..].to_vec()
     }
 }
 
@@ -848,6 +1296,144 @@ pub fn ngram_cache_draft_p_min(
     draft.into_iter().skip(1).collect()
 }
 
+enum CachePrimaryResult {
+    NotFound,
+    Rejected,
+    Found(RawCandidates),
+}
+
+fn cache_primary_candidates(
+    cache: &NgramCacheMap,
+    ngrams_primary: &[NgramKey],
+    part_static: Option<&NgramCachePart>,
+    min_sample_size: &[i32; LLAMA_NGRAM_MAX],
+    min_percent: &[i32; LLAMA_NGRAM_MAX],
+    p_min: f32,
+    n_vocab: usize,
+    max_candidates: usize,
+) -> CachePrimaryResult {
+    for ngram in ngrams_primary.iter().rev() {
+        let Some(part_primary) = cache.get(ngram) else {
+            continue;
+        };
+        let ngram_len = ngram
+            .0
+            .iter()
+            .take_while(|&&t| t != LLAMA_TOKEN_NULL)
+            .count();
+        let idx = ngram_len.saturating_sub(1).min(LLAMA_NGRAM_MAX - 1);
+        let mut best_token: Option<u32> = None;
+        let mut max_count_primary = 0i64;
+        let mut max_count_static = 0i64;
+        let mut best_weight = 0i64;
+        let mut sum_count_primary = 0i32;
+        for (&token, &count_primary) in part_primary {
+            let count_static = part_static
+                .and_then(|ps| ps.get(&token))
+                .map_or(1i64, |&c| 100 * (c as i64));
+            let cp = count_primary as i64;
+            let weight = cp.saturating_mul(count_static);
+            let better = weight > best_weight
+                || (weight == best_weight
+                    && best_token.is_none_or(|bt| token < bt));
+            if better && cp > 0 {
+                best_token = Some(token);
+                max_count_primary = cp;
+                max_count_static = count_static;
+                best_weight = weight;
+            }
+            sum_count_primary += count_primary;
+        }
+        if sum_count_primary < min_sample_size[idx] {
+            continue;
+        }
+        if 100 * (max_count_primary as i32) < min_percent[idx] * sum_count_primary {
+            continue;
+        }
+        let Some(token_selected) = best_token else {
+            continue;
+        };
+        let _ = max_count_static;
+        let conf = max_count_primary as f32 / sum_count_primary as f32;
+        if p_min > 0.0 && conf < p_min {
+            return CachePrimaryResult::Rejected;
+        }
+        let mut weights: BTreeMap<u32, f64> = BTreeMap::new();
+        for (&token, &count_primary) in part_primary {
+            if count_primary <= 0 {
+                continue;
+            }
+            let count_static = part_static
+                .and_then(|ps| ps.get(&token))
+                .map_or(1i64, |&c| 100 * (c as i64));
+            let w = (count_primary as f64) * (count_static as f64);
+            if w > 0.0 && w.is_finite() {
+                *weights.entry(token).or_insert(0.0) += w;
+            }
+        }
+        let raw = finalize_candidate_weights(
+            weights,
+            ngram_len,
+            ngram_len,
+            Some(conf),
+            n_vocab,
+            max_candidates,
+            Some(token_selected),
+        );
+        return CachePrimaryResult::Found(raw);
+    }
+    CachePrimaryResult::NotFound
+}
+
+fn cache_static_candidates(
+    part: &NgramCachePart,
+    p_min: f32,
+    n_vocab: usize,
+    max_candidates: usize,
+) -> Option<RawCandidates> {
+    let mut max_count = 0i32;
+    let mut sum_count = 0i32;
+    let mut max_token: Option<u32> = None;
+    for (&tok, &cnt) in part {
+        if cnt <= 0 {
+            continue;
+        }
+        let better = cnt > max_count
+            || (cnt == max_count && max_token.is_none_or(|bt| tok < bt));
+        if better {
+            max_count = cnt;
+            max_token = Some(tok);
+        }
+        sum_count += cnt;
+    }
+    if sum_count < DRAFT_MIN_SAMPLE_SIZE_LAX[LLAMA_NGRAM_STATIC - 1] {
+        return None;
+    }
+    if 100 * max_count < DRAFT_MIN_PERCENT_LAX[LLAMA_NGRAM_STATIC - 1] * sum_count {
+        return None;
+    }
+    let tok = max_token?;
+    let conf = max_count as f32 / sum_count as f32;
+    if p_min > 0.0 && conf < p_min {
+        return None;
+    }
+    let mut weights: BTreeMap<u32, f64> = BTreeMap::new();
+    for (&token, &cnt) in part {
+        if cnt > 0 {
+            *weights.entry(token).or_insert(0.0) += cnt as f64;
+        }
+    }
+    Some(finalize_candidate_weights(
+        weights,
+        LLAMA_NGRAM_STATIC,
+        LLAMA_NGRAM_STATIC,
+        Some(conf),
+        n_vocab,
+        max_candidates,
+        Some(tok),
+    ))
+}
+
 pub fn ngram_cache_merge(target: &mut NgramCacheMap, add: &NgramCacheMap) {
     for (&ngram, part) in add {
         let dst = target.entry(ngram).or_default();
@@ -955,6 +1541,8 @@ pub fn ngram_cache_filter_vocab(cache: &mut NgramCacheMap, n_vocab: usize) -> us
 pub struct NgramDrafter {
     pub cfg: NgramConfig,
     pub history: Vec<u32>,
+    source_id: SourceId,
+    source_kind: DraftSourceKind,
     eos: Vec<u32>,
     map_k: Option<NgramMap>,
     map_k4v: Option<NgramMap>,
@@ -1006,6 +1594,8 @@ impl NgramDrafter {
         Ok(Self {
             cfg,
             history: Vec::new(),
+            source_id: NGRAM_DEFAULT_SOURCE_ID,
+            source_kind: DraftSourceKind::Small,
             eos,
             map_k,
             map_k4v,
@@ -1021,6 +1611,399 @@ impl NgramDrafter {
             cache_cap_cur: 0,
             cache_last_drafted: 0,
         })
+    }
+
+    pub fn source_id(&self) -> SourceId {
+        self.source_id
+    }
+
+    pub fn source_kind(&self) -> DraftSourceKind {
+        self.source_kind
+    }
+
+    pub fn set_source(&mut self, id: SourceId, kind: DraftSourceKind) {
+        self.source_id = id;
+        self.source_kind = kind;
+    }
+
+    pub fn with_source(mut self, id: SourceId, kind: DraftSourceKind) -> Self {
+        self.set_source(id, kind);
+        self
+    }
+
+    fn candidate_simple(&self, context: &[u32], max_candidates: usize) -> Option<RawCandidates> {
+        let cap = self.cfg.draft_max;
+        if context.is_empty() || cap == 0 {
+            return None;
+        }
+        let n_vocab = self.cfg.n_vocab;
+        if let Some(raw) = simple_context_candidates(
+            context,
+            self.cfg.size_n,
+            self.cfg.size_m,
+            cap,
+            &self.eos,
+            n_vocab,
+            max_candidates,
+        ) {
+            return Some(raw);
+        }
+        if self.short_cooldown == 0 {
+            if self.cfg.size_n > 6
+                && let Some(raw) = simple_context_candidates(
+                    context,
+                    6,
+                    self.cfg.size_m,
+                    cap,
+                    &self.eos,
+                    n_vocab,
+                    max_candidates,
+                )
+            {
+                return Some(RawCandidates { order: 6, matched_n: 6, ..raw });
+            }
+            if self.cfg.size_n > 4
+                && let Some(raw) = simple_context_candidates(
+                    context,
+                    4,
+                    self.cfg.size_m,
+                    cap.min(8),
+                    &self.eos,
+                    n_vocab,
+                    max_candidates,
+                )
+            {
+                return Some(RawCandidates { order: 4, matched_n: 4, ..raw });
+            }
+        }
+        None
+    }
+
+    fn candidate_suffix(&self, context: &[u32], max_candidates: usize) -> Option<RawCandidates> {
+        if self.short_cooldown != 0 {
+            return None;
+        }
+        let cap = self.cfg.draft_max;
+        if context.len() < 2 || cap == 0 {
+            return None;
+        }
+        let tokens = &context[..context.len() - 1];
+        let sampled = *context.last()?;
+        let (draft, matched_n) = suffix_draft_with_order(tokens, sampled, cap, &self.eos);
+        if draft.is_empty() || matched_n == 0 {
+            return None;
+        }
+        let n_vocab = self.cfg.n_vocab;
+        let top_token = draft[0];
+        if n_vocab > 0 && (top_token as usize) >= n_vocab {
+            return Some(RawCandidates {
+                pairs: Vec::new(),
+                order: matched_n,
+                matched_n,
+                confidence: 0.0,
+            });
+        }
+        if matched_n == 3 {
+            let mut weights = BTreeMap::new();
+            weights.insert(top_token, 1.0f64);
+            return Some(finalize_candidate_weights(
+                weights,
+                3,
+                3,
+                None,
+                n_vocab,
+                max_candidates,
+                Some(top_token),
+            ));
+        }
+        if let Some(raw) = simple_context_candidates(
+            context,
+            matched_n,
+            48,
+            cap,
+            &self.eos,
+            n_vocab,
+            max_candidates,
+        ) {
+            return Some(RawCandidates { order: matched_n, matched_n, ..raw });
+        }
+        let mut weights = BTreeMap::new();
+        weights.insert(top_token, 1.0f64);
+        Some(finalize_candidate_weights(
+            weights,
+            matched_n,
+            matched_n,
+            None,
+            n_vocab,
+            max_candidates,
+            Some(top_token),
+        ))
+    }
+
+    fn candidate_mod(
+        &self,
+        mod_state: &NgramMod,
+        context: &[u32],
+        max_candidates: usize,
+    ) -> Option<RawCandidates> {
+        if context.len() < 2 || self.cfg.draft_max == 0 {
+            return None;
+        }
+        let tokens = &context[..context.len() - 1];
+        let sampled = *context.last()?;
+        let mod_cap = self.cfg.draft_max.min(self.cfg.mod_n_max);
+        if mod_cap == 0 {
+            return None;
+        }
+        let draft = mod_state.probe_draft(tokens, sampled, mod_cap);
+        if draft.is_empty() {
+            return None;
+        }
+        let top_token = draft[0];
+        let order = self.cfg.mod_n_match.max(1);
+        let n_vocab = self.cfg.n_vocab;
+        if n_vocab > 0 && (top_token as usize) >= n_vocab {
+            return Some(RawCandidates {
+                pairs: Vec::new(),
+                order,
+                matched_n: order,
+                confidence: 0.0,
+            });
+        }
+        let mut weights = BTreeMap::new();
+        weights.insert(top_token, 1.0f64);
+        Some(finalize_candidate_weights(
+            weights,
+            order,
+            order,
+            None,
+            n_vocab,
+            max_candidates,
+            Some(top_token),
+        ))
+    }
+
+    fn candidate_cache(&self, context: &[u32], max_candidates: usize) -> Option<RawCandidates> {
+        let l = context.len();
+        if l < 2 || self.cfg.draft_max == 0 {
+            return None;
+        }
+        let cache_max = self.cfg.cache_n_draft.max(1);
+        let effective_cap_cur = if self.cache_cap_cur == 0 {
+            4.min(cache_max)
+        } else {
+            self.cache_cap_cur
+        };
+        let cache_cap = self.cfg.draft_max.min(cache_max).min(effective_cap_cur);
+        if cache_cap == 0 {
+            return None;
+        }
+        if let Some(raw) = simple_context_candidates(
+            context,
+            6,
+            self.cfg.size_m,
+            cache_cap,
+            &self.eos,
+            self.cfg.n_vocab,
+            max_candidates,
+        ) {
+            return Some(RawCandidates { order: 6, matched_n: 6, ..raw });
+        }
+
+        let mut local_context = self.nc_context.clone();
+        if self.cache_size < l {
+            let nnew = l - self.cache_size;
+            ngram_cache_update(
+                &mut local_context,
+                LLAMA_NGRAM_MIN,
+                LLAMA_NGRAM_MAX,
+                context,
+                nnew,
+            );
+        }
+        let total_len = l;
+        let ngram_static = (total_len >= LLAMA_NGRAM_STATIC).then(|| {
+            let start = total_len - LLAMA_NGRAM_STATIC;
+            let mut k = NgramKey::default();
+            for j in 0..LLAMA_NGRAM_STATIC {
+                k.0[j] = context[start + j] as i32;
+            }
+            k
+        });
+        let part_static = ngram_static
+            .as_ref()
+            .and_then(|k| self.nc_static.get(k));
+        let nmin = self.cfg.cache_ngram_min.clamp(1, LLAMA_NGRAM_MAX);
+        let nmax = LLAMA_NGRAM_MAX;
+        let mut ngrams_cd = Vec::with_capacity(nmax.saturating_sub(nmin) + 1);
+        for ngram_size_cd in nmin..=nmax {
+            if total_len < ngram_size_cd {
+                break;
+            }
+            let start_cd = total_len - ngram_size_cd;
+            let mut key = NgramKey::default();
+            for j in 0..ngram_size_cd {
+                key.0[j] = context[start_cd + j] as i32;
+            }
+            ngrams_cd.push(key);
+        }
+        let p_min = self.cfg.cache_p_min;
+        let n_vocab = self.cfg.n_vocab;
+        match cache_primary_candidates(
+            &local_context,
+            &ngrams_cd,
+            part_static,
+            &DRAFT_MIN_SAMPLE_SIZE_LAX,
+            &DRAFT_MIN_PERCENT_LAX,
+            p_min,
+            n_vocab,
+            max_candidates,
+        ) {
+            CachePrimaryResult::Found(raw) => return Some(raw),
+            CachePrimaryResult::Rejected => return None,
+            CachePrimaryResult::NotFound => {}
+        }
+        match cache_primary_candidates(
+            &self.nc_dynamic,
+            &ngrams_cd,
+            part_static,
+            &DRAFT_MIN_SAMPLE_SIZE_STRICT,
+            &DRAFT_MIN_PERCENT_STRICT,
+            p_min,
+            n_vocab,
+            max_candidates,
+        ) {
+            CachePrimaryResult::Found(raw) => return Some(raw),
+            CachePrimaryResult::Rejected => return None,
+            CachePrimaryResult::NotFound => {}
+        }
+        if let Some(k) = ngram_static
+            && let Some(part) = self.nc_static.get(&k)
+            && let Some(raw) = cache_static_candidates(part, p_min, n_vocab, max_candidates)
+        {
+            return Some(raw);
+        }
+        None
+    }
+
+    fn raw_candidates_for_context(
+        &self,
+        context: &[u32],
+        max_candidates: usize,
+    ) -> Option<(RawCandidates, SpecType)> {
+        for &ty in &self.cfg.types {
+            let raw = match ty {
+                SpecType::None => None,
+                SpecType::Suffix => self.candidate_suffix(context, max_candidates),
+                SpecType::NgramSimple => self.candidate_simple(context, max_candidates),
+                SpecType::NgramMapK => self
+                    .map_k
+                    .as_ref()
+                    .and_then(|m| {
+                        m.candidate_distribution(
+                            context,
+                            self.cfg.draft_max,
+                            self.cfg.n_vocab,
+                            max_candidates,
+                        )
+                    }),
+                SpecType::NgramMapK4v => self
+                    .map_k4v
+                    .as_ref()
+                    .and_then(|m| {
+                        m.candidate_distribution(
+                            context,
+                            self.cfg.draft_max,
+                            self.cfg.n_vocab,
+                            max_candidates,
+                        )
+                    }),
+                SpecType::NgramMod => self
+                    .mod_state
+                    .as_ref()
+                    .and_then(|m| self.candidate_mod(m, context, max_candidates)),
+                SpecType::NgramCache => self.candidate_cache(context, max_candidates),
+            };
+            if let Some(raw) = raw {
+                return Some((raw, ty));
+            }
+        }
+        None
+    }
+
+    /// Scored next-token candidates for a full context (including the current anchor token as its
+    /// final element). Immutable: never mutates `history`, ngram maps, mod table, or caches.
+    pub fn candidate_set_for_context(
+        &self,
+        context: &[u32],
+        max_candidates: usize,
+    ) -> NgramCandidateSet {
+        let fallback_meta = NgramCandidateMeta {
+            source: self.source_id,
+            kind: self.source_kind,
+            spec_type: None,
+            order: 0,
+            matched_n: 0,
+            confidence: 0.0,
+            candidate_count: 0,
+            max_candidates,
+        };
+        if context.is_empty() || !self.cfg.is_enabled() || max_candidates == 0 {
+            return NgramCandidateSet { candidates: Vec::new(), meta: fallback_meta };
+        }
+        match self.raw_candidates_for_context(context, max_candidates) {
+            None => NgramCandidateSet { candidates: Vec::new(), meta: fallback_meta },
+            Some((raw, spec_type)) => {
+                let candidates: Vec<Candidate> = raw
+                    .pairs
+                    .into_iter()
+                    .map(|(token, prob)| Candidate { token, prob, source: self.source_id })
+                    .collect();
+                let meta = NgramCandidateMeta {
+                    source: self.source_id,
+                    kind: self.source_kind,
+                    spec_type: Some(spec_type),
+                    order: raw.order,
+                    matched_n: raw.matched_n,
+                    confidence: raw.confidence,
+                    candidate_count: candidates.len(),
+                    max_candidates,
+                };
+                NgramCandidateSet { candidates, meta }
+            }
+        }
+    }
+
+    /// Candidate set for tree/token path `prefix` appended to the drafter's immutable current
+    /// history (prompt + accepted context). `candidate_set_for_context(&history + prefix)`.
+    pub fn candidate_set(&self, prefix: &[u32], max_candidates: usize) -> NgramCandidateSet {
+        let mut context = Vec::with_capacity(self.history.len() + prefix.len());
+        context.extend_from_slice(&self.history);
+        context.extend_from_slice(prefix);
+        self.candidate_set_for_context(&context, max_candidates)
+    }
+
+    /// Candidate set for an explicit base context plus a tree path, without touching `self.history`.
+    pub fn candidate_set_with_base(
+        &self,
+        base: &[u32],
+        path: &[u32],
+        max_candidates: usize,
+    ) -> NgramCandidateSet {
+        let mut context = Vec::with_capacity(base.len() + path.len());
+        context.extend_from_slice(base);
+        context.extend_from_slice(path);
+        self.candidate_set_for_context(&context, max_candidates)
+    }
+
+    /// Convenience wrapper returning only the scored candidate list for an explicit full context.
+    pub fn candidates_for_context(&self, context: &[u32], max_candidates: usize) -> Vec<Candidate> {
+        self.candidate_set_for_context(context, max_candidates).candidates
+    }
+
+    /// Convenience wrapper returning only the scored candidate list for `history + prefix`.
+    pub fn candidates(&self, prefix: &[u32], max_candidates: usize) -> Vec<Candidate> {
+        self.candidate_set(prefix, max_candidates).candidates
     }
 
     fn flush_dynamic_context(&mut self) {
@@ -1262,6 +2245,317 @@ impl Drop for NgramDrafter {
     }
 }
 
+/// [`DraftSource`] adapter over an immutable [`NgramDrafter`] snapshot for TreeGraft.
+///
+/// Prefix mapping: `DraftContext::prefix` is the root-to-parent tree path (excluding the tokenless
+/// root). The adapter forms the effective full context as `base + anchor + prefix` (default base =
+/// `drafter.history`, then appends `prefix`) and returns candidate tokens for the **next** token
+/// after that prefix. The caller attaches each returned `Candidate.token` as a child of
+/// `ctx.parent`; tokens are already scored/ordered deterministically and are capped by
+/// `max_candidates` (set from `GraftConfig::top_m` via [`Self::for_config`] when desired).
+///
+/// Small-drafter "newly generated only": call [`Self::set_newly_generated`],
+/// [`Self::update_from_tree`], or [`Self::update_from_tree_visited`] to restrict expansion to
+/// newly generated/unvisited tree nodes. When enabled, candidates for any other parent (including
+/// nodes revisited by a middle drafter, i.e. `visited_by` containing another source) are empty.
+pub struct NgramDraftSource<'a> {
+    drafter: &'a NgramDrafter,
+    id: SourceId,
+    kind: DraftSourceKind,
+    base_context: Option<&'a [u32]>,
+    anchor: Option<u32>,
+    max_candidates: usize,
+    newly_generated_only: bool,
+    allowed_parents: Option<BTreeSet<NodeId>>,
+    excluded_parents: BTreeSet<NodeId>,
+    last_result: Option<NgramCandidateSet>,
+}
+
+impl<'a> NgramDraftSource<'a> {
+    pub fn new(drafter: &'a NgramDrafter) -> Self {
+        Self {
+            drafter,
+            id: drafter.source_id(),
+            kind: DraftSourceKind::Small,
+            base_context: None,
+            anchor: None,
+            max_candidates: NGRAM_DEFAULT_MAX_CANDIDATES,
+            newly_generated_only: false,
+            allowed_parents: None,
+            excluded_parents: BTreeSet::new(),
+            last_result: None,
+        }
+    }
+
+    pub fn from_drafter(drafter: &'a NgramDrafter) -> Self {
+        Self::new(drafter)
+    }
+
+    pub fn for_config(drafter: &'a NgramDrafter, config: &GraftConfig) -> Self {
+        Self::new(drafter).with_max_candidates(config.top_m)
+    }
+
+    pub fn from_tree(
+        drafter: &'a NgramDrafter,
+        tree: &DraftTree,
+        newly_generated: &[NodeId],
+    ) -> Self {
+        let mut src = Self::new(drafter);
+        src.update_from_tree(tree, newly_generated);
+        src
+    }
+
+    pub fn from_tree_visited(drafter: &'a NgramDrafter, tree: &DraftTree) -> Self {
+        let mut src = Self::new(drafter);
+        src.update_from_tree_visited(tree);
+        src
+    }
+
+    pub fn with_id(mut self, id: SourceId) -> Self {
+        self.id = id;
+        self
+    }
+
+    pub fn with_kind(mut self, kind: DraftSourceKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_id_kind(mut self, id: SourceId, kind: DraftSourceKind) -> Self {
+        self.id = id;
+        self.kind = kind;
+        self
+    }
+
+    /// Override the base context used before appending the tree path (default: drafter history).
+    pub fn with_context(mut self, base: &'a [u32]) -> Self {
+        self.base_context = Some(base);
+        self
+    }
+
+    pub fn with_base_context(self, base: &'a [u32]) -> Self {
+        self.with_context(base)
+    }
+
+    /// Append an explicit current/sampled anchor token after the base context (for callers whose
+    /// drafter history does not yet include the token being expanded).
+    pub fn with_anchor(mut self, anchor: u32) -> Self {
+        self.anchor = Some(anchor);
+        self
+    }
+
+    pub fn with_max_candidates(mut self, max_candidates: usize) -> Self {
+        self.max_candidates = max_candidates;
+        self
+    }
+
+    pub fn with_top_m(self, top_m: usize) -> Self {
+        self.with_max_candidates(top_m)
+    }
+
+    pub fn with_newly_generated_only(mut self, only: bool) -> Self {
+        self.newly_generated_only = only;
+        self
+    }
+
+    pub fn set_context(&mut self, base: Option<&'a [u32]>) {
+        self.base_context = base;
+    }
+
+    pub fn set_anchor(&mut self, anchor: Option<u32>) {
+        self.anchor = anchor;
+    }
+
+    pub fn set_max_candidates(&mut self, max_candidates: usize) {
+        self.max_candidates = max_candidates;
+    }
+
+    pub fn set_top_m(&mut self, top_m: usize) {
+        self.max_candidates = top_m;
+    }
+
+    pub fn set_newly_generated_only(&mut self, only: bool) {
+        self.newly_generated_only = only;
+    }
+
+    pub fn set_newly_generated(&mut self, nodes: &[NodeId]) {
+        self.newly_generated_only = true;
+        self.allowed_parents = Some(nodes.iter().copied().collect());
+    }
+
+    pub fn update_newly_generated(&mut self, nodes: &[NodeId]) {
+        self.set_newly_generated(nodes);
+    }
+
+    pub fn set_allowed_parents(&mut self, nodes: &[NodeId]) {
+        self.set_newly_generated(nodes);
+    }
+
+    pub fn clear_newly_generated(&mut self) {
+        self.newly_generated_only = false;
+        self.allowed_parents = None;
+        self.excluded_parents.clear();
+    }
+
+    pub fn clear_allowed_parents(&mut self) {
+        self.allowed_parents = None;
+        self.excluded_parents.clear();
+    }
+
+    /// Update the allowed-parent filter from a tree and the newly generated node list. Nodes that
+    /// are invalid, already expanded by this source, or visited by another source (middle-drafter
+    /// revisited positions) are excluded even if present in `newly_generated`.
+    pub fn update_from_tree(&mut self, tree: &DraftTree, newly_generated: &[NodeId]) -> usize {
+        let mut allowed = BTreeSet::new();
+        for &id in newly_generated {
+            if (id as usize) >= tree.len() {
+                continue;
+            }
+            if tree.is_expanded_by(id, self.id) {
+                continue;
+            }
+            let revisited_by_other = tree
+                .get(id)
+                .is_some_and(|n| n.visited_by.iter().any(|&s| s != self.id));
+            if revisited_by_other {
+                continue;
+            }
+            allowed.insert(id);
+        }
+        self.newly_generated_only = true;
+        let len = allowed.len();
+        self.allowed_parents = Some(allowed);
+        len
+    }
+
+    /// Update the allowed-parent filter directly from tree visitation state: allow every node that
+    /// this source has not expanded and that has not been visited by another source. Middle
+    /// graft/standard expansions mark revisited positions with the middle source id and are thus
+    /// excluded, while newly attached unvisited children remain allowed.
+    pub fn update_from_tree_visited(&mut self, tree: &DraftTree) -> usize {
+        let mut allowed = BTreeSet::new();
+        for id in 0..tree.len() as NodeId {
+            if tree.is_expanded_by(id, self.id) {
+                continue;
+            }
+            let revisited_by_other = tree
+                .get(id)
+                .is_some_and(|n| n.visited_by.iter().any(|&s| s != self.id));
+            if revisited_by_other {
+                continue;
+            }
+            allowed.insert(id);
+        }
+        self.newly_generated_only = true;
+        let len = allowed.len();
+        self.allowed_parents = Some(allowed);
+        len
+    }
+
+    pub fn exclude_parent(&mut self, node: NodeId) {
+        self.excluded_parents.insert(node);
+    }
+
+    pub fn include_parent(&mut self, node: NodeId) {
+        self.excluded_parents.remove(&node);
+    }
+
+    pub fn id(&self) -> SourceId {
+        self.id
+    }
+
+    pub fn kind(&self) -> DraftSourceKind {
+        self.kind
+    }
+
+    pub fn max_candidates(&self) -> usize {
+        self.max_candidates
+    }
+
+    pub fn is_newly_generated_only(&self) -> bool {
+        self.newly_generated_only
+    }
+
+    pub fn allowed_parents(&self) -> Option<&BTreeSet<NodeId>> {
+        self.allowed_parents.as_ref()
+    }
+
+    pub fn is_allowed_parent(&self, parent: NodeId) -> bool {
+        if self.excluded_parents.contains(&parent) {
+            return false;
+        }
+        if self.newly_generated_only
+            && let Some(allowed) = &self.allowed_parents
+        {
+            return allowed.contains(&parent);
+        }
+        true
+    }
+
+    pub fn last_candidate_set(&self) -> Option<&NgramCandidateSet> {
+        self.last_result.as_ref()
+    }
+
+    pub fn last_meta(&self) -> Option<&NgramCandidateMeta> {
+        self.last_result.as_ref().map(|s| &s.meta)
+    }
+
+    pub fn last_order(&self) -> usize {
+        self.last_result.as_ref().map_or(0, |s| s.meta.order)
+    }
+
+    pub fn last_matched_n(&self) -> usize {
+        self.last_result.as_ref().map_or(0, |s| s.meta.matched_n)
+    }
+
+    fn effective_context(&self, path: &[u32]) -> Vec<u32> {
+        let base = self.base_context.unwrap_or(&self.drafter.history);
+        let mut context = Vec::with_capacity(base.len() + path.len() + usize::from(self.anchor.is_some()));
+        context.extend_from_slice(base);
+        if let Some(anchor) = self.anchor {
+            context.push(anchor);
+        }
+        context.extend_from_slice(path);
+        context
+    }
+}
+
+impl<'a> From<&'a NgramDrafter> for NgramDraftSource<'a> {
+    fn from(drafter: &'a NgramDrafter) -> Self {
+        Self::new(drafter)
+    }
+}
+
+impl DraftSource for NgramDraftSource<'_> {
+    fn id(&self) -> SourceId {
+        self.id
+    }
+
+    fn kind(&self) -> DraftSourceKind {
+        self.kind
+    }
+
+    fn candidates(&mut self, ctx: &DraftContext<'_>) -> Vec<Candidate> {
+        if !self.is_allowed_parent(ctx.parent) {
+            self.last_result = None;
+            return Vec::new();
+        }
+        let context = self.effective_context(ctx.prefix);
+        let mut set = self
+            .drafter
+            .candidate_set_for_context(&context, self.max_candidates);
+        set.meta.source = self.id;
+        set.meta.kind = self.kind;
+        set.meta.max_candidates = self.max_candidates;
+        for cand in &mut set.candidates {
+            cand.source = self.id;
+        }
+        let out = set.candidates.clone();
+        self.last_result = Some(set);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,5 +2744,264 @@ mod tests {
         drafter.cache_last_drafted = 4;
         drafter.accept(&[9]);
         assert_eq!(drafter.cache_cap_cur, 2);
+    }
+
+    fn repeated_tail_corpus() -> Vec<u32> {
+        let mut history: Vec<u32> = (100..=159).collect();
+        history.extend_from_slice(&[10, 11, 12, 13, 50, 51, 52, 53, 10, 11, 12]);
+        history
+    }
+
+    fn assert_normalized(cands: &[Candidate]) {
+        let sum: f32 = cands.iter().map(|c| c.prob).sum();
+        assert!(!cands.is_empty());
+        assert!((sum - 1.0).abs() < 1e-4, "probabilities not normalized: {sum}");
+        for pair in cands.windows(2) {
+            assert!(
+                pair[0].prob > pair[1].prob
+                    || ((pair[0].prob - pair[1].prob).abs() < 1e-9 && pair[0].token < pair[1].token),
+                "candidates not deterministically ordered: {cands:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ngram_simple_candidates_match_linear_and_are_immutable() {
+        let history = repeated_tail_corpus();
+        let cfg = NgramConfig {
+            types: vec![SpecType::NgramSimple],
+            draft_max: 8,
+            size_n: 4,
+            size_m: 8,
+            ..Default::default()
+        };
+        let mut drafter = NgramDrafter::new(cfg, None).unwrap();
+        drafter.begin(&history);
+        let before_history = drafter.history.clone();
+        let before_used = drafter.last_used;
+
+        let set = drafter.candidate_set(&[13], 4);
+        assert_eq!(drafter.history, before_history, "candidate query mutated history");
+        assert_eq!(drafter.last_used, before_used, "candidate query mutated state");
+        assert_eq!(set.meta.source, NGRAM_DEFAULT_SOURCE_ID);
+        assert_eq!(set.meta.kind, DraftSourceKind::Small);
+        assert_eq!(set.meta.spec_type, Some(SpecType::NgramSimple));
+        assert_eq!(set.meta.order, 4);
+        assert_eq!(set.meta.matched_n, 4);
+        assert_eq!(set.candidates[0].token, 50);
+        assert_normalized(&set.candidates);
+
+        let repeat = drafter.candidates(&[13], 4);
+        assert_eq!(repeat, set.candidates, "candidate query must be deterministic");
+        let linear = drafter.draft(13, 8);
+        assert_eq!(linear.first().copied(), Some(50));
+        assert_eq!(Some(set.candidates[0].token), linear.first().copied());
+        assert_eq!(drafter.last_used, Some(SpecType::NgramSimple));
+    }
+
+    #[test]
+    fn ngram_suffix_candidates_match_linear_order() {
+        let history = repeated_tail_corpus();
+        let cfg = NgramConfig {
+            types: vec![SpecType::Suffix],
+            draft_max: 8,
+            size_n: 4,
+            size_m: 8,
+            ..Default::default()
+        };
+        let mut drafter = NgramDrafter::new(cfg, None).unwrap();
+        drafter.begin(&history);
+        let set = drafter.candidate_set(&[13], 4);
+        assert_eq!(set.meta.spec_type, Some(SpecType::Suffix));
+        assert_eq!(set.meta.order, 4);
+        assert_eq!(set.meta.matched_n, 4);
+        assert_eq!(set.candidates[0].token, 50);
+        assert_normalized(&set.candidates);
+        let (linear, order) = drafter.draft_with_order(13, 8);
+        assert_eq!(order, 4);
+        assert_eq!(linear.first().copied(), Some(set.candidates[0].token));
+    }
+
+    #[test]
+    fn ngram_map_candidates_match_linear_and_do_not_mutate() {
+        let history = repeated_tail_corpus();
+        for ty in [SpecType::NgramMapK, SpecType::NgramMapK4v] {
+            let cfg = NgramConfig {
+                types: vec![ty],
+                draft_max: 8,
+                size_n: 4,
+                size_m: 4,
+                min_hits: 1,
+                ..Default::default()
+            };
+            let mut drafter = NgramDrafter::new(cfg, None).unwrap();
+            drafter.begin(&history);
+            let before_keys = drafter.map_k.as_ref().map_or(0, |m| m.keys.len());
+            let before_k4v_keys = drafter.map_k4v.as_ref().map_or(0, |m| m.keys.len());
+            let before_last = drafter.last_used;
+
+            let first = drafter.candidate_set(&[13], 4);
+            let second = drafter.candidates(&[13], 4);
+            assert_eq!(first.candidates, second);
+            assert_eq!(first.meta.spec_type, Some(ty));
+            assert_eq!(first.meta.order, 4);
+            assert_eq!(first.meta.matched_n, 4);
+            assert_eq!(first.candidates[0].token, 50);
+            assert_normalized(&first.candidates);
+            assert_eq!(drafter.map_k.as_ref().map_or(0, |m| m.keys.len()), before_keys);
+            assert_eq!(drafter.map_k4v.as_ref().map_or(0, |m| m.keys.len()), before_k4v_keys);
+            assert_eq!(drafter.map_k.as_ref().map_or(0, |m| m.key_map_last_idx), 0);
+            assert_eq!(drafter.map_k4v.as_ref().map_or(0, |m| m.key_map_last_idx), 0);
+            assert_eq!(drafter.last_used, before_last);
+
+            let linear = drafter.draft(13, 8);
+            assert_eq!(linear.first().copied(), Some(50));
+            assert_eq!(linear.first().copied(), Some(first.candidates[0].token));
+            assert_eq!(drafter.last_used, Some(ty));
+        }
+    }
+
+    #[test]
+    fn ngram_mod_candidates_match_linear_and_respect_match_order() {
+        let prompt: Vec<u32> = (100..200).collect();
+        let cfg = NgramConfig {
+            types: vec![SpecType::NgramMod],
+            draft_max: 8,
+            mod_n_match: 4,
+            mod_n_min: 2,
+            mod_n_max: 8,
+            ..Default::default()
+        };
+        let mut drafter = NgramDrafter::new(cfg, None).unwrap();
+        drafter.begin(&prompt);
+        let before_history = drafter.history.clone();
+        let path = &prompt[10..14];
+        let set = drafter.candidate_set(path, 4);
+        assert_eq!(drafter.history, before_history, "mod candidate query mutated history");
+        assert_eq!(set.meta.spec_type, Some(SpecType::NgramMod));
+        assert_eq!(set.meta.order, 4);
+        assert_eq!(set.meta.matched_n, 4);
+        assert_eq!(set.candidates.len(), 1);
+        assert_eq!(set.candidates[0].token, prompt[14]);
+        assert_normalized(&set.candidates);
+
+        drafter.history.extend_from_slice(&path[..3]);
+        let linear = drafter.draft(prompt[13], 8);
+        assert_eq!(linear.first().copied(), Some(prompt[14]));
+        assert_eq!(linear.first().copied(), Some(set.candidates[0].token));
+    }
+
+    fn cache_drafter_for_test(p_min: f32, draft_max: usize) -> NgramDrafter {
+        let cfg = NgramConfig {
+            types: vec![SpecType::NgramCache],
+            draft_max,
+            size_m: 8,
+            cache_n_draft: 8,
+            cache_p_min: p_min,
+            cache_ngram_min: 1,
+            ..Default::default()
+        };
+        let drafter = NgramDrafter::new(cfg, None).unwrap();
+        let mut drafter = drafter;
+        let mut static_cache = NgramCacheMap::new();
+        insert_cache_part(&mut static_cache, &[3, 4], &[(5, 3), (6, 1)]);
+        drafter.nc_static = static_cache;
+        drafter
+    }
+
+    #[test]
+    fn ngram_cache_candidates_match_linear_scores_and_respect_p_min() {
+        let mut drafter = cache_drafter_for_test(0.5, 8);
+        drafter.history = vec![1, 2, 3];
+        drafter.cache_size = 0;
+        let before_history = drafter.history.clone();
+        let before_cache_size = drafter.cache_size;
+        let before_context_len = drafter.nc_context.len();
+        let before_static_len = drafter.nc_static.len();
+        let before_cap = drafter.cache_cap_cur;
+        let before_last = drafter.last_used;
+
+        let set = drafter.candidate_set(&[4], 4);
+        assert_eq!(set.meta.spec_type, Some(SpecType::NgramCache));
+        assert_eq!(set.meta.order, 2);
+        assert_eq!(set.meta.matched_n, 2);
+        assert!((set.meta.confidence - 0.75).abs() < 1e-6);
+        assert_eq!(set.candidates.len(), 2);
+        assert_eq!(set.candidates[0].token, 5);
+        assert!((set.candidates[0].prob - 0.75).abs() < 1e-6);
+        assert_eq!(set.candidates[1].token, 6);
+        assert!((set.candidates[1].prob - 0.25).abs() < 1e-6);
+        assert_normalized(&set.candidates);
+        assert_eq!(drafter.history, before_history);
+        assert_eq!(drafter.cache_size, before_cache_size);
+        assert_eq!(drafter.nc_context.len(), before_context_len);
+        assert_eq!(drafter.nc_static.len(), before_static_len);
+        assert_eq!(drafter.cache_cap_cur, before_cap);
+        assert_eq!(drafter.last_used, before_last);
+
+        let top_one = drafter.candidates(&[4], 1);
+        assert_eq!(top_one.len(), 1);
+        assert_eq!(top_one[0].token, 5);
+        assert!((top_one[0].prob - 1.0).abs() < 1e-6);
+
+        let linear = drafter.draft(4, 8);
+        assert_eq!(linear.first().copied(), Some(5));
+        assert_eq!(linear.first().copied(), Some(set.candidates[0].token));
+        assert_eq!(drafter.last_used, Some(SpecType::NgramCache));
+
+        // p_min still gates the cache lookup: confidence 0.75 < 0.8 rejects the candidate.
+        let mut strict = cache_drafter_for_test(0.8, 8);
+        strict.history = vec![1, 2, 3];
+        strict.cache_size = 0;
+        assert!(strict.candidates(&[4], 4).is_empty());
+        assert!(strict.draft(4, 8).is_empty());
+
+        // Adaptive cache cap zero starts at min(4, cache_n_draft), still producing candidates.
+        let mut adapt = cache_drafter_for_test(0.5, 8);
+        adapt.history = vec![1, 2, 3];
+        adapt.cache_size = 0;
+        adapt.cache_cap_cur = 0;
+        assert_eq!(adapt.candidates(&[4], 4)[0].token, 5);
+        assert_eq!(adapt.cache_cap_cur, 0, "immutable query must not update AIMD cap");
+    }
+
+    #[test]
+    fn ngram_candidate_vocab_filter_and_adapter_metadata_top_m() {
+        let history = repeated_tail_corpus();
+        let cfg = NgramConfig {
+            types: vec![SpecType::NgramSimple],
+            draft_max: 8,
+            size_n: 4,
+            size_m: 8,
+            n_vocab: 50,
+            ..Default::default()
+        };
+        let mut drafter = NgramDrafter::new(cfg, None).unwrap();
+        drafter.begin(&history);
+        assert!(drafter.candidates(&[13], 4).is_empty(), "OOV top token must be rejected");
+
+        // Adapter caps a multi-candidate cache distribution to top-m and uses its own source id/kind.
+        let fast = cache_drafter_for_test(0.5, 8);
+        let ctx = [1u32, 2, 3, 4];
+        let mut src = NgramDraftSource::new(&fast)
+            .with_context(&ctx)
+            .with_id_kind(7, DraftSourceKind::Small)
+            .with_top_m(1);
+        let cands = src.candidates(&DraftContext {
+            prefix: &[],
+            parent: 0,
+            depth: 0,
+            step: 0,
+        });
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].token, 5);
+        assert_eq!(cands[0].source, 7);
+        let meta = src.last_meta().unwrap();
+        assert_eq!(meta.source, 7);
+        assert_eq!(meta.kind, DraftSourceKind::Small);
+        assert_eq!(meta.spec_type, Some(SpecType::NgramCache));
+        assert_eq!(meta.max_candidates, 1);
+        assert_eq!(src.last_order(), 2);
+        assert_eq!(src.last_matched_n(), 2);
     }
 }

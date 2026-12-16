@@ -55,8 +55,13 @@ fn auto_max_chunk() -> usize {
 
 /// KLSB exact runs keep the GPU prefill scratch small by default so more expert slots fit in VRAM.
 const KLSB_DEFAULT_CHUNK: usize = 64;
-/// The exact BF16 CPU expert cache is opt-in: 0 disables it and leaves RAM for the OS page cache.
+/// Without a saved routing profile the exact BF16 CPU expert cache is off. With one, the default budget is
+/// conservative (at most 1 GiB, an eighth of available RAM, and only when at least 4 GiB is available), so the
+/// anonymous cache cannot starve the OS page cache that serves a Q4+KLSB pair larger than RAM.
 const KLSB_CACHE_DEFAULT_MB: u64 = 0;
+const KLSB_AUTO_CACHE_MAX_MB: u64 = 1024;
+const KLSB_AUTO_CACHE_DIVISOR: u64 = 8;
+const KLSB_AUTO_CACHE_MIN_AVAIL_MB: u64 = 4096;
 
 fn env_switch_on(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
@@ -80,12 +85,29 @@ fn klsb_auto_ngram_enabled(
         && (cpu_runner || (!gpu_draft && mtp_without_ngram == 0))
 }
 
-fn resolve_klsb_cache_mb(flag: Option<u64>, env: Option<&str>, room_bytes: u64) -> anyhow::Result<u64> {
+fn default_klsb_cache_mb(available_bytes: u64, profile_exists: bool) -> u64 {
+    if !profile_exists {
+        return KLSB_CACHE_DEFAULT_MB;
+    }
+    let available_mb = available_bytes >> 20;
+    if available_mb < KLSB_AUTO_CACHE_MIN_AVAIL_MB {
+        return 0;
+    }
+    (available_mb / KLSB_AUTO_CACHE_DIVISOR).min(KLSB_AUTO_CACHE_MAX_MB)
+}
+
+fn resolve_klsb_cache_mb(
+    flag: Option<u64>,
+    env: Option<&str>,
+    room_bytes: u64,
+    available_bytes: u64,
+    profile_exists: bool,
+) -> anyhow::Result<u64> {
     let mb = match flag {
         Some(n) => n,
         None => match env.map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => s.parse::<u64>().context("STRATA_KLSB_CACHE_MB must be a whole number of MiB")?,
-            None => KLSB_CACHE_DEFAULT_MB,
+            None => default_klsb_cache_mb(available_bytes, profile_exists),
         },
     };
     Ok(mb.min(room_bytes >> 20))
@@ -141,7 +163,8 @@ struct Engine {
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
     #[arg(long)]
     arena: bool,
-    /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
+    /// Pin CPU expert workers to physical cores (and on Windows hybrid CPUs to performance cores with above-normal
+    /// priority); Linux reserves the first core for the GPU driver thread.
     #[arg(long)]
     pin: bool,
     /// Compute some experts missing from VRAM on the CPU during prompt prefill. Can change prompt numerics.
@@ -305,11 +328,33 @@ struct Engine {
     /// a table from `--ple`, one missing shard of a split model (the one that held the old table) is skipped.
     #[arg(long)]
     ple: Option<PathBuf>,
+    /// Host-side exact PLE table row cache budget in MiB (0 disables; default 64, else `STRATA_PLE_CACHE_MB`).
+    #[arg(long, value_name = "MB")]
+    ple_cache_mb: Option<u64>,
+    /// Deterministic prefetch of known prompt-chunk/candidate PLE table rows into the row cache. On by default;
+    /// `--ple-prefetch false` or `STRATA_PLE_PREFETCH=0` turns it off. Hints never change model outputs.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    ple_prefetch: Option<bool>,
+    /// Enable observation-only Qwen4 PLE/Engram route-stratified diagnostics (also `STRATA_ENGRAM_DIAG=1`).
+    #[arg(long)]
+    engram_diagnostics: bool,
+    /// Include the route-stratified diagnostics summary in perplexity/eval output (implies diagnostics).
+    #[arg(long)]
+    engram_route_strata: bool,
+    /// Number of alpha/gate histogram buckets for Engram diagnostics (1..=64, default 5).
+    #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=64))]
+    engram_alpha_buckets: Option<usize>,
+    /// Engram-Nine MPHF hot-tier artifact guard: validate header/checksum/expectations and fail safe to cold rows.
+    /// Qwen4Exp PLE uses multi-head `(order, head)` rows that a single-row MPHF key cannot represent, so lookup stays
+    /// on the collision-preserving cold hash (see docs/ENGRAM.md).
+    #[arg(long, value_name = "PATH")]
+    engram_mphf: Option<PathBuf>,
     /// Kaleidoscope KLSB sidecar (exact BF16 reconstruction for Q4_0 weights).
     #[arg(long, value_name = "FILE")]
     klsb: Option<PathBuf>,
-    /// Exact KLSB BF16 CPU expert cache budget in MiB, capped by the RAM cap. 0 disables it (default; also
-    /// STRATA_KLSB_CACHE_MB, with this flag winning).
+    /// Exact KLSB BF16 CPU expert cache budget in MiB, capped by the RAM cap. Without the flag and
+    /// STRATA_KLSB_CACHE_MB, a saved routing profile defaults to a conservative profile-hot budget (at most 1 GiB),
+    /// and no profile leaves it off. 0 disables it.
     #[arg(long, value_name = "MB")]
     klsb_cache_mb: Option<u64>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
@@ -964,6 +1009,8 @@ impl Engine {
         // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
         if self.device != [0] || device_given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
+        if self.engram_diagnostics || self.engram_route_strata { unsafe { std::env::set_var("STRATA_ENGRAM_DIAG", "1") } }
+        if self.engram_route_strata { unsafe { std::env::set_var("STRATA_ENGRAM_ROUTE_STRATA", "1") } }
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
         // mixed layout silently degrades to plain f16.
         if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
@@ -1128,22 +1175,35 @@ impl Engine {
                 self.cache_ram = (room >> 20) as usize;
             }
         }
+        let mut klsb_preload_enabled = false;
         if let Some(side) = m.w.g.klsb() {
             // The exact BF16 cache lives in process memory and competes with the page cache that serves the mapped
-            // Q4 file and the sidecar; keep it opt-in by default and report when the sidecar exceeds free RAM.
+            // Q4 file and the sidecar. A saved routing profile gets a small profile-hot budget by default; explicit
+            // flags still win, and 0 keeps the bypass path.
             let available_now = memory::available_ram().unwrap_or(0);
             let room = self.ram_cap().unwrap_or(u64::MAX)
                 .saturating_sub(m.ram_estimate() as u64)
                 .saturating_sub((self.cache_ram as u64) << 20);
             let side_path = self.klsb.clone().or_else(|| std::env::var_os("KALEIDOSCOPE_KLSB").filter(|p| !p.is_empty()).map(PathBuf::from));
             let side_bytes = klsb_sidecar_bytes(side, side_path.as_deref());
-            let mb = resolve_klsb_cache_mb(self.klsb_cache_mb, std::env::var("STRATA_KLSB_CACHE_MB").ok().as_deref(), room)?;
+            let env_mb = std::env::var("STRATA_KLSB_CACHE_MB").ok();
+            let fixed = self.fixed_experts || std::env::var_os("STRATA_FIXED_EXPERTS").is_some();
+            let profile_exists = !fixed && rusting_strata::model::klsb_profile_has_routing(m);
+            let auto_budget = self.klsb_cache_mb.is_none()
+                && env_mb.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none();
+            let mb = resolve_klsb_cache_mb(self.klsb_cache_mb, env_mb.as_deref(), room, available_now, profile_exists)?;
             let cache_bytes = if mb > 0 && m.cfg.n_expert > 0 { (mb << 20) as usize } else { 0 };
             if cache_bytes > 0 {
                 side.set_expert_cache(cache_bytes);
-                say!("KLSB: caching exact CPU expert weights on demand, up to {mb} MiB (--klsb-cache-mb / STRATA_KLSB_CACHE_MB)");
+                if auto_budget && profile_exists {
+                    say!("KLSB: profile-aware exact CPU expert cache, up to {mb} MiB by default from the saved routing profile (--klsb-cache-mb / STRATA_KLSB_CACHE_MB overrides, 0 disables)");
+                } else {
+                    say!("KLSB: caching exact CPU expert weights on demand, up to {mb} MiB (--klsb-cache-mb / STRATA_KLSB_CACHE_MB)");
+                }
             }
             rusting_strata::model::klsb_prof_set_klsb_context(side_bytes, cache_bytes as u64);
+            let preload_off = std::env::var("STRATA_KLSB_PRELOAD").is_ok_and(|v| v.trim() == "0");
+            klsb_preload_enabled = cache_bytes > 0 && profile_exists && !fixed && !preload_off;
             if available_now > 0 && side_bytes > available_now {
                 say!("warning: KLSB sidecar is {} MiB, larger than the {} MiB of available RAM: page-cache thrash is expected{}",
                     side_bytes >> 20, available_now >> 20,
@@ -1252,6 +1312,11 @@ impl Engine {
                 let tok = Tokenizer::from_gguf(&m.w.g).ok();
                 Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?)
             } else { None };
+            if klsb_preload_enabled
+                && let Some(line) = rusting_strata::model::klsb_preload_profile(m, None)?
+            {
+                say!("{line}");
+            }
             mark_runner_started();
             return Ok(Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0) }));
         };
@@ -1327,6 +1392,14 @@ impl Engine {
                 r => break r.context(LOAD_HINT)?,
             }
         };
+        if klsb_preload_enabled {
+            let remote_first = !remotes.is_empty();
+            let skip = |il: usize, e: usize| (remote_first && il < start)
+                || g.parts().any(|p| p.cache.as_ref().is_some_and(|c| c.layer(il).is_some() && c.resident(il, e)));
+            if let Some(line) = rusting_strata::model::klsb_preload_profile(m, Some(&skip))? {
+                say!("{line}");
+            }
+        }
         match (auto_given, g.pf_chunk_bounds()) {
             (true, Some((min, max))) => say!("prefill chunk: dynamic, {min} tokens at rest and up to {max} for a prompt (STRATA_CHUNK_MIN/MAX bound it)"),
             (true, None) => say!("prefill chunk: dynamic was dropped, this load runs a {} token chunk", g.pf_chunk()),
@@ -2224,7 +2297,16 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 
 impl Engine {
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+        let mut m = Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)?;
+        if let Some(mb) = self.ple_cache_mb {
+            let bytes = (mb as usize).checked_mul(1 << 20).context("--ple-cache-mb is too large")?;
+            m.set_ple_cache_bytes(bytes);
+        }
+        if let Some(on) = self.ple_prefetch { m.set_ple_prefetch(on); }
+        if self.engram_diagnostics || self.engram_route_strata { m.set_engram_diagnostics(true); }
+        if let Some(n) = self.engram_alpha_buckets { m.set_engram_alpha_buckets(n); }
+        if let Some(p) = &self.engram_mphf { m.configure_engram_mphf(p); }
+        Ok(m)
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {
@@ -3321,7 +3403,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         };
                     }
                     anyhow::ensure!(logits.len() == nv, "{} logits, vocabulary {nv}", logits.len());
-                    nll += log_probs(&logits, c[i + 1], &mut row);
+                    let token_nll = log_probs(&logits, c[i + 1], &mut row);
+                    nll += token_nll;
+                    if let Some(m) = &m { m.record_engram_ple_nll(token_nll as f32); }
                     if let Some(o) = &mut out { for v in &row { o.write_all(&v.to_le_bytes())?; } }
                     count += 1;
                 }
@@ -3329,6 +3413,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if let Some(o) = &mut out { o.flush()?; }
             println!("\nPPL = {:.4} over {n_chunk} chunks of {n} tokens ({count} scored)", (nll / count as f64).exp());
+            if let Some(m) = &m {
+                if let Some(report) = m.engram_ple_diagnostics_report() { eprintln!("{report}"); }
+            }
             if let Some(run) = &mut r { run.finish()?; }
         }
         Cmd::Bench { model, pp, tg, reps, json_out, prompt_file, mut engine } => {
@@ -8991,12 +9078,21 @@ mod spec_cli_tests {
 
     #[test]
     fn klsb_cache_budget_defaults_off_and_accepts_overrides() {
-        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30).unwrap(), 0);
-        assert_eq!(super::resolve_klsb_cache_mb(None, Some("0"), 8 << 30).unwrap(), 0);
-        assert_eq!(super::resolve_klsb_cache_mb(None, Some("1024"), 8 << 30).unwrap(), 1024);
-        assert_eq!(super::resolve_klsb_cache_mb(Some(2048), Some("512"), 8 << 30).unwrap(), 2048);
-        assert_eq!(super::resolve_klsb_cache_mb(Some(4096), None, 1024 << 20).unwrap(), 1024);
-        assert!(super::resolve_klsb_cache_mb(None, Some("lots"), 8 << 30).is_err());
+        let avail = 32u64 << 30;
+        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, avail, false).unwrap(), 0);
+        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, avail, true).unwrap(), 1024);
+        assert_eq!(super::resolve_klsb_cache_mb(None, None, 512 << 20, avail, true).unwrap(), 512);
+        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, 2 << 30, true).unwrap(), 0);
+        assert_eq!(super::resolve_klsb_cache_mb(None, Some("0"), 8 << 30, avail, true).unwrap(), 0);
+        assert_eq!(super::resolve_klsb_cache_mb(None, Some("1024"), 8 << 30, avail, false).unwrap(), 1024);
+        assert_eq!(super::resolve_klsb_cache_mb(Some(2048), Some("512"), 8 << 30, avail, true).unwrap(), 2048);
+        assert_eq!(super::resolve_klsb_cache_mb(Some(4096), None, 1024 << 20, avail, true).unwrap(), 1024);
+        assert_eq!(super::resolve_klsb_cache_mb(Some(0), None, 8 << 30, avail, true).unwrap(), 0);
+        assert!(super::resolve_klsb_cache_mb(None, Some("lots"), 8 << 30, avail, true).is_err());
+        assert_eq!(super::default_klsb_cache_mb(64 << 30, true), 1024);
+        assert_eq!(super::default_klsb_cache_mb(16 << 30, true), 1024);
+        assert_eq!(super::default_klsb_cache_mb(8 << 30, true), 1024);
+        assert_eq!(super::default_klsb_cache_mb(4 << 30, true), 512);
         assert_eq!(parse_engine(&["--klsb-cache-mb", "0"]).klsb_cache_mb, Some(0));
         assert_eq!(parse_engine(&[]).klsb_cache_mb, None);
     }
@@ -9842,5 +9938,38 @@ mod cpu_spec_tests {
         println!("CPU ngram-cache spec on repetitive prompt ({} tokens): no-spec {:.3} ms ({:.0} tok/s), spec {:.3} ms ({:.0} tok/s), {:.2}x; drafts accepted {}/{}",
             n, seq_ms, n as f64 / (seq_ms / 1e3), spec_ms, n as f64 / (spec_ms / 1e3), seq_ms / spec_ms, drafts.1, drafts.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn qwen4_ple_and_engram_flags_parse() {
+        use clap::Parser;
+        let Some(Cmd::Perplexity { engine, .. }) = Cli::try_parse_from([
+            "strata", "perplexity", "--model", "m.gguf", "--file", "f.txt",
+            "--ple-cache-mb", "128", "--ple-prefetch", "false",
+            "--engram-diagnostics", "--engram-route-strata",
+            "--engram-alpha-buckets", "7", "--engram-mphf", "guard.mphf",
+        ]).unwrap().cmd else { panic!("expected perplexity") };
+        assert_eq!(engine.ple_cache_mb, Some(128));
+        assert_eq!(engine.ple_prefetch, Some(false));
+        assert!(engine.engram_diagnostics && engine.engram_route_strata);
+        assert_eq!(engine.engram_alpha_buckets, Some(7));
+        assert_eq!(engine.engram_mphf.as_deref(), Some(Path::new("guard.mphf")));
+
+        let Some(Cmd::Chat { engine, .. }) = Cli::try_parse_from(["strata", "chat", "--model", "m.gguf"]).unwrap().cmd
+            else { panic!("expected chat") };
+        assert_eq!(engine.ple_cache_mb, None);
+        assert_eq!(engine.ple_prefetch, None);
+        assert!(!engine.engram_diagnostics && !engine.engram_route_strata);
+        assert_eq!(engine.engram_alpha_buckets, None);
+        assert!(engine.engram_mphf.is_none());
+
+        let Some(Cmd::Chat { engine, .. }) = Cli::try_parse_from([
+            "strata", "chat", "--model", "m.gguf", "--ple-prefetch", "--engram-alpha-buckets", "64",
+        ]).unwrap().cmd else { panic!("expected chat") };
+        assert_eq!(engine.ple_prefetch, Some(true));
+        assert_eq!(engine.engram_alpha_buckets, Some(64));
+        assert!(Cli::try_parse_from(["strata", "chat", "--model", "m.gguf", "--engram-alpha-buckets", "0"]).is_err());
+        assert!(Cli::try_parse_from(["strata", "chat", "--model", "m.gguf", "--engram-alpha-buckets", "65"]).is_err());
+        assert!(Cli::try_parse_from(["strata", "chat", "--model", "m.gguf", "--ple-prefetch", "maybe"]).is_err());
     }
 }

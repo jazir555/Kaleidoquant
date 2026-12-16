@@ -513,6 +513,15 @@ pub trait Backend: Send {
         let _ = (ty, rows, cols);
         anyhow::bail!("{}: KLSB exact MoE GEMV not implemented", self.name())
     }
+    /// Exact KLSB MoE decode GEMV over host-registered tensors (`--host-share`): `ids` holds per-position expert ids
+    /// (-1 elsewhere), `w`/`w_stride` one matrix's registered model-file tensor and bytes per expert, `rec`/`idx`/
+    /// `elems` its whole-sidecar entry slices and elements per expert. Default: unavailable (caller leaves CPU).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemv_klsb_host(&self, _rows: usize, _cols: usize, _w: u64, _w_stride: usize, _rec: u64, _idx: u64,
+                          _elems: u64, _ids: u64, _k: usize, _x: u64, _x_stride: usize, _xg: usize,
+                          _y: u64, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: KLSB exact host-share GEMV not implemented", self.name())
+    }
     /// `moe_gemv` in about `blocks` thread blocks (more rows a warp): for weights read over PCIe (the host share),
     /// whose blocks wait on the link and would otherwise hold SMs the VRAM GEMVs beside them need.
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
@@ -585,6 +594,9 @@ pub trait Backend: Send {
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(g) * u.
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
+    /// `swiglu` of two independent sets in one launch where the backend can (true); false means nothing ran.
+    /// Exact outputs and per-element operation order of the two separate launches.
+    fn swiglu2(&self, _a: (u64, u64, usize), _b: (u64, u64, usize)) -> anyhow::Result<bool> { Ok(false) }
     /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
@@ -1035,6 +1047,17 @@ pub trait Backend: Send {
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
         self.moe_gemv(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq)?;
         self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
+    }
+    /// Exact KLSB down GEMV + weighted combine (the `moe_down_combine` of a sidecar layer): `rec0`/`idx0` are zero
+    /// for decoded BF16 slots; otherwise the sidecar slot bases as in `moe_gemv_klsb`. The default is the two exact
+    /// launches; a backend may fuse them without changing any bit.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_down_combine_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
+                             rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
+                             ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
+                             step: u64, t: usize) -> anyhow::Result<()> {
+        self.moe_gemv_klsb(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale)?;
+        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
     }
 }
 

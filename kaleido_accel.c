@@ -1305,6 +1305,7 @@ EXPORT int q11b_decode_rows_chunk(const uint8_t *blocks, int64_t n, int64_t ne0,
  * Precondition: m % 256 == 0; pool_out capacity >= 2*m bytes.
  * Writes: lo_out[m], bitmap_out[(m/256)*32], cnts_out[m/256] (int64),
  * pool_out[2*n_esc]. *out_esc = escaped elements, *out_oow = outside-window.
+ * v4 packed-record encoder below derives q==0 escapes directly from q4flat.
  */
 static float klsb_half_to_f32(uint16_t h) {
     uint32_t sign = ((uint32_t)(h & 0x8000)) << 16;
@@ -1378,17 +1379,11 @@ EXPORT int klsb_encode_chunk(const uint16_t *u16, const uint16_t *d4bits, const 
                 int32_t lh = lh_tab[q + 8];
                 int32_t lw = klsb_lex16(u16[gi]);
                 if (lw < ll || lw > lh) oow_total++;
-                /* Magnitude bits-space delta (v3): |w_bits - anchor_bits|;
-                 * runtime re-applies the anchor's sign (negate for negative
-                 * anchors). Escape (absolute pool) when magnitude > 255. */
-                int32_t off = (int32_t) u16[gi] - (int32_t) anchor_tab[q + 8];
-                if (off < 0) off = -off;
-                if (off <= 255) {
-                    lo_out[gi] = (uint8_t) off;
-                } else {
+                int32_t off = lw - ll;
+                lo_out[gi] = (uint8_t)(off & 0xFF);
+                if (off < 0 || off > 255) {
                     int bitpos = g32 * 32 + i;
                     bmrow[bitpos >> 3] |= (uint8_t)(1u << (7 - (bitpos & 7)));
-                    lo_out[gi] = (uint8_t)(off & 0xFF);
                     pool16[esc_total++] = u16[gi];
                     rank++;
                 }
@@ -1398,6 +1393,89 @@ EXPORT int klsb_encode_chunk(const uint16_t *u16, const uint16_t *d4bits, const 
     }
     *out_esc = esc_total;
     *out_oow = oow_total;
+    return 0;
+}
+
+/* --- KLSB v4 q==0-aware compact record encoder ---------------------------
+ * Escapes = every real element with q4flat == 0 (Q4 q == 0) plus sparse
+ * exceptions (non-q0 elements whose lex offset falls outside [0,255]).
+ * Layout per 256 block: exc_pos[u8; nexc] | lo[256 - nq0 - nexc] | pool[u16; nq0+nexc]
+ * with length 256 + nq0 + 2*nexc. Padded elements (index >= m_real) are
+ * non-escaped and write a zero lo byte.
+ * Precondition: m % 256 == 0, m_real % 32 == 0, m_real <= m.
+ * Writes packed records to rec_out (rec_cap bytes), rec_sizes[nb].
+ */
+EXPORT int klsb_encode_chunk_v4(const uint16_t *u16, const uint16_t *d4bits, const int32_t *q4flat,
+                                int64_t m, int64_t m_real, uint8_t *rec_out, int64_t rec_cap,
+                                int64_t *rec_sizes, int64_t *out_rec_bytes,
+                                int64_t *out_oow, int64_t *out_exc) {
+    int64_t nb = m >> 8;
+    int64_t rec_pos = 0, oow_total = 0, exc_total = 0;
+    for (int64_t blk = 0; blk < nb; blk++) {
+        uint8_t exc[256];
+        uint8_t lo[256];
+        uint16_t pool[256];
+        int nexc = 0, nlo = 0, npool = 0;
+        int64_t block_base = blk * 256;
+        for (int g32 = 0; g32 < 8; g32++) {
+            int64_t local_base = (int64_t) g32 * 32;
+            int64_t gi0 = block_base + local_base;
+            if (gi0 >= m_real) {
+                for (int i = 0; i < 32; i++) lo[nlo++] = 0;
+                continue;
+            }
+            float d = klsb_half_to_f32(d4bits[gi0 >> 5]);
+            int32_t ll_tab[16], lh_tab[16];
+            uint16_t anchor_tab[16];
+            for (int qq = 0; qq < 16; qq++) {
+                float lo_f = ((float)(qq - 8) - 0.5f) * d;
+                float hi_f = ((float)(qq - 8) + 0.5f) * d;
+                uint32_t lb, hb;
+                memcpy(&lb, &lo_f, 4); memcpy(&hb, &hi_f, 4);
+                anchor_tab[qq] = (uint16_t)(klsb_bf16_ceil_f32(lb) >> 16);
+                ll_tab[qq] = klsb_lex16(anchor_tab[qq]);
+                lh_tab[qq] = klsb_lex16((uint16_t)(klsb_bf16_floor_f32(hb) >> 16));
+            }
+            for (int i = 0; i < 32; i++) {
+                int64_t gi = gi0 + i;
+                int local = (int) local_base + i;
+                int32_t q = q4flat[gi];
+                int32_t ll = ll_tab[q + 8];
+                int32_t lh = lh_tab[q + 8];
+                int32_t lw = klsb_lex16(u16[gi]);
+                if (lw < ll || lw > lh) oow_total++;
+                int32_t off = lw - ll;
+                int is_q0 = (q == 0);
+                uint16_t anchor = anchor_tab[q + 8];
+                int cross = ((anchor & 0x8000u) != 0) && off >= 0
+                    && ((uint32_t) off > (uint32_t)(anchor & 0x7fffu));
+                int is_exc = (!is_q0) && (off < 0 || off > 255 || cross);
+                if (is_q0 || is_exc) {
+                    if (is_exc) exc[nexc++] = (uint8_t) local;
+                    pool[npool++] = u16[gi];
+                } else {
+                    lo[nlo++] = (uint8_t)(off & 0xFF);
+                }
+            }
+        }
+        int64_t rec_len = (int64_t) nexc + nlo + 2 * (int64_t) npool;
+        if (npool != nexc + (256 - nexc - nlo)) return -3;
+        if (rec_pos + rec_len > rec_cap) return -2;
+        uint8_t *p = rec_out + rec_pos;
+        memcpy(p, exc, (size_t) nexc); p += nexc;
+        memcpy(p, lo, (size_t) nlo); p += nlo;
+        for (int i = 0; i < npool; i++) {
+            uint16_t v = pool[i];
+            *p++ = (uint8_t)(v & 0xFF);
+            *p++ = (uint8_t)(v >> 8);
+        }
+        rec_sizes[blk] = rec_len;
+        rec_pos += rec_len;
+        exc_total += nexc;
+    }
+    *out_rec_bytes = rec_pos;
+    *out_oow = oow_total;
+    *out_exc = exc_total;
     return 0;
 }
 

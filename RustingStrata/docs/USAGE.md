@@ -155,10 +155,16 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--backend NAME` | `cuda` if it loads, else `vulkan` | `cuda`, `vulkan` or `hip` (AMD through ROCm, see [HIP.md](HIP.md)). |
 | `--device LIST` | `0` | GPU index, or several. See [Several GPUs](#several-gpus). |
 | `--fast-cpu` | off | Without `--gpu`: a faster CPU path, for a machine without a usable GPU. |
-| `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu`, `--fast-cpu` and KLSB exact runs count physical cores (Linux, Windows and macOS); on hybrid CPUs (Intel 12th gen and later) Windows selects the performance cores, e.g. 8 P-cores rather than 12 physical cores on an i7-12700KF. Use `--threads 8` to pin the count explicitly. Other CPU reference runs count logical cores. |
+| `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu`, `--fast-cpu` and KLSB exact runs count physical cores (Linux, Windows and macOS); on hybrid CPUs (Intel 12th gen and later) Windows selects the performance cores, e.g. 8 P-cores rather than 12 physical cores on an i7-12700KF, and pins the dedicated expert pool to those P-cores with above-normal priority when the thread count fits. Use `--threads 8` to pin the count explicitly; a count above the P-cores stays unpinned. Other CPU reference runs count logical cores. |
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
+| `--ple-cache-mb MB` | 64 | Host-side exact PLE row cache budget in MiB for Qwen4Exp PLE table reads (bounded LRU, keyed by table and row). Default is conservative; `0` disables the cache and keeps the legacy synchronous read path. `STRATA_PLE_CACHE_MB` is the env fallback; the flag wins. Cached rows preserve exact BF16/KLSB reconstruction and F32 bits. |
+| `--ple-prefetch [BOOL]` | on | Deterministic hint-only prefetch of known prompt-chunk PLE rows into that row cache before batch reads, plus candidate-token/sequence hook APIs for speculative decoding/TreeGraft/GPU integration. Never mutates PLE history or outputs. `--ple-prefetch false` or `STRATA_PLE_PREFETCH=0` disables; Qwen4Exp PLE only. |
+| `--engram-diagnostics` | off | Observation-only Qwen4 PLE route/hash/alpha diagnostics (also `STRATA_ENGRAM_DIAG=1`; DeepSeek/Hy4 own paths read the environment variable directly and get it set by own-path commands). No extra sync or logits changes when off. |
+| `--engram-route-strata` | off | Includes the route-stratified diagnostics summary in perplexity/eval output; implies diagnostics. |
+| `--engram-alpha-buckets N` | 5 | Number of alpha/gate histogram buckets (`1..=64`) for Qwen4 PLE diagnostics. |
+| `--engram-mphf PATH` | none | Engram-Nine MPHF hot-tier guard: validates artifact header/checksum/expectations and fails safe to cold multi-head rows. Qwen4Exp PLE needs multi-head `(order, head)` rows that a single-row MPHF key cannot represent, so the hot tier is not applied; scope is documented in [ENGRAM.md](ENGRAM.md). |
 | `--preset FILE` | none | Reads flags from a file. See [Presets](#presets). |
 
 - `--fast-cpu`: on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s against 2.5 tok/s on Vulkan. Greedy
@@ -181,7 +187,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
-| `--klsb-cache-mb MB` | 0 (off) | Exact KLSB BF16 CPU expert cache budget in MiB, capped by the `--max-ram`/`--ram-margin` room. `0` disables it; `STRATA_KLSB_CACHE_MB` does the same when the flag is absent (the flag wins). See [KLSB.md](KLSB.md). |
+| `--klsb-cache-mb MB` | 0 (off), or profile-aware default | Exact KLSB BF16 CPU expert cache budget in MiB, capped by the `--max-ram`/`--ram-margin` room. With no saved routing profile it is off (`0`). With a profile, the default is a conservative profile-hot budget of `min(available RAM / 8, 1024)` MiB (0 below 4 GiB available) and the hottest nonresident experts are preloaded/pinned; `--fixed-experts` skips this. `0` disables it even with a profile; `STRATA_KLSB_CACHE_MB` does the same when the flag is absent (the flag wins). `STRATA_KLSB_PRELOAD=0` turns off the default preload. Cold one-off experts stream row-wise without full-matrix materialization. See [KLSB.md](KLSB.md). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -351,7 +357,7 @@ flags work with the Qwen-family models only.
 | `--lookup-cache-static FILE`, `--lookup-cache-dynamic FILE` (aliases `-lcs`, `-lcd`) | none | `--spec-type`: lookup cache files. |
 | `--spec-draft-p-min F` (alias `--draft-p-min`) | `STRATA_DFLASH_PMIN`, else 0 | DFlash/DSpark greedy draft confidence gate; 0 disables. |
 | `--prefill-cpu`, `--cpu-frac F` | off, adapts | Prompt chunks run a share of the experts outside VRAM on the CPU. `--cpu-frac` fixes the share, 0 to 1. Output can differ slightly. |
-| `--pin` | off | Pins the CPU expert threads to physical cores. Measured on one machine only. |
+| `--pin` | off | Pins CPU expert pool threads to physical cores (Windows hybrid CPUs automatically prefer performance cores and above-normal priority when `--threads` fits; `--pin` also opts into physical-core affinity on non-hybrid Windows). Measured on one machine only. |
 | `--host-share N` | 0 (off) | Needs `--arena`, CUDA. It was slower in every measurement. |
 | `--no-fused` | off | Uses the two-pass CPU expert path. |
 | `--fixed-experts` | off | Never moves experts, for runs that repeat. Or `STRATA_FIXED_EXPERTS=1`. |
@@ -733,8 +739,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per CPU prefill/verify chunk (default 32; also the batch size of CPU N-gram speculative verify). |
 | `STRATA_NO_SPEC=1`, `STRATA_SPEC=0` | Disables context-lookup speculation, including the automatic KLSB exact `ngram-mod` default; same as `--no-spec`. Explicit `--spec-type` is ignored when set; MTP/DFlash are unchanged. |
-| `STRATA_KLSB_CACHE_MB=N` | Exact KLSB BF16 CPU expert cache budget in MiB within the host RAM cap; default `0` (disabled). `--klsb-cache-mb N` wins over the environment; `0` disables it. Sidecar file sizes larger than available RAM print a warning. |
-| `STRATA_KLSB_PROF=1` | Prints the CPU exact KLSB profile at runner finish (`klsb_prof`, `dense_mv`/`dense_mm`/`moe`/`reconstruct`/`fill`, dot time, CPU busy/wait split and CPU exact share) alongside the existing `klsb_gpu_prof` line. |
+| `STRATA_KLSB_CACHE_MB=N` | Exact KLSB BF16 CPU expert cache budget in MiB within the host RAM cap; without a value the default is `0` without a routing profile, or the conservative `min(available RAM / 8, 1024)` MiB profile-hot budget with one. `--klsb-cache-mb N` wins over the environment; `0` disables it. Sidecar file sizes larger than available RAM print a warning. |
+| `STRATA_KLSB_PRELOAD=0` | Disables the default preload/pinning of the hottest profile experts into the CPU BF16 cache; `1` keeps the explicit opt-in preload. Requires a profile and nonzero cache budget. |
+| `STRATA_KLSB_PROF=1` | Prints the CPU exact KLSB profile at runner finish (`klsb_prof`, `dense_mv`/`dense_mm`/`moe`/`reconstruct`/`fill`, dot time, CPU busy/wait split, CPU exact share, and cache hits/misses/evictions/preloads/matrix fills/bypass/resident/pinned stats) alongside the existing `klsb_gpu_prof` line. |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |
@@ -748,6 +755,13 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
+| `STRATA_PLE_CACHE_MB=N` | Qwen4Exp host PLE exact row-cache budget in MiB (default 64, `0` disables). `--ple-cache-mb` wins when given. |
+| `STRATA_PLE_PREFETCH=0` | Disables deterministic prompt-chunk/candidate PLE row prefetch hints (default on). Prefetch is hint-only and preserves exact outputs/state. `--ple-prefetch false` has the same effect. |
+| `STRATA_ENGRAM_DIAG=1` | Enables observation-only Engram/PLE route, lookup/collision and alpha/gate diagnostics for Qwen4 PLE (and the DeepSeek/Hy4 own paths). Off by default; never changes logits or tokens. `--engram-diagnostics` enables it for the main engine. |
+| `STRATA_ENGRAM_ROUTE_STRATA=1` | Also opts into the route-stratified diagnostics path/settings (`--engram-route-strata`); summary output is emitted in `perplexity`. |
+| `STRATA_ENGRAM_ALPHA_BUCKETS=N` | Number of alpha/gate histogram buckets (`1..=64`, default 5); `--engram-alpha-buckets` overrides for Qwen4 PLE. |
+| `STRATA_ENGRAM_STRICT_LAYOUT=1` | Forces strict prime/disjoint head-layout validation for Qwen4Exp PLE metadata even without a vLLM/real-checkpoint marker (minimal synthetic fixtures otherwise keep the legacy non-prime layout). |
+| `STRATA_ENGRAM_MPHF_PATH=FILE` | Environment form of the `--engram-mphf` validation guard. Invalid/corrupt artifacts disable the hot tier fail-safely and keep cold collision-preserving rows; never applied to Qwen4Exp PLE multi-head row semantics. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |

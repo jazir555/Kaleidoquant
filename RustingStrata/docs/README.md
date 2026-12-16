@@ -16,6 +16,10 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
 - [KLSB.md](KLSB.md): the Kaleidoscope KLSB lossless Q4 sidecar, `klsb_tool` and parity checking.
 - [KLSB_FORMAT.md](KLSB_FORMAT.md): KLSB v2 sidecar format, reconstruction math, exact dot order and design history.
+- [IMPLEMENTATION.md](IMPLEMENTATION.md): master feature/status tracker for KLSB/Q4 performance, TreeGraft, Engram/PLE and SoloSpec, with verification and benchmark plan.
+- [SPECULATION.md](SPECULATION.md): TreeGraft shared tree-speculation core status, API, invariants and remaining adapters.
+- [ENGRAM.md](ENGRAM.md): Engram/PLE status, tokenizer compression, shared exact helpers, diagnostics and experimental Engram-Nine MPHF tier.
+- [SOLOSPEC.md](SOLOSPEC.md): SoloSpec survey, native Rust core status, adaptation plan and queued integration phases.
 
 ## Benchmark history
 

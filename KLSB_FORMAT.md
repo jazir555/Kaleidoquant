@@ -1,4 +1,4 @@
-# Kaleidoscope Structural Bounce — `.klsb` format (v1)
+# Kaleidoscope Structural Bounce — `.klsb` format (v1/v2/v4)
 
 Precision-exact, random-accessible companion to a Q4_0 GGUF that reconstructs
 the original BF16 weights **bit-for-bit** using integer arithmetic only.
@@ -54,10 +54,14 @@ values). The product `(q ± 0.5) * d4` is exact in float32 (≤16 significant
 bits), so no rounding ambiguity exists anywhere in the chain. A built-in
 self-test compares this integer path against the f64 reference on every build.
 
-## 3. Layout (v1, little-endian)
+## 3. Layout (v1 historical, v2 legacy, v4 current; little-endian)
+
+Header version is 1 (historical streams), 2 (legacy interleaved records), or
+4 (current q==0-aware compact records; per-tensor `u32`/`u64` index and
+flags in entry fields 2/3 as documented below).
 
 ```
-offset 0:  "KLSB" u32 version(=1) u32 n_tensors u64 data_off
+offset 0:  "KLSB" u32 version(=1|2|4) u32 n_tensors u64 data_off
            header is 20 bytes ("<4sIIQ")
 then n_tensors entries (variable size):
   u16 name_len
@@ -90,26 +94,44 @@ tensor (zlib CRC-32).
 
 Entry size = `60 + 8*ndim + len(name)`.
 
-### v2 layout (current; runtime requires v2)
+### v4 layout (current default; q==0-aware compact records)
 
-Same header/entry framing (`version = 2`), but per tensor the four v1 streams
-are interleaved into **one record stream** plus the small u64 index:
+Same header/entry framing (`version = 4`). Entry fields:
+`rec_off, idx_off, idx_width (4|8), flags (bit0: 0=q0-compact, 1=explicit-bitmap compact), rec_bytes, crc32`.
+The Q4 q nibbles == 0 positions (`qn == 8`, centered zero bucket) form the
+base escape set and are derived from the paired Q4_0 file at decode time, so
+the 32-byte v2 bitmap and the duplicated `lo` bytes of q==0 escapes are gone.
+A sparse exception table records the rare non-q==0 escapes (out-of-window or
+anchor-sign-crossing), and the pool holds absolute `u16` bits for every escape
+in ascending element order:
 
 ```
-record[b] = bmp[32] | lo[256] | pool[u16 x popcount(bmp)]   (variable size)
-idx[b]    = u64 byte offset of record[b] relative to rec_off
+q0 record[b]     = exc_pos[u8; nexc] | lo[256 - nq0 - nexc] | pool[u16; nq0+nexc]
+                   record_len = 256 + nq0 + 2*nexc
+bitmap record[b] = bmp[32] | lo[256 - esc] | pool[u16; esc]      // convert mode
+                   record_len = 288 + esc
+idx[b]           = u32 or u64 byte offset of record[b] relative to rec_off
 ```
 
-Entry u64 fields reinterpreted: `rec_off, idx_off, 0, 0, rec_bytes, crc32`.
-Record average ≈ 334 B (288 fixed + ~46 pool). u64 idx is required: the
-largest tensor (`per_layer_token_embd.weight`, 20.48 Gelem) has a 26.4 GB
-record stream. Producers: `streaming_kaleidoscope.py klsb --v2` (direct
-encode) and `klsb_convert` (streaming v1→v2 rewrite, no recomputation).
-Verified: python `--exact` subset + C `klsb_bench --verify` full model
-(**all 55,495,294,976 elems bit-exact**). Size as converted: 73,785,183,640 B
-(1.33 B/elem incl. u64 idx + alignment padding).
+`idx_width` is selected per tensor: **u32** when the tensor's record stream is
+≤ 4 GiB, else **u64** (e.g. `per_layer_token_embd.weight`, 20.48 Gelem, ~22 GB
+stream). Sparse exceptions/out-of-window count: only ~74 non-q0 out-of-window
+elements model-wide; measured v2 escapes 8.67% were almost exactly the q==0
+set. Target size: **~278 B/block** vs **332.4 B/block** for v2 (-16% record),
+plus index reduction 8→4 B/block on ordinary tensors (~-11% slot). v2 remains
+fully readable (`klsb_tool build --v2` / `convert --v2`, Python `--v2`);
+`klsb_tool build` and the Python encoder default to v4. Producers:
+`streaming_kaleidoscope.py klsb` (q0 mode, default; `--v2` legacy),
+`klsb_tool build` (q0 mode, default; `--v2`), `klsb_tool convert` (bitmap
+compact mode, default; `--v2` historical v1→v2 rewrite). Verified on v2:
+python `--exact` subset + C `klsb_bench --verify` full model (**all
+55,495,294,976 elems bit-exact**); v4 is covered by bit-exact Rust unit tests
+for all q values, q==0 escapes, non-q0 exception table, zero-escape blocks,
+partial blocks, u32/u64 index paths, and v2 dot parity.
 
 ## 4. Decode
+
+v2 records:
 
 ```
 for each 256-block b:
@@ -123,9 +145,21 @@ for each 256-block b:
             bf16 = lex_to_bf16(lw)
 ```
 
-`ll` is recomputed from the paired Q4 GGUF (same `_klsb_bounds` math as the
-encoder). Every element is O(1) random-accessible: `lo` at `lo_off + i`,
-bitmap at `bmp_off + 32*(i/256)`, hi slice located by one index lookup.
+v4 q0 mode derives `esc_bits` as `q0_mask | bits(exc_pos)`; `n_exc =
+(record_len - 256 - nq0)/2` is recovered from the record length, and non-escaped
+bytes are consumed from the compact `lo` stream in ascending element order.
+Escaped elements take absolute `u16` values from the pool in ascending escape
+order. v4 bitmap mode reads `bmp[32]` and uses the same compact-lo/pool tail.
+The CPU hot path reconstructs with the anchor-bit formula
+`bits = anchor + ((delta ^ mask) - mask)`, `mask = anchor >> 15`, expanding
+compact `lo` via a 256-entry `pshufb` plan and skipping escape patching when a
+half/block has zero escapes.
+
+`ll` (and anchor bits) are recomputed from the paired Q4 GGUF (same
+`_klsb_bounds` math as the encoder). Every element is O(1) random-accessible:
+v2 `lo` at `lo_off + i`, bitmap at `bmp_off + 32*(i/256)`, hi slice located by
+one index lookup; v4 uses the block start from the u32/u64 index plus the
+compact streams described above.
 No FP arithmetic is required anywhere except widening fp16 `d4` to float32 on
 decode (also integer bit ops if desired); the product `(q±0.5)*d4` is exact in
 float32. The reconstruction is a handful of integer ops per element — cheap
@@ -146,8 +180,13 @@ if desired — the `.klsb` + Q4_0 GGUF pair is self-contained).
 
 ## 6. Sizes (measured)
 
-Per 256-elem block: `lo` 256 B + bitmap 32 B + index 4 B + pool ≈ 46–58 B
-(2 B per escaped element, ~9–11 % escape rate)
+Per 256-elem block: v2 `lo` 256 B + bitmap 32 B + pool ~44.4 B at the measured
+8.67% escape rate (the q==0 set) = **332.4 B/block**; v4 removes the 32-byte
+bitmap and the ~22.2 redundant `lo` bytes for q==0 escapes, leaving
+**~278 B/block** plus negligible sparse exception entries (-16% record); mixed
+u32/u64 index adds 4 B/block on ordinary tensors (-11% slot) and 8 B/block
+only for >4 GiB streams. v1 per 256-elem block: `lo` 256 B + bitmap 32 B +
+index 4 B + pool ≈ 46–58 B (2 B per escaped element, ~9–11 % escape rate)
 ≈ 338–350 B/block ≈ **1.32–1.37 B/elem**. Full-model sidecar as built:
 **72.9 GB for 55,495,294,976 elements (1.31 B/elem)**, of which the escape
 pool is 9.62 GB (4.81 Gelems escaped) and out-of-window elements total 74

@@ -14,6 +14,7 @@ use crate::weights::{Tensor, Weights};
 use anyhow::Context;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Lightweight exact-KLSB CPU profiling (`STRATA_KLSB_PROF=1`), off the hot path when disabled.
 pub mod klsb_prof {
@@ -117,10 +118,12 @@ pub mod klsb_prof {
         let (exact_share, busy_share, wall_ms) = shares();
         let busy_ms = CPU_BUSY_NS.load(Relaxed) as f64 / 1e6;
         let wait_ms = (wall_ms - busy_ms).max(0.0);
+        let cs = crate::klsb::experts::cache_stats();
         format!(
-            "cpu_exact_share={:.1}% (dense+moe timers), cpu_busy_share={:.1}%, cpu wall_ms={:.1} busy_ms={:.1} wait_ms={:.1}, sidecar {} MiB, cache budget {} MiB",
+            "cpu_exact_share={:.1}% (dense+moe timers), cpu_busy_share={:.1}%, cpu wall_ms={:.1} busy_ms={:.1} wait_ms={:.1}, sidecar {} MiB, cache budget {} MiB, cache hits={} misses={} evictions={} preloads={}",
             100.0 * exact_share, 100.0 * busy_share, wall_ms, busy_ms, wait_ms,
             SIDECAR_BYTES.load(Relaxed) >> 20, CACHE_BUDGET_BYTES.load(Relaxed) >> 20,
+            cs.hits, cs.misses, cs.evictions, cs.preloads,
         )
     }
 
@@ -138,6 +141,7 @@ pub mod klsb_prof {
             .saturating_add(dense_mm_ns.saturating_sub(fill_ns.min(dense_mm_ns)))
             .saturating_add(moe_ns);
         let reconstruct_ns = RECONSTRUCT_NS.load(Relaxed).saturating_add(RECONSTRUCT_NS_MOE.load(Relaxed));
+        let cs = crate::klsb::experts::cache_stats();
         format!(
             "klsb_prof enabled={} threads_max={}\n\
              dense_mv calls={} rows={} elems={} time_ms={:.3}\n\
@@ -146,7 +150,8 @@ pub mod klsb_prof {
              reconstruct all_rows={} all_elems={} all_time_ms={:.3} | moe_rows={} moe_elems={} moe_time_ms={:.3}\n\
              fill calls={} elems={} time_ms={:.3}\n\
              timers dot_ms={:.3} reconstruct_ms={:.3} fill_ms={:.3} exact_share={:.4} cpu_busy_share={:.4}\n\
-             cpu wall_ms={:.3} busy_ms={:.3} wait_ms={:.3} sidecar_mb={} cache_budget_mb={} cache_hits=na cache_misses=na",
+             cpu wall_ms={:.3} busy_ms={:.3} wait_ms={:.3} sidecar_mb={} cache_budget_mb={} cache_hits={} cache_misses={}\n\
+             cache evictions={} admissions={} admission_deferred={} admission_rejected={} preloads={} preload_mb={} matrix_fills={} fill_mb={} bypass_rows={} bypass_calls={} resident_mb={} pinned={} pinned_mb={} capacity_mb={}",
             *ENABLED, THREADS_MAX.load(Relaxed),
             DENSE_MV_CALLS.load(Relaxed), DENSE_MV_ROWS.load(Relaxed), DENSE_MV_ELEMS.load(Relaxed), ms(dense_mv_ns),
             DENSE_MM_CALLS.load(Relaxed), DENSE_MM_TOKENS.load(Relaxed), DENSE_MM_ROWS.load(Relaxed), DENSE_MM_ELEMS.load(Relaxed), ms(dense_mm_ns),
@@ -157,6 +162,9 @@ pub mod klsb_prof {
             ms(dot_ns), ms(reconstruct_ns), ms(fill_ns), exact_share, busy_share,
             wall_ms, busy_ms, wait_ms,
             SIDECAR_BYTES.load(Relaxed) >> 20, CACHE_BUDGET_BYTES.load(Relaxed) >> 20,
+            cs.hits, cs.misses, cs.evictions, cs.admissions, cs.admission_deferred, cs.admission_rejected,
+            cs.preloads, cs.preload_bytes >> 20, cs.matrix_fills, cs.matrix_fill_bytes >> 20, cs.bypass_rows,
+            cs.bypass_calls, cs.resident_bytes >> 20, cs.pinned_matrices, cs.pinned_bytes >> 20, cs.capacity_bytes >> 20,
         )
     }
     pub fn print() { eprintln!("{}", dump()); }
@@ -168,6 +176,7 @@ pub mod klsb_prof {
                   &CPU_WALL_NS, &CPU_BUSY_NS, &SIDECAR_BYTES, &CACHE_BUDGET_BYTES, &THREADS_MAX] {
             c.store(0, Relaxed);
         }
+        crate::klsb::experts::reset_cache_counters();
     }
 }
 
@@ -177,6 +186,19 @@ pub fn klsb_prof_reset() { klsb_prof::reset(); }
 pub fn klsb_prof_summary() -> String { klsb_prof::summary() }
 pub fn klsb_prof_set_run(wall: std::time::Duration, busy: std::time::Duration) { klsb_prof::set_run(wall, busy); }
 pub fn klsb_prof_set_klsb_context(sidecar_bytes: u64, cache_budget_bytes: u64) { klsb_prof::set_klsb_context(sidecar_bytes, cache_budget_bytes); }
+
+pub use crate::klsb::experts::CacheStats as KlsbCacheStats;
+pub fn klsb_cache_stats() -> KlsbCacheStats { crate::klsb::experts::cache_stats() }
+pub fn klsb_cache_stats_reset() { crate::klsb::experts::reset_cache_counters(); }
+pub fn klsb_profile_path(m: &Model) -> std::path::PathBuf { crate::klsb::experts::profile_path(m) }
+pub fn klsb_profile_has_routing(m: &Model) -> bool { crate::klsb::experts::profile_has_routing(m) }
+pub fn klsb_preload_profile(m: &Model, resident: Option<&dyn Fn(usize, usize) -> bool>) -> anyhow::Result<Option<String>> {
+    let Some(report) = crate::klsb::experts::preload_from_profile(m, resident)? else { return Ok(None) };
+    Ok(Some(format!(
+        "KLSB: preloaded {} experts ({} matrices, {} MiB) from routing profile {}",
+        report.experts, report.matrices, report.bytes >> 20, report.path.display()
+    )))
+}
 
 #[inline]
 fn bf16_round_into(src: &[f32], dst: &mut [f32]) {
@@ -301,6 +323,164 @@ pub struct Lora {
     pub entries: HashMap<String, LoraEntry>,
 }
 
+/// Bounded exact f32 row cache for the Qwen4Exp PLE table. KLSB rows are reconstructed as exact BF16-widened f32
+/// and every backing format is cached by its exact output bits, so a cache hit is bit-identical to a fresh read.
+pub mod ple_cache {
+    use std::collections::{BTreeMap, HashMap};
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Stats {
+        pub budget_bytes: usize,
+        pub resident_bytes: usize,
+        pub entries: usize,
+        pub hits: u64,
+        pub misses: u64,
+        pub evictions: u64,
+        pub inserts: u64,
+        pub bypassed: u64,
+        pub prefetch_calls: u64,
+        pub prefetch_rows: u64,
+        pub prefetch_hits: u64,
+        pub prefetch_inserted: u64,
+        pub prefetch_evictions: u64,
+    }
+
+    struct Entry { row: Vec<f32>, stamp: u64, bytes: usize }
+
+    /// LRU row store keyed by `(table address, row index)`, bounded by `budget_bytes` of cached f32 payload.
+    pub(super) struct RowCache {
+        budget_bytes: usize,
+        used_bytes: usize,
+        entries: HashMap<(usize, u64), Entry>,
+        order: BTreeMap<u64, (usize, u64)>,
+        clock: u64,
+        pub(super) stats: Stats,
+    }
+
+    impl RowCache {
+        pub fn new(budget_bytes: usize) -> Self {
+            Self {
+                budget_bytes,
+                used_bytes: 0,
+                entries: HashMap::new(),
+                order: BTreeMap::new(),
+                clock: 0,
+                stats: Stats { budget_bytes, ..Default::default() },
+            }
+        }
+
+        pub fn stats(&self) -> Stats {
+            Stats { resident_bytes: self.used_bytes, entries: self.entries.len(), ..self.stats }
+        }
+
+        pub fn set_budget(&mut self, budget_bytes: usize) {
+            self.budget_bytes = budget_bytes;
+            self.stats.budget_bytes = budget_bytes;
+            while self.used_bytes > self.budget_bytes {
+                let Some((&stamp, &key)) = self.order.iter().next() else { break; };
+                self.order.remove(&stamp);
+                if let Some(e) = self.entries.remove(&key) {
+                    self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+                    self.stats.evictions += 1;
+                }
+            }
+        }
+
+        pub fn is_cached(&self, table: usize, r: u64) -> bool {
+            self.entries.contains_key(&(table, r))
+        }
+
+        /// Copy a resident row into `out`; returns false on a miss. Hits and misses are counted only when enabled.
+        pub fn get(&mut self, table: usize, r: u64, out: &mut [f32]) -> bool {
+            if self.budget_bytes == 0 { return false; }
+            let key = (table, r);
+            let Some(entry) = self.entries.get(&key) else {
+                self.stats.misses += 1;
+                return false;
+            };
+            if entry.row.len() != out.len() {
+                self.stats.misses += 1;
+                return false;
+            }
+            out.copy_from_slice(&entry.row);
+            let old = entry.stamp;
+            self.order.remove(&old);
+            self.clock += 1;
+            let stamp = self.clock;
+            if let Some(entry) = self.entries.get_mut(&key) { entry.stamp = stamp; }
+            self.order.insert(stamp, key);
+            self.stats.hits += 1;
+            true
+        }
+
+        /// Insert a row, evicting least-recently-used entries until it fits. Returns true when stored.
+        pub fn insert(&mut self, table: usize, r: u64, row: &[f32]) -> bool {
+            let bytes = row.len().saturating_mul(4);
+            if self.budget_bytes == 0 || bytes == 0 || bytes > self.budget_bytes {
+                self.stats.bypassed += 1;
+                return false;
+            }
+            let key = (table, r);
+            if let Some(old) = self.entries.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+                self.order.remove(&old.stamp);
+            }
+            while self.used_bytes.saturating_add(bytes) > self.budget_bytes {
+                let Some((&stamp, &old_key)) = self.order.iter().next() else { break; };
+                self.order.remove(&stamp);
+                if let Some(e) = self.entries.remove(&old_key) {
+                    self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+                    self.stats.evictions += 1;
+                }
+            }
+            self.clock += 1;
+            let stamp = self.clock;
+            self.entries.insert(key, Entry { row: row.to_vec(), stamp, bytes });
+            self.order.insert(stamp, key);
+            self.used_bytes += bytes;
+            self.stats.inserts += 1;
+            true
+        }
+    }
+}
+
+/// Result of validating an opt-in Engram-Nine MPHF artifact for the Qwen4Exp host path. PLE row lookup remains on
+/// the cold collision-preserving multi-head hash because the artifact maps one key to one row while Qwen4Exp PLE
+/// needs all `(ngram order, head)` rows; the guard only validates/checksums and falls back fail-safely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngramMphfStatus {
+    pub path: std::path::PathBuf,
+    pub artifact_valid: bool,
+    pub applied: bool,
+    pub invalid_reason: Option<String>,
+    pub table_id: Option<u64>,
+    pub layer_id: Option<u32>,
+    pub ngram_order: Option<u32>,
+    pub key_len: Option<u32>,
+    pub key_count: Option<u32>,
+    pub hot_row_start: Option<u64>,
+    pub hot_row_count: Option<u64>,
+}
+
+impl EngramMphfStatus {
+    pub fn summary(&self) -> String {
+        if self.artifact_valid {
+            format!(
+                "Engram MPHF guard: {} validated (table {} layer {} order {} key_len {} keys {} hot rows {}..{}); \
+                 not applied to Qwen4Exp PLE multi-head rows, cold collision-preserving rows remain active",
+                self.path.display(), self.table_id.unwrap_or(0), self.layer_id.unwrap_or(0), self.ngram_order.unwrap_or(0),
+                self.key_len.unwrap_or(0), self.key_count.unwrap_or(0), self.hot_row_start.unwrap_or(0),
+                self.hot_row_start.unwrap_or(0).saturating_add(self.hot_row_count.unwrap_or(0) as u64),
+            )
+        } else {
+            format!(
+                "Engram MPHF guard: {} disabled fail-safely ({}); cold collision-preserving rows remain active",
+                self.path.display(), self.invalid_reason.as_deref().unwrap_or("invalid artifact"),
+            )
+        }
+    }
+}
+
 pub struct Model<'a> {
     pub cfg: ModelConfig,
     pub w: Weights<'a>,
@@ -310,6 +490,13 @@ pub struct Model<'a> {
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
+    ple_cache: std::sync::Mutex<ple_cache::RowCache>,
+    ple_cache_budget: AtomicUsize,
+    ple_prefetch: AtomicBool,
+    engram_diag: std::sync::Mutex<Option<crate::deepseek::engram::EngramDiagnostics>>,
+    engram_diag_on: AtomicBool,
+    engram_alpha_buckets: AtomicUsize,
+    engram_mphf: std::sync::Mutex<Option<EngramMphfStatus>>,
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
@@ -342,13 +529,173 @@ impl Model<'_> {
 }
 
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>,
+    off: Vec<u64>,
+    vocab: Vec<u64>,
+    /// Raw EOS token id used by the shared mask policy's token class.
+    eos: i64,
+    /// Hash value used for EOS/start fills (the compressed EOS id when tokenizer compression is active).
+    eos_hash: u64,
+    token_ids: PleTokenIds,
+    heads_per_ngram: usize,
+    direct: Option<crate::weights::DirectRows>,
+}
+
+/// How raw token ids entering Qwen4Exp PLE hashing are mapped to the ids the hash sees.
+enum PleTokenIds {
+    /// No checkpoint compression metadata: the raw token id is the hash value (historical behavior).
+    Raw,
+    /// vLLM tokenizer compression map built from the checkpoint tokenizer and validated against declared size.
+    Tokenizer(crate::tokenizer::EngramTokenMap),
+    /// Stored checkpoint token map; negative entries mean unmapped (hash as the policy pad/EOS value).
+    Stored(Vec<i64>),
+}
+
+impl PleTokenIds {
+    fn value(&self, token: u32) -> Option<u64> {
+        match self {
+            Self::Raw => Some(token as u64),
+            Self::Tokenizer(map) => map.compress_token(token).map(|v| v as u64),
+            Self::Stored(map) => map.get(token as usize).copied().filter(|&v| v >= 0).map(|v| v as u64),
+        }
+    }
+}
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
 const PLE_NGRAM: usize = 3;
 const PLE_KERNEL: usize = 4;
 const PLE_HIST: usize = (PLE_KERNEL - 1) * PLE_NGRAM;
+/// Conservative default host budget for the exact PLE row cache (0 disables; env/CLI override).
+const PLE_CACHE_DEFAULT_BYTES: usize = 64 << 20;
+const ENGRAM_DEFAULT_ALPHA_BUCKETS: usize = 5;
+
+fn env_truthy_name(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn env_ple_cache_bytes() -> usize {
+    match std::env::var("STRATA_PLE_CACHE_MB") {
+        Ok(v) => {
+            let s = v.trim();
+            if s.is_empty() { PLE_CACHE_DEFAULT_BYTES }
+            else {
+                match s.parse::<u64>() {
+                    Ok(mb) => (mb as usize).saturating_mul(1 << 20),
+                    Err(_) => {
+                        crate::say!("warning: STRATA_PLE_CACHE_MB='{v}' is not a whole number of MiB; using the {PLE_CACHE_DEFAULT_BYTES} byte default");
+                        PLE_CACHE_DEFAULT_BYTES
+                    }
+                }
+            }
+        }
+        Err(_) => PLE_CACHE_DEFAULT_BYTES,
+    }
+}
+
+fn env_ple_prefetch() -> bool {
+    match std::env::var("STRATA_PLE_PREFETCH").ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no") => false,
+        _ => true,
+    }
+}
+
+fn env_engram_alpha_buckets() -> Option<usize> {
+    let raw = std::env::var("STRATA_ENGRAM_ALPHA_BUCKETS").ok()?;
+    let s = raw.trim();
+    if s.is_empty() { return None; }
+    match s.parse::<usize>() {
+        Ok(n) if (1..=64).contains(&n) => Some(n),
+        _ => {
+            crate::say!("warning: STRATA_ENGRAM_ALPHA_BUCKETS='{raw}' must be a whole number from 1 to 64; using {ENGRAM_DEFAULT_ALPHA_BUCKETS}");
+            None
+        }
+    }
+}
+
+fn initial_engram_diagnostics() -> (Option<crate::deepseek::engram::EngramDiagnostics>, bool, usize) {
+    let route = env_truthy_name("STRATA_ENGRAM_ROUTE_STRATA");
+    let mut diag = crate::deepseek::engram::engram_diagnostics_from_env();
+    if route && diag.is_none() { diag = Some(crate::deepseek::engram::EngramDiagnostics::new()); }
+    let buckets = env_engram_alpha_buckets().unwrap_or(ENGRAM_DEFAULT_ALPHA_BUCKETS);
+    if let Some(d) = &mut diag {
+        if buckets != ENGRAM_DEFAULT_ALPHA_BUCKETS {
+            d.alpha_hist = crate::deepseek::engram::AlphaHistogram::new(buckets);
+            for l in d.layers.values_mut() { l.alpha_hist = crate::deepseek::engram::AlphaHistogram::new(buckets); }
+        }
+    }
+    (diag, route, buckets)
+}
+
+fn fmt_opt(v: Option<f64>) -> String {
+    v.map_or_else(|| "-".to_string(), |x| format!("{x:.4}"))
+}
+
+fn format_engram_ple_diagnostics(d: &crate::deepseek::engram::EngramDiagnostics) -> String {
+    let delta = d.nll.hot_cold_delta();
+    let alpha_delta = d.alpha.hot_minus_cold();
+    let mut out = format!(
+        "Engram PLE diagnostics: routes hot={} cold={} mixed={} none={}; lookups={} collisions={}; \
+         nll hot={} cold={} mixed={} hot-cold={}; alpha/gate hot={} (n={}) cold={} (n={}) hot-cold={}",
+        d.route_masks.hot, d.route_masks.cold, d.route_masks.mixed, d.route_masks.none,
+        d.lookups.hash_lookups, d.lookups.hash_collisions,
+        fmt_opt(d.nll.hot_mean()), fmt_opt(d.nll.cold_mean()), fmt_opt(d.nll.mixed.mean()), fmt_opt(delta),
+        fmt_opt(d.alpha.hot_mean()), d.alpha.hot.count, fmt_opt(d.alpha.cold_mean()), d.alpha.cold.count, fmt_opt(alpha_delta),
+    );
+    out.push_str("; alpha buckets:");
+    for (i, b) in d.alpha_hist.buckets().iter().enumerate() {
+        out.push_str(&format!(" [{i}] {:.2}..{:.2} n={} hot={} cold={} mean_nll={}",
+            b.lower, b.upper, b.count, b.hot_count, b.cold_count, fmt_opt(b.mean_loss())));
+    }
+    out
+}
+
+fn stored_engram_token_map(g: &Gguf, arch: &str) -> anyhow::Result<Option<Vec<i64>>> {
+    let keys = [
+        format!("{arch}.engram.token_map"),
+        format!("{arch}.ple.engram.token_map"),
+        format!("{arch}.ple.token_map"),
+        "engram.token_map".to_string(),
+        "tokenizer.ggml.engram.token_map".to_string(),
+    ];
+    for k in keys {
+        let Some(v) = g.meta.get(&k) else { continue; };
+        let arr = v.as_arr().with_context(|| format!("{k}: expected an array"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, x) in arr.iter().enumerate() {
+            let n = match x {
+                crate::gguf::Value::I32(v) => *v as i64,
+                crate::gguf::Value::I64(v) => *v,
+                _ => x.as_u64().map(|v| v as i64).with_context(|| format!("{k}[{i}]: expected an integer"))?,
+            };
+            out.push(n);
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+/// Strict prime/disjoint head validation policy for Qwen4Exp PLE. Minimal synthetic fixtures (only
+/// `ple.head_*` with `general.architecture`) keep the legacy non-prime `[8, 8]` fixture working; checkpoints
+/// that declare a vLLM Engram layout (stored token map, `ple.layers`, `engram.pad_token_id`), real converted
+/// GGUFs (`general.file_type`), or an explicit `STRATA_ENGRAM_STRICT_LAYOUT=1` opt-in get full shared validation.
+fn engram_strict_layout_declared(g: &Gguf, arch: &str) -> bool {
+    if env_truthy_name("STRATA_ENGRAM_STRICT_LAYOUT") { return true; }
+    let keys = [
+        format!("{arch}.engram.token_map"),
+        format!("{arch}.ple.engram.token_map"),
+        format!("{arch}.ple.token_map"),
+        "engram.token_map".to_string(),
+        "tokenizer.ggml.engram.token_map".to_string(),
+        format!("{arch}.ple.layers"),
+        "ple.layers".to_string(),
+        format!("{arch}.engram.pad_token_id"),
+        "engram.pad_token_id".to_string(),
+        format!("{arch}.ple.engram.pad_token_id"),
+    ];
+    keys.iter().any(|k| g.meta.contains_key(k)) || g.meta.contains_key("general.file_type")
+}
 /// QSA: cells per pooled indexer key.
 const QSA_POOL: usize = 4;
 
@@ -1229,10 +1576,39 @@ impl<'a> Model<'a> {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
             });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            // Stored checkpoint token maps remain authoritative; otherwise a declared compressed-vocab size builds
+            // and validates the vLLM tokenizer compression map. Without either key hashing keeps using raw token ids.
+            let token_ids = if let Some(map) = stored_engram_token_map(g, &cfg.arch)? {
+                PleTokenIds::Stored(map)
+            } else if let Some(expected) = crate::tokenizer::checkpoint_engram_compressed_vocab_size(g) {
+                let tok = crate::tokenizer::Tokenizer::from_gguf(g)
+                    .context("checkpoint declares Engram tokenizer compression but its tokenizer metadata could not be loaded")?;
+                let map = tok.build_engram_token_map()
+                    .with_context(|| format!("invalid Engram tokenizer compression map for declared compressed vocab size {expected}"))?;
+                crate::say!("Engram tokenizer compression: {} compressed ids from tokenizer (declared compressed vocab size {expected})", map.compressed_vocab_size());
+                PleTokenIds::Tokenizer(map)
+            } else {
+                PleTokenIds::Raw
+            };
+            let eos = int("eos_token_id")? as i64;
+            let eos_hash = if eos >= 0 { token_ids.value(eos as u32).unwrap_or(eos as u64) } else { eos as u64 };
+            let ple = Ple {
+                mult: arr("layer_multipliers")?,
+                off: arr("head_offsets")?,
+                vocab: arr("head_vocab_sizes")?,
+                eos,
+                eos_hash,
+                token_ids,
+                heads_per_ngram,
+                direct,
+            };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
+            if engram_strict_layout_declared(g, &cfg.arch) {
+                crate::deepseek::engram::validate_head_layout(&ple.off, &ple.vocab, 1, heads, Some(t.rows as u64))
+                    .context("Qwen4Exp PLE vLLM Engram head layout validation")?;
+            }
             // A table from `--ple` can be made for another model: every row a token can ask for must be in it.
             let need = ple.off.iter().zip(&ple.vocab).map(|(o, v)| o.saturating_add(*v)).max().unwrap_or(0);
             anyhow::ensure!(t.cols == cfg.n_embd_ple && t.rows as u64 >= need,
@@ -1242,7 +1618,23 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
+        let cache_budget = env_ple_cache_bytes();
+        let (engram_diag, _, engram_alpha_buckets) = initial_engram_diagnostics();
+        let engram_diag_on = engram_diag.is_some();
+        let mut m = Model {
+            cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new(),
+            ple_cache: std::sync::Mutex::new(ple_cache::RowCache::new(cache_budget)),
+            ple_cache_budget: AtomicUsize::new(cache_budget),
+            ple_prefetch: AtomicBool::new(env_ple_prefetch()),
+            engram_diag: std::sync::Mutex::new(engram_diag),
+            engram_diag_on: AtomicBool::new(engram_diag_on),
+            engram_alpha_buckets: AtomicUsize::new(engram_alpha_buckets),
+            engram_mphf: std::sync::Mutex::new(None),
+        };
+        if let Ok(p) = std::env::var("STRATA_ENGRAM_MPHF_PATH") {
+            let p = p.trim();
+            if !p.is_empty() { m.configure_engram_mphf(Path::new(p)); }
+        }
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -1666,27 +2058,198 @@ impl<'a> Model<'a> {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------------------
+    // Qwen4Exp PLE host row-cache / prefetch / diagnostics configuration
+
+    /// Current host-side PLE exact row-cache counters and resident bytes.
+    pub fn ple_cache_stats(&self) -> ple_cache::Stats {
+        self.ple_cache.lock().unwrap_or_else(|e| e.into_inner()).stats()
+    }
+
+    /// Set the PLE exact row-cache budget in bytes (`0` disables the cache and keeps the uncached read path).
+    pub fn set_ple_cache_bytes(&mut self, bytes: usize) {
+        self.ple_cache_budget.store(bytes, Ordering::Relaxed);
+        self.ple_cache.lock().unwrap_or_else(|e| e.into_inner()).set_budget(bytes);
+    }
+
+    /// Enable/disable the deterministic prompt/candidate PLE prefetch hints (hints never alter output rows).
+    pub fn set_ple_prefetch(&mut self, enabled: bool) {
+        self.ple_prefetch.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether observation-only Qwen4 PLE diagnostics are enabled.
+    pub fn engram_diagnostics_enabled(&self) -> bool { self.engram_diag_on.load(Ordering::Relaxed) }
+
+    /// Enable or clear the observation-only shared Engram diagnostics for Qwen4 PLE hashing, route masks and
+    /// alpha/gate statistics. Disabling never changes model outputs.
+    pub fn set_engram_diagnostics(&mut self, enabled: bool) {
+        if enabled {
+            let buckets = self.engram_alpha_buckets.load(Ordering::Relaxed).max(1);
+            let mut guard = self.engram_diag.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                let mut d = crate::deepseek::engram::EngramDiagnostics::new();
+                if buckets != ENGRAM_DEFAULT_ALPHA_BUCKETS {
+                    d.alpha_hist = crate::deepseek::engram::AlphaHistogram::new(buckets);
+                }
+                *guard = Some(d);
+            }
+            drop(guard);
+            self.engram_diag_on.store(true, Ordering::Relaxed);
+        } else {
+            self.engram_diag_on.store(false, Ordering::Relaxed);
+            *self.engram_diag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Set the number of alpha/gate histogram buckets (clamped to 1..=64); resets histogram counts.
+    pub fn set_engram_alpha_buckets(&mut self, buckets: usize) {
+        let n = buckets.clamp(1, 64);
+        self.engram_alpha_buckets.store(n, Ordering::Relaxed);
+        if let Some(d) = self.engram_diag.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            d.alpha_hist = crate::deepseek::engram::AlphaHistogram::new(n);
+            for layer in d.layers.values_mut() { layer.alpha_hist = crate::deepseek::engram::AlphaHistogram::new(n); }
+        }
+    }
+
+    /// Snapshot of the observation-only diagnostics (None when disabled).
+    pub fn engram_diagnostics(&self) -> Option<crate::deepseek::engram::EngramDiagnostics> {
+        self.engram_diag.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Format the optional route-stratified Qwen4 PLE diagnostics report for perplexity/eval summaries.
+    pub fn engram_ple_diagnostics_report(&self) -> Option<String> {
+        let d = self.engram_diagnostics()?;
+        Some(format_engram_ple_diagnostics(&d))
+    }
+
+    /// Record one scored token NLL against the route mask of the most recent PLE lookup (perplexity/eval hook).
+    pub fn record_engram_ple_nll(&self, nll: f32) {
+        if !self.engram_diag_on.load(Ordering::Relaxed) { return; }
+        let mut guard = self.engram_diag.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = guard.as_mut() {
+            let mask = d.last_route.as_ref().map(|m| m.mask).unwrap_or(crate::deepseek::engram::RouteMask::COLD);
+            d.record_nll(Some(0), mask, nll);
+        }
+    }
+
+    /// Validate an Engram-Nine MPHF artifact for the host guard. Any read/parse/checksum/metadata failure disables it
+    /// fail-safely (cold collision-preserving rows remain active); valid artifacts are recorded but not applied to
+    /// Qwen4Exp PLE because one MPHF key->row mapping cannot represent its multi-head `(order, head)` row set.
+    pub fn configure_engram_mphf(&mut self, path: &Path) -> EngramMphfStatus {
+        let mut status = EngramMphfStatus {
+            path: path.to_path_buf(), artifact_valid: false, applied: false, invalid_reason: None,
+            table_id: None, layer_id: None, ngram_order: None, key_len: None, key_count: None,
+            hot_row_start: None, hot_row_count: None,
+        };
+        match std::fs::read(path) {
+            Err(e) => {
+                let reason = format!("read failed: {e}");
+                crate::say!("Engram MPHF guard: {} could not be read ({reason}); cold collision-preserving rows remain active", path.display());
+                status.invalid_reason = Some(reason);
+            }
+            Ok(bytes) => {
+                let tier = crate::deepseek::engram_mphf::EngramTwoTier::from_bytes(&bytes, None);
+                if let Some(artifact) = tier.artifact() {
+                    let h = artifact.header();
+                    status.artifact_valid = true;
+                    status.table_id = Some(h.table_id);
+                    status.layer_id = Some(h.layer_id);
+                    status.ngram_order = Some(h.ngram_order);
+                    status.key_len = Some(h.key_len);
+                    status.key_count = Some(h.key_count);
+                    status.hot_row_start = Some(h.hot_row_start);
+                    status.hot_row_count = Some(h.hot_row_count);
+                    crate::say!("{}", status.summary());
+                } else {
+                    let reason = tier.invalid_reason().unwrap_or("invalid artifact").to_string();
+                    crate::say!("Engram MPHF guard: {} failed validation ({reason}); cold collision-preserving rows remain active", path.display());
+                    status.invalid_reason = Some(reason);
+                }
+            }
+        }
+        *self.engram_mphf.lock().unwrap_or_else(|e| e.into_inner()) = Some(status.clone());
+        status
+    }
+
+    pub fn engram_mphf_status(&self) -> Option<EngramMphfStatus> {
+        self.engram_mphf.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Prefetch exact PLE rows into the bounded cache as a hint; never mutates token history or model outputs.
+    pub fn prefetch_ple_rows(&self, rows: &[u64]) -> usize {
+        if self.ple.is_none() || rows.is_empty() || self.ple_cache_budget.load(Ordering::Relaxed) == 0 { return 0; }
+        let table = self.w.get("per_layer_token_embd.weight").unwrap();
+        let klsb = self.klsb_slice(&table);
+        self.prefetch_ple_rows_with(&table, klsb.as_ref(), rows)
+    }
+
+    /// Prefetch rows for candidate next-token ids that all share `prev` (speculative/TreeGraft/GPU hook).
+    /// `prev` is passed by value: callers can offer candidates without advancing the real PLE context.
+    pub fn prefetch_ple_tokens(&self, prev: [i64; 2], tokens: &[u32]) -> usize {
+        if self.ple.is_none() || tokens.is_empty() { return 0; }
+        let mut rows = Vec::new();
+        for &t in tokens {
+            let mut p = prev;
+            rows.extend(self.ple_rows_inner(&mut p, t, false));
+        }
+        self.prefetch_ple_rows(&rows)
+    }
+
+    /// Prefetch rows for a whole known prompt/verify chunk without altering the passed PLE context.
+    pub fn prefetch_ple_sequence(&self, prev: [i64; 2], tokens: &[u32]) -> usize {
+        if self.ple.is_none() || tokens.is_empty() { return 0; }
+        let mut p = prev;
+        let mut rows = Vec::new();
+        for &t in tokens { rows.extend(self.ple_rows_inner(&mut p, t, false)); }
+        self.prefetch_ple_rows(&rows)
+    }
+
+    /// Shared PLE hashing/masking via `deepseek::engram`: raw ids by default, compressed ids when metadata declares
+    /// a map. Advances `prev` exactly like the historical `ple_rows`; `observe` records diagnostics only when on.
+    fn ple_rows_inner(&self, prev: &mut [i64; 2], token: u32, observe: bool) -> Vec<u64> {
+        let Some(p) = &self.ple else { return Vec::new() };
+        use crate::deepseek::engram::{EngramMaskPolicy, EngramTokenClass, EngramTokenInput, mask_and_hash_rows};
+        let raw_eos = p.eos;
+        let class_of = |raw: i64| if raw == raw_eos { EngramTokenClass::Eos } else { EngramTokenClass::Normal };
+        let current = match p.token_ids.value(token) {
+            Some(v) => EngramTokenInput::mapped_class(v, class_of(token as i64)),
+            None => EngramTokenInput::unmapped_class(class_of(token as i64)),
+        };
+        let mut history = Vec::with_capacity(PLE_NGRAM - 1);
+        for s in 1..PLE_NGRAM {
+            let t = prev[s - 1];
+            if t < 0 {
+                history.push(None);
+            } else {
+                let raw = t as u32;
+                let input = match p.token_ids.value(raw) {
+                    Some(v) => EngramTokenInput::mapped_class(v, class_of(t)),
+                    None => EngramTokenInput::unmapped_class(class_of(t)),
+                };
+                history.push(Some(input));
+            }
+        }
+        prev[1] = prev[0];
+        prev[0] = token as i64;
+        let policy = EngramMaskPolicy::qwen4exp(p.eos_hash);
+        let masked = mask_and_hash_rows(&policy, current, &history, PLE_NGRAM, &p.mult, &p.off, &p.vocab, p.heads_per_ngram)
+            .expect("validated Qwen4Exp PLE Engram layout");
+        if observe && self.engram_diag_on.load(Ordering::Relaxed) {
+            let key = crate::deepseek::engram::suffix_key_digest(&masked.masked.values);
+            let mut guard = self.engram_diag.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(d) = guard.as_mut() { d.record_hash_rows(0, key, &masked.rows); }
+        }
+        masked.rows
+    }
+
     /// The PLE table rows of `token`: its 2- and 3-grams hashed (XOR of token x multiplier, mod each head's vocab,
     /// plus the head's offset), 8 heads per order. EOS or the sequence start cut the context: that position and
     /// every older one read as EOS. Advances `prev` (the last two tokens, -1 before the start).
-    /// ponytail: image tokens are not mapped to `ple.image_token_id` (text only).
+    /// Uses the shared `deepseek::engram` mask/hash helper with checkpoint tokenizer compression when declared.
+    /// ponytail: image tokens are not mapped to `ple.image_token_id` (text only); the Qwen4Exp mask policy preserves
+    /// the historical Keep behavior for image/non-ngram tokens.
     pub fn ple_rows(&self, prev: &mut [i64; 2], token: u32) -> Vec<u64> {
-        let Some(p) = &self.ple else { return Vec::new() };
-        let mut ctx = [token as i64; PLE_NGRAM];
-        let mut cut = false;
-        for s in 1..PLE_NGRAM {
-            let t = prev[s - 1];
-            cut = cut || t < 0 || t == p.eos;
-            ctx[s] = if cut { p.eos } else { t };
-        }
-        *prev = [token as i64, prev[0]];
-        let mut rows = Vec::with_capacity(p.vocab.len());
-        for n in 2..=PLE_NGRAM {
-            let mut m = (ctx[0] as u64).wrapping_mul(p.mult[0]);
-            for j in 1..n { m ^= (ctx[j] as u64).wrapping_mul(p.mult[j]); }
-            for h in (n - 2) * p.heads_per_ngram..(n - 1) * p.heads_per_ngram { rows.push(m % p.vocab[h] + p.off[h]); }
-        }
-        rows
+        self.ple_rows_inner(prev, token, true)
     }
 
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
@@ -1698,8 +2261,8 @@ impl<'a> Model<'a> {
         emb
     }
 
-    /// Hash in sequence order, then read independent n-gram rows concurrently. Even a short
-    /// verification block can touch dozens of unrelated pages in the mapped table.
+    /// Hash in sequence order, then prefetch known chunk rows (hint), then read independent n-gram rows
+    /// concurrently. Even a short verification block can touch dozens of unrelated pages in the mapped table.
     pub(crate) fn ple_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
         use rayon::prelude::*;
         if let [t] = tokens { return self.ple_embed(prev, *t); }
@@ -1708,6 +2271,9 @@ impl<'a> Model<'a> {
         let mut pe = vec![0f32; rows.len() * d];
         let table = self.w.get("per_layer_token_embd.weight").unwrap();
         let klsb = self.klsb_slice(&table);
+        if self.ple_prefetch.load(Ordering::Relaxed) {
+            self.prefetch_ple_rows_with(&table, klsb.as_ref(), &rows);
+        }
         let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
         pe.par_chunks_mut(group * d).zip(rows.par_chunks(group)).for_each(|(o, rs)| self.ple_read_inner(&table, klsb.as_ref(), rs, o, false));
         pe
@@ -1719,9 +2285,90 @@ impl<'a> Model<'a> {
         self.ple_read_inner(&table, klsb.as_ref(), rows, out, true);
     }
 
-    fn ple_read_inner(&self, table: &Tensor, klsb: Option<&crate::klsb::KlsbSlice>, rows: &[u64], out: &mut [f32], allow_parallel: bool) {
+    /// Load one PLE table row exactly: KLSB reconstructs exact BF16-widened values then applies `table.scale`;
+    /// otherwise `DirectRows::read` + `Tensor::row_of` (falling back to the mapped tensor). Shared by cold cache
+    /// reads and row prefetch so cached values are bit-identical to the synchronous path.
+    fn ple_load_row(
+        table: &Tensor,
+        klsb: Option<&crate::klsb::KlsbSlice>,
+        direct: Option<&crate::weights::DirectRows>,
+        r: u64,
+        d: usize,
+        buf: &mut Vec<u8>,
+    ) -> Vec<f32> {
+        if let Some(ks) = klsb {
+            let mut v = vec![0f32; d];
+            ks.reconstruct_row_f32(r as usize, d, &mut v);
+            if table.scale != 1.0 { for x in &mut v { *x *= table.scale; } }
+            return v;
+        }
+        let mut v = vec![0f32; d];
+        match direct.map(|f| f.read(r as usize, buf)) {
+            Some(Ok(b)) => table.row_of(b, &mut v),
+            Some(Err(err)) => {
+                crate::say!("PLE row {r}: {err}; read through the map");
+                table.row(r as usize, &mut v);
+            }
+            None => table.row(r as usize, &mut v),
+        }
+        v
+    }
+
+    /// Batch-read/dequantize table rows through `DirectRows::read_rows_with_scratch` (page-aligned `preadv` windows
+    /// coalesced across adjacent rows on Unix, positioned `seek_read` on Windows). Returns None on any read error so
+    /// callers preserve the legacy per-row log-and-map fallback.
+    fn ple_load_rows_direct_batch(table: &Tensor, direct: &crate::weights::DirectRows, rows: &[u64], d: usize) -> Option<Vec<Vec<f32>>> {
+        let rb = table.row_bytes();
+        let idx: Vec<usize> = rows.iter().map(|&r| r as usize).collect();
+        let mut raw = vec![0u8; idx.len().checked_mul(rb)?];
+        let mut scratch = Vec::new();
+        direct.read_rows_with_scratch(&idx, &mut raw, &mut scratch).ok()?;
+        let mut out = Vec::with_capacity(idx.len());
+        for chunk in raw.chunks_exact(rb) {
+            let mut v = vec![0f32; d];
+            table.row_of(chunk, &mut v);
+            out.push(v);
+        }
+        Some(out)
+    }
+
+    /// Load unique table rows exactly, preferring the KLSB parallel path or the DirectRows batch `preadv` API and
+    /// falling back to single-row reads when the batch source is unavailable or errors.
+    fn ple_load_unique_rows(
+        table: &Tensor,
+        klsb: Option<&crate::klsb::KlsbSlice>,
+        direct: Option<&crate::weights::DirectRows>,
+        unique: &[u64],
+        d: usize,
+        allow_parallel: bool,
+    ) -> Vec<(u64, Vec<f32>)> {
+        if let Some(ks) = klsb {
+            if allow_parallel && unique.len() >= 32 && rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                return unique.par_iter().map(|&r| (r, Self::ple_load_row(table, klsb, direct, r, d, &mut Vec::new()))).collect();
+            }
+            let mut out = Vec::with_capacity(unique.len());
+            for &r in unique {
+                let mut v = vec![0f32; d];
+                ks.reconstruct_row_f32(r as usize, d, &mut v);
+                if table.scale != 1.0 { for x in &mut v { *x *= table.scale; } }
+                out.push((r, v));
+            }
+            return out;
+        }
+        if let Some(dr) = direct {
+            if let Some(vals) = Self::ple_load_rows_direct_batch(table, dr, unique, d) {
+                return unique.iter().copied().zip(vals).collect();
+            }
+        }
+        let mut buf = Vec::new();
+        unique.iter().map(|&r| (r, Self::ple_load_row(table, klsb, direct, r, d, &mut buf))).collect()
+    }
+
+    /// Legacy synchronous path used when the host row cache is disabled (`budget == 0`).
+    fn ple_read_inner_uncached(&self, table: &Tensor, klsb: Option<&crate::klsb::KlsbSlice>, rows: &[u64], out: &mut [f32], allow_parallel: bool) {
+        use rayon::prelude::*;
         let d = self.cfg.n_embd_ple;
-        debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
         if let Some(ks) = klsb {
             let scale = table.scale;
             let prof = klsb_prof::enabled();
@@ -1741,14 +2388,108 @@ impl<'a> Model<'a> {
             return;
         }
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
+        if let Some(dr) = direct {
+            if let Some(vals) = Self::ple_load_rows_direct_batch(table, dr, rows, d) {
+                for (e, v) in out.chunks_exact_mut(d).zip(&vals) { e.copy_from_slice(v); }
+                return;
+            }
+        }
         let mut buf = Vec::new();
         for (&r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
-            match direct.map(|f| f.read(r as usize, &mut buf)) {
-                Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
-                None => table.row(r as usize, e),
+            let v = Self::ple_load_row(table, None, direct, r, d, &mut buf);
+            e.copy_from_slice(&v);
+        }
+    }
+
+    fn ple_read_inner(&self, table: &Tensor, klsb: Option<&crate::klsb::KlsbSlice>, rows: &[u64], out: &mut [f32], allow_parallel: bool) {
+        let d = self.cfg.n_embd_ple;
+        debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
+        if rows.is_empty() { return; }
+        let budget = self.ple_cache_budget.load(Ordering::Relaxed);
+        if budget == 0 {
+            self.ple_read_inner_uncached(table, klsb, rows, out, allow_parallel);
+            if self.engram_diag_on.load(Ordering::Relaxed) { self.record_ple_route(0, rows.len(), rows.len()); }
+            return;
+        }
+        let table_key = table.data.as_ptr() as usize;
+        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
+        let mut misses: HashMap<u64, Vec<usize>> = HashMap::new();
+        let (mut hit_rows, mut miss_rows) = (0usize, 0usize);
+        {
+            let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, &r) in rows.iter().enumerate() {
+                let dst = &mut out[i * d..(i + 1) * d];
+                if cache.get(table_key, r, dst) {
+                    hit_rows += 1;
+                } else {
+                    miss_rows += 1;
+                    misses.entry(r).or_default().push(i);
+                }
             }
+        }
+        if self.engram_diag_on.load(Ordering::Relaxed) {
+            self.record_ple_route(hit_rows, miss_rows, rows.len());
+        }
+        if misses.is_empty() { return; }
+        let mut unique: Vec<u64> = misses.keys().copied().collect();
+        unique.sort_unstable();
+        let prof = klsb_prof::enabled();
+        let t0 = (prof && klsb.is_some()).then(std::time::Instant::now);
+        let values = Self::ple_load_unique_rows(table, klsb, direct, &unique, d, allow_parallel);
+        if let Some(t0) = t0 { klsb_prof::record_threads(); klsb_prof::add_reconstruct(unique.len(), unique.len() * d, t0.elapsed()); }
+        for (r, vals) in &values {
+            if let Some(ps) = misses.get(r) {
+                for &i in ps { out[i * d..(i + 1) * d].copy_from_slice(vals); }
+            }
+        }
+        let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (r, vals) in &values { cache.insert(table_key, *r, vals); }
+    }
+
+    fn prefetch_ple_rows_with(&self, table: &Tensor, klsb: Option<&crate::klsb::KlsbSlice>, rows: &[u64]) -> usize {
+        let budget = self.ple_cache_budget.load(Ordering::Relaxed);
+        let d = self.cfg.n_embd_ple;
+        if budget == 0 || rows.is_empty() || d == 0 { return 0; }
+        let table_key = table.data.as_ptr() as usize;
+        let row_bytes = d.saturating_mul(4);
+        let max_rows = (budget / row_bytes.max(1)).max(1);
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = Vec::new();
+        {
+            let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.stats.prefetch_calls += 1;
+            let mut hits = 0u64;
+            for &r in rows {
+                if !seen.insert(r) { continue; }
+                if cache.is_cached(table_key, r) { hits += 1; } else { todo.push(r); }
+            }
+            cache.stats.prefetch_hits += hits;
+        }
+        if todo.is_empty() || todo.len() > max_rows { return 0; }
+        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
+        let values = Self::ple_load_unique_rows(table, klsb, direct, &todo, d, false);
+        let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inserted = 0usize;
+        let ev_before = cache.stats.evictions;
+        for (r, vals) in &values {
+            cache.stats.prefetch_rows += 1;
+            if cache.insert(table_key, *r, vals) {
+                cache.stats.prefetch_inserted += 1;
+                inserted += 1;
+            }
+        }
+        cache.stats.prefetch_evictions += cache.stats.evictions.saturating_sub(ev_before);
+        inserted
+    }
+
+    fn record_ple_route(&self, hit_rows: usize, miss_rows: usize, row_count: usize) {
+        use crate::deepseek::engram::{EngramRouteMeta, RouteMask};
+        let mask = RouteMask::from_flags(hit_rows > 0, miss_rows > 0);
+        if mask.is_empty() { return; }
+        let mut guard = self.engram_diag.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = guard.as_mut() {
+            let position = d.route_masks.total() as usize;
+            d.record_route(EngramRouteMeta { layer_id: 0, layer_slot: 0, position, mask, alpha: None, row_count, emitted: true });
         }
     }
 
@@ -1779,12 +2520,19 @@ impl<'a> Model<'a> {
         let mut query = vec![0f32; d];
         self.gnorm(r, &self.f(il, "ple_norm_query.weight"), &mut query);
         let mut gated = vec![0f32; d];
+        let diag_on = self.engram_diag_on.load(Ordering::Relaxed);
+        let mut diag_guard = diag_on.then(|| self.engram_diag.lock().unwrap_or_else(|e| e.into_inner()));
         for (c, gc) in gated.chunks_exact_mut(n).enumerate() {
             let s = key[c * n..(c + 1) * n].iter().zip(&query[c * n..(c + 1) * n]).map(|(a, b)| a * b).sum::<f32>() / (n as f32).sqrt();
             let sign = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 };
             let gate = ops::sigmoid(sign * s.abs().max(1e-6).sqrt());
+            if let Some(d) = diag_guard.as_deref_mut().and_then(|g| g.as_mut()) {
+                let mask = d.last_route.as_ref().map(|m| m.mask).unwrap_or(crate::deepseek::engram::RouteMask::COLD);
+                d.record_alpha(Some(il), mask, gate, None);
+            }
             for (o, v) in gc.iter_mut().zip(value) { *o = v * gate; }
         }
+        drop(diag_guard);
         let mut norm = vec![0f32; d];
         self.gnorm(&gated, &self.f(il, "ple_norm_conv.weight"), &mut norm);
         let kw = self.f(il, "ple_conv1d.weight"); // [channel][tap]
@@ -3281,6 +4029,57 @@ mod tests {
     }
 
     #[test]
+    fn profiler_reports_cpu_cache_stats() {
+        use crate::cpu_moe::klsb_test_util;
+        use crate::quant::GgmlType;
+        let dir = std::env::temp_dir().join(format!("strata-klsb-cache-prof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.gguf");
+        let kpath = dir.join("m.klsb");
+        klsb_test_util::make_moe_gguf(&path, 256, 128, 4, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = Gguf::open(&path).unwrap();
+        klsb_test_util::write_klsb_for_q4(&kpath, &g, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"]);
+        g.attach_klsb(&kpath).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        klsb_prof::reset();
+        let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
+        let e = t.expert(1, 4);
+        let ks = m.klsb_slice(&e).unwrap();
+        let len = e.rows * e.cols;
+        g.klsb().unwrap().set_expert_cache(len * 2);
+        let cold = crate::klsb::experts::Matrix::new(ks, len);
+        assert!(!cold.admitted());
+        crate::klsb::experts::fill_missing(std::iter::once(&cold));
+        let warm = crate::klsb::experts::Matrix::new(ks, len);
+        assert!(warm.admitted());
+        crate::klsb::experts::fill_missing(std::iter::once(&warm));
+        let _hit = crate::klsb::experts::Matrix::new(ks, len);
+        let x: Vec<f32> = (0..e.cols).map(|i| ((i * 17 + 5) % 83) as f32 / 41.0 - 1.0).collect();
+        let mut xb = vec![0f32; e.cols];
+        crate::klsb::bf16_round_into(&x, &mut xb);
+        let mut y = vec![0f32; 1];
+        warm.dot(0, e.cols, &xb, e.cols, &[0], &mut y, e.scale);
+        let s = klsb_cache_stats();
+        assert_eq!(s.capacity_bytes, (len * 2) as u64);
+        assert_eq!(s.resident_bytes, (len * 2) as u64);
+        assert_eq!(s.misses, 2);
+        assert_eq!(s.hits, 1);
+        assert_eq!(s.admissions, 1);
+        assert_eq!(s.admission_deferred, 1);
+        assert_eq!(s.matrix_fills, 1);
+        assert_eq!(s.matrix_fill_bytes, len as u64);
+        let summary = klsb_prof_summary();
+        assert!(summary.contains("cache hits=1 misses=2"), "{summary}");
+        let dump = klsb_prof_dump();
+        assert!(!dump.contains("cache_hits=na"), "{dump}");
+        assert!(dump.contains("cache_hits=1 cache_misses=2"), "{dump}");
+        assert!(dump.contains("matrix_fills=1"), "{dump}");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn klsb_dense_mm_matches_exact_matvec_bits() {
         use crate::cpu_moe::klsb_test_util;
         use crate::quant::GgmlType;
@@ -3431,6 +4230,13 @@ mod tests {
         }
         fn u32(&mut self, k: &str, v: u32) { self.kv(k, 4, &v.to_le_bytes()); }
         fn f32(&mut self, k: &str, v: f32) { self.kv(k, 6, &v.to_le_bytes()); }
+        fn arr_str(&mut self, k: &str, vs: &[&str]) {
+            let mut p = Vec::new();
+            p.extend(8u32.to_le_bytes());
+            p.extend((vs.len() as u64).to_le_bytes());
+            for v in vs { w_str(&mut p, v); }
+            self.kv(k, 9, &p);
+        }
         fn arr_u64(&mut self, k: &str, vs: &[u64]) {
             let mut p = Vec::new();
             p.extend(10u32.to_le_bytes());
@@ -3480,10 +4286,29 @@ mod tests {
         make_qwen4exp_ple_fixture(path, 4, 2, 2, &[true, false, true, false], &[1, 2]);
     }
 
+    #[derive(Default)]
+    struct PleFixtureOpts {
+        vocab: Option<[u64; 2]>,
+        offsets: Option<[u64; 2]>,
+        rows: Option<u64>,
+        compressed_vocab_size: Option<u32>,
+        tokenizer: bool,
+        stored_map: Option<Vec<u64>>,
+        real_file_type: bool,
+    }
+
     fn make_qwen4exp_ple_fixture(path: &Path, n_layer: usize, hc_n: usize, mhc_streams: usize, recurrent: &[bool], ple_layers: &[usize]) {
+        make_qwen4exp_ple_fixture_opts(path, n_layer, hc_n, mhc_streams, recurrent, ple_layers, PleFixtureOpts::default());
+    }
+
+    fn make_qwen4exp_ple_fixture_opts(
+        path: &Path, n_layer: usize, hc_n: usize, mhc_streams: usize, recurrent: &[bool], ple_layers: &[usize],
+        opts: PleFixtureOpts,
+    ) {
         let d = 64 * hc_n;
         let du = d as u64;
         let mut f = Fx::new("qwen4exp");
+        if opts.real_file_type { f.u32("general.file_type", 15); }
         f.u32("qwen4exp.block_count", n_layer as u32);
         f.u32("qwen4exp.embedding_length", 64);
         f.u32("qwen4exp.feed_forward_length", 64);
@@ -3502,19 +4327,32 @@ mod tests {
         f.u32("qwen4exp.mhc.streams", mhc_streams as u32);
         f.u32("qwen4exp.embedding_length_per_layer_input", 32);
         f.arr_u64("qwen4exp.ple.layer_multipliers", &[3, 5, 7]);
-        f.arr_u64("qwen4exp.ple.head_offsets", &[0, 8]);
-        f.arr_u64("qwen4exp.ple.head_vocab_sizes", &[8, 8]);
+        let offsets = opts.offsets.unwrap_or([0, 8]);
+        let vocab_sizes = opts.vocab.unwrap_or([8, 8]);
+        f.arr_u64("qwen4exp.ple.head_offsets", &offsets);
+        f.arr_u64("qwen4exp.ple.head_vocab_sizes", &vocab_sizes);
         f.u32("qwen4exp.ple.eos_token_id", 0);
         f.u32("qwen4exp.ple.heads_per_ngram", 1);
         f.u32("qwen4exp.ple.ngram_size", 3);
         f.u32("qwen4exp.ple.conv_kernel", 4);
+        if let Some(size) = opts.compressed_vocab_size { f.u32("qwen4exp.engram_compressed_vocab_size", size); }
+        if let Some(map) = &opts.stored_map { f.arr_u64("engram.token_map", map); }
+        if opts.tokenizer {
+            let tokens = ["The", "the", "\u{0120}the", "a", "A", "\u{0120}a", "b", "B"];
+            f.s("tokenizer.ggml.model", "gpt2");
+            f.s("tokenizer.ggml.pre", "qwen4");
+            f.arr_str("tokenizer.ggml.tokens", &tokens);
+            f.arr_str("tokenizer.ggml.merges", &[]);
+            f.arr_u64("tokenizer.ggml.token_type", &[1; 8]);
+            f.u32("tokenizer.ggml.eos_token_id", 0);
+        }
         f.u32("qwen4exp.attention.indexer.head_count", 2);
         f.u32("qwen4exp.attention.indexer.key_length", 64);
         f.u32("qwen4exp.attention.indexer.top_k", 8);
         f.t("token_embd.weight", &[64, 8], 0.02);
         f.t("output_norm.weight", &[64], 0.0);
         f.t("output.weight", &[64, 8], 0.02);
-        f.t("per_layer_token_embd.weight", &[32, 16], 0.02);
+        f.t("per_layer_token_embd.weight", &[32, opts.rows.unwrap_or(16)], 0.02);
         f.t("output_hc_norm.weight", &[du], 0.0);
         f.t("output_hc_down.weight", &[du, 8], 0.01);
         f.t("output_hc_up.weight", &[8, du], 0.01);
@@ -3826,6 +4664,338 @@ mod tests {
             println!("{name}: sequential {:.3} ms, verify {:.3} ms, {:.2}x faster; stats={stats:?}",
                 seq * 1e3, ver * 1e3, seq / ver);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_ple_rows_match_shared_helper_and_strict_gate() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("raw.gguf");
+        make_qwen4exp_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert!(matches!(m.ple.as_ref().unwrap().token_ids, PleTokenIds::Raw), "metadata without compression stays raw");
+        let mut prev = [-1i64, -1];
+        let mut shared_prev = [-1i64, -1];
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        for token in [11u32, 22, 33, 44] {
+            got.extend(m.ple_rows(&mut prev, token));
+            want.extend(crate::deepseek::engram::qwen4exp_rows(
+                &mut shared_prev, token, 0, &[3, 5, 7], &[0, 8], &[8, 8], 1,
+            ).unwrap());
+            assert_eq!(prev, shared_prev, "history advanced identically");
+        }
+        assert_eq!(got, want);
+        assert_eq!(got, vec![1, 9, 5, 13, 5, 8, 1, 11]);
+
+        // Strict prime/disjoint validation is gated to metadata-declared layouts/real converted files, so the
+        // historical synthetic [8,8] fixture above still loads; a real marker rejects those composite bucket sizes.
+        let strict = dir.join("strict.gguf");
+        make_qwen4exp_ple_fixture_opts(&strict, 4, 2, 2, &[true, false, true, false], &[1, 2],
+            PleFixtureOpts { real_file_type: true, ..Default::default() });
+        let gs = Gguf::open(&strict).unwrap();
+        let err = Model::load(&gs).err().expect("strict validation must reject composite head_vocab_sizes").to_string();
+        assert!(err.contains("not prime") || err.contains("head layout"), "{err}");
+
+        // Image/non-ngram tokens keep the historical Keep behavior under the Qwen4Exp policy.
+        use crate::deepseek::engram::{EngramMaskPolicy, EngramTokenClass, EngramTokenInput, mask_suffix};
+        let q = mask_suffix(&EngramMaskPolicy::qwen4exp(0), EngramTokenInput::mapped_class(4, EngramTokenClass::Image),
+            &[Some(EngramTokenInput::mapped_class(5, EngramTokenClass::NonNgram))], 3);
+        assert_eq!(q.values, vec![4, 5, 0], "image/non-ngram default policy preserved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_tokenizer_compression_and_stored_map_match_shared_helper() {
+        use crate::deepseek::engram::{EngramMaskPolicy, EngramTokenClass, EngramTokenInput, mask_and_hash_rows};
+        let dir = std::env::temp_dir().join(format!("strata-ple-compress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cpath = dir.join("compressed.gguf");
+        make_qwen4exp_ple_fixture_opts(&cpath, 4, 2, 2, &[true, false, true, false], &[1, 2], PleFixtureOpts {
+            vocab: Some([7, 11]), offsets: Some([0, 7]), rows: Some(18),
+            compressed_vocab_size: Some(3), tokenizer: true, real_file_type: true, ..Default::default()
+        });
+        let g = Gguf::open(&cpath).unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+        let built = tok.build_engram_token_map().unwrap();
+        assert_eq!(built.compressed_vocab_size(), 3);
+        assert_eq!(built.lookup(), &[0, 0, 0, 1, 1, 1, 2, 2]);
+        let m = Model::load(&g).unwrap();
+        let idmap = [0u32, 0, 0, 1, 1, 1, 2, 2];
+        match &m.ple.as_ref().unwrap().token_ids {
+            PleTokenIds::Tokenizer(map) => assert_eq!(map.lookup(), &idmap),
+            _ => panic!("declared compression metadata must build the tokenizer map"),
+        }
+        let mapped = |raw: u32| EngramTokenInput::mapped_class(idmap[raw as usize] as u64,
+            if raw == 0 { EngramTokenClass::Eos } else { EngramTokenClass::Normal });
+        let mut prev = [-1i64, -1];
+        let mut hist = [-1i64, -1];
+        let mut any_raw_diff = false;
+        for token in [1u32, 2, 3, 4, 5, 6, 7, 1] {
+            let history = [
+                if hist[0] >= 0 { Some(mapped(hist[0] as u32)) } else { None },
+                if hist[1] >= 0 { Some(mapped(hist[1] as u32)) } else { None },
+            ];
+            let want = mask_and_hash_rows(&EngramMaskPolicy::qwen4exp(0), mapped(token), &history, 3,
+                &[3, 5, 7], &[0, 7], &[7, 11], 1).unwrap().rows;
+            let got = m.ple_rows(&mut prev, token);
+            assert_eq!(got, want, "compressed rows token {token}");
+            let mut rawp = hist;
+            let raw = crate::deepseek::engram::qwen4exp_rows(&mut rawp, token, 0, &[3, 5, 7], &[0, 7], &[7, 11], 1).unwrap();
+            any_raw_diff |= raw != got;
+            hist = [token as i64, hist[0]];
+        }
+        assert!(any_raw_diff, "compression must affect hashing");
+
+        // A stored checkpoint map is authoritative: the invalid declared tokenizer size is never used to build a map.
+        let spath = dir.join("stored.gguf");
+        let stored = vec![3u64, 2, 1, 0, 2, 1, 0, 2];
+        make_qwen4exp_ple_fixture_opts(&spath, 4, 2, 2, &[true, false, true, false], &[1, 2], PleFixtureOpts {
+            vocab: Some([7, 11]), offsets: Some([0, 7]), rows: Some(18),
+            compressed_vocab_size: Some(999), tokenizer: true, stored_map: Some(stored.clone()), ..Default::default()
+        });
+        let gs = Gguf::open(&spath).unwrap();
+        let ms = Model::load(&gs).unwrap();
+        let smap = match &ms.ple.as_ref().unwrap().token_ids {
+            PleTokenIds::Stored(map) => map.clone(),
+            _ => panic!("stored token_map must remain authoritative"),
+        };
+        assert_eq!(smap, stored.iter().map(|&v| v as i64).collect::<Vec<_>>());
+        let mapped_s = |raw: u32| EngramTokenInput::mapped_class(stored[raw as usize] as u64,
+            if raw == 0 { EngramTokenClass::Eos } else { EngramTokenClass::Normal });
+        let mut prev_s = [-1i64, -1];
+        let mut hist_s = [-1i64, -1];
+        for token in [1u32, 2, 0, 4, 5, 6, 7, 1] {
+            let history = [
+                if hist_s[0] >= 0 { Some(mapped_s(hist_s[0] as u32)) } else { None },
+                if hist_s[1] >= 0 { Some(mapped_s(hist_s[1] as u32)) } else { None },
+            ];
+            // EOS class is decided by the raw EOS token id (0), whose stored compressed value is 3.
+            let want = mask_and_hash_rows(&EngramMaskPolicy::qwen4exp(3), mapped_s(token), &history, 3,
+                &[3, 5, 7], &[0, 7], &[7, 11], 1).unwrap().rows;
+            assert_eq!(ms.ple_rows(&mut prev_s, token), want, "stored map rows token {token}");
+            hist_s = [token as i64, hist_s[0]];
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_ple_row_cache_hits_misses_eviction_and_exact_parity() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.gguf");
+        make_qwen4exp_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let d = 32usize;
+        let row = d * 4;
+        let mut m = Model::load(&g).unwrap();
+        m.set_engram_diagnostics(false);
+        m.set_ple_prefetch(false);
+        m.set_ple_cache_bytes(0);
+        let rows: Vec<u64> = (0..16).collect();
+        let mut off = vec![0f32; rows.len() * d];
+        m.ple_read(&rows, &mut off);
+        assert_eq!(m.ple_cache_stats().budget_bytes, 0);
+        let mut off_emb = Vec::new();
+        let mut off_prev = [-1i64, -1];
+        for &t in &[1u32, 2, 3, 4, 5, 6, 7, 1] { off_emb.extend(m.ple_embed(&mut off_prev, t)); }
+
+        m.set_ple_cache_bytes(4 * row);
+        let mut a = vec![0f32; 4 * d];
+        m.ple_read(&[0, 1, 2, 3], &mut a);
+        let s1 = m.ple_cache_stats();
+        assert_eq!((s1.hits, s1.misses, s1.inserts, s1.evictions), (0, 4, 4, 0));
+        assert_eq!((s1.entries, s1.resident_bytes, s1.budget_bytes), (4, 4 * row, 4 * row));
+        assert!(a.iter().zip(&off[..4 * d]).all(|(x, y)| x.to_bits() == y.to_bits()));
+        let mut b = vec![0f32; 4 * d];
+        m.ple_read(&[3, 2, 1, 0], &mut b);
+        for (i, r) in [3usize, 2, 1, 0].into_iter().enumerate() {
+            for j in 0..d { assert_eq!(b[i * d + j].to_bits(), off[r * d + j].to_bits()); }
+        }
+        let s2 = m.ple_cache_stats();
+        assert_eq!((s2.hits, s2.misses, s2.evictions), (4, 4, 0));
+
+        // Shrinking the budget evicts LRU entries; new rows evict and still return exact bits.
+        m.set_ple_cache_bytes(2 * row);
+        let s3 = m.ple_cache_stats();
+        assert_eq!((s3.entries, s3.resident_bytes, s3.evictions), (2, 2 * row, 2));
+        let mut c = vec![0f32; 8 * d];
+        m.ple_read(&[4, 5, 6, 7, 8, 9, 10, 11], &mut c);
+        for (i, r) in (4usize..12).enumerate() {
+            for j in 0..d { assert_eq!(c[i * d + j].to_bits(), off[r * d + j].to_bits()); }
+        }
+        let s4 = m.ple_cache_stats();
+        assert!(s4.evictions > 2, "evictions={}", s4.evictions);
+        assert_eq!((s4.entries, s4.resident_bytes), (2, 2 * row));
+
+        // End-to-end step and PLE embedding parity: off vs small cache (evicting every token).
+        let mut m_off = Model::load(&g).unwrap();
+        m_off.set_engram_diagnostics(false);
+        m_off.set_ple_cache_bytes(0);
+        m_off.set_ple_prefetch(false);
+        let mut m_on = Model::load(&g).unwrap();
+        m_on.set_engram_diagnostics(false);
+        m_on.set_ple_cache_bytes(2 * row);
+        m_on.set_ple_prefetch(false);
+        let (mut st_off, mut st_on) = (State::new(&m_off.cfg), State::new(&m_on.cfg));
+        for &t in &[1u32, 2, 3, 4, 5, 6, 7, 1] {
+            let (l0, l1) = (m_off.step(&mut st_off, t), m_on.step(&mut st_on, t));
+            assert_eq!(l0.len(), l1.len());
+            for (x, y) in l0.iter().zip(&l1) { assert_eq!(x.to_bits(), y.to_bits(), "cache changed logits"); }
+        }
+        assert_eq!(st_off.ple_prev, st_on.ple_prev);
+        for (x, y) in st_off.ple_hist.iter().zip(&st_on.ple_hist) { assert_eq!(x.to_bits(), y.to_bits()); }
+        let mut on_emb = Vec::new();
+        let mut on_prev = [-1i64, -1];
+        for &t in &[1u32, 2, 3, 4, 5, 6, 7, 1] { on_emb.extend(m_on.ple_embed(&mut on_prev, t)); }
+        for (x, y) in off_emb.iter().zip(&on_emb) { assert_eq!(x.to_bits(), y.to_bits(), "cache changed PLE embedding"); }
+        assert!(m_on.ple_cache_stats().hits + m_on.ple_cache_stats().misses > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_ple_prefetch_is_a_hint_only() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-prefetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefetch.gguf");
+        make_qwen4exp_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let row = 32 * 4;
+        let mut base = Model::load(&g).unwrap();
+        base.set_engram_diagnostics(false);
+        base.set_ple_prefetch(false);
+        base.set_ple_cache_bytes(0);
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 1];
+        let mut base_emb = Vec::new();
+        let mut base_prev = [-1i64, -1];
+        for &t in &tokens { base_emb.extend(base.ple_embed(&mut base_prev, t)); }
+        let mut st_base = State::new(&base.cfg);
+        let base_logits = base.prefill(&mut st_base, &tokens, &mut |_| {});
+
+        let mut m = Model::load(&g).unwrap();
+        m.set_engram_diagnostics(false);
+        m.set_ple_prefetch(false);
+        m.set_ple_cache_bytes(64 * row);
+        let prev = [7i64, 3];
+        let n = m.prefetch_ple_tokens(prev, &[2, 3, 4]);
+        let s1 = m.ple_cache_stats();
+        assert!(n > 0 && s1.prefetch_calls == 1 && s1.prefetch_rows > 0 && s1.prefetch_inserted > 0);
+        assert_eq!(s1.evictions, 0);
+        // A repeated hint is a cache hit; the caller's context is untouched by construction.
+        let n2 = m.prefetch_ple_tokens(prev, &[2, 3, 4]);
+        assert_eq!(n2, 0);
+        assert!(m.ple_cache_stats().prefetch_hits > 0);
+        let mut p = [-1i64, -1];
+        let mut got_emb = Vec::new();
+        for &t in &tokens { got_emb.extend(m.ple_embed(&mut p, t)); }
+        assert_eq!(p, base_prev);
+        for (x, y) in base_emb.iter().zip(&got_emb) { assert_eq!(x.to_bits(), y.to_bits(), "prefetch hint changed PLE output"); }
+
+        // Auto prefetch during a prompt chunk is also observation-only.
+        let mut m_auto = Model::load(&g).unwrap();
+        m_auto.set_engram_diagnostics(false);
+        m_auto.set_ple_prefetch(true);
+        m_auto.set_ple_cache_bytes(64 * row);
+        let mut st_auto = State::new(&m_auto.cfg);
+        let auto_logits = m_auto.prefill(&mut st_auto, &tokens, &mut |_| {});
+        for (x, y) in base_logits.iter().zip(&auto_logits) { assert_eq!(x.to_bits(), y.to_bits(), "chunk prefetch changed prefill logits"); }
+        assert_eq!(st_auto.ple_prev, st_base.ple_prev);
+        for (x, y) in st_auto.ple_hist.iter().zip(&st_base.ple_hist) { assert_eq!(x.to_bits(), y.to_bits()); }
+        assert!(m_auto.ple_cache_stats().prefetch_calls > 0);
+        let main = m_auto.engram_ple_diagnostics_report();
+        assert!(main.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_engram_diagnostics_are_observation_only() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("diag.gguf");
+        make_qwen4exp_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let row = 32 * 4;
+        let mut plain = Model::load(&g).unwrap();
+        plain.set_ple_cache_bytes(0);
+        plain.set_ple_prefetch(false);
+        plain.set_engram_diagnostics(false);
+        let mut obs = Model::load(&g).unwrap();
+        obs.set_ple_cache_bytes(4 * row);
+        obs.set_ple_prefetch(false);
+        obs.set_engram_alpha_buckets(4);
+        obs.set_engram_diagnostics(true);
+        assert!(!plain.engram_diagnostics_enabled());
+        assert!(obs.engram_diagnostics_enabled());
+        assert!(plain.engram_ple_diagnostics_report().is_none());
+        let (mut sp, mut so) = (State::new(&plain.cfg), State::new(&obs.cfg));
+        for &t in &[1u32, 2, 3, 4, 5, 6, 7, 1] {
+            let (x, y) = (plain.step(&mut sp, t), obs.step(&mut so, t));
+            for (a, b) in x.iter().zip(&y) { assert_eq!(a.to_bits(), b.to_bits(), "diagnostics changed logits"); }
+        }
+        assert_eq!(sp.ple_prev, so.ple_prev);
+        for (x, y) in sp.ple_hist.iter().zip(&so.ple_hist) { assert_eq!(x.to_bits(), y.to_bits()); }
+        let d = obs.engram_diagnostics().unwrap();
+        assert!(d.route_masks.total() > 0, "route masks recorded");
+        assert!(d.lookups.hash_lookups > 0, "hash lookups recorded");
+        assert_eq!(d.alpha_hist.bucket_count(), 4);
+        assert!(d.alpha.hot.count + d.alpha.cold.count + d.alpha.mixed.count + d.alpha.none.count > 0, "alpha/gate stats recorded");
+        assert!(d.alpha_hist.buckets().iter().map(|b| b.count).sum::<u64>() > 0, "alpha histogram recorded");
+        obs.record_engram_ple_nll(1.75);
+        let d2 = obs.engram_diagnostics().unwrap();
+        assert_eq!(d2.nll.hot.count + d2.nll.cold.count + d2.nll.mixed.count + d2.nll.none.count, 1);
+        let report = obs.engram_ple_diagnostics_report().unwrap();
+        assert!(report.contains("Engram PLE diagnostics") && report.contains("routes") && report.contains("alpha buckets"), "{report}");
+        assert!(report.contains("[3]"), "configured alpha buckets visible: {report}");
+        assert!(plain.engram_ple_diagnostics_report().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_engram_mphf_guard_fails_safe_without_changing_rows() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-mphf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mphf.gguf");
+        make_qwen4exp_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let mut m = Model::load(&g).unwrap();
+        m.set_engram_diagnostics(false);
+        m.set_ple_prefetch(false);
+        let mut before = State::new(&m.cfg);
+        let want = m.step(&mut before, 3);
+        let bad = dir.join("bad.mphf");
+        std::fs::write(&bad, b"not an Engram MPHF artifact").unwrap();
+        let st = m.configure_engram_mphf(&bad);
+        assert!(!st.artifact_valid && !st.applied && st.invalid_reason.is_some());
+        assert!(m.engram_mphf_status().unwrap().invalid_reason.is_some());
+        let good_bytes = {
+            let spec = crate::deepseek::engram_mphf::EngramMphfBuildSpec::new(7, 0, 3, 3, 100);
+            crate::deepseek::engram_mphf::EngramMphfArtifact::build(spec, &[vec![1, 2, 3]]).unwrap().to_bytes()
+        };
+        let good = dir.join("good.mphf");
+        std::fs::write(&good, &good_bytes).unwrap();
+        let stg = m.configure_engram_mphf(&good);
+        assert!(stg.artifact_valid && !stg.applied);
+        assert_eq!((stg.table_id, stg.layer_id, stg.ngram_order, stg.key_len, stg.key_count), (Some(7), Some(0), Some(3), Some(3), Some(1)));
+        assert!(stg.summary().contains("not applied to Qwen4Exp PLE"));
+        let mut corrupt = good_bytes.clone();
+        *corrupt.last_mut().unwrap() ^= 0x40;
+        let bad2 = dir.join("corrupt.mphf");
+        std::fs::write(&bad2, &corrupt).unwrap();
+        let stc = m.configure_engram_mphf(&bad2);
+        assert!(!stc.artifact_valid && stc.invalid_reason.is_some());
+        // Guard validation itself never touches PLE row semantics or logits.
+        let mut after = State::new(&m.cfg);
+        let got = m.step(&mut after, 3);
+        for (x, y) in want.iter().zip(&got) { assert_eq!(x.to_bits(), y.to_bits(), "MPHF guard changed logits"); }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,7 +8,9 @@ use tokenizers::models::bpe::BPE;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
-use tokenizers::{AddedToken, PreTokenizerWrapper, SplitDelimiterBehavior};
+use tokenizers::normalizers::replace::ReplacePattern;
+use tokenizers::normalizers::{Lowercase, NFKC, NFD, Replace, Sequence as NormalizerSequence, Strip, StripAccents};
+use tokenizers::{AddedToken, NormalizedString, Normalizer, NormalizerWrapper, PreTokenizerWrapper, SplitDelimiterBehavior};
 
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN35` pre-tokenizer regex.
 const QWEN35_RE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -53,6 +55,124 @@ pub struct Tokenizer {
     spm: bool,
     bytes: std::sync::OnceLock<Vec<Vec<u8>>>,
     gbytes: std::sync::OnceLock<std::sync::Arc<Vec<Vec<u8>>>>,
+    /// Checkpoint-declared `engram_compressed_vocab_size`, if the file carries one.
+    engram_compressed_vocab_size: Option<usize>,
+}
+
+/// The private-use sentinel of vLLM's Engram tokenizer compression pipeline: a token that is exactly one space
+/// survives `Strip()` instead of collapsing to the empty string and merging with unrelated tokens.
+pub const ENGRAM_SPACE_SENTINEL: &str = "\u{e000}";
+
+/// The vLLM Engram tokenizer compression normalizer, in the exact documented order:
+/// NFKC, NFD, strip accents, lowercase, collapse `[ \t\r\n]+` to one space, protect a lone space with a sentinel,
+/// strip, restore the space.
+pub fn engram_normalizer() -> anyhow::Result<NormalizerSequence> {
+    let ws = Replace::new(ReplacePattern::Regex(r"[ \t\r\n]+".into()), " ").map_err(|e| anyhow!("{e}"))?;
+    let lone_space = Replace::new(ReplacePattern::Regex(r"^ $".into()), ENGRAM_SPACE_SENTINEL).map_err(|e| anyhow!("{e}"))?;
+    let restore = Replace::new(ENGRAM_SPACE_SENTINEL, " ").map_err(|e| anyhow!("{e}"))?;
+    Ok(NormalizerSequence::new(vec![
+        NormalizerWrapper::NFKC(NFKC),
+        NormalizerWrapper::NFD(NFD),
+        NormalizerWrapper::StripAccents(StripAccents),
+        NormalizerWrapper::Lowercase(Lowercase),
+        NormalizerWrapper::Replace(ws),
+        NormalizerWrapper::Replace(lone_space),
+        NormalizerWrapper::StripNormalizer(Strip::new(true, true)),
+        NormalizerWrapper::Replace(restore),
+    ]))
+}
+
+/// Normalize one token's text the way vLLM builds its Engram compressed token map.
+pub fn normalize_engram_text(text: &str) -> String {
+    let mut normalized = NormalizedString::from(text);
+    engram_normalizer().expect("static Engram normalizer regexes compile").normalize(&mut normalized)
+        .expect("Engram normalizer cannot fail on a UTF-8 string");
+    normalized.get().to_string()
+}
+
+/// A checkpoint's Engram compressed tokenizer map: raw token id -> compressed id.
+///
+/// When the checkpoint supplies a stored `engram.token_map`, that stored map remains authoritative; this map is the
+/// vLLM-compatible construction used by checkpoints that expect the tokenizer to build it (and to validate
+/// `engram_compressed_vocab_size`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngramTokenMap {
+    lookup: Vec<u32>,
+    compressed_vocab_size: usize,
+}
+
+impl EngramTokenMap {
+    pub fn compressed_vocab_size(&self) -> usize { self.compressed_vocab_size }
+    pub fn len(&self) -> usize { self.lookup.len() }
+    pub fn is_empty(&self) -> bool { self.lookup.is_empty() }
+    pub fn lookup(&self) -> &[u32] { &self.lookup }
+    pub fn compress_token(&self, token_id: u32) -> Option<u32> { self.lookup.get(token_id as usize).copied() }
+
+    /// Map raw token ids to compressed ids. An id outside the map is an error rather than silently rehashed.
+    pub fn compress(&self, ids: &[u32]) -> anyhow::Result<Vec<u32>> {
+        ids.iter().map(|&id| self.compress_token(id).ok_or_else(|| anyhow!("Engram token id {id} is outside the tokenizer map ({} tokens)", self.lookup.len()))).collect()
+    }
+}
+
+/// The checkpoint-declared Engram compressed vocab size. GGUF files may store it unprefixed, under the model
+/// architecture, or under `engram` / `ple`. This is shared with the Qwen4Exp PLE loader, which builds the tokenizer
+/// compression map only when one of these keys declares it.
+pub fn checkpoint_engram_compressed_vocab_size(g: &Gguf) -> Option<usize> {
+    let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+    let keys = [
+        format!("{arch}.engram_compressed_vocab_size"),
+        "engram_compressed_vocab_size".to_string(),
+        format!("{arch}.ple.compressed_vocab_size"),
+        format!("{arch}.ple.engram_compressed_vocab_size"),
+        format!("{arch}.engram.compressed_vocab_size"),
+        format!("{arch}.engram.engram_compressed_vocab_size"),
+        "engram.compressed_vocab_size".to_string(),
+        "ple.compressed_vocab_size".to_string(),
+        "ple.engram_compressed_vocab_size".to_string(),
+        "tokenizer.ggml.engram_compressed_vocab_size".to_string(),
+        "tokenizer.ggml.engram.compressed_vocab_size".to_string(),
+        "tokenizer.ggml.ple.compressed_vocab_size".to_string(),
+    ];
+    keys.iter().find_map(|k| g.meta.get(k).and_then(|v| v.as_u64()).map(|v| v as usize))
+}
+
+fn engram_compressed_vocab_size(g: &Gguf) -> Option<usize> {
+    checkpoint_engram_compressed_vocab_size(g)
+}
+
+fn build_engram_token_map(inner: &tokenizers::Tokenizer, expected: Option<usize>) -> anyhow::Result<EngramTokenMap> {
+    let normalizer = engram_normalizer()?;
+    let vocab_size = inner.get_vocab_size(true);
+    let mut key_to_new: HashMap<String, u32> = HashMap::new();
+    let mut lookup = vec![0u32; vocab_size];
+    for id in 0..vocab_size as u32 {
+        // Match vLLM's `backend.decode([token_id], skip_special_tokens=False)`; a partial UTF-8 token decodes to
+        // U+FFFD and is keyed by its raw vocabulary string.
+        let text = match inner.decode(&[id], false) {
+            Ok(t) => t,
+            Err(_) => inner.id_to_token(id).unwrap_or_default(),
+        };
+        let key = if text.contains('\u{fffd}') {
+            inner.id_to_token(id).unwrap_or_default()
+        } else {
+            let mut normalized = NormalizedString::from(text.as_str());
+            normalizer.normalize(&mut normalized).map_err(|e| anyhow!("Engram tokenizer normalization failed for token {id}: {e}"))?;
+            let norm = normalized.get().to_string();
+            if norm.is_empty() { text } else { norm }
+        };
+        let next = key_to_new.len() as u32;
+        let new_id = *key_to_new.entry(key).or_insert(next);
+        lookup[id as usize] = new_id;
+    }
+    let compressed_vocab_size = key_to_new.len();
+    if let Some(want) = expected {
+        if compressed_vocab_size != want {
+            bail!(
+                "Engram compressed vocab size mismatch: built {compressed_vocab_size} from the tokenizer, checkpoint expects {want}; every hash multiplier derives from it, so the Engram tables would be silently rehashed"
+            );
+        }
+    }
+    Ok(EngramTokenMap { lookup, compressed_vocab_size })
 }
 
 /// The BOS id when the GGUF asks for one at the start of a prompt.
@@ -148,7 +268,8 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default(),
+            engram_compressed_vocab_size: engram_compressed_vocab_size(g) })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -183,7 +304,43 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default(),
+            engram_compressed_vocab_size: engram_compressed_vocab_size(g) })
+    }
+
+    /// The checkpoint's `engram_compressed_vocab_size`, when the GGUF declares one.
+    pub fn engram_compressed_vocab_size(&self) -> Option<usize> { self.engram_compressed_vocab_size }
+
+    /// Build vLLM's Engram compressed token map for the whole vocabulary and validate it against the checkpoint's
+    /// `engram_compressed_vocab_size` when present. Finding the map does not alter ordinary tokenization.
+    pub fn build_engram_token_map(&self) -> anyhow::Result<EngramTokenMap> {
+        self.build_engram_token_map_with_expected(self.engram_compressed_vocab_size)
+    }
+
+    /// Build the Engram compressed token map and validate it against an explicit expected size (and the GGUF's
+    /// declared size, when both are present).
+    pub fn build_engram_token_map_with_expected(&self, expected: Option<usize>) -> anyhow::Result<EngramTokenMap> {
+        let want = match (self.engram_compressed_vocab_size, expected) {
+            (Some(meta), Some(arg)) => {
+                if meta != arg { bail!("Engram compressed vocab size mismatch: GGUF declares {meta}, caller expects {arg}"); }
+                Some(meta)
+            }
+            (Some(meta), None) => Some(meta),
+            (None, Some(arg)) => Some(arg),
+            (None, None) => None,
+        };
+        build_engram_token_map(&self.inner, want)
+    }
+
+    /// Normalize raw token ids through an Engram compressed token map.
+    pub fn engram_compress_ids(&self, map: &EngramTokenMap, ids: &[u32]) -> anyhow::Result<Vec<u32>> {
+        map.compress(ids)
+    }
+
+    /// Encode text and map the raw token ids through an Engram compressed token map.
+    pub fn engram_compress_text(&self, map: &EngramTokenMap, text: &str) -> anyhow::Result<Vec<u32>> {
+        let ids = self.encode(text)?;
+        map.compress(&ids)
     }
 
     pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
@@ -268,5 +425,109 @@ mod tests {
         let ids = |merges| BPE::builder().vocab_and_merges(vocab.clone(), merges).build().unwrap()
             .tokenize("abcab").unwrap().into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(kept), ids(good));
+    }
+
+    fn printable_gpt2(b: u32) -> bool {
+        (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b)
+    }
+
+    fn gpt2_bytes(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for &b in bytes {
+            if printable_gpt2(b as u32) {
+                out.push(b as char);
+            } else {
+                let rank = (0..b as u32).filter(|&x| !printable_gpt2(x)).count();
+                out.push(char::from_u32(256 + rank as u32).unwrap());
+            }
+        }
+        out
+    }
+
+    fn gpt2_token(text: &str) -> String { gpt2_bytes(text.as_bytes()) }
+
+    fn tiny_byte_tokenizer(logical_tokens: &[String]) -> super::Tokenizer {
+        let vocab: std::collections::HashMap<String, u32> = logical_tokens.iter().enumerate()
+            .map(|(i, text)| (gpt2_token(text), i as u32)).collect();
+        let bpe = tokenizers::models::bpe::BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap();
+        let mut inner = tokenizers::Tokenizer::new(bpe);
+        inner.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let n = inner.get_vocab_size(true);
+        super::Tokenizer {
+            inner,
+            eos: vec![],
+            bos: None,
+            special: vec![false; n],
+            spm: false,
+            bytes: Default::default(),
+            gbytes: Default::default(),
+            engram_compressed_vocab_size: None,
+        }
+    }
+
+    #[test]
+    fn engram_normalization_matches_vllm_pipeline() {
+        use super::normalize_engram_text;
+        assert_eq!(normalize_engram_text("  HELLO\t\nWorld  "), "hello world");
+        assert_eq!(normalize_engram_text("Café"), "cafe");
+        assert_eq!(normalize_engram_text("Cafe\u{301}"), "cafe", "NFD accent stripping");
+        assert_eq!(normalize_engram_text("ＡＢＣ１２３"), "abc123", "NFKC fullwidth folding");
+        assert_eq!(normalize_engram_text("ﬁ"), "fi", "NFKC ligature folding");
+        assert_eq!(normalize_engram_text("Grüße"), "gruße");
+        assert_eq!(normalize_engram_text("a\t\r\nb   c"), "a b c");
+        assert_eq!(normalize_engram_text(" "), " ", "a lone space survives via the sentinel");
+        assert_eq!(normalize_engram_text(""), "");
+        assert_eq!(normalize_engram_text("ǅ"), "dz", "NFKC + NFD + accent strip + lowercase");
+    }
+
+    #[test]
+    fn engram_compression_map_collapses_normalized_tokens_and_validates_size() {
+        let logical: Vec<String> = [
+            "The", "the", "THE", " the", "  THE\t", " ",
+            "Café", "Cafe\u{301}", "ＡＢＣ", "ﬁ", "hello   world\n", "HELLO WORLD", "a",
+        ].iter().map(|s| s.to_string()).collect();
+        let mut tok = tiny_byte_tokenizer(&logical);
+        assert_eq!(tok.engram_compressed_vocab_size(), None);
+        let map = tok.build_engram_token_map().unwrap();
+        assert_eq!(map.compressed_vocab_size(), 7);
+        assert_eq!(map.lookup(), &[0, 0, 0, 0, 0, 1, 2, 2, 3, 4, 5, 5, 6]);
+        assert_eq!(tok.engram_compress_ids(&map, &[0, 2, 5, 7, 11]).unwrap(), vec![0, 0, 1, 2, 5]);
+
+        // Declared metadata size: a mismatch is rejected rather than silently rehashing the tables.
+        tok.engram_compressed_vocab_size = Some(7);
+        assert!(tok.build_engram_token_map().is_ok());
+        tok.engram_compressed_vocab_size = Some(5);
+        let err = tok.build_engram_token_map().unwrap_err().to_string();
+        assert!(err.contains("compressed vocab size mismatch") && err.contains("expects 5"), "{err}");
+        tok.engram_compressed_vocab_size = None;
+        let err = tok.build_engram_token_map_with_expected(Some(8)).unwrap_err().to_string();
+        assert!(err.contains("built 7") && err.contains("expects 8"), "{err}");
+        assert!(tok.build_engram_token_map_with_expected(Some(7)).is_ok());
+
+        assert_eq!(map.compress_token(0), Some(0));
+        assert_eq!(map.compress_token(999), None);
+        assert!(map.compress(&[0, 999]).is_err());
+    }
+
+    #[test]
+    fn partial_utf8_token_uses_raw_vocab_key() {
+        // A single non-UTF-8 byte token decodes with U+FFFD and must be keyed by its raw vocabulary string.
+        let partial = gpt2_bytes(&[0xC3]);
+        let vocab: std::collections::HashMap<String, u32> = [
+            (gpt2_token("a"), 0u32),
+            (partial.clone(), 1u32),
+        ].into_iter().collect();
+        let bpe = tokenizers::models::bpe::BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap();
+        let mut inner = tokenizers::Tokenizer::new(bpe);
+        inner.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let n = inner.get_vocab_size(true);
+        let tok = super::Tokenizer {
+            inner, eos: vec![], bos: None, special: vec![false; n], spm: false,
+            bytes: Default::default(), gbytes: Default::default(), engram_compressed_vocab_size: None,
+        };
+        let map = tok.build_engram_token_map().unwrap();
+        assert_eq!(map.lookup().len(), 2);
+        assert_ne!(map.compress_token(0), map.compress_token(1));
+        assert!(map.compress_token(1).is_some());
     }
 }

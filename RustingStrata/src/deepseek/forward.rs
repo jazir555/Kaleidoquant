@@ -1,6 +1,10 @@
 //! Slow single-token CPU reference forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
 //! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
+use super::engram::{
+    EngramDiagnostics, EngramRouteMeta, EngramTokenClass, EngramTokenInput, engram_diagnostics_from_env,
+    mask_and_hash_rows, suffix_key_digest,
+};
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
 use super::{AttnKind, DsConfig};
@@ -94,8 +98,18 @@ pub struct DsModel<'a> {
     card: Vec<usize>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    /// Route-stratified Engram diagnostics (observation-only, off unless `STRATA_ENGRAM_DIAG` is enabled).
+    pub engram_diag: Option<EngramDiagnostics>,
     /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
     cpu_share: std::cell::Cell<f32>,
+}
+
+/// One position's Engram retrieval plus the metadata needed by optional diagnostics.
+struct EngramFetch {
+    rows: Vec<f32>,
+    row_ids: Vec<u64>,
+    key: u64,
+    meta: EngramRouteMeta,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -134,7 +148,12 @@ impl<'a> DsModel<'a> {
                 comp, engram, rope: rope_for(cfg.attn[il]),
             });
         }
-        let engram_tab = if cfg.engram.is_some() { Some(Mat::load(g, "per_layer_token_embd.weight")?) } else { None };
+        let engram_tab = if let Some(en) = &cfg.engram {
+            // The Engram table is tens of gigabytes in real checkpoints and is read row by row: keep it host-only.
+            let tab = Mat::load_host(g, "per_layer_token_embd.weight")?;
+            en.validate_table(tab.rows, tab.cols)?;
+            Some(tab)
+        } else { None };
         // A token reads a few scattered rows of this table: MADV_RANDOM, so a page fault reads its page and not a
         // readahead window around it (as the n-gram table in `model.rs`). Nothing when the model fits in RAM.
         if let Some(t) = &engram_tab { crate::weights::random_access(t.data); }
@@ -149,7 +168,8 @@ impl<'a> DsModel<'a> {
             .map(|_| Box::new(Gkv { rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
         let mut m = DsModel {
             tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
-            engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
+            engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            engram_diag: engram_diagnostics_from_env(), cfg,
             cpu_share: std::cell::Cell::new(0.5), gkv, card,
         };
         m.gkv_build();
@@ -212,51 +232,61 @@ impl<'a> DsModel<'a> {
         }
     }
 
+    /// Enable or clear the observation-only Engram route diagnostics.
+    pub fn set_engram_diagnostics(&mut self, enabled: bool) {
+        self.engram_diag = enabled.then(EngramDiagnostics::new);
+    }
+
+    /// The host-only Engram table handle (never uploaded to VRAM).
+    pub fn engram_table_is_host_only(&self) -> bool { self.engram_tab.is_none_or(|t| t.gpu.is_none()) }
+
     /// The hashed Engram table rows of the token at `pos` (layer slot `e`): the input of `engram_kv`.
-    fn engram_rows(&self, e: usize, pos: usize) -> Vec<f32> {
+    fn engram_rows(&self, e: usize, pos: usize) -> EngramFetch {
         let en = self.cfg.engram.as_ref().unwrap();
         let tab = self.engram_tab.unwrap();
         let (ng, nh) = (en.ngram, en.heads_per_ngram);
-        let ncol = (ng - 1) * nh;
-        let cid = |t: u32| -> i64 { en.token_map.get(t as usize).map_or(-1, |&c| c as i64) };
-        let pad = en.token_map[en.pad_id] as u64;
-        let mut toks = vec![0u64; ng];
-        let mut c = cid(self.toks[pos]);
-        let mut blocked = c < 0;
-        toks[0] = if blocked { pad } else { c as u64 };
-        for s in 1..ng {
-            c = if pos < s { -1 } else { cid(self.toks[pos - s]) };
-            blocked |= c < 0;
-            toks[s] = if blocked { pad } else { c as u64 };
-        }
-        let mult = &en.multipliers[e * ng..];
-        let mut rolling = toks[0].wrapping_mul(mult[0]);
-        let mut rows = vec![0f32; ncol * en.head_dim];
-        for o in 1..ng {
-            rolling ^= toks[o].wrapping_mul(mult[o]);
-            for h in 0..nh {
-                let col = (o - 1) * nh + h;
-                let id = rolling % en.primes[e * ncol + col] + en.offsets[e * ncol + col];
-                tab.row_into(id as usize, &mut rows[col * en.head_dim..(col + 1) * en.head_dim]);
+        let policy = en.mask_policy_deepseek().expect("validated Engram token_map pad id");
+        let map_c = |t: u32| -> EngramTokenInput {
+            match en.token_map.get(t as usize).copied().and_then(|c| (c >= 0).then_some(c as u64)) {
+                Some(v) => EngramTokenInput::mapped_class(v, EngramTokenClass::Normal),
+                None => EngramTokenInput::unmapped(),
             }
+        };
+        let current = map_c(self.toks[pos]);
+        let mut history = Vec::with_capacity(ng - 1);
+        for s in 1..ng {
+            history.push(if pos < s { None } else { Some(map_c(self.toks[pos - s])) });
         }
-        rows
+        let masked = mask_and_hash_rows(
+            &policy, current, &history, ng,
+            en.layer_multipliers(e), en.layer_offsets(e), en.layer_primes(e), nh,
+        ).expect("validated Engram layout");
+        debug_assert!(masked.masked.emitted, "DeepSeek Engram mask policy always emits");
+        let ncol = en.n_cols();
+        let mut rows = vec![0f32; ncol * en.head_dim];
+        for (col, &id) in masked.rows.iter().enumerate() {
+            tab.row_into(id as usize, &mut rows[col * en.head_dim..(col + 1) * en.head_dim]);
+        }
+        let meta = EngramRouteMeta::cold(en.layers[e], e, pos, masked.rows.len());
+        EngramFetch { rows, row_ids: masked.rows, key: suffix_key_digest(&masked.masked.values), meta }
     }
 
-    /// Add the gated Engram value `kv` (`engram_kv` of the token's rows) to the streams `x`.
-    fn engram_apply(&self, il: usize, kv: &[f32], x: &mut [f32]) {
+    /// Add the gated Engram value `kv` (`engram_kv` of the token's rows) to the streams `x`, returning the mean gate.
+    fn engram_apply(&self, il: usize, kv: &[f32], x: &mut [f32]) -> f32 {
         let gatew = &self.layers[il].engram.as_ref().unwrap().1;
         let n = self.cfg.n_embd;
-        let (mut xn, mut kn) = (vec![0f32; n], vec![0f32; n]);
+        let (mut xn, mut kn, mut gate_sum) = (vec![0f32; n], vec![0f32; n], 0f32);
         for s in 0..4 {
             rms_norm(&x[s * n..(s + 1) * n], self.cfg.eps, &mut xn);
             rms_norm(&kv[s * n..(s + 1) * n], self.cfg.eps, &mut kn);
             let dot = (0..n).map(|j| xn[j] * kn[j] * gatew[s * n + j]).sum::<f32>() / (n as f32).sqrt();
             let g = 1.0 / (1.0 + (-(dot.signum() * dot.abs().max(1e-6).sqrt())).exp());
+            gate_sum += g;
             for j in 0..n {
                 x[s * n + j] += kv[4 * n + j] * g;
             }
         }
+        gate_sum / 4.0
     }
 
     /// The hyper-connection coefficients of each stream set in `xs`, and the matrices `extra` on the rows `nrms`
@@ -698,10 +728,23 @@ impl<'a> DsModel<'a> {
             let eps = self.cfg.eps;
             if let Some(e) = self.cfg.engram_index(il) {
                 let t = std::time::Instant::now();
-                let rs: Vec<Vec<f32>> = (0..nt).map(|i| self.engram_rows(e, p0 + i)).collect();
+                let fetched: Vec<EngramFetch> = (0..nt).map(|i| self.engram_rows(e, p0 + i)).collect();
                 let kvw = self.layers[il].engram.as_ref().unwrap().0;
-                let kv = rows(&[kvw], &rs.iter().map(|r| r.as_slice()).collect::<Vec<_>>()).swap_remove(0);
-                for (x, kv) in xs.iter_mut().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, x); }
+                let kv = {
+                    let rs: Vec<&[f32]> = fetched.iter().map(|f| f.rows.as_slice()).collect();
+                    rows(&[kvw], &rs).swap_remove(0)
+                };
+                let mut alphas = Vec::with_capacity(nt);
+                for (x, kv) in xs.iter_mut().zip(kv.chunks_exact(kvw.rows)) {
+                    alphas.push(self.engram_apply(il, kv, x));
+                }
+                if let Some(diag) = self.engram_diag.as_mut() {
+                    for (fetch, alpha) in fetched.into_iter().zip(alphas) {
+                        let meta = EngramRouteMeta { alpha: Some(alpha), ..fetch.meta };
+                        diag.record_route(meta);
+                        diag.record_hash_rows(il, fetch.key, &fetch.row_ids);
+                    }
+                }
                 prof(6, t);
                 if nt == 1 { self.tr("engram_out", il as i32, &xs[0]); }
             }
