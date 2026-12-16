@@ -192,15 +192,25 @@ impl CpuWorker {
                         // Gate and up first: they are read first.
                         let rs: Vec<_> = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
                             .filter_map(|s| m.w.layer(il, s).ok())
-                            .flat_map(|t| missed.iter().filter_map(move |&e| {
+                            .flat_map(|t| missed.iter().flat_map(move |&e| {
                                 let mat = t.expert(e, m.cfg.n_expert);
+                                let n_elems = mat.rows * mat.cols;
+                                let ks = m.klsb_slice(&mat);
                                 // Reading the Q4 mapping again for cached BF16 matrices
                                 // competes with genuine misses for the OS page cache.
-                                if m.klsb_slice(&mat).is_some_and(|ks| ks.expert_cached(mat.rows * mat.cols)) {
-                                    return None;
+                                if ks.as_ref().is_some_and(|ks| ks.expert_cached(n_elems)) {
+                                    return Vec::new();
                                 }
-                                Some((mat.data.as_ptr() as usize, mat.data.len()))
-                            }).collect::<Vec<_>>())
+                                let mut ranges = vec![(mat.data.as_ptr() as usize, mat.data.len())];
+                                // The sidecar record and index slices are read on every cold matrix too.
+                                if let Some(ks) = &ks
+                                    && let Some((rec, idx)) = ks.expert_sidecar_ranges(n_elems)
+                                {
+                                    if rec.1 > 0 { ranges.push(rec); }
+                                    if idx.1 > 0 { ranges.push(idx); }
+                                }
+                                ranges
+                            }))
                             .collect();
                         // A verify of more than two tokens reads many experts: queueing all their reads before the
                         // compute threads fault on them reads a cold drive about twice as fast as racing them (the

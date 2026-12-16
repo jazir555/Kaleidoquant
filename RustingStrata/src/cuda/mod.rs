@@ -894,7 +894,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1397,12 +1397,45 @@ impl Gpu {
         if nt == 0 || rows == 0 { return Ok(()); }
         debug_assert!(w.klsb_decoded && w.ty == GgmlType::BF16);
         for t in (0..nt).step_by(65535) {
-            let grid = (rows.div_ceil(8) as u32, (nt - t).min(65535) as u32);
+            let grid = (rows.div_ceil(16) as u32, (nt - t).min(65535) as u32);
             launch!(self, "klsb_bf16", cfg(grid, 256, 0),
                 w.ptr, ids, x + (t * xs * 4) as u64, xs as i32, y + (t * ys * 4) as u64, ys as i32,
                 rows as i32, w.cols as i32, w.scale, act & 3);
         }
         crate::backend::klsb_gpu_prof::add_exact_kernel(rows as u64 * w.cols as u64 * nt as u64);
+        Ok(())
+    }
+
+    /// Exact BF16 dense pair (`gemvq2` / fused `gemvq2_silu`) over two decoded KLSB tensors in one launch.
+    #[allow(clippy::too_many_arguments)]
+    fn klsb_bf16_pair_dot(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize,
+                          ya: u64, ys_a: usize, yb: u64, ys_b: usize, nt: usize,
+                          sc_a: f32, sc_b: f32, silu_on: bool, silu_sc: f32) -> anyhow::Result<()> {
+        if nt == 0 || (a.rows == 0 && b.rows == 0) { return Ok(()); }
+        debug_assert!(a.klsb_decoded && b.klsb_decoded && a.ty == GgmlType::BF16 && b.ty == GgmlType::BF16);
+        let gx = a.rows.max(b.rows).div_ceil(16) as u32;
+        for t in (0..nt).step_by(65535) {
+            let n = (nt - t).min(65535);
+            let lc = LaunchConfig { grid_dim: (gx, n as u32, 2), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            launch!(self, "klsb_bf16_pair", lc,
+                a.ptr, b.ptr, x + (t * x_stride * 4) as u64, x_stride as i32,
+                ya + (t * ys_a * 4) as u64, ys_a as i32, a.rows as i32,
+                yb + (t * ys_b * 4) as u64, ys_b as i32, b.rows as i32,
+                a.cols as i32, sc_a, sc_b, i32::from(silu_on), silu_sc);
+        }
+        crate::backend::klsb_gpu_prof::add_exact_kernel((a.rows as u64 + b.rows as u64) * a.cols as u64 * nt as u64);
+        Ok(())
+    }
+
+    /// Launch `klsb_unpack` into a preallocated BF16 destination address.
+    fn klsb_unpack_into(&self, q4: u64, side: &KlsbSide, rows: usize, cols: usize, out: u64) -> anyhow::Result<()> {
+        let elems = rows.checked_mul(cols).context("KLSB dense element count overflow")?;
+        debug_assert_eq!(elems % 32, 0);
+        let skip = ((side.elem_base % 256) / 32) as usize;
+        let groups = elems / 32;
+        let grid = (groups + skip).div_ceil(8 * 8);
+        launch!(self, "klsb_unpack", cfg((grid as u32, 1), 256, 0), q4, side.rec.addr(),
+            side.idx.addr(), skip as i32, groups as u64, out);
         Ok(())
     }
 
@@ -2093,6 +2126,17 @@ impl Backend for Gpu {
         self.htod(range.rec, &rec_buf, 0)?;
         let idx_buf = self.klsb_alloc(range.idx.len()).context("klsb: dense sidecar index buffer")?;
         self.htod(&range.idx, &idx_buf, 0)?;
+        if gt.klsb_decoded {
+            // Expert slot placement: decode directly into the caller's preallocated BF16 view (kept in `klsb.rec`).
+            let dst = gt.klsb.as_ref().context("klsb: missing preallocated decode destination")?.rec.clone();
+            let elems = gt.rows.checked_mul(gt.cols).context("KLSB dense element count overflow")?;
+            let bytes = elems.checked_mul(2).context("KLSB dense byte count overflow")?;
+            anyhow::ensure!(dst.len() >= bytes, "klsb: decode destination {} bytes < {bytes}", dst.len());
+            let side = KlsbSide { rec: rec_buf, idx: idx_buf, elem_base, block_base };
+            self.klsb_unpack_into(gt.ptr, &side, gt.rows, gt.cols, dst.addr())?;
+            gt.klsb = None;
+            return Ok(());
+        }
         gt.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base, block_base });
         if std::env::var("STRATA_KLSB_DENSE").as_deref() != Ok("0") {
             self.klsb_decode_dense(gt)?;
@@ -2125,7 +2169,13 @@ impl Backend for Gpu {
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
-        if nt != 1 || !Self::float_ty(a.ty) || a.has_klsb() || b.has_klsb() || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        if a.klsb_decoded || b.klsb_decoded {
+            if !(a.klsb_decoded && b.klsb_decoded && a.ty == GgmlType::BF16 && b.ty == GgmlType::BF16 && a.cols % 32 == 0) { return Ok(false); }
+            self.klsb_bf16_pair_dot(a, b, x, a.cols, ya, a.rows, yb, b.rows, 1, a.scale, b.scale, true, sc)?;
+            return Ok(true);
+        }
+        if a.has_klsb() || b.has_klsb() { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
@@ -2135,6 +2185,9 @@ impl Backend for Gpu {
 
     // One launch for both matrices.
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
+        if a.klsb_decoded && b.klsb_decoded && a.ty == GgmlType::BF16 && b.ty == GgmlType::BF16 && a.cols == b.cols && a.cols % 32 == 0 {
+            return self.klsb_bf16_pair_dot(a, b, x, x_stride, ya, a.rows, yb, b.rows, nt, a.scale, b.scale, false, 0.0);
+        }
         if a.has_klsb() || b.has_klsb() || a.ty != b.ty || a.cols != b.cols {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
@@ -2163,13 +2216,29 @@ impl Backend for Gpu {
     fn moe_gemv_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
                      rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
                      y: u64, scale: f32) -> anyhow::Result<()> {
+        if ty == GgmlType::BF16 {
+            if k == 0 || rows == 0 { return Ok(()); }
+            anyhow::ensure!(cols % 32 == 0, "klsb exact BF16 moe_gemv: {cols} columns is not a multiple of 32");
+            anyhow::ensure!(xg > 0, "klsb exact BF16 moe_gemv: xg is 0");
+            let pair = rec0 != 0 || idx0 != 0;
+            let (w2, y2) = if pair { (rec0 as i64, idx0 as i64) } else { (0i64, 0i64) };
+            let grid = (rows.div_ceil(8 * 2) as u32, k as u32, if pair { 2 } else { 1 });
+            let lc = LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            launch!(self, "klsb_bf16_moe_gemv", lc,
+                w, stride as i64, ids, x, x_stride as i32, xg as i32,
+                y, rows as i32, cols as i32, scale, w2, y2);
+            let mult = if pair { 2 } else { 1 };
+            crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * (k as u64) * mult);
+            return Ok(());
+        }
         anyhow::ensure!(ty == GgmlType::Q4_0, "klsb exact moe_gemv: weight type {} is not Q4_0", ty.name());
         if k == 0 || rows == 0 { return Ok(()); }
         anyhow::ensure!(cols % 32 == 0, "klsb exact moe_gemv: {cols} columns is not a multiple of 32");
         anyhow::ensure!(xg > 0, "klsb exact moe_gemv: xg is 0");
         const WPB: usize = 8;
-        let grid = (rows.div_ceil(WPB) as u32, k as u32);
-        launch!(self, "klsb_moe_gemv", cfg(grid, (32 * WPB) as u32, 0),
+        let grid = (rows.div_ceil(WPB) as u32, k as u32, 1);
+        let lc = LaunchConfig { grid_dim: grid, block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
+        launch!(self, "klsb_moe_gemv", lc,
             w, stride as i64, rec0, idx0, ids, x, x_stride as i32, xg as i32,
             y, rows as i32, cols as i32, scale);
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * k as u64);
@@ -3598,6 +3667,112 @@ mod tests {
                 let want = crate::klsb::exact_dot_row(&we[r * 256..(r + 1) * 256], &xr) * 0.5;
                 assert_eq!(my[j * 2 + r].to_bits(), want.to_bits(), "backend moe j={j} r={r}");
             }
+        }
+    }
+
+    /// Decoded BF16 dense pair/silu and MoE (single + paired) exact kernels against the CPU reference.
+    #[test]
+    fn klsb_bf16_decoded_pair_and_moe_match_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping KLSB BF16 test: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (q4, rec, idx, weights) = synthetic_klsb(2, 256, 0x4242_1111);
+        let (_, _, _, weights2) = synthetic_klsb(2, 256, 0x9999_2222);
+        let make = |scale: f32| {
+            let q4_buf = b.alloc(q4.len()).unwrap(); b.htod(&q4, &q4_buf, 0).unwrap();
+            let rec_buf = b.alloc(rec.len()).unwrap(); b.htod(&rec, &rec_buf, 0).unwrap();
+            let idx_buf = b.alloc(idx.len()).unwrap(); b.htod(&idx, &idx_buf, 0).unwrap();
+            let mut t = GpuTensor::new(GgmlType::Q4_0, 2, 256, q4_buf).with_scale(scale);
+            t.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base: 0, block_base: 0 });
+            gpu.klsb_decode_dense(&mut t).unwrap();
+            assert!(t.klsb_decoded && t.ty == GgmlType::BF16);
+            t
+        };
+        let da = make(1.0);
+        let db = make(0.6);
+        let (nt, xs) = (2usize, 264usize);
+        let x: Vec<f32> = (0..nt * xs).map(|i| ((i * 29 % 101) as f32 - 50.0) * 0.017).collect();
+        let xb = b.zeros::<f32>(nt * xs).unwrap(); b.put(&x, &xb, 0).unwrap();
+        let (ya_pair, yb_pair) = (b.zeros::<f32>(nt * 2).unwrap(), b.zeros::<f32>(nt * 2).unwrap());
+        b.gemvq2(&da, &db, xb.addr(), xs, 0, ya_pair.addr(), yb_pair.addr(), nt).unwrap();
+        let (ya_s, yb_s) = (b.zeros::<f32>(nt * 2).unwrap(), b.zeros::<f32>(nt * 2).unwrap());
+        b.gemvq(&da, xb.addr(), xs, 0, ya_s.addr(), 2, nt).unwrap();
+        b.gemvq(&db, xb.addr(), xs, 0, yb_s.addr(), 2, nt).unwrap();
+        let (ya_pair, ya_s) = (b.get::<f32>(&ya_pair, 0, nt * 2).unwrap(), b.get::<f32>(&ya_s, 0, nt * 2).unwrap());
+        let (yb_pair, yb_s) = (b.get::<f32>(&yb_pair, 0, nt * 2).unwrap(), b.get::<f32>(&yb_s, 0, nt * 2).unwrap());
+        for i in 0..nt * 2 {
+            assert_eq!(ya_pair[i].to_bits(), ya_s[i].to_bits(), "bf16 pair a i={i}");
+            assert_eq!(yb_pair[i].to_bits(), yb_s[i].to_bits(), "bf16 pair b i={i}");
+        }
+        for t in 0..nt {
+            let xr = crate::klsb::bf16_round_vec(&x[t * xs..t * xs + 256]);
+            for r in 0..2 {
+                let dot = crate::klsb::exact_dot_row(&weights[r * 256..(r + 1) * 256], &xr);
+                assert_eq!(ya_pair[t * 2 + r].to_bits(), (dot * 1.0f32).to_bits(), "bf16 pair a cpu t={t} r={r}");
+                assert_eq!(yb_pair[t * 2 + r].to_bits(), (dot * 0.6f32).to_bits(), "bf16 pair b cpu t={t} r={r}");
+            }
+        }
+        // Fused gemvq2_silu (matrix a scale 1.0) has the bits of gemvq2 + hc_silu.
+        let xone = b.zeros::<f32>(256).unwrap(); b.put(&x[..256], &xone, 0).unwrap();
+        let (ya_f, yb_f) = (b.zeros::<f32>(2).unwrap(), b.zeros::<f32>(2).unwrap());
+        let sc = 0.5f32;
+        assert!(b.gemvq2_silu(&da, &db, xone.addr(), 0, ya_f.addr(), yb_f.addr(), sc, 1).unwrap());
+        let (ya_seq, yb_seq) = (b.zeros::<f32>(2).unwrap(), b.zeros::<f32>(2).unwrap());
+        b.gemvq2(&da, &db, xone.addr(), 256, 0, ya_seq.addr(), yb_seq.addr(), 1).unwrap();
+        b.hc_silu(ya_seq.addr(), sc, 2).unwrap();
+        let (ya_f, ya_seq) = (b.get::<f32>(&ya_f, 0, 2).unwrap(), b.get::<f32>(&ya_seq, 0, 2).unwrap());
+        let (yb_f, yb_seq) = (b.get::<f32>(&yb_f, 0, 2).unwrap(), b.get::<f32>(&yb_seq, 0, 2).unwrap());
+        for i in 0..2 {
+            assert_eq!(ya_f[i].to_bits(), ya_seq[i].to_bits(), "bf16 pair silu a i={i}");
+            assert_eq!(yb_f[i].to_bits(), yb_seq[i].to_bits(), "bf16 pair silu b i={i}");
+        }
+
+        // Decoded expert slots: two matrices per slot at fixed offsets, paired gate/up in one launch.
+        let bits = |w: &[f32]| -> Vec<u8> {
+            w.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        };
+        let (rows, cols, mbytes) = (2usize, 256usize, 2 * 256 * 2usize);
+        let up_off = mbytes;
+        let stride = 2560usize;
+        let mut slots = vec![0u8; 2 * stride];
+        let g0 = bits(&weights); let u0 = bits(&weights2);
+        let g1 = bits(&weights2); let u1 = bits(&weights);
+        slots[..mbytes].copy_from_slice(&g0);
+        slots[up_off..up_off + mbytes].copy_from_slice(&u0);
+        slots[stride..stride + mbytes].copy_from_slice(&g1);
+        slots[stride + up_off..stride + up_off + mbytes].copy_from_slice(&u1);
+        let slots_buf = b.alloc(slots.len()).unwrap(); b.htod(&slots, &slots_buf, 0).unwrap();
+        let ids: Vec<i32> = vec![1, 0];
+        let ids_buf = b.zeros::<i32>(2).unwrap(); b.put(&ids, &ids_buf, 0).unwrap();
+        let mx: Vec<f32> = (0..2 * 256).map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.021).collect();
+        let mx_buf = b.zeros::<f32>(2 * 256).unwrap(); b.put(&mx, &mx_buf, 0).unwrap();
+        let w0 = slots_buf.addr();
+        let (y_g, y_u) = (b.zeros::<f32>(4).unwrap(), b.zeros::<f32>(4).unwrap());
+        b.moe_gemv_klsb(GgmlType::BF16, rows, cols, w0, stride, 0, 0, ids_buf.addr(), 2,
+                        mx_buf.addr(), 256, 1, y_g.addr(), 0.75).unwrap();
+        b.moe_gemv_klsb(GgmlType::BF16, rows, cols, w0 + up_off as u64, stride, 0, 0, ids_buf.addr(), 2,
+                        mx_buf.addr(), 256, 1, y_u.addr(), 0.75).unwrap();
+        let y_got_g = b.get::<f32>(&y_g, 0, 4).unwrap();
+        let y_got_u = b.get::<f32>(&y_u, 0, 4).unwrap();
+        for j in 0..2 {
+            let wg = if ids[j] == 0 { &weights } else { &weights2 };
+            let wu = if ids[j] == 0 { &weights2 } else { &weights };
+            let xr = crate::klsb::bf16_round_vec(&mx[j * 256..(j + 1) * 256]);
+            for r in 0..2 {
+                let dg = crate::klsb::exact_dot_row(&wg[r * 256..(r + 1) * 256], &xr) * 0.75;
+                let du = crate::klsb::exact_dot_row(&wu[r * 256..(r + 1) * 256], &xr) * 0.75;
+                assert_eq!(y_got_g[j * 2 + r].to_bits(), dg.to_bits(), "bf16 moe gate j={j} r={r}");
+                assert_eq!(y_got_u[j * 2 + r].to_bits(), du.to_bits(), "bf16 moe up j={j} r={r}");
+            }
+        }
+        let (yp_g, yp_u) = (b.zeros::<f32>(4).unwrap(), b.zeros::<f32>(4).unwrap());
+        let y2 = yp_u.addr() as i64 - yp_g.addr() as i64;
+        b.moe_gemv_klsb(GgmlType::BF16, rows, cols, w0, stride, up_off as u64, y2 as u64, ids_buf.addr(), 2,
+                        mx_buf.addr(), 256, 1, yp_g.addr(), 0.75).unwrap();
+        let yp_got_g = b.get::<f32>(&yp_g, 0, 4).unwrap();
+        let yp_got_u = b.get::<f32>(&yp_u, 0, 4).unwrap();
+        for i in 0..4 {
+            assert_eq!(yp_got_g[i].to_bits(), y_got_g[i].to_bits(), "bf16 moe paired gate i={i}");
+            assert_eq!(yp_got_u[i].to_bits(), y_got_u[i].to_bits(), "bf16 moe paired up i={i}");
         }
     }
 

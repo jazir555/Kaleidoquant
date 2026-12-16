@@ -8968,6 +8968,11 @@ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* s
 // the fixed reference tree. Same bits as src/klsb.rs `exact_dot_row` / `exact_matvec`.
 #define KLSB_NTW 8
 #define KLSB_WPB 8
+#define KLSB_BF16_RPW 2
+#define KLSB_BF16_TILE 1024
+#define KLSB_MV_TILE 256
+#define KLSB_GROUP_TILE 256
+
 
 __device__ __forceinline__ int klsb_popc(unsigned x) {
 #if STRATA_HIP
@@ -9090,28 +9095,109 @@ extern "C" __global__ void klsb_unpack(const u8* q4, const u8* rec, const u64* i
 }
 
 // BF16 storage only. Conventional float GEMV has a different rounding and reduction order.
+// x is rounded to BF16 once per block/chunk in shared memory and reused by the block's rows; each warp handles
+// KLSB_BF16_RPW rows.
 extern "C" __global__ void klsb_bf16(const u16* __restrict__ w, const int* __restrict__ ids,
                                      const float* __restrict__ x, int xs, float* __restrict__ y,
                                      int ys, int rows, int cols, float scale, int act) {
-    int i = (int)blockIdx.x * KLSB_WPB + (threadIdx.x >> 5);
-    if (i >= rows) return;
-    int row = ids ? ids[i] : i;
-    if (row < 0) return;
-    int lane = threadIdx.x & 31;
-    const u16* wr = w + (size_t)row * cols;
-    const float* xr = x + (size_t)blockIdx.y * xs;
-    float acc = 0.0f;
-#pragma unroll 8
-    for (int c = lane; c < cols; c += 32) {
-        float v = __uint_as_float((u32)wr[c] << 16);
-        acc = klsb_fadd(klsb_fmul(v, klsb_round_f32_to_bf16(xr[c])), acc);
+    __shared__ float xsh[KLSB_BF16_TILE];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int i0 = (int)blockIdx.x * (KLSB_WPB * KLSB_BF16_RPW) + warp;
+    const u16* wr[KLSB_BF16_RPW];
+    int oi[KLSB_BF16_RPW];
+    bool ok[KLSB_BF16_RPW];
+    float acc[KLSB_BF16_RPW];
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        int i = i0 + r * KLSB_WPB;
+        oi[r] = i;
+        int row = -1;
+        if (i < rows) row = ids ? ids[i] : i;
+        ok[r] = row >= 0;
+        wr[r] = w + (size_t)(row >= 0 ? row : 0) * (size_t)cols;
+        acc[r] = 0.0f;
     }
-    float v = klsb_fmul(klsb_reduce_tree(acc), scale);
-    if (!lane) {
-        float* dst = y + (size_t)blockIdx.y * ys + i;
-        if (act == 0) *dst = v;
-        else if (act == 1) *dst = klsb_fmul(silu(*dst), v);
-        else *dst = klsb_fadd(*dst, v);
+    const float* xr = x + (size_t)blockIdx.y * (size_t)xs;
+    for (int c0 = 0; c0 < cols; c0 += KLSB_BF16_TILE) {
+        int n = min(KLSB_BF16_TILE, cols - c0);
+        for (int e = threadIdx.x; e < n; e += blockDim.x) xsh[e] = klsb_round_f32_to_bf16(xr[c0 + e]);
+        __syncthreads();
+        for (int c = lane; c < n; c += 32) {
+            float xv = xsh[c];
+#pragma unroll
+            for (int r = 0; r < KLSB_BF16_RPW; r++) {
+                float v = __uint_as_float((u32)wr[r][c0 + c] << 16);
+                acc[r] = klsb_fadd(klsb_fmul(v, xv), acc[r]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        float res = klsb_reduce_tree(acc[r]);
+        if (ok[r] && lane == 0) {
+            float v = klsb_fmul(res, scale);
+            float* dst = y + (size_t)blockIdx.y * (size_t)ys + oi[r];
+            if (act == 0) *dst = v;
+            else if (act == 1) *dst = klsb_fmul(silu(*dst), v);
+            else *dst = klsb_fadd(*dst, v);
+        }
+    }
+}
+
+// Paired exact BF16 dense GEMV (gemvq2): blockIdx.z selects matrix 0 (w0 -> y0) or matrix 1 (w1 -> y1).
+// Matrix 0 applies silu(y * silu_sc) when silu_on is set (gemvq2_silu).
+extern "C" __global__ void klsb_bf16_pair(const u16* __restrict__ w0, const u16* __restrict__ w1,
+                                          const float* __restrict__ x, int xs,
+                                          float* __restrict__ y0, int ys0, int rows0,
+                                          float* __restrict__ y1, int ys1, int rows1,
+                                          int cols, float sc0, float sc1, int silu_on, float silu_sc) {
+    __shared__ float xsh[KLSB_BF16_TILE];
+    int z = (int)blockIdx.z;
+    const u16* w = z ? w1 : w0;
+    float* y = z ? y1 : y0;
+    int ys = z ? ys1 : ys0;
+    int rows = z ? rows1 : rows0;
+    float scale = z ? sc1 : sc0;
+    bool do_silu = silu_on && z == 0;
+    if (rows <= 0) return;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int i0 = (int)blockIdx.x * (KLSB_WPB * KLSB_BF16_RPW) + warp;
+    const u16* wr[KLSB_BF16_RPW];
+    int oi[KLSB_BF16_RPW];
+    bool ok[KLSB_BF16_RPW];
+    float acc[KLSB_BF16_RPW];
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        int i = i0 + r * KLSB_WPB;
+        oi[r] = i;
+        ok[r] = i < rows;
+        wr[r] = w + (size_t)(ok[r] ? i : 0) * (size_t)cols;
+        acc[r] = 0.0f;
+    }
+    const float* xr = x + (size_t)blockIdx.y * (size_t)xs;
+    for (int c0 = 0; c0 < cols; c0 += KLSB_BF16_TILE) {
+        int n = min(KLSB_BF16_TILE, cols - c0);
+        for (int e = threadIdx.x; e < n; e += blockDim.x) xsh[e] = klsb_round_f32_to_bf16(xr[c0 + e]);
+        __syncthreads();
+        for (int c = lane; c < n; c += 32) {
+            float xv = xsh[c];
+#pragma unroll
+            for (int r = 0; r < KLSB_BF16_RPW; r++) {
+                float v = __uint_as_float((u32)wr[r][c0 + c] << 16);
+                acc[r] = klsb_fadd(klsb_fmul(v, xv), acc[r]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        float res = klsb_reduce_tree(acc[r]);
+        if (ok[r] && lane == 0) {
+            float v = klsb_fmul(res, scale);
+            if (do_silu) v = silu(klsb_fmul(v, silu_sc));
+            y[(size_t)blockIdx.y * (size_t)ys + oi[r]] = v;
+        }
     }
 }
 #endif
@@ -9123,42 +9209,56 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
                                        const float* __restrict__ x, int x_stride, int nt,
                                        float* __restrict__ y, int y_stride, int rows, int cols,
                                        float scale, int act) {
+    __shared__ float xsh[KLSB_NTW * KLSB_MV_TILE];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row = (int)blockIdx.x * KLSB_WPB + warp;
     int t0 = (int)blockIdx.y * KLSB_NTW;
     int num = min(KLSB_NTW, nt - t0);
-    if (row >= rows || num <= 0) return;
+    int ng = cols >> 5;
+    bool ok = row < rows && num > 0 && ng > 0;
+    const u8* q4row = q4 + (size_t)(ok ? row : 0) * (size_t)ng * 18;
     float acc[KLSB_NTW];
 #pragma unroll
     for (int c = 0; c < KLSB_NTW; c++) acc[c] = 0.0f;
-    int ng = cols >> 5;
-    size_t row_bytes = (size_t)(cols >> 5) * 18;
-    const u8* q4row = q4 + (size_t)row * row_bytes;
-    if (nt == 1 && !(cols & 255) && !(elem_base & 255)) {
-        u64 b0 = (elem_base >> 8) - block_base + (u64)row * (cols >> 8);
-        float v = klsb_fmul(klsb_dot_blocks(q4row, rec, idx + b0, x, cols >> 8, lane), scale);
-        if (lane == 0) {
-            if (act == 0) y[row] = v;
-            else if (act == 1) y[row] = klsb_fmul(silu(y[row]), v);
-            else y[row] = klsb_fadd(y[row], v);
-        }
-        return;
-    }
     int prefix = 0;
-    for (int g = 0; g < ng; g++) {
-        const u8* qb = q4row + (size_t)g * 18;
-        u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
-        float wv = klsb_w_lane(qb, rec, idx, sflat, elem_base, block_base, lane, g, prefix);
-        size_t xo = (size_t)g * 32 + lane;
+    bool fast = ok && nt == 1 && num == 1 && !(cols & 255) && !(elem_base & 255);
+    u64 fast_b0 = fast ? (elem_base >> 8) - block_base + (u64)row * (cols >> 8) : 0;
+    for (int g0 = 0; g0 < ng; g0 += 8) {
+        int gcount = min(8, ng - g0);
+        int elems = gcount * 32;
+        for (int c = 0; c < num; c++) {
+            const float* xr = x + (size_t)(t0 + c) * (size_t)x_stride + (size_t)g0 * 32;
+            float* dst = xsh + c * KLSB_MV_TILE;
+            for (int e = threadIdx.x; e < elems; e += blockDim.x) dst[e] = klsb_round_f32_to_bf16(xr[e]);
+        }
+        __syncthreads();
+        if (ok) {
+            if (fast) {
+                const u8* rp = rec + idx[fast_b0 + (u64)(g0 >> 3)];
+                int pref = 0;
 #pragma unroll
-        for (int c = 0; c < KLSB_NTW; c++) {
-            if (c < num) {
-                const float* xr = x + (size_t)(t0 + c) * (size_t)x_stride;
-                float xv = klsb_round_f32_to_bf16(xr[xo]);
-                acc[c] = klsb_fadd(klsb_fmul(wv, xv), acc[c]);
+                for (int gj = 0; gj < 8; gj++) {
+                    const u8* qb = q4row + (size_t)(g0 + gj) * 18;
+                    float wv = klsb_group_lane(qb, rp, gj, lane, pref);
+                    acc[0] = klsb_fadd(klsb_fmul(wv, xsh[gj * 32 + lane]), acc[0]);
+                }
+            } else {
+                for (int gj = 0; gj < gcount; gj++) {
+                    int g = g0 + gj;
+                    const u8* qb = q4row + (size_t)g * 18;
+                    u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
+                    float wv = klsb_w_lane(qb, rec, idx, sflat, elem_base, block_base, lane, g, prefix);
+                    int xo = gj * 32 + lane;
+#pragma unroll
+                    for (int c = 0; c < KLSB_NTW; c++) {
+                        if (c < num) acc[c] = klsb_fadd(klsb_fmul(wv, xsh[c * KLSB_MV_TILE + xo]), acc[c]);
+                    }
+                }
             }
         }
+        __syncthreads();
     }
+    if (!ok) return;
     for (int c = 0; c < num; c++) {
         float res = klsb_reduce_tree(acc[c]);
         if (lane == 0) {
@@ -9206,6 +9306,55 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
     }
     float res = klsb_reduce_tree(acc);
     if (lane == 0) y[(size_t)j * rows + row] = klsb_fmul(res, scale);
+}
+
+// Exact MoE decode GEMV over BF16-decoded expert slots: `w` + slot * stride addresses the slot's BF16 matrices.
+// blockIdx.z selects a paired second matrix at byte offset w2 and output offset y2 (same scale).
+extern "C" __global__ void klsb_bf16_moe_gemv(const u8* __restrict__ w, long long stride,
+                                              const int* __restrict__ ids, const float* __restrict__ x,
+                                              int x_stride, int xg, float* __restrict__ y,
+                                              int rows, int cols, float scale, long long w2, long long y2) {
+    __shared__ float xsh[KLSB_BF16_TILE];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int j = (int)blockIdx.y;
+    int slot = ids[j];
+    if (slot < 0) return;
+    int z = (int)blockIdx.z;
+    const u16* base = (const u16*)((const u8*)w + (size_t)slot * (size_t)stride + (z ? w2 : 0));
+    float* yb = (float*)((u8*)y + (z ? y2 : 0));
+    int i0 = (int)blockIdx.x * (KLSB_WPB * KLSB_BF16_RPW) + warp;
+    const u16* wr[KLSB_BF16_RPW];
+    int oi[KLSB_BF16_RPW];
+    bool ok[KLSB_BF16_RPW];
+    float acc[KLSB_BF16_RPW];
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        int i = i0 + r * KLSB_WPB;
+        oi[r] = i;
+        ok[r] = i < rows;
+        wr[r] = base + (size_t)(ok[r] ? i : 0) * (size_t)cols;
+        acc[r] = 0.0f;
+    }
+    const float* xr = x + (size_t)(j / xg) * (size_t)x_stride;
+    for (int c0 = 0; c0 < cols; c0 += KLSB_BF16_TILE) {
+        int n = min(KLSB_BF16_TILE, cols - c0);
+        for (int e = threadIdx.x; e < n; e += blockDim.x) xsh[e] = klsb_round_f32_to_bf16(xr[c0 + e]);
+        __syncthreads();
+        for (int c = lane; c < n; c += 32) {
+            float xv = xsh[c];
+#pragma unroll
+            for (int r = 0; r < KLSB_BF16_RPW; r++) {
+                float v = __uint_as_float((u32)wr[r][c0 + c] << 16);
+                acc[r] = klsb_fadd(klsb_fmul(v, xv), acc[r]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        float res = klsb_reduce_tree(acc[r]);
+        if (ok[r] && lane == 0) yb[(size_t)j * (size_t)rows + oi[r]] = klsb_fmul(res, scale);
+    }
 }
 
 // Exact indexed-row GEMV for sidecar-backed heads (MTP/DFlash shortlist): y[t * rows + i] = dot(W[ids[i]], x[t]) * scale.
@@ -9282,15 +9431,56 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
     int m0 = (int)(u32)mc;
     int cnt = (int)(u32)(mc >> 32);
     int c0 = (int)blockIdx.y * KLSB_NTW;
-    int row = (int)blockIdx.x * KLSB_WPB + warp;
-    if (row >= rows || c0 >= cnt) return;
+    if (c0 >= cnt) return;
     int num = min(KLSB_NTW, cnt - c0);
-    const u8* q4row = (const u8*)q4a + (size_t)row * (size_t)(cols >> 5) * 18;
-    const u8* rec = (const u8*)reca;
-    const u64* idx = (const u64*)idxa;
+    int row = (int)blockIdx.x * KLSB_WPB + warp;
     float acc[KLSB_NTW];
 #pragma unroll
     for (int c = 0; c < KLSB_NTW; c++) acc[c] = 0.0f;
+    // Decoded BF16 tile (reca == idxa == 0): q4a is the slot's BF16 matrix.
+    if (reca == 0 && idxa == 0) {
+        __shared__ float xsh[KLSB_NTW * KLSB_GROUP_TILE];
+        const u16* wb = (const u16*)q4a;
+        bool ok = row < rows;
+        const u16* wr = wb + (size_t)(ok ? row : 0) * (size_t)cols;
+        for (int e0 = 0; e0 < cols; e0 += KLSB_GROUP_TILE) {
+            int n = min(KLSB_GROUP_TILE, cols - e0);
+            for (int c = 0; c < num; c++) {
+                int p = m0 + c0 + c;
+                int xr = xrow ? xrow[p] : p;
+                const float* xp = x + (size_t)xr * (size_t)x_stride + e0;
+                float* dst = xsh + c * KLSB_GROUP_TILE;
+                for (int e = threadIdx.x; e < n; e += blockDim.x) dst[e] = klsb_round_f32_to_bf16(xp[e]);
+            }
+            __syncthreads();
+            if (ok) {
+                for (int cc = lane; cc < n; cc += 32) {
+                    float wv = __uint_as_float((u32)wr[e0 + cc] << 16);
+#pragma unroll
+                    for (int c = 0; c < KLSB_NTW; c++) {
+                        if (c < num) acc[c] = klsb_fadd(klsb_fmul(wv, xsh[c * KLSB_GROUP_TILE + cc]), acc[c]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (!ok) return;
+        for (int c = 0; c < num; c++) {
+            float res = klsb_reduce_tree(acc[c]);
+            if (lane == 0) {
+                float v = klsb_fmul(res, scale);
+                float* yp = y + (size_t)(m0 + c0 + c) * (size_t)y_stride + row;
+                if (act == 0) *yp = v;
+                else if (act == 1) *yp = klsb_fmul(silu(*yp), v);
+                else *yp = klsb_fadd(*yp, v);
+            }
+        }
+        return;
+    }
+    if (row >= rows) return;
+    const u8* q4row = (const u8*)q4a + (size_t)row * (size_t)(cols >> 5) * 18;
+    const u8* rec = (const u8*)reca;
+    const u64* idx = (const u64*)idxa;
     int ng = cols >> 5;
     int prefix = 0;
     for (int g = 0; g < ng; g++) {

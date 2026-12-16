@@ -105,6 +105,16 @@ on the development machine; it is not run by default.
   truncate attention/QSA to `start_pos`, replay the accepted prefix through
   `step`). Output is token-identical to non-spec greedy decode; drafts are
   reported like GPU drafts in finish/bench/serve.
+- When KLSB exact mode is active (a sidecar attached on the CPU exact runner or
+  a KLSB-capable GPU backend), `ngram-mod` speculation is enabled by default
+  with the parent defaults (`n_match=24`, `n_min=48`, `n_max=64`) so a
+  multi-token verify shares CPU expert weight reads across the draft window.
+  The default applies only when no `--spec-type` was given and no MTP/DFlash
+  or standalone draft model is configured; `--no-spec` (or
+  `STRATA_NO_SPEC=1` / `STRATA_SPEC=0`) opts out. Explicit `--spec-type`,
+  `--spec-default` and `--spec-ngram-*` flags still override it, and
+  MTP/DFlash behavior is unchanged. Greedy and sampled token distributions
+  remain exact.
 - `Model::verify_tokens` returns per-token logits and advances state exactly as
   sequential `step`. For `qwen4exp` models with multiple PLE layers the shared
   `ple_hist` ring taps are push-offset based (`id-9/id-6/id-3`), giving exact
@@ -158,20 +168,55 @@ allocation fails, the compressed exact path remains active. Set
 `STRATA_KLSB_DENSE=0` to keep all dense tensors compressed. Expert slots on
 the GPU retain their compressed representation.
 
-For CPU expert work, the CLI caches decoded BF16 matrices on demand. Each
+For CPU expert work, the CLI can cache decoded BF16 matrices on demand. Each
 miss still validates the records as it decodes. Cached weights can be used
 across tokens and prompts in the same process. The CPU cache is separate
-from the conversation state cache. Its default budget is available host RAM
-less 6 GiB, capped by the remaining `--max-ram` or `--ram-margin` budget
-after model allocations and `--cache-ram`. The cache grows as matrices are
-used. A matrix that cannot fit takes the streaming exact path.
+from the conversation state cache. The exact BF16 experts are ~6.29 MB each,
+slightly larger than the paired Q4+sidecar bytes (~5.95 MB), and a large
+anonymous cache competes with the OS page cache that serves the 105 GB
+Q4+sidecar pair. It is therefore opt-in/off by default (`0` MiB); an explicit
+budget is capped by the remaining `--max-ram` or `--ram-margin` room after
+model allocations and `--cache-ram`. The cache grows as matrices are used; a
+matrix that cannot fit takes the streaming exact path.
 
-- `STRATA_KLSB_CACHE_MB` sets the CPU weight budget in MiB within the host
-  cap. Set it to `0` to disable this cache.
-- `STRATA_KLSB_PRELOAD=1` fills the CPU cache at GPU model load using the
-  saved routing profile, skipping experts already on the GPU. This trades
-  startup time for fewer cold reads during generation. It requires a
-  profile and has no effect with `--fixed-experts`.
+- `--klsb-cache-mb MB` or `STRATA_KLSB_CACHE_MB` sets the CPU weight budget
+  in MiB within the host cap (the flag wins; set either to `0` to disable the
+  cache, which is also the default). A 1-2 GiB explicit budget holds a useful
+  hot set without starving the page cache; the earlier largest-fit default
+  (~available RAM - 6 GiB, ~3000 experts on a 32 GB machine) was mostly
+  counterproductive.
+- When the sidecar file is larger than available RAM, the loader prints a
+  warning: page-cache thrash is expected, so leaving the BF16 cache off (or
+  small) is usually better. The profile line also reports the sidecar size.
+- `STRATA_KLSB_PRELOAD=1` fills an explicitly enabled CPU cache at GPU model
+  load using the saved routing profile, skipping experts already on the GPU.
+  This trades startup time for fewer cold reads during generation. It requires
+  a profile and has no effect with `--fixed-experts`.
+
+### Runtime defaults and profiling (this machine and general)
+
+- **Prefill chunk**: KLSB exact runs default to `--chunk 64` when the flag is
+  absent (calibrated chunk used only when 64 or smaller); an explicit
+  `--chunk N` or `dynamic` always wins. On the 12 GB card the old 4096-token
+  prefill scratch was 1347 MB and left 760 expert slots; `--chunk 64` leaves
+  room for 960 slots (hit rate 54.2% -> 64.8%, about +5-11% decode) while
+  producing the same full prompt result.
+- **Threads**: memory-bound CPU exact/GPU expert work defaults to physical
+  cores, and on hybrid Windows CPUs topology detection selects the
+  performance cores (`8` on the i7-12700KF instead of `12` including the 4
+  E-cores). `--threads 8` pins it explicitly; other CPU reference runs keep
+  logical cores. Linux/macOS keep their existing physical-core detection.
+- **Speculation**: see the CPU speculation section above; exact KLSB enables
+  `ngram-mod` by default, `--no-spec` (or `STRATA_NO_SPEC=1`) disables it,
+  and MTP/DFlash behavior is unchanged.
+- **Profiling**: with `STRATA_KLSB_PROF=1`, `generate`/`bench`/`serve` runner
+  finish prints the `klsb_prof` dump (the existing `dense_mv`, `dense_mm`,
+  `moe`, and `reconstruct` counters plus `fill` calls/elems/time, dot time,
+  reconstruct time, sidecar/cache-budget sizes and CPU busy/wait split) and a
+  `KLSB CPU exact profile` line with the CPU exact share, alongside the
+  existing `klsb_gpu_prof` output on GPU runs. Cache hit/miss stats are owned
+  by the sidecar expert cache and are not exposed by its current API; the
+  dump marks them `na`.
 
 ### Comparing with Unsloth
 

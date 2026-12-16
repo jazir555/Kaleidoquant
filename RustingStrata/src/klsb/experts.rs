@@ -80,6 +80,33 @@ impl KlsbSlice<'_> {
         let key = (self.q4.as_ptr() as usize, self.elem_base, len);
         self.klsb.experts.get().is_some_and(|c| c.lock().unwrap().slots.contains_key(&key))
     }
+
+    /// `(ptr, len)` byte ranges of the sidecar record stream and index entries an expert matrix of `len`
+    /// elements reads, for disk read-ahead. Both ranges include their neighbour on each side because
+    /// validation checks the previous record at the first block and the next index entry at the last.
+    pub(crate) fn expert_sidecar_ranges(&self, len: usize) -> Option<((usize, usize), (usize, usize))> {
+        let rec = self.expert_records(len)?;
+        let b0 = self.elem_base / 256;
+        let b1 = self.elem_base.checked_add(len as u64)?.div_ceil(256);
+        let idx = self.klsb.idx_slice(self.entry)?;
+        let lo = b0.saturating_sub(1);
+        let hi = b1.checked_add(1)?.min(self.entry.nblocks);
+        let start = usize::try_from(lo.checked_mul(8)?).ok()?;
+        let end = usize::try_from(hi.checked_mul(8)?).ok()?;
+        let idx_s = idx.get(start..end)?;
+        let mut rec_range = (rec.as_ptr() as usize, rec.len());
+        if b0 > 0
+            && let (Some(first), Some(prev)) = (self.klsb.idx_u64(self.entry, b0), self.klsb.idx_u64(self.entry, b0 - 1))
+            && first.checked_sub(prev).is_some_and(|n| n <= 800)
+            && let Some(end) = first.checked_add(rec.len() as u64)
+            && let (Ok(a), Ok(b)) = (usize::try_from(prev), usize::try_from(end))
+            && let Some(s) = self.klsb.rec_slice(self.entry)
+            && let Some(r) = s.get(a..b)
+        {
+            rec_range = (r.as_ptr() as usize, r.len());
+        }
+        Some((rec_range, (idx_s.as_ptr() as usize, idx_s.len())))
+    }
 }
 
 pub(crate) struct Matrix<'a> {
@@ -108,7 +135,7 @@ impl<'a> Matrix<'a> {
             let s = &self.slice;
             assert!(s.elem_base.checked_add(self.len as u64).is_some_and(|e| e <= s.entry.n_elems));
             if let Some(rec) = s.expert_records(self.len) {
-                crate::weights::will_need(rec.as_ptr() as usize, rec.len());
+                prefetch_records(rec);
             }
             let mut bits = vec![0u16; self.len];
             const CHUNK: usize = 4096;
@@ -132,11 +159,42 @@ impl<'a> Matrix<'a> {
             *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
         }
     }
+
+    pub(crate) fn dot_flat(&self, r: usize, cols: usize, xs: &[f32], out: &mut [f32], scale: f32) {
+        assert_eq!(xs.len(), out.len() * cols);
+        let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
+            return self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, out.len(), out, scale);
+        };
+        let row = &bits[r * cols..(r + 1) * cols];
+        for (v, x) in out.iter_mut().zip(xs.chunks_exact(cols)) {
+            *v = packed_dot(row, x) * scale;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn prefetch_records(rec: &[u8]) {
+    if !rec.is_empty() {
+        crate::weights::will_need(rec.as_ptr() as usize, rec.len());
+    }
+}
+
+#[cfg(windows)]
+fn prefetch_records(rec: &[u8]) {
+    use std::sync::{Mutex, OnceLock};
+    if rec.is_empty() { return; }
+    // PrefetchVirtualMemory stalls the calling thread even for resident pages, so keep it off the
+    // expert worker: queue the record range to the shared background read-ahead thread instead.
+    static QUEUE: OnceLock<Mutex<crate::weights::Prefetch>> = OnceLock::new();
+    let q = QUEUE.get_or_init(|| Mutex::new(crate::weights::Prefetch::start()));
+    q.lock().unwrap().send(vec![(rec.as_ptr() as usize, rec.len())]);
 }
 
 pub(crate) fn fill_missing<'a, 'b: 'a>(matrices: impl Iterator<Item = &'a Matrix<'b>>) {
     let missing: Vec<_> = matrices.filter(|m| m.cold()).collect();
-    if !missing.is_empty() {
+    if missing.len() == 1 {
+        missing[0].fill();
+    } else if !missing.is_empty() {
         missing.par_iter().for_each(|m| m.fill());
     }
 }

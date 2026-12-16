@@ -53,6 +53,74 @@ fn auto_max_chunk() -> usize {
     std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
 }
 
+/// KLSB exact runs keep the GPU prefill scratch small by default so more expert slots fit in VRAM.
+const KLSB_DEFAULT_CHUNK: usize = 64;
+/// The exact BF16 CPU expert cache is opt-in: 0 disables it and leaves RAM for the OS page cache.
+const KLSB_CACHE_DEFAULT_MB: u64 = 0;
+
+fn env_switch_on(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn env_switch_off(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off" | "none")
+}
+
+/// `--no-spec`, `STRATA_NO_SPEC=1` or `STRATA_SPEC=0` disables context-lookup speculation, including the automatic
+/// KLSB exact default. MTP/DFlash stay controlled by their own flags.
+fn spec_opt_out_from(cli: bool, no_spec_env: Option<&str>, spec_env: Option<&str>) -> bool {
+    cli || no_spec_env.is_some_and(env_switch_on) || spec_env.is_some_and(env_switch_off)
+}
+
+fn klsb_auto_ngram_enabled(
+    klsb_exact: bool, opt_out: bool, has_explicit_types: bool, parallel: usize,
+    cpu_runner: bool, gpu_draft: bool, mtp_without_ngram: usize,
+) -> bool {
+    klsb_exact && !opt_out && !has_explicit_types && parallel <= 1
+        && (cpu_runner || (!gpu_draft && mtp_without_ngram == 0))
+}
+
+fn resolve_klsb_cache_mb(flag: Option<u64>, env: Option<&str>, room_bytes: u64) -> anyhow::Result<u64> {
+    let mb = match flag {
+        Some(n) => n,
+        None => match env.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.parse::<u64>().context("STRATA_KLSB_CACHE_MB must be a whole number of MiB")?,
+            None => KLSB_CACHE_DEFAULT_MB,
+        },
+    };
+    Ok(mb.min(room_bytes >> 20))
+}
+
+/// The prefill chunk a run starts with: an explicit `--chunk` always wins; KLSB exact runs default to 64 tokens
+/// (unless calibration already chose a smaller value); other runs use the calibrated chunk else 4096.
+/// Returns the chunk and whether the calibrated value was used.
+fn resolve_chunk_arg(arg: Option<ChunkArg>, calibrated: Option<usize>, klsb_exact: bool) -> (ChunkArg, bool) {
+    match arg {
+        Some(c) => (c, false),
+        None if klsb_exact => match calibrated {
+            Some(c) if c <= KLSB_DEFAULT_CHUNK => (ChunkArg::Fixed(c), true),
+            _ => (ChunkArg::Fixed(KLSB_DEFAULT_CHUNK), false),
+        },
+        None => (ChunkArg::Fixed(calibrated.unwrap_or(4096)), calibrated.is_some()),
+    }
+}
+
+fn klsb_sidecar_bytes(side: &rusting_strata::klsb::Klsb, path: Option<&Path>) -> u64 {
+    if let Some(p) = path.and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.len() > 0) {
+        return p.len();
+    }
+    side.entries().map(|e| e.rec_bytes.saturating_add(e.nblocks.saturating_mul(8))).fold(0u64, u64::saturating_add)
+}
+
+/// Wall time since the runner was built, for the CPU exact profile's busy/wait split.
+static RUNNER_STARTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+fn mark_runner_started() {
+    *RUNNER_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+fn take_runner_wall() -> Duration {
+    RUNNER_STARTED.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(Duration::ZERO, |t| t.elapsed())
+}
+
 #[derive(Args, Clone)]
 struct Engine {
     /// Render the inline progress panel and live metrics instead of the default timestamped speed logs.
@@ -119,6 +187,10 @@ struct Engine {
     /// n_max=64.
     #[arg(long)]
     spec_default: bool,
+    /// Disable n-gram/suffix speculative decoding, including the automatic ngram-mod default of KLSB exact mode
+    /// (also STRATA_NO_SPEC=1 or STRATA_SPEC=0). MTP/DFlash keep their own flags.
+    #[arg(long)]
+    no_spec: bool,
     /// Maximum number of speculative draft tokens verified per step (1..=16).
     #[arg(long, default_value_t = 16)]
     spec_draft_n_max: usize,
@@ -236,6 +308,10 @@ struct Engine {
     /// Kaleidoscope KLSB sidecar (exact BF16 reconstruction for Q4_0 weights).
     #[arg(long, value_name = "FILE")]
     klsb: Option<PathBuf>,
+    /// Exact KLSB BF16 CPU expert cache budget in MiB, capped by the RAM cap. 0 disables it (default; also
+    /// STRATA_KLSB_CACHE_MB, with this flag winning).
+    #[arg(long, value_name = "MB")]
+    klsb_cache_mb: Option<u64>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
     /// (baked tensors, LoRA factors, `--cache-ram`); the mmapped model is evictable page cache and is not counted.
     #[arg(long, default_value_t = 512)]
@@ -688,6 +764,12 @@ impl Runner<'_> {
         self.expert_stats().filter(|s| s.cached)
     }
     fn finish(&mut self) -> anyhow::Result<()> {
+        let prof_wall = take_runner_wall();
+        let prof_busy = match self {
+            Runner::Cpu(_) => prof_wall,
+            Runner::Gpu(g) => g.parts().map(|p| p.cpu_time).sum(),
+            _ => Duration::ZERO,
+        };
         let st = self.expert_stats();
         if let Runner::Gpu(g) = self {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
@@ -722,6 +804,11 @@ impl Runner<'_> {
                 let kind = serve::draft_kind(serve::DraftModel::None, true);
                 say!("{kind} drafts accepted {}/{} ({:.1}%)", c.drafts.1, c.drafts.0, 100.0 * c.drafts.1 as f64 / c.drafts.0 as f64);
             }
+        }
+        if rusting_strata::model::klsb_prof::enabled() {
+            rusting_strata::model::klsb_prof_set_run(prof_wall, prof_busy);
+            say!("KLSB CPU exact profile: {}", rusting_strata::model::klsb_prof_summary());
+            rusting_strata::model::klsb_prof_print();
         }
         Ok(())
     }
@@ -809,8 +896,8 @@ impl Engine {
             self.mtp_model = Some(p);
             self.mtp_auto = true;
         }
-        // PTQ1 repacking and tokenization can start Rayon before runner gets control.
-        if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
+        // PTQ1 repacking, tokenization and KLSB preparation can start Rayon before runner gets control.
+        if (self.fast_cpu || g.klsb().is_some()) && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
             .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
             let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
@@ -1030,6 +1117,7 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        if rusting_strata::model::klsb_prof::enabled() { rusting_strata::model::klsb_prof_reset(); }
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
@@ -1041,17 +1129,25 @@ impl Engine {
             }
         }
         if let Some(side) = m.w.g.klsb() {
-            // Leave room for the GPU driver, other apps and demand-paged weights.
-            let available = memory::available_ram().unwrap_or(0).saturating_sub(6 << 30);
+            // The exact BF16 cache lives in process memory and competes with the page cache that serves the mapped
+            // Q4 file and the sidecar; keep it opt-in by default and report when the sidecar exceeds free RAM.
+            let available_now = memory::available_ram().unwrap_or(0);
             let room = self.ram_cap().unwrap_or(u64::MAX)
                 .saturating_sub(m.ram_estimate() as u64)
                 .saturating_sub((self.cache_ram as u64) << 20);
-            let mb = std::env::var("STRATA_KLSB_CACHE_MB").ok()
-                .map(|s| s.parse::<u64>().context("STRATA_KLSB_CACHE_MB must be a whole number of MiB"))
-                .transpose()?.unwrap_or(available >> 20).min(room >> 20);
-            if mb > 0 && m.cfg.n_expert > 0 {
-                side.set_expert_cache((mb << 20) as usize);
-                say!("KLSB: caching exact CPU expert weights on demand, up to {mb} MiB");
+            let side_path = self.klsb.clone().or_else(|| std::env::var_os("KALEIDOSCOPE_KLSB").filter(|p| !p.is_empty()).map(PathBuf::from));
+            let side_bytes = klsb_sidecar_bytes(side, side_path.as_deref());
+            let mb = resolve_klsb_cache_mb(self.klsb_cache_mb, std::env::var("STRATA_KLSB_CACHE_MB").ok().as_deref(), room)?;
+            let cache_bytes = if mb > 0 && m.cfg.n_expert > 0 { (mb << 20) as usize } else { 0 };
+            if cache_bytes > 0 {
+                side.set_expert_cache(cache_bytes);
+                say!("KLSB: caching exact CPU expert weights on demand, up to {mb} MiB (--klsb-cache-mb / STRATA_KLSB_CACHE_MB)");
+            }
+            rusting_strata::model::klsb_prof_set_klsb_context(side_bytes, cache_bytes as u64);
+            if available_now > 0 && side_bytes > available_now {
+                say!("warning: KLSB sidecar is {} MiB, larger than the {} MiB of available RAM: page-cache thrash is expected{}",
+                    side_bytes >> 20, available_now >> 20,
+                    if cache_bytes > 0 { "; lower --klsb-cache-mb or set STRATA_KLSB_CACHE_MB=0" } else { "" });
             }
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
@@ -1062,6 +1158,7 @@ impl Engine {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
             r => r?,
         };
+        let klsb_exact = m.w.g.klsb().is_some() && bk.as_ref().is_none_or(|b| b[0].supports_klsb());
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
         let mut v = read_calibration(model, &path, true);
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
@@ -1087,14 +1184,29 @@ impl Engine {
         let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
-        self.chunk = Some(match self.chunk {
-            Some(c) => c,
-            None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
-        });
+        let (resolved_chunk, chunk_from_cal) = resolve_chunk_arg(self.chunk, get("chunk"), klsb_exact);
+        self.chunk = Some(resolved_chunk);
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
         let aux = self.aux_model_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let cal_mtp = get("mtp").filter(|_| v["aux"].as_str() == aux.as_deref());
         if aux.is_some() && self.mtp.is_none() { self.mtp = cal_mtp; mtp_cal = cal_mtp.is_some(); }
+        // Exact KLSB runs turn on the context-lookup drafter by default so multi-token verify shares weight reads.
+        // Explicit --spec-type/--spec-default and MTP/DFlash or a draft model keep their own settings; --no-spec opts out.
+        let gpu_draft = m.cfg.dflash.is_some() || m.draft_model.is_some() || self.mtp_model.is_some() || self.draft_model.is_some();
+        let mtp_without_ngram = if let Some(df) = &m.cfg.dflash {
+            self.mtp.unwrap_or_else(|| df.block_size.saturating_sub(1).max(1))
+        } else if m.draft_model.is_some() {
+            self.mtp.unwrap_or(4)
+        } else if (self.mtp_model.is_some() || self.draft_model.is_some()) && !self.mtp_auto {
+            self.mtp.unwrap_or(1)
+        } else {
+            self.mtp.unwrap_or(cal_mtp.unwrap_or(0))
+        };
+        if klsb_auto_ngram_enabled(klsb_exact, self.spec_opt_out(), !ngram_cfg.types.is_empty(), self.parallel,
+                                   bk.is_none(), gpu_draft, mtp_without_ngram) {
+            ngram_cfg.types = vec![rusting_strata::ngram::SpecType::NgramMod];
+            say!("KLSB exact mode: ngram-mod speculative decoding enabled by default (--no-spec or STRATA_NO_SPEC=1 disables it)");
+        }
         if let Some(df) = &m.cfg.dflash {
             if self.mtp.is_none() {
                 self.mtp = Some(df.block_size.saturating_sub(1).max(1));
@@ -1115,7 +1227,7 @@ impl Engine {
         // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
         // Ryzen 9 7945HX: 14.5 tok/s on 16 threads, 11.8 on 32). The F32 reference keeps every logical core.
         let fast_cpu = self.fast_cpu && !self.gpu;
-        let threads = self.worker_threads(&v, bk.is_some() || fast_cpu);
+        let threads = self.worker_threads(&v, bk.is_some() || fast_cpu || klsb_exact);
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
             // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
@@ -1125,7 +1237,7 @@ impl Engine {
                 Err(_) => e.kv.clone(),
             };
             say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
+            e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, chunk_from_cal), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
@@ -1140,6 +1252,7 @@ impl Engine {
                 let tok = Tokenizer::from_gguf(&m.w.g).ok();
                 Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?)
             } else { None };
+            mark_runner_started();
             return Ok(Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0) }));
         };
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
@@ -1250,6 +1363,7 @@ impl Engine {
                 say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
         }
+        mark_runner_started();
         Ok(Runner::Gpu(Box::new(g)))
     }
     /// Connect to the `--rpc` workers and load the first layers on them, split with the local devices `bk` by
@@ -1287,9 +1401,14 @@ impl Engine {
         Ok((out, start, (bk.len() > 1).then(|| share[self.rpc.len()..].to_vec())))
     }
 
+    fn spec_opt_out(&self) -> bool {
+        spec_opt_out_from(self.no_spec, std::env::var("STRATA_NO_SPEC").ok().as_deref(), std::env::var("STRATA_SPEC").ok().as_deref())
+    }
     fn ngram_config(&self) -> anyhow::Result<rusting_strata::ngram::NgramConfig> {
         let mut types = rusting_strata::ngram::SpecType::parse_list(&self.spec_type)?;
-        if self.spec_default && types.is_empty() {
+        if self.spec_opt_out() {
+            types.clear();
+        } else if self.spec_default && types.is_empty() {
             types = vec![rusting_strata::ngram::SpecType::NgramMod];
         }
         anyhow::ensure!((1..=rusting_strata::cpu_worker::TMAX - 1).contains(&self.spec_draft_n_max),
@@ -1548,7 +1667,7 @@ fn physical_cores() -> Option<usize> {
         unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
         let mut buf = vec![0u8; len as usize];
         if len > 0 && unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } != 0 {
-            groups = count_info_records(&buf[..(len as usize).min(buf.len())]);
+            groups = physical_core_count_from_info(&buf[..(len as usize).min(buf.len())]);
         }
     }
     #[cfg(target_os = "macos")]
@@ -1567,7 +1686,7 @@ fn physical_cores() -> Option<usize> {
 }
 
 /// Records in a `GetLogicalProcessorInformationEx` buffer: each starts with its relationship and its size (two u32).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 fn count_info_records(buf: &[u8]) -> usize {
     let (mut off, mut n) = (0, 0);
     while let Some(size) = buf.get(off + 4..off + 8).map(|b| u32::from_ne_bytes(b.try_into().unwrap()) as usize) {
@@ -1576,6 +1695,27 @@ fn count_info_records(buf: &[u8]) -> usize {
         n += 1;
     }
     n
+}
+
+/// Physical cores in a `GetLogicalProcessorInformationEx(RelationProcessorCore)` buffer. On a hybrid CPU
+/// (Intel 12th gen and later, e.g. 8 P-cores + 4 E-cores on an i7-12700KF) records carry `EfficiencyClass`
+/// at byte 9 of each `PROCESSOR_RELATIONSHIP`; the highest class is the performance cores, so default worker
+/// pools prefer those instead of also scheduling memory-bound work onto the slower E-cores. Non-hybrid buffers
+/// return the physical core count as before.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn physical_core_count_from_info(buf: &[u8]) -> usize {
+    let mut classes = [0usize; 256];
+    let (mut off, mut total) = (0usize, 0usize);
+    while let Some(size) = buf.get(off + 4..off + 8).map(|b| u32::from_ne_bytes(b.try_into().unwrap()) as usize) {
+        if size < 8 { break; }
+        let eff = buf.get(off + 9).copied().unwrap_or(0) as usize;
+        if off + 9 < buf.len() { classes[eff] += 1; total += 1; }
+        off += size;
+    }
+    if total == 0 { return 0; }
+    let distinct = classes.iter().filter(|&&n| n > 0).count();
+    if distinct <= 1 { return total; }
+    classes.iter().rposition(|&n| n > 0).map_or(total, |i| classes[i])
 }
 
 /// Distinct `thread_siblings_list` values under `dir` (one per physical core).
@@ -7891,6 +8031,25 @@ mod flag_tests {
         assert_eq!(super::count_info_records(&[0; 16]), 0);  // a zero size ends the walk
     }
 
+    #[test]
+    fn hybrid_processor_info_returns_the_performance_cores() {
+        // Eight performance cores with EfficiencyClass 1 and four efficiency cores with class 0 (i7-12700KF).
+        let mut buf = Vec::new();
+        for eff in [1u8; 8].into_iter().chain([0u8; 4]) {
+            let mut r = vec![0u8; 48];
+            r[4..8].copy_from_slice(&48u32.to_ne_bytes());
+            r[8] = u8::from(eff == 1);
+            r[9] = eff;
+            buf.extend(r);
+        }
+        assert_eq!(super::physical_core_count_from_info(&buf), 8);
+        // A uniform non-hybrid buffer keeps every physical core.
+        let rec = |eff: u8| { let mut r = vec![0u8; 48]; r[4..8].copy_from_slice(&48u32.to_ne_bytes()); r[9] = eff; r };
+        let uniform: Vec<u8> = (0..6).flat_map(|_| rec(0)).collect();
+        assert_eq!(super::physical_core_count_from_info(&uniform), 6);
+        assert_eq!(super::physical_core_count_from_info(&[]), 0);
+    }
+
     /// An MTP depth wins only when its decode beats every lower depth measured; a prefill swing cannot carry it.
     #[test]
     fn calibrate_keeps_mtp_depths_the_decode_backs() {
@@ -8805,6 +8964,53 @@ mod spec_cli_tests {
         assert_eq!(e.spec_draft_p_min, Some(0.3));
         assert!(parse_engine(&["--spec-ngram-mod-n-match", "0"]).ngram_config().is_err());
         assert!(parse_engine(&["--spec-ngram-cache-n-draft", "0"]).ngram_config().is_err());
+    }
+
+    #[test]
+    fn no_spec_opts_out_and_klsb_defaults_enable_ngram_mod() {
+        assert!(parse_engine(&["--no-spec"]).no_spec);
+        assert!(parse_engine(&["--spec-default", "--no-spec"]).ngram_config().unwrap().types.is_empty());
+        assert!(parse_engine(&["--spec-type", "ngram-mod", "--no-spec"]).ngram_config().unwrap().types.is_empty());
+
+        assert!(super::spec_opt_out_from(true, None, None));
+        assert!(super::spec_opt_out_from(false, Some("1"), None));
+        assert!(super::spec_opt_out_from(false, None, Some("0")));
+        assert!(!super::spec_opt_out_from(false, Some("0"), Some("1")));
+
+        // Exact KLSB CPU mode turns ngram-mod on by default; opt-out, explicit types, parallel slots and
+        // active MTP/DFlash keep it off.
+        assert!(super::klsb_auto_ngram_enabled(true, false, false, 1, true, false, 0));
+        assert!(super::klsb_auto_ngram_enabled(true, false, false, 1, false, false, 0));
+        assert!(!super::klsb_auto_ngram_enabled(true, true, false, 1, true, false, 0));
+        assert!(!super::klsb_auto_ngram_enabled(true, false, true, 1, true, false, 0));
+        assert!(!super::klsb_auto_ngram_enabled(true, false, false, 2, true, false, 0));
+        assert!(!super::klsb_auto_ngram_enabled(true, false, false, 1, false, true, 0));
+        assert!(!super::klsb_auto_ngram_enabled(true, false, false, 1, false, false, 2));
+        assert!(!super::klsb_auto_ngram_enabled(false, false, false, 1, true, false, 0));
+    }
+
+    #[test]
+    fn klsb_cache_budget_defaults_off_and_accepts_overrides() {
+        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30).unwrap(), 0);
+        assert_eq!(super::resolve_klsb_cache_mb(None, Some("0"), 8 << 30).unwrap(), 0);
+        assert_eq!(super::resolve_klsb_cache_mb(None, Some("1024"), 8 << 30).unwrap(), 1024);
+        assert_eq!(super::resolve_klsb_cache_mb(Some(2048), Some("512"), 8 << 30).unwrap(), 2048);
+        assert_eq!(super::resolve_klsb_cache_mb(Some(4096), None, 1024 << 20).unwrap(), 1024);
+        assert!(super::resolve_klsb_cache_mb(None, Some("lots"), 8 << 30).is_err());
+        assert_eq!(parse_engine(&["--klsb-cache-mb", "0"]).klsb_cache_mb, Some(0));
+        assert_eq!(parse_engine(&[]).klsb_cache_mb, None);
+    }
+
+    #[test]
+    fn klsb_chunk_defaults_to_64_and_explicit_or_small_calibration_wins() {
+        use super::ChunkArg;
+        assert_eq!(super::resolve_chunk_arg(None, None, true), (ChunkArg::Fixed(64), false));
+        assert_eq!(super::resolve_chunk_arg(None, Some(4096), true), (ChunkArg::Fixed(64), false));
+        assert_eq!(super::resolve_chunk_arg(None, Some(32), true), (ChunkArg::Fixed(32), true));
+        assert_eq!(super::resolve_chunk_arg(None, Some(4096), false), (ChunkArg::Fixed(4096), true));
+        assert_eq!(super::resolve_chunk_arg(None, None, false), (ChunkArg::Fixed(4096), false));
+        assert_eq!(super::resolve_chunk_arg(Some(ChunkArg::Fixed(512)), Some(64), true), (ChunkArg::Fixed(512), false));
+        assert_eq!(super::resolve_chunk_arg(Some(ChunkArg::Dynamic), None, true), (ChunkArg::Dynamic, false));
     }
 }
 

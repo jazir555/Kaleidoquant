@@ -47,6 +47,13 @@ pub mod klsb_prof {
     pub static RECONSTRUCT_ROWS_MOE: AtomicU64 = AtomicU64::new(0);
     pub static RECONSTRUCT_ELEMS_MOE: AtomicU64 = AtomicU64::new(0);
     pub static RECONSTRUCT_NS_MOE: AtomicU64 = AtomicU64::new(0);
+    pub static FILL_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static FILL_ELEMS: AtomicU64 = AtomicU64::new(0);
+    pub static FILL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static CPU_WALL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static CPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+    pub static SIDECAR_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static CACHE_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static THREADS_MAX: AtomicU64 = AtomicU64::new(0);
 
     #[inline] pub fn record_threads() { THREADS_MAX.fetch_max(rayon::current_num_threads().max(1) as u64, Relaxed); }
@@ -84,21 +91,72 @@ pub mod klsb_prof {
         MOE_NS.fetch_add(d.as_nanos() as u64, Relaxed);
     }
     #[inline] pub fn add_moe_rows(rows: usize) { MOE_ROWS.fetch_add(rows as u64, Relaxed); }
+    #[inline] pub fn add_fill(elems: usize, d: Duration) {
+        FILL_CALLS.fetch_add(1, Relaxed);
+        FILL_ELEMS.fetch_add(elems as u64, Relaxed);
+        FILL_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    pub fn set_run(wall: Duration, busy: Duration) {
+        CPU_WALL_NS.store(wall.as_nanos() as u64, Relaxed);
+        CPU_BUSY_NS.store(busy.as_nanos() as u64, Relaxed);
+    }
+    pub fn set_klsb_context(sidecar_bytes: u64, cache_budget_bytes: u64) {
+        SIDECAR_BYTES.store(sidecar_bytes, Relaxed);
+        CACHE_BUDGET_BYTES.store(cache_budget_bytes, Relaxed);
+    }
+    fn shares() -> (f64, f64, f64) {
+        let wall = CPU_WALL_NS.load(Relaxed);
+        let exact = DENSE_MV_NS.load(Relaxed)
+            .saturating_add(DENSE_MM_NS.load(Relaxed))
+            .saturating_add(MOE_NS.load(Relaxed));
+        let busy = CPU_BUSY_NS.load(Relaxed);
+        if wall == 0 { return (0.0, 0.0, 0.0); }
+        (exact as f64 / wall as f64, busy as f64 / wall as f64, wall as f64 / 1e6)
+    }
+    pub fn summary() -> String {
+        let (exact_share, busy_share, wall_ms) = shares();
+        let busy_ms = CPU_BUSY_NS.load(Relaxed) as f64 / 1e6;
+        let wait_ms = (wall_ms - busy_ms).max(0.0);
+        format!(
+            "cpu_exact_share={:.1}% (dense+moe timers), cpu_busy_share={:.1}%, cpu wall_ms={:.1} busy_ms={:.1} wait_ms={:.1}, sidecar {} MiB, cache budget {} MiB",
+            100.0 * exact_share, 100.0 * busy_share, wall_ms, busy_ms, wait_ms,
+            SIDECAR_BYTES.load(Relaxed) >> 20, CACHE_BUDGET_BYTES.load(Relaxed) >> 20,
+        )
+    }
 
     pub fn dump() -> String {
         let ms = |ns: u64| ns as f64 / 1e6;
+        let wall_ms = CPU_WALL_NS.load(Relaxed) as f64 / 1e6;
+        let busy_ms = CPU_BUSY_NS.load(Relaxed) as f64 / 1e6;
+        let wait_ms = (wall_ms - busy_ms).max(0.0);
+        let (exact_share, busy_share, _) = shares();
+        let fill_ns = FILL_NS.load(Relaxed);
+        let dense_mv_ns = DENSE_MV_NS.load(Relaxed);
+        let dense_mm_ns = DENSE_MM_NS.load(Relaxed);
+        let moe_ns = MOE_NS.load(Relaxed);
+        let dot_ns = dense_mv_ns
+            .saturating_add(dense_mm_ns.saturating_sub(fill_ns.min(dense_mm_ns)))
+            .saturating_add(moe_ns);
+        let reconstruct_ns = RECONSTRUCT_NS.load(Relaxed).saturating_add(RECONSTRUCT_NS_MOE.load(Relaxed));
         format!(
             "klsb_prof enabled={} threads_max={}\n\
              dense_mv calls={} rows={} elems={} time_ms={:.3}\n\
              dense_mm calls={} tokens={} rows={} elems={} time_ms={:.3}\n\
              moe calls={} groups={} pairs={} rows={} elems={} time_ms={:.3}\n\
-             reconstruct all_rows={} all_elems={} all_time_ms={:.3} | moe_rows={} moe_elems={} moe_time_ms={:.3}",
+             reconstruct all_rows={} all_elems={} all_time_ms={:.3} | moe_rows={} moe_elems={} moe_time_ms={:.3}\n\
+             fill calls={} elems={} time_ms={:.3}\n\
+             timers dot_ms={:.3} reconstruct_ms={:.3} fill_ms={:.3} exact_share={:.4} cpu_busy_share={:.4}\n\
+             cpu wall_ms={:.3} busy_ms={:.3} wait_ms={:.3} sidecar_mb={} cache_budget_mb={} cache_hits=na cache_misses=na",
             *ENABLED, THREADS_MAX.load(Relaxed),
-            DENSE_MV_CALLS.load(Relaxed), DENSE_MV_ROWS.load(Relaxed), DENSE_MV_ELEMS.load(Relaxed), ms(DENSE_MV_NS.load(Relaxed)),
-            DENSE_MM_CALLS.load(Relaxed), DENSE_MM_TOKENS.load(Relaxed), DENSE_MM_ROWS.load(Relaxed), DENSE_MM_ELEMS.load(Relaxed), ms(DENSE_MM_NS.load(Relaxed)),
-            MOE_CALLS.load(Relaxed), MOE_GROUPS.load(Relaxed), MOE_PAIRS.load(Relaxed), MOE_ROWS.load(Relaxed), MOE_ELEMS.load(Relaxed), ms(MOE_NS.load(Relaxed)),
+            DENSE_MV_CALLS.load(Relaxed), DENSE_MV_ROWS.load(Relaxed), DENSE_MV_ELEMS.load(Relaxed), ms(dense_mv_ns),
+            DENSE_MM_CALLS.load(Relaxed), DENSE_MM_TOKENS.load(Relaxed), DENSE_MM_ROWS.load(Relaxed), DENSE_MM_ELEMS.load(Relaxed), ms(dense_mm_ns),
+            MOE_CALLS.load(Relaxed), MOE_GROUPS.load(Relaxed), MOE_PAIRS.load(Relaxed), MOE_ROWS.load(Relaxed), MOE_ELEMS.load(Relaxed), ms(moe_ns),
             RECONSTRUCT_ROWS.load(Relaxed), RECONSTRUCT_ELEMS.load(Relaxed), ms(RECONSTRUCT_NS.load(Relaxed)),
             RECONSTRUCT_ROWS_MOE.load(Relaxed), RECONSTRUCT_ELEMS_MOE.load(Relaxed), ms(RECONSTRUCT_NS_MOE.load(Relaxed)),
+            FILL_CALLS.load(Relaxed), FILL_ELEMS.load(Relaxed), ms(fill_ns),
+            ms(dot_ns), ms(reconstruct_ns), ms(fill_ns), exact_share, busy_share,
+            wall_ms, busy_ms, wait_ms,
+            SIDECAR_BYTES.load(Relaxed) >> 20, CACHE_BUDGET_BYTES.load(Relaxed) >> 20,
         )
     }
     pub fn print() { eprintln!("{}", dump()); }
@@ -106,7 +164,8 @@ pub mod klsb_prof {
         for c in [&DENSE_MV_CALLS, &DENSE_MV_ROWS, &DENSE_MV_ELEMS, &DENSE_MV_NS, &DENSE_MM_CALLS, &DENSE_MM_TOKENS,
                   &DENSE_MM_ROWS, &DENSE_MM_ELEMS, &DENSE_MM_NS, &RECONSTRUCT_ROWS, &RECONSTRUCT_ELEMS, &RECONSTRUCT_NS,
                   &MOE_CALLS, &MOE_GROUPS, &MOE_PAIRS, &MOE_TOKENS, &MOE_ROWS, &MOE_ELEMS, &MOE_NS,
-                  &RECONSTRUCT_ROWS_MOE, &RECONSTRUCT_ELEMS_MOE, &RECONSTRUCT_NS_MOE, &THREADS_MAX] {
+                  &RECONSTRUCT_ROWS_MOE, &RECONSTRUCT_ELEMS_MOE, &RECONSTRUCT_NS_MOE, &FILL_CALLS, &FILL_ELEMS, &FILL_NS,
+                  &CPU_WALL_NS, &CPU_BUSY_NS, &SIDECAR_BYTES, &CACHE_BUDGET_BYTES, &THREADS_MAX] {
             c.store(0, Relaxed);
         }
     }
@@ -115,6 +174,9 @@ pub mod klsb_prof {
 pub fn klsb_prof_dump() -> String { klsb_prof::dump() }
 pub fn klsb_prof_print() { klsb_prof::print(); }
 pub fn klsb_prof_reset() { klsb_prof::reset(); }
+pub fn klsb_prof_summary() -> String { klsb_prof::summary() }
+pub fn klsb_prof_set_run(wall: std::time::Duration, busy: std::time::Duration) { klsb_prof::set_run(wall, busy); }
+pub fn klsb_prof_set_klsb_context(sidecar_bytes: u64, cache_budget_bytes: u64) { klsb_prof::set_klsb_context(sidecar_bytes, cache_budget_bytes); }
 
 #[inline]
 fn bf16_round_into(src: &[f32], dst: &mut [f32]) {
@@ -156,7 +218,9 @@ fn klsb_matmul_core<F: FnOnce(&mut [f32]), W: Fn(usize, usize, f32) + Sync>(
     KLSB_MM_SCRATCH.with(|cell| {
         let mut xr_guard = cell.borrow_mut();
         xr_guard.resize(n * cols, 0.0);
+        let fill_t0 = prof.then(std::time::Instant::now);
         fill_xr(&mut xr_guard[..]);
+        if let Some(t0) = fill_t0 { klsb_prof::add_fill(n * cols, t0.elapsed()); }
         let xr: &[f32] = &xr_guard[..];
         let block = if n >= 8 { 16usize } else { 32usize };
         let nblocks = rows.div_ceil(block);

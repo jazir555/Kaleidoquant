@@ -552,6 +552,50 @@ pub fn will_need(p: usize, n: usize) {
 /// Bytes of the GGUF files this process has mapped now.
 static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Bytes of read-only KLSB sidecar mappings currently held by the process.
+static SIDECAR_MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Advice for a read-only KLSB sidecar mapping: large-page preference where supported and
+/// random-access readahead (records are addressed by block index). Best-effort and a no-op on
+/// non-Linux platforms.
+pub fn advise_sidecar_mapping(b: &[u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        let a = (b.as_ptr() as usize + 4095) & !4095;
+        let e = (b.as_ptr() as usize + b.len()) & !4095;
+        if e > a {
+            // MADV_HUGEPAGE (14), MADV_RANDOM (1), MADV_DONTDUMP (16) — "sealed" against core dumps.
+            madvise(a, e - a, 14);
+            madvise(a, e - a, 1);
+            madvise(a, e - a, 16);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = b;
+    }
+}
+
+/// Count bytes of a mapped KLSB sidecar toward the process RAM policy.
+pub fn sidecar_mapped_add(n: usize) {
+    SIDECAR_MAPPED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Remove bytes of an unmapped KLSB sidecar from the RAM policy count.
+pub fn sidecar_mapped_sub(n: usize) {
+    let n = n as u64;
+    let _ = SIDECAR_MAPPED.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |cur| Some(cur.saturating_sub(n)),
+    );
+}
+
+/// Bytes of read-only KLSB sidecar mappings held now.
+pub fn sidecar_mapped_bytes() -> u64 {
+    SIDECAR_MAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Cached host RAM budget (total RAM capped by available RAM at first check, read once before model pages load).
 pub(crate) fn ram_budget() -> Option<u64> {
     static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -563,6 +607,11 @@ pub fn mapped_bytes() -> u64 {
     MAPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Bytes of mapped GGUF files plus mapped KLSB sidecars (the total RAM-relevant mapping count).
+pub fn total_mapped_bytes() -> u64 {
+    mapped_bytes().saturating_add(sidecar_mapped_bytes())
+}
+
 /// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
 /// a no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read
 /// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
@@ -571,7 +620,7 @@ pub fn fits_ram() -> bool {
     match std::env::var("STRATA_PRELOAD").ok().as_deref() {
         Some("0") => false,
         Some(_) => true,
-        None => ram_budget().is_some_and(|t| mapped_bytes().saturating_add(4 << 30) <= t),
+        None => ram_budget().is_some_and(|t| total_mapped_bytes().saturating_add(4 << 30) <= t),
     }
 }
 
@@ -1035,7 +1084,9 @@ static PRELOADING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// nothing. False until then, and always when the model does not fit in RAM.
 pub fn preloaded() -> bool {
     static FITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0 && *FITS.get_or_init(fits_ram)
+    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && *FITS.get_or_init(fits_ram)
+        && (sidecar_mapped_bytes() == 0 || fits_ram())
 }
 
 /// Drops the whole pages of `b` (MADV_DONTNEED): bytes now on the GPU, whose host copy competes with the experts that

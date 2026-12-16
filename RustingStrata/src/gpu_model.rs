@@ -5496,6 +5496,7 @@ impl<'a> GpuModel<'a> {
                     let [(wg, sg), (wu, su), (wd, sd)] = cache.mat_addrs(lx);
                     let [(rg, ig, _), (ru, iu, _), (rd, id_idx, _)] = cache.side_addrs(lx);
                     let (kl_g, kl_u, kl_d) = (mg.has_klsb_side(), mu.has_klsb_side(), md.has_klsb_side());
+                    let (dec_g, dec_u, dec_d) = (mg.decoded_bf16(), mu.decoded_bf16(), md.decoded_bf16());
                     let slots = self.slots.addr();
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();
@@ -5579,15 +5580,31 @@ impl<'a> GpuModel<'a> {
                         && shared.as_ref().is_some_and(|s| !s.down.ty.float_x() && !s.down.has_klsb());
                     g.batch(&mut || {
                         if kl_g || kl_u {
-                            if kl_g {
-                                g.moe_gemv_klsb(mg.ty, mg.rows, mg.cols, wg, sg, rg, ig, slots, kt, hx, ne, k, p("ge"), mg.scale)?;
+                            if dec_g && dec_u && (mg.rows, mg.cols) == (mu.rows, mu.cols)
+                                && mg.scale.to_bits() == mu.scale.to_bits()
+                            {
+                                let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
+                                g.moe_gemv_klsb(GgmlType::BF16, mg.rows, mg.cols, wg, sg, pair.0 as u64, pair.1 as u64,
+                                    slots, kt, hx, ne, k, p("ge"), mg.scale)?;
                             } else {
-                                g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;
-                            }
-                            if kl_u {
-                                g.moe_gemv_klsb(mu.ty, mu.rows, mu.cols, wu, su, ru, iu, slots, kt, hx, ne, k, p("ue"), mu.scale)?;
-                            } else {
-                                g.moe_gemv(mu.ty, mu.rows, mu.cols, wu, su, slots, kt, hx, ne, k, p("ue"), None, p("hq"))?;
+                                if kl_g {
+                                    if dec_g {
+                                        g.moe_gemv_klsb(GgmlType::BF16, mg.rows, mg.cols, wg, sg, 0, 0, slots, kt, hx, ne, k, p("ge"), mg.scale)?;
+                                    } else {
+                                        g.moe_gemv_klsb(mg.ty, mg.rows, mg.cols, wg, sg, rg, ig, slots, kt, hx, ne, k, p("ge"), mg.scale)?;
+                                    }
+                                } else {
+                                    g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;
+                                }
+                                if kl_u {
+                                    if dec_u {
+                                        g.moe_gemv_klsb(GgmlType::BF16, mu.rows, mu.cols, wu, su, 0, 0, slots, kt, hx, ne, k, p("ue"), mu.scale)?;
+                                    } else {
+                                        g.moe_gemv_klsb(mu.ty, mu.rows, mu.cols, wu, su, ru, iu, slots, kt, hx, ne, k, p("ue"), mu.scale)?;
+                                    }
+                                } else {
+                                    g.moe_gemv(mu.ty, mu.rows, mu.cols, wu, su, slots, kt, hx, ne, k, p("ue"), None, p("hq"))?;
+                                }
                             }
                         } else if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
                             let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
@@ -5635,7 +5652,11 @@ impl<'a> GpuModel<'a> {
                         g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
                     }
                     if kl_d {
-                        g.moe_gemv_klsb(md.ty, md.rows, md.cols, wd, sd, rd, id_idx, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
+                        if dec_d {
+                            g.moe_gemv_klsb(GgmlType::BF16, md.rows, md.cols, wd, sd, 0, 0, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
+                        } else {
+                            g.moe_gemv_klsb(md.ty, md.rows, md.cols, wd, sd, rd, id_idx, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
+                        }
                         if self.dense_pf.is_some() && mb != 0 && nt <= 4 {
                             self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?;
                         }

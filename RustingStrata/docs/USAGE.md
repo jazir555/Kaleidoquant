@@ -155,7 +155,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--backend NAME` | `cuda` if it loads, else `vulkan` | `cuda`, `vulkan` or `hip` (AMD through ROCm, see [HIP.md](HIP.md)). |
 | `--device LIST` | `0` | GPU index, or several. See [Several GPUs](#several-gpus). |
 | `--fast-cpu` | off | Without `--gpu`: a faster CPU path, for a machine without a usable GPU. |
-| `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu` and `--fast-cpu` runs count physical cores (Linux, Windows and macOS), other runs logical ones. |
+| `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu`, `--fast-cpu` and KLSB exact runs count physical cores (Linux, Windows and macOS); on hybrid CPUs (Intel 12th gen and later) Windows selects the performance cores, e.g. 8 P-cores rather than 12 physical cores on an i7-12700KF. Use `--threads 8` to pin the count explicitly. Other CPU reference runs count logical cores. |
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
@@ -181,6 +181,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
+| `--klsb-cache-mb MB` | 0 (off) | Exact KLSB BF16 CPU expert cache budget in MiB, capped by the `--max-ram`/`--ram-margin` room. `0` disables it; `STRATA_KLSB_CACHE_MB` does the same when the flag is absent (the flag wins). See [KLSB.md](KLSB.md). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -334,13 +335,14 @@ flags work with the Qwen-family models only.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--chunk N`, `--chunk dynamic` | calibrated, else 4096; `dynamic` rests at `STRATA_CHUNK_MIN` (256) | Prefill chunk in tokens (GPU). `dynamic` lets each prompt take the buffer it needs out of the expert arena. |
+| `--chunk N`, `--chunk dynamic` | calibrated, else 4096; KLSB exact runs default to 64; `dynamic` rests at `STRATA_CHUNK_MIN` (256) | Prefill chunk in tokens (GPU). `dynamic` lets each prompt take the buffer it needs out of the expert arena. An explicit `--chunk` always wins. |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
 | `--mtp [N]` | calibrated, else 0 | Drafts N tokens a step with the model's MTP head. |
 | `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
 | `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
 | `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |
 | `--spec-default` | off | Parent-compatible ngram-mod defaults: enables `ngram-mod` when `--spec-type` is `none` and uses n_match 24, n_min 48, n_max 64. |
+| `--no-spec` | off | Disables context-lookup speculative decoding, including the automatic KLSB exact `ngram-mod` default. Also `STRATA_NO_SPEC=1` (or `STRATA_SPEC=0`). MTP/DFlash keep their own flags. |
 | `--spec-draft-n-max N` | 16 | `--spec-type`: most draft tokens checked per step. Applies to suffix/ngram-simple/map drafters; ngram-mod and ngram-cache use their own caps below. |
 | `--spec-ngram-size-n N`, `--spec-ngram-size-m N`, `--spec-ngram-min-hits N` | 12, 48, 1 | `--spec-type`: key length, draft window, hits before drafting (ngram-simple, ngram-map-k/k4v). |
 | `--spec-ngram-mod-n-min N`, `--spec-ngram-mod-n-max N`, `--spec-ngram-mod-n-match N` | 48, 64, 24 | ngram-mod minimum chain to propose, maximum chain and lookup length. Not tied to `--spec-ngram-size-n` or `--spec-draft-n-max`; the verifier still caps a step at 16 tokens. |
@@ -358,6 +360,11 @@ flags work with the Qwen-family models only.
 - `--chunk`: without the flag, a GPU load that runs out of VRAM halves the chunk down to 512 and says so. With a fixed
   `--chunk N` the load fails. A model that cannot hold the arena loads a fixed 4096 instead (and halves that on the same
   retry); a `dynamic` load that still runs out of VRAM halves `STRATA_CHUNK_MAX` first, down to `STRATA_CHUNK_MIN`.
+- KLSB exact runs default to a 64-token prefill chunk when `--chunk` is absent (a calibrated chunk is used only when it
+  is 64 or smaller). The smaller prefill scratch leaves VRAM for more expert slots, while full prompt results are
+  unchanged; pass `--chunk N` to override. On a 12 GB card the default 4096-token scratch took 1347 MB; with
+  `--chunk 64` the expert slot count/hit rate improved from 760 slots / 54.2% to 960 slots / 64.8% in the survey,
+  about +5-11% decode.
 - `--chunk dynamic`: one arena holds the expert pools from its start and the prompt's buffer at its top, so the VRAM a
   prompt does not use stays with the experts (6180 slots resident against 6060 with `--chunk 2048` on a 16 GB card). A
   prompt longer than the buffer hands the coldest experts to a host buffer, page-locked where the backend registers it
@@ -395,6 +402,11 @@ flags work with the Qwen-family models only.
   the sampler) both work, drafts are capped by the request's remaining token budget, and a verify keeps the accepted
   prefix and rolls back the rest. MTP, DFlash/DSpark and standalone draft models remain GPU-only (Inkling 2 also
   shares the GPU-only drafting rule).
+- Exact KLSB runs (`--klsb` or `KALEIDOSCOPE_KLSB`, on the CPU exact runner or a KLSB-capable GPU backend) enable
+  `ngram-mod` speculation with the parent defaults when no `--spec-type` is given, so each verify shares CPU expert
+  weight reads across tokens. `--no-spec` or `STRATA_NO_SPEC=1` (also `STRATA_SPEC=0`) turns the automatic default
+  off. Explicit `--spec-type`/`--spec-default` still win, and MTP/DFlash/standalone draft runs keep their own
+  drafting behavior. Greedy and sampled token distributions are unchanged.
 - Auxiliary GGUFs (`--mtp-model`, `--draft-model`, mmproj) open without attaching `--klsb`/`KALEIDOSCOPE_KLSB`; the
   sidecar belongs to the target model only.
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
@@ -720,6 +732,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per CPU prefill/verify chunk (default 32; also the batch size of CPU N-gram speculative verify). |
+| `STRATA_NO_SPEC=1`, `STRATA_SPEC=0` | Disables context-lookup speculation, including the automatic KLSB exact `ngram-mod` default; same as `--no-spec`. Explicit `--spec-type` is ignored when set; MTP/DFlash are unchanged. |
+| `STRATA_KLSB_CACHE_MB=N` | Exact KLSB BF16 CPU expert cache budget in MiB within the host RAM cap; default `0` (disabled). `--klsb-cache-mb N` wins over the environment; `0` disables it. Sidecar file sizes larger than available RAM print a warning. |
+| `STRATA_KLSB_PROF=1` | Prints the CPU exact KLSB profile at runner finish (`klsb_prof`, `dense_mv`/`dense_mm`/`moe`/`reconstruct`/`fill`, dot time, CPU busy/wait split and CPU exact share) alongside the existing `klsb_gpu_prof` line. |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |

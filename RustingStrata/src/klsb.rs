@@ -16,11 +16,41 @@ pub(crate) mod experts;
 
 const MAGIC: &[u8; 4] = b"KLSB";
 const VERSION: u32 = 2;
+const VERSION_V4: u32 = 4;
 const HEADER_BYTES: usize = 20;
 const BLOCK_ELEMS: u64 = 256;
 const REC_FIXED: usize = 32 + 256;
+const V4_REC_FIXED: usize = 256;
 const Q4_0_BLOCK_BYTES: usize = 18;
 const Q4_0_ELEMS: u64 = 32;
+
+/// A validated v4 record view for one 256-element block.
+#[derive(Clone, Copy)]
+struct V4BlockCtx {
+    esc_bmp: [u8; 32],
+    q0_count: usize,
+    exc_count: usize,
+    lo_ptr: *const u8,
+    lo_len: usize,
+    pool_ptr: *const u8,
+    pool_len: usize,
+}
+
+impl V4BlockCtx {
+    #[inline]
+    fn escaped_mask_byte(&self, b: usize) -> u32 {
+        self.esc_bmp[b] as u32
+    }
+
+    #[inline]
+    fn has_escape_range(&self, byte_start: usize, byte_count: usize) -> bool {
+        let mut v = 0u32;
+        for i in 0..byte_count {
+            v |= self.esc_bmp[byte_start + i] as u32;
+        }
+        v != 0
+    }
+}
 
 thread_local! {
     /// Reused fallback row reconstruction and BF16-rounding buffers (no per-row heap allocation).
@@ -57,6 +87,12 @@ struct AnchorLut {
     /// into a broadcast 16-byte pool load. Non-escaped lanes carry 0x80 so `pshufb` zeroes them
     /// and `cmpgt(idx, -1)` yields their escape mask.
     shuf: Box<[[u8; 16]]>,
+    /// v4 compact-lo expansion plan indexed by an 8-lane MSB-first escape mask byte:
+    /// the low 8 bytes give each lane's compact-lo source index (0x80 for escaped lanes),
+    /// the high 8 bytes are zero. Two rows combined with `punpcklqdq` expand 16 lanes.
+    lo_idx: Box<[[u8; 16]]>,
+    /// Bit-reverse within a byte (movemask lane order -> v2/v4 MSB-first bitmap order).
+    rev8: [u8; 256],
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -79,17 +115,31 @@ fn anchor_lut() -> &'static AnchorLut {
             onehot[lane * 32 + 2 * lane + 1] = 0xFF;
         }
         let mut shuf = vec![[0x80u8; 16]; 256].into_boxed_slice();
+        let mut lo_idx = vec![[0u8; 16]; 256].into_boxed_slice();
+        let mut rev8 = [0u8; 256];
         for b in 0..256usize {
             let mut rank = 0u8;
+            let mut nonrank = 0u8;
             for lane in 0..8usize {
                 if (b >> (7 - lane)) & 1 != 0 {
                     shuf[b][2 * lane] = rank * 2;
                     shuf[b][2 * lane + 1] = rank * 2 + 1;
+                    lo_idx[b][lane] = 0x80;
                     rank += 1;
+                } else {
+                    lo_idx[b][lane] = nonrank;
+                    nonrank += 1;
                 }
             }
+            let mut r = 0u8;
+            for bit in 0..8u8 {
+                if b & (1usize << bit) != 0 {
+                    r |= 1u8 << (7 - bit);
+                }
+            }
+            rev8[b] = r;
         }
-        AnchorLut { rows, onehot, shuf }
+        AnchorLut { rows, onehot, shuf, lo_idx, rev8 }
     })
 }
 
@@ -121,24 +171,24 @@ fn has_klsb_avx512() -> bool {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt")]
 #[inline]
-unsafe fn patch_escapes_avx2(
+unsafe fn patch_escapes_masks_avx2(
     bits: __m256i,
-    recp: *const u8,
-    local_half: usize,
+    mm0: u32,
+    mm1: u32,
+    poolp: *const u8,
     rank: &mut usize,
-    pool_room: usize,
+    pool_len: usize,
     lut_shuf: *const [u8; 16],
     onehot: *const u8,
 ) -> __m256i {
     unsafe {
-        let bbyte = local_half >> 3;
-        let mm0 = *recp.add(bbyte) as u32;
-        let mm1 = *recp.add(bbyte + 1) as u32;
+        if (mm0 | mm1) == 0 {
+            return bits;
+        }
         let pop0 = mm0.count_ones();
         let pop1 = mm1.count_ones();
         let c = (pop0 + pop1) as usize;
-        let poolp = recp.add(REC_FIXED);
-        if c <= 8 && 2 * *rank + 16 <= pool_room {
+        if c <= 8 && 2 * *rank + 16 <= pool_len {
             let poolv128 = _mm_loadu_si128(poolp.add(2 * *rank) as *const __m128i);
             let idx0 = _mm_loadu_si128(lut_shuf.add(mm0 as usize) as *const __m128i);
             let idx1 = _mm_add_epi8(
@@ -177,6 +227,31 @@ unsafe fn patch_escapes_avx2(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn patch_escapes_avx2(
+    bits: __m256i,
+    recp: *const u8,
+    local_half: usize,
+    rank: &mut usize,
+    pool_room: usize,
+    lut_shuf: *const [u8; 16],
+    onehot: *const u8,
+) -> __m256i {
+    unsafe {
+        let bbyte = local_half >> 3;
+        let mm0 = *recp.add(bbyte) as u32;
+        let mm1 = *recp.add(bbyte + 1) as u32;
+        if (mm0 | mm1) == 0 {
+            return bits;
+        }
+        patch_escapes_masks_avx2(
+            bits, mm0, mm1, recp.add(REC_FIXED), rank, pool_room, lut_shuf, onehot,
+        )
+    }
+}
+
 /// Reconstruct 16 exact BF16 bit patterns for one 16-element half of a 32-group.
 ///
 /// `idx_bytes` holds the 16 Q4 nibble indices (0..15) as bytes, `tlo`/`thi` are the scale's
@@ -211,6 +286,65 @@ unsafe fn decode_half_avx2(
         let sign_op = _mm256_or_si256(anchor, _mm256_set1_epi16(1));
         let bits = _mm256_add_epi16(anchor, _mm256_sign_epi16(off16, sign_op));
         patch_escapes_avx2(bits, recp, local_half, rank, pool_room, lut_shuf, onehot)
+    }
+}
+
+/// Decode 16 exact BF16 bit patterns of one 16-element half from a validated v4 block view.
+///
+/// Escapes come from the Q4 q==0 base mask plus the sparse exception table collapsed into
+/// `esc_bmp`; non-escaped deltas are expanded from the compact lo stream with a 256-entry
+/// shufflection budget, then escape values are patched from the absolute u16 pool.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn decode_half_v4_avx2(
+    ctx: &V4BlockCtx,
+    idx_bytes: __m128i,
+    tlo: __m128i,
+    thi: __m128i,
+    local_half: usize,
+    lo_off: &mut usize,
+    rank: &mut usize,
+    lo_shuf: *const [u8; 16],
+    lut_shuf: *const [u8; 16],
+    onehot: *const u8,
+) -> __m256i {
+    unsafe {
+        let bbyte = local_half >> 3;
+        let m0 = ctx.esc_bmp[bbyte] as u32;
+        let m1 = ctx.esc_bmp[bbyte + 1] as u32;
+        let pop0 = m0.count_ones();
+        let pop1 = m1.count_ones();
+        let k0 = 8u32 - pop0;
+        let k1 = 8u32 - pop1;
+        let ia = _mm_loadu_si128(lo_shuf.add(m0 as usize) as *const __m128i);
+        let ib = _mm_loadu_si128(lo_shuf.add(m1 as usize) as *const __m128i);
+        let idxv = _mm_unpacklo_epi64(ia, ib);
+        let add = _mm_and_si128(
+            _mm_set1_epi8(k0 as i8),
+            _mm_set_epi64x(-1, 0),
+        );
+        let idxv = _mm_add_epi8(idxv, add);
+        let lo_raw = _mm_loadu_si128(ctx.lo_ptr.add(*lo_off) as *const __m128i);
+        let lo_b = _mm_shuffle_epi8(lo_raw, idxv);
+        *lo_off += (k0 + k1) as usize;
+
+        let lo_anchor = _mm_shuffle_epi8(tlo, idx_bytes);
+        let hi_anchor = _mm_shuffle_epi8(thi, idx_bytes);
+        let anchor = _mm256_or_si256(
+            _mm256_cvtepu8_epi16(lo_anchor),
+            _mm256_slli_epi16(_mm256_cvtepu8_epi16(hi_anchor), 8),
+        );
+        let off16 = _mm256_cvtepu8_epi16(lo_b);
+        let sign_op = _mm256_or_si256(anchor, _mm256_set1_epi16(1));
+        let bits = _mm256_add_epi16(anchor, _mm256_sign_epi16(off16, sign_op));
+        let c = (pop0 + pop1) as usize;
+        if c == 0 {
+            return bits;
+        }
+        patch_escapes_masks_avx2(
+            bits, m0, m1, ctx.pool_ptr, rank, ctx.pool_len, lut_shuf, onehot,
+        )
     }
 }
 
@@ -488,6 +622,157 @@ unsafe fn resolve_block_avx2(
     }
 }
 
+/// Resolve the raw record span of a v4 block from its per-tensor (u32 or u64) index.
+#[inline]
+unsafe fn read_raw_idx_width(idxp: *const u8, blk: u64, width: u8) -> u64 {
+    unsafe {
+        let p = idxp.add((blk as usize) * width as usize);
+        match width {
+            4 => (p as *const u32).read_unaligned() as u64,
+            _ => (p as *const u64).read_unaligned(),
+        }
+    }
+}
+
+#[inline]
+unsafe fn resolve_block_v4_span_raw(
+    path: &Path,
+    e: &KlsbEntry,
+    idxp: *const u8,
+    rec_base: *const u8,
+    rec_len: usize,
+    rec_bytes: u64,
+    nblocks: u64,
+    blk: u64,
+    check_prev: bool,
+) -> (*const u8, usize) {
+    unsafe {
+        if blk >= nblocks {
+            panic!(
+                "KLSB sidecar {}: tensor {}: block {blk} out of range (nblocks {nblocks})",
+                path.display(), e.name
+            );
+        }
+        let cur = read_raw_idx_width(idxp, blk, e.idx_width);
+        let next = if blk + 1 < nblocks {
+            read_raw_idx_width(idxp, blk + 1, e.idx_width)
+        } else {
+            rec_bytes
+        };
+        if blk == 0 && cur != 0 {
+            panic!(
+                "KLSB sidecar {}: tensor {}: malformed record index at block 0 (idx {cur}, expected 0, rec_bytes {rec_bytes})",
+                path.display(), e.name
+            );
+        }
+        if check_prev && blk > 0 {
+            let prev = read_raw_idx_width(idxp, blk - 1, e.idx_width);
+            if prev > cur {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: malformed record index at block {blk} (idx {cur}, prev {prev}, rec_bytes {rec_bytes})",
+                    path.display(), e.name
+                );
+            }
+        }
+        if cur > next || next > rec_bytes {
+            panic!(
+                "KLSB sidecar {}: tensor {}: malformed record index at block {blk} (idx {cur}..{next}, rec_bytes {rec_bytes})",
+                path.display(), e.name
+            );
+        }
+        let start = usize::try_from(cur).unwrap_or_else(|_| panic!(
+            "KLSB sidecar {}: tensor {}: record offset {cur} overflows usize at block {blk}",
+            path.display(), e.name
+        ));
+        let end = usize::try_from(next).unwrap_or_else(|_| panic!(
+            "KLSB sidecar {}: tensor {}: record end {next} overflows usize at block {blk}",
+            path.display(), e.name
+        ));
+        if end > rec_len {
+            panic!(
+                "KLSB sidecar {}: tensor {}: record end {next} past record slice length {rec_len} at block {blk} (rec_bytes {rec_bytes})",
+                path.display(), e.name
+            );
+        }
+        (rec_base.add(start), end - start)
+    }
+}
+
+#[inline]
+fn prepare_v4_block_raw(
+    path: &Path,
+    e: &KlsbEntry,
+    q4: &[u8],
+    blk: u64,
+    rec_ptr: *const u8,
+    rec_len: usize,
+) -> V4BlockCtx {
+    // SAFETY: callers resolved `rec_ptr..rec_ptr+rec_len` inside the mapped record slice.
+    let rec = unsafe { std::slice::from_raw_parts(rec_ptr, rec_len) };
+    match validate_v4_record(path, &e.name, blk, e.n_elems, q4, rec) {
+        Ok(ctx) => ctx,
+        Err(msg) => panic!("{msg}"),
+    }
+}
+
+#[inline]
+fn v4_rank_lo_before(ctx: &V4BlockCtx, local: usize) -> (usize, usize) {
+    let rank = esc_before(&ctx.esc_bmp, local);
+    (rank, local - rank)
+}
+
+/// Walk all real elements of one validated v4 block in ascending order, invoking `cb(local, bits)`.
+/// Returns false only if the supplied Q4_0 tensor slice is too short for the block.
+fn walk_v4_block_bits<F: FnMut(usize, u16)>(
+    q4: &[u8],
+    n_elems: u64,
+    blk: u64,
+    ctx: &V4BlockCtx,
+    mut cb: F,
+) -> bool {
+    let Some(block_start) = blk.checked_mul(BLOCK_ELEMS) else { return false; };
+    let real_in_block = if block_start >= n_elems {
+        0usize
+    } else {
+        (n_elems - block_start).min(BLOCK_ELEMS) as usize
+    };
+    let Some(base_u64) = blk.checked_mul(8 * Q4_0_BLOCK_BYTES as u64) else { return false; };
+    let Ok(base) = usize::try_from(base_u64) else { return false; };
+    let groups = real_in_block / 32;
+    if base.checked_add(groups * Q4_0_BLOCK_BYTES).is_none_or(|need| need > q4.len()) {
+        return false;
+    }
+    let mut rank = 0usize;
+    let mut lo_off = 0usize;
+    for g in 0..groups {
+        let qb = &q4[base + g * Q4_0_BLOCK_BYTES..base + (g + 1) * Q4_0_BLOCK_BYTES];
+        let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+        let mut anchors = [0u16; 16];
+        for (qq, a) in anchors.iter_mut().enumerate() {
+            *a = bf16_ceil_bits(((qq as f32 - 8.0) - 0.5) * d);
+        }
+        let qs = &qb[2..18];
+        for p in 0..32usize {
+            let local = g * 32 + p;
+            let bits = if esc_bit(&ctx.esc_bmp, local) {
+                let off = 2 * rank;
+                rank += 1;
+                // SAFETY: validated record framing guarantees `off + 2 <= ctx.pool_len`.
+                unsafe { u16::from_le_bytes([*ctx.pool_ptr.add(off), *ctx.pool_ptr.add(off + 1)]) }
+            } else {
+                let delta = unsafe { *ctx.lo_ptr.add(lo_off) } as i32;
+                lo_off += 1;
+                let qn = if p < 16 { qs[p] & 0x0f } else { qs[p - 16] >> 4 };
+                let anchor = anchors[qn as usize];
+                let mask: i32 = if anchor >> 15 != 0 { -1 } else { 0 };
+                (anchor as i32 + ((delta ^ mask) - mask)) as u16
+            };
+            cb(local, bits);
+        }
+    }
+    true
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt")]
 #[inline]
@@ -512,6 +797,44 @@ unsafe fn prefetch_klsb_avx2(
                 if start < rec_len {
                     let rp = rec_base.add(start);
                     for k in [0usize, 64, 128, 192, 256, 288] {
+                        if start.saturating_add(k) < rec_len {
+                            _mm_prefetch(rp.add(k) as *const i8, _MM_HINT_T0);
+                        }
+                    }
+                }
+            }
+        }
+        if q4_ahead.saturating_add(Q4_0_BLOCK_BYTES) <= q4_len {
+            _mm_prefetch(q4p.add(q4_ahead) as *const i8, _MM_HINT_T0);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn prefetch_klsb_v4_avx2(
+    idxp: *const u8,
+    idx_width: u8,
+    rec_base: *const u8,
+    rec_len: usize,
+    rec_bytes: u64,
+    nblocks: u64,
+    pb: u64,
+    q4p: *const u8,
+    q4_len: usize,
+    q4_ahead: usize,
+) {
+    unsafe {
+        if pb < nblocks {
+            let ib = (pb as usize) * idx_width as usize;
+            _mm_prefetch(idxp.add(ib) as *const i8, _MM_HINT_T0);
+            let off = read_raw_idx_width(idxp, pb, idx_width);
+            if off < rec_bytes {
+                let start = off as usize;
+                if start < rec_len {
+                    let rp = rec_base.add(start);
+                    for k in [0usize, 64, 128, 192, 256] {
                         if start.saturating_add(k) < rec_len {
                             _mm_prefetch(rp.add(k) as *const i8, _MM_HINT_T0);
                         }
@@ -1028,6 +1351,12 @@ pub struct KlsbEntry {
     pub rec_bytes: u64,
     pub crc32: u32,
     pub nblocks: u64,
+    /// On-disk sidecar format version (2 or 4).
+    pub version: u32,
+    /// Per-tensor index entry width in bytes (8 for v2; 4 or 8 for v4).
+    pub idx_width: u8,
+    /// Position of this entry in `Klsb::entries`.
+    pub entry_index: usize,
 }
 
 struct SliceRange {
@@ -1039,11 +1368,19 @@ struct SliceRange {
 
 pub struct Klsb {
     mmap: Mmap,
+    version: u32,
     entries: Vec<KlsbEntry>,
     by_name: HashMap<String, usize>,
     path: PathBuf,
     slices: std::sync::RwLock<Vec<SliceRange>>,
+    validated: Vec<OnceLock<Box<[std::sync::atomic::AtomicU64]>>>,
     experts: OnceLock<std::sync::Mutex<experts::Cache>>,
+}
+
+impl Drop for Klsb {
+    fn drop(&mut self) {
+        crate::weights::sidecar_mapped_sub(self.mmap.len());
+    }
 }
 
 #[derive(Debug)]
@@ -1098,22 +1435,188 @@ fn full_validation_requested_by_env() -> bool {
         .unwrap_or(false)
 }
 
-/// Complete streaming validation of one entry's `u64` index and record framing.
+#[inline]
+fn read_idx_entry(idx_s: &[u8], b: u64, width: u8) -> Option<u64> {
+    let w = width as usize;
+    let off = usize::try_from(b).ok()?.checked_mul(w)?;
+    let raw = idx_s.get(off..off.checked_add(w)?)?;
+    match width {
+        4 => Some(u32::from_le_bytes(raw.try_into().ok()?) as u64),
+        8 => Some(u64::from_le_bytes(raw.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn set_esc_bit(bmp: &mut [u8; 32], local: usize) {
+    bmp[local >> 3] |= 1u8 << (7 - (local & 7));
+}
+
+#[inline]
+fn esc_bit(bmp: &[u8; 32], local: usize) -> bool {
+    (bmp[local >> 3] >> (7 - (local & 7))) & 1 != 0
+}
+
+#[inline]
+fn esc_before(bmp: &[u8; 32], local: usize) -> usize {
+    let full = local >> 3;
+    let mut n = 0usize;
+    for b in &bmp[..full] {
+        n += b.count_ones() as usize;
+    }
+    let rem = local & 7;
+    if rem != 0 {
+        n += (bmp[full] & (0xffu8 << (8 - rem))).count_ones() as usize;
+    }
+    n
+}
+
+/// Derive the v4 base escape set (Q4 q nibble == 0, i.e. centered qn == 8) for one 256-element
+/// block from the paired Q4_0 tensor bytes. Padded elements past `n_elems` are not q==0.
+fn v4_q0_mask_count(q4: &[u8], n_elems: u64, blk: u64) -> Result<([u8; 32], usize, usize), String> {
+    let block_start = blk.checked_mul(BLOCK_ELEMS).ok_or_else(|| "block offset overflow".to_owned())?;
+    let real_in_block = if block_start >= n_elems {
+        0usize
+    } else {
+        (n_elems - block_start).min(BLOCK_ELEMS) as usize
+    };
+    if real_in_block % 32 != 0 {
+        return Err(format!("element count is not a multiple of 32 (block {blk})"));
+    }
+    let real_groups = real_in_block / 32;
+    let base = usize::try_from(blk.checked_mul(8 * Q4_0_BLOCK_BYTES as u64).ok_or("q4 offset overflow")?)
+        .map_err(|_| "q4 offset overflow".to_owned())?;
+    let need = base.checked_add(real_groups * Q4_0_BLOCK_BYTES).ok_or("q4 range overflow")?;
+    if need > q4.len() {
+        return Err(format!("Q4_0 data too short (need {need} bytes, have {})", q4.len()));
+    }
+    let mut bmp = [0u8; 32];
+    let mut count = 0usize;
+    for g in 0..real_groups {
+        let qb = base + g * Q4_0_BLOCK_BYTES;
+        let qs = &q4[qb + 2..qb + 18];
+        for j in 0..16usize {
+            let b = qs[j];
+            if b & 0x0f == 8 {
+                set_esc_bit(&mut bmp, g * 32 + j);
+                count += 1;
+            }
+            if b >> 4 == 8 {
+                set_esc_bit(&mut bmp, g * 32 + 16 + j);
+                count += 1;
+            }
+        }
+    }
+    Ok((bmp, count, real_in_block))
+}
+
+/// Validate one v4 record against its Q4 block and return a decode view.
+///
+/// Layout (`n_q0` base escapes from Q4 q==0, `n_exc` sparse non-q0 exceptions):
+/// `exc_pos[u8; n_exc] | lo_compact[256 - n_q0 - n_exc] | pool[u16; n_q0 + n_exc]`
+/// with record length `256 + n_q0 + 2 * n_exc`. `n_exc` is recovered from the length and
+/// `n_q0`; exception positions are strictly ascending non-q0 positions; pool values are in
+/// ascending local order over all escapes.
+fn validate_v4_record(
+    path: &Path,
+    name: &str,
+    block: u64,
+    n_elems: u64,
+    q4: &[u8],
+    rec: &[u8],
+) -> Result<V4BlockCtx, String> {
+    let (mut esc_bmp, q0_count, real_in_block) = v4_q0_mask_count(q4, n_elems, block)
+        .map_err(|e| format!("{}: KLSB tensor {name}: block {block}: {e}", path.display()))?;
+    if rec.len() < V4_REC_FIXED + q0_count {
+        return Err(format!(
+            "{}: KLSB tensor {name}: malformed record framing at block {block} (len {}, q0 escapes {q0_count}, rec_bytes {})",
+            path.display(), rec.len(), n_elems
+        ));
+    }
+    let rem = rec.len() - V4_REC_FIXED - q0_count;
+    if rem % 2 != 0 {
+        return Err(format!(
+            "{}: KLSB tensor {name}: malformed record framing at block {block} (len {}, q0 escapes {q0_count})",
+            path.display(), rec.len()
+        ));
+    }
+    let exc_count = rem / 2;
+    if q0_count + exc_count > 256 {
+        return Err(format!(
+            "{}: KLSB tensor {name}: malformed record framing at block {block} (escapes {} > 256)",
+            path.display(), q0_count + exc_count
+        ));
+    }
+    let exc_pos = &rec[..exc_count];
+    for (i, &p) in exc_pos.iter().enumerate() {
+        let pl = p as usize;
+        if i > 0 && p <= exc_pos[i - 1] {
+            return Err(format!(
+                "{}: KLSB tensor {name}: malformed record framing at block {block} (exception positions not strictly ascending)",
+                path.display()
+            ));
+        }
+        if pl >= real_in_block {
+            return Err(format!(
+                "{}: KLSB tensor {name}: malformed record framing at block {block} (exception position {pl} >= real elements {real_in_block})",
+                path.display()
+            ));
+        }
+        let byte = pl >> 3;
+        let bit = 1u8 << (7 - (pl & 7));
+        if esc_bmp[byte] & bit != 0 {
+            return Err(format!(
+                "{}: KLSB tensor {name}: malformed record framing at block {block} (exception position {pl} duplicates a q==0 escape)",
+                path.display()
+            ));
+        }
+        esc_bmp[byte] |= bit;
+    }
+    let lo_len = 256 - q0_count - exc_count;
+    let pool_count = q0_count + exc_count;
+    let pool_len = pool_count
+        .checked_mul(2)
+        .ok_or_else(|| "KLSB pool length overflow".to_owned())?;
+    if rec.len() != exc_count + lo_len + pool_len {
+        return Err(format!(
+            "{}: KLSB tensor {name}: malformed record framing at block {block} (len {} != {})",
+            path.display(), rec.len(), exc_count + lo_len + pool_len
+        ));
+    }
+    let base = rec.as_ptr();
+    let lo_ptr = unsafe { base.add(exc_count) };
+    let pool_ptr = unsafe { base.add(exc_count + lo_len) };
+    Ok(V4BlockCtx {
+        esc_bmp,
+        q0_count,
+        exc_count,
+        lo_ptr,
+        lo_len,
+        pool_ptr,
+        pool_len,
+    })
+}
+
+/// Complete streaming validation of one entry's index and record framing.
 ///
 /// v2 records are tightly packed from offset 0 to `rec_bytes` (no padding inside the stream),
 /// so `idx[b]` is both the start of record `b` and the end of record `b-1`; the walk below
 /// therefore checks every index entry (`idx == cur`), every bitmap popcount/length pair and
 /// that the last record ends exactly at `rec_bytes`. Bounds/overflow are checked before each read.
+/// v4 uses the same contiguous walk, validating each record against the Q4 q==0 escape mask.
 fn validate_entry_deep(
     path: &Path,
     e: &KlsbEntry,
     idx_s: &[u8],
     rec_s: &[u8],
+    q4: Option<&[u8]>,
 ) -> anyhow::Result<()> {
     let nblocks = usize::try_from(e.nblocks).context("KLSB block count overflow")?;
+    let idx_width = e.idx_width as usize;
+    ensure!(idx_width == 4 || idx_width == 8, "{}: KLSB tensor {}: invalid index width {}", path.display(), e.name, idx_width);
     ensure!(
-        idx_s.len() == nblocks.checked_mul(8).context("KLSB index size overflow")?,
-        "{}: KLSB tensor {}: index slice length {} != nblocks * 8 ({})",
+        idx_s.len() == nblocks.checked_mul(idx_width).context("KLSB index size overflow")?,
+        "{}: KLSB tensor {}: index slice length {} != nblocks * {idx_width} ({})",
         path.display(), e.name, idx_s.len(), nblocks
     );
     ensure!(
@@ -1129,55 +1632,96 @@ fn validate_entry_deep(
         );
         return Ok(());
     }
-    ensure!(
-        e.rec_bytes >= REC_FIXED as u64,
-        "{}: KLSB tensor {}: rec_bytes {} is smaller than one record ({REC_FIXED})",
-        path.display(), e.name, e.rec_bytes
-    );
-    let rec_ptr = rec_s.as_ptr();
-    let mut cur: u64 = 0;
-    for (b, raw) in idx_s.chunks_exact(8).enumerate() {
-        let idx = u64::from_le_bytes(raw.try_into().unwrap());
-        ensure!(
-            idx == cur,
-            "{}: KLSB tensor {}: malformed record index at block {b} (idx {idx}, expected {cur}, rec_bytes {})",
-            path.display(), e.name, e.rec_bytes
-        );
-        ensure!(
-            cur <= e.rec_bytes - REC_FIXED as u64,
-            "{}: KLSB tensor {}: record at block {b} truncated at offset {cur} (rec_bytes {})",
-            path.display(), e.name, e.rec_bytes
-        );
-        let start = usize::try_from(cur).context("KLSB record offset overflow")?;
-        // `cur <= rec_bytes - REC_FIXED` and `rec_s.len() == rec_bytes`, so the 32-byte bitmap
-        // read at `start` is in bounds.
-        let p = unsafe { rec_ptr.add(start) };
-        let mut esc = 0usize;
-        for j in 0..4 {
-            let w = unsafe { (p.add(j * 8) as *const u64).read_unaligned() };
-            esc += u64::from_le(w).count_ones() as usize;
+    match e.version {
+        VERSION => {
+            ensure!(
+                e.rec_bytes >= REC_FIXED as u64,
+                "{}: KLSB tensor {}: rec_bytes {} is smaller than one record ({REC_FIXED})",
+                path.display(), e.name, e.rec_bytes
+            );
+            let rec_ptr = rec_s.as_ptr();
+            let mut cur: u64 = 0;
+            for b in 0..nblocks {
+                let idx = read_idx_entry(idx_s, b as u64, e.idx_width)
+                    .with_context(|| format!("{}: KLSB tensor {}: index entry for block {b} out of range", path.display(), e.name))?;
+                ensure!(
+                    idx == cur,
+                    "{}: KLSB tensor {}: malformed record index at block {b} (idx {idx}, expected {cur}, rec_bytes {})",
+                    path.display(), e.name, e.rec_bytes
+                );
+                ensure!(
+                    cur <= e.rec_bytes - REC_FIXED as u64,
+                    "{}: KLSB tensor {}: record at block {b} truncated at offset {cur} (rec_bytes {})",
+                    path.display(), e.name, e.rec_bytes
+                );
+                let start = usize::try_from(cur).context("KLSB record offset overflow")?;
+                // `cur <= rec_bytes - REC_FIXED` and `rec_s.len() == rec_bytes`, so the 32-byte bitmap
+                // read at `start` is in bounds.
+                let p = unsafe { rec_ptr.add(start) };
+                let mut esc = 0usize;
+                for j in 0..4 {
+                    let w = unsafe { (p.add(j * 8) as *const u64).read_unaligned() };
+                    esc += u64::from_le(w).count_ones() as usize;
+                }
+                let len = REC_FIXED + 2 * esc;
+                let next = cur.checked_add(len as u64).context("KLSB record offset overflow")?;
+                ensure!(
+                    next <= e.rec_bytes,
+                    "{}: KLSB tensor {}: record framing at block {b} exceeds rec_bytes (offset {cur}, len {len}, escapes {esc}, rec_bytes {})",
+                    path.display(), e.name, e.rec_bytes
+                );
+                cur = next;
+            }
+            ensure!(
+                cur == e.rec_bytes,
+                "{}: KLSB tensor {}: record stream ends at {cur}, rec_bytes {} (trailing bytes or missing records)",
+                path.display(), e.name, e.rec_bytes
+            );
         }
-        let len = REC_FIXED + 2 * esc;
-        let next = cur.checked_add(len as u64).context("KLSB record offset overflow")?;
-        ensure!(
-            next <= e.rec_bytes,
-            "{}: KLSB tensor {}: record framing at block {b} exceeds rec_bytes (offset {cur}, len {len}, escapes {esc}, rec_bytes {})",
-            path.display(), e.name, e.rec_bytes
-        );
-        cur = next;
+        VERSION_V4 => {
+            let q4 = q4.with_context(|| format!("{}: KLSB tensor {}: v4 deep validation requires Q4_0 tensor bytes", path.display(), e.name))?;
+            let mut cur: u64 = 0;
+            for b in 0..nblocks {
+                let idx = read_idx_entry(idx_s, b as u64, e.idx_width)
+                    .with_context(|| format!("{}: KLSB tensor {}: index entry for block {b} out of range", path.display(), e.name))?;
+                ensure!(
+                    idx == cur,
+                    "{}: KLSB tensor {}: malformed record index at block {b} (idx {idx}, expected {cur}, rec_bytes {})",
+                    path.display(), e.name, e.rec_bytes
+                );
+                let next = if b + 1 < nblocks {
+                    read_idx_entry(idx_s, (b + 1) as u64, e.idx_width)
+                        .with_context(|| format!("{}: KLSB tensor {}: index entry for block {} out of range", path.display(), e.name, b + 1))?
+                } else {
+                    e.rec_bytes
+                };
+                ensure!(
+                    cur <= next && next <= e.rec_bytes,
+                    "{}: KLSB tensor {}: malformed record index at block {b} (idx {cur}, next {next}, rec_bytes {})",
+                    path.display(), e.name, e.rec_bytes
+                );
+                let rs = usize::try_from(cur).context("KLSB record offset overflow")?;
+                let re = usize::try_from(next).context("KLSB record offset overflow")?;
+                let rec = rec_s.get(rs..re).with_context(|| format!(
+                    "{}: KLSB tensor {}: record at block {b} out of bounds", path.display(), e.name
+                ))?;
+                validate_v4_record(path, &e.name, b as u64, e.n_elems, q4, rec)?;
+                cur = next;
+            }
+            ensure!(
+                cur == e.rec_bytes,
+                "{}: KLSB tensor {}: record stream ends at {cur}, rec_bytes {} (trailing bytes or missing records)",
+                path.display(), e.name, e.rec_bytes
+            );
+        }
+        other => bail!("{}: KLSB tensor {}: unsupported version {other}", path.display(), e.name),
     }
-    ensure!(
-        cur == e.rec_bytes,
-        "{}: KLSB tensor {}: record stream ends at {cur}, rec_bytes {} (trailing bytes or missing records)",
-        path.display(), e.name, e.rec_bytes
-    );
     Ok(())
 }
 
 impl Klsb {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        // Read-only map; the sidecar is not counted in `weights::MAPPED`.
         let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("mmap {}", path.display()))?;
         if mmap.len() < HEADER_BYTES {
             bail!("{}: truncated KLSB header", path.display());
@@ -1187,7 +1731,8 @@ impl Klsb {
             bail!("{}: not a KLSB file", path.display());
         }
         let ver = r.u32()?;
-        ensure!(ver == VERSION, "{}: unsupported KLSB version {ver} (only v2 is supported)", path.display());
+        ensure!(ver == VERSION || ver == VERSION_V4,
+            "{}: unsupported KLSB version {ver} (only v2 and v4 are supported)", path.display());
         let n_tensors = r.u32()?;
         let data_off = r.u64()?;
         ensure!(usize::try_from(data_off).is_ok_and(|o| o <= mmap.len()), "{}: KLSB data offset {data_off} past EOF", path.display());
@@ -1206,8 +1751,8 @@ impl Klsb {
             }
             let f0 = r.u64()?;
             let f1 = r.u64()?;
-            let _f2 = r.u64()?;
-            let _f3 = r.u64()?;
+            let f2 = r.u64()?;
+            let f3 = r.u64()?;
             let f4 = r.u64()?;
             let crc = r.u64()?;
             let name_bytes = r.take(name_len)?;
@@ -1215,8 +1760,20 @@ impl Klsb {
                 .with_context(|| format!("{}: KLSB entry {i}: invalid UTF-8 name", path.display()))?
                 .to_owned();
             ensure!(!by_name.contains_key(&name), "{}: duplicate KLSB tensor {name}", path.display());
+            let idx_width = if ver == VERSION_V4 {
+                ensure!(f2 == 4 || f2 == 8,
+                    "{}: KLSB tensor {name}: invalid v4 index width {f2} (expected 4 or 8)", path.display());
+                ensure!(f3 == 0, "{}: KLSB tensor {name}: nonzero reserved v4 entry field {f3}", path.display());
+                f2 as u8
+            } else {
+                8u8
+            };
+            if ver == VERSION_V4 && idx_width == 4 {
+                ensure!(f4 <= u32::MAX as u64,
+                    "{}: KLSB tensor {name}: u32 index record stream {f4} bytes exceeds 4 GiB", path.display());
+            }
             let nblocks = (n_elems / BLOCK_ELEMS) + u64::from(n_elems % BLOCK_ELEMS != 0);
-            let idx_bytes = nblocks.checked_mul(8).context("KLSB index size overflow")?;
+            let idx_bytes = nblocks.checked_mul(idx_width as u64).context("KLSB index size overflow")?;
             let idx_end = f1.checked_add(idx_bytes).context("KLSB index offset overflow")?;
             let rec_end = f0.checked_add(f4).context("KLSB record offset overflow")?;
             ensure!(usize::try_from(idx_end).is_ok_and(|e| e <= mmap.len()),
@@ -1232,12 +1789,28 @@ impl Klsb {
                 rec_bytes: f4,
                 crc32: crc as u32,
                 nblocks,
+                version: ver,
+                idx_width,
+                entry_index: entries.len(),
             };
             by_name.insert(entry.name.clone(), entries.len());
             entries.push(entry);
         }
-        Ok(Self { mmap, entries, by_name, path: path.to_path_buf(), slices: std::sync::RwLock::new(Vec::new()),
-            experts: OnceLock::new() })
+        crate::weights::advise_sidecar_mapping(&mmap);
+        crate::weights::sidecar_mapped_add(mmap.len());
+        let validated = (0..entries.len()).map(|_| OnceLock::new()).collect();
+        Ok(Self { mmap, version: ver, entries, by_name, path: path.to_path_buf(), slices: std::sync::RwLock::new(Vec::new()),
+            validated, experts: OnceLock::new() })
+    }
+
+    /// On-disk KLSB version of this sidecar (2 or 4).
+    pub fn format_version(&self) -> u32 {
+        self.version
+    }
+
+    /// Size of the read-only sidecar mapping in bytes.
+    pub fn mapped_bytes(&self) -> usize {
+        self.mmap.len()
     }
 
     pub fn len(&self) -> usize {
@@ -1279,9 +1852,12 @@ impl Klsb {
             let prod = e.dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d))
                 .with_context(|| format!("{}: KLSB tensor {}: dims overflow", self.path.display(), e.name))?;
             ensure!(prod == e.n_elems, "{}: KLSB tensor {}: n_elems {} != product of dims {prod}", self.path.display(), e.name, e.n_elems);
+            ensure!(e.version == self.version, "{}: KLSB tensor {}: entry version {} != sidecar version {}", self.path.display(), e.name, e.version, self.version);
+            ensure!(e.idx_width == 4 || e.idx_width == 8, "{}: KLSB tensor {}: invalid index width {}", self.path.display(), e.name, e.idx_width);
+            ensure!(e.version == VERSION_V4 || e.idx_width == 8, "{}: KLSB tensor {}: v2 entry must use an 8-byte index", self.path.display(), e.name);
             let want_blocks = (e.n_elems / BLOCK_ELEMS) + u64::from(e.n_elems % BLOCK_ELEMS != 0);
             ensure!(want_blocks == e.nblocks, "{}: KLSB tensor {}: nblocks {} != {want_blocks}", self.path.display(), e.name, e.nblocks);
-            let idx_bytes = e.nblocks.checked_mul(8).context("KLSB index size overflow")?;
+            let idx_bytes = e.nblocks.checked_mul(e.idx_width as u64).context("KLSB index size overflow")?;
             let idx_end = e.idx_off.checked_add(idx_bytes).context("KLSB index offset overflow")?;
             let rec_end = e.rec_off.checked_add(e.rec_bytes).context("KLSB record offset overflow")?;
             ensure!(usize::try_from(idx_end).is_ok_and(|x| x <= self.mmap.len()),
@@ -1318,7 +1894,14 @@ impl Klsb {
                 .with_context(|| format!("{}: KLSB tensor {}: missing index slice", self.path.display(), e.name))?;
             let rec_s = self.rec_slice(e)
                 .with_context(|| format!("{}: KLSB tensor {}: missing record slice", self.path.display(), e.name))?;
-            validate_entry_deep(&self.path, e, idx_s, rec_s)?;
+            let q4 = if e.version == VERSION_V4 {
+                let t = g.tensors.get(&e.name)
+                    .with_context(|| format!("{}: KLSB tensor {} is not in the GGUF", self.path.display(), e.name))?;
+                Some(g.bytes(t))
+            } else {
+                None
+            };
+            validate_entry_deep(&self.path, e, idx_s, rec_s, q4)?;
         }
         Ok(())
     }
@@ -1349,9 +1932,9 @@ impl Klsb {
         self.idx_at(e, block)
     }
 
-    /// Raw little-endian u64 index array of entry `e` (`nblocks * 8` bytes).
+    /// Raw little-endian index array of entry `e` (`nblocks * idx_width` bytes).
     pub fn idx_slice(&self, e: &KlsbEntry) -> Option<&[u8]> {
-        let len = usize::try_from(e.nblocks.checked_mul(8)?).ok()?;
+        let len = usize::try_from(e.nblocks.checked_mul(e.idx_width as u64)?).ok()?;
         let start = usize::try_from(e.idx_off).ok()?;
         let end = start.checked_add(len)?;
         self.mmap.get(start..end)
@@ -1391,6 +1974,11 @@ impl Klsb {
         block_count: u64,
     ) -> anyhow::Result<KlsbBlockRange<'_>> {
         ensure!(
+            e.version == VERSION,
+            "{}: KLSB tensor {}: KLSB v{} GPU sidecar upload is not supported by this build (v2 record layout required)",
+            self.path.display(), e.name, e.version
+        );
+        ensure!(
             block_count > 0,
             "{}: KLSB tensor {}: empty block range at block {block_start}",
             self.path.display(), e.name
@@ -1412,29 +2000,33 @@ impl Klsb {
             "{}: KLSB tensor {}: record slice unavailable (rec_off {}, rec_bytes {}, file len {})",
             self.path.display(), e.name, e.rec_off, e.rec_bytes, self.mmap.len()
         ))?;
-        let want_idx = usize::try_from(e.nblocks.checked_mul(8).context("KLSB index size overflow")?)
+        let want_idx = usize::try_from(e.nblocks.checked_mul(e.idx_width as u64).context("KLSB index size overflow")?)
             .context("KLSB index size overflow")?;
         ensure!(
             idx_s.len() == want_idx,
-            "{}: KLSB tensor {}: index slice length {} != nblocks * 8 ({want_idx})",
-            self.path.display(), e.name, idx_s.len()
+            "{}: KLSB tensor {}: index slice length {} != nblocks * {} ({want_idx})",
+            self.path.display(), e.name, idx_s.len(), e.idx_width
         );
         ensure!(
             u64::try_from(rec_s.len()).ok() == Some(e.rec_bytes),
             "{}: KLSB tensor {}: record slice length {} != rec_bytes {}",
             self.path.display(), e.name, rec_s.len(), e.rec_bytes
         );
+        let width = e.idx_width as usize;
         let read_idx = |b: u64| -> anyhow::Result<u64> {
-            let at = usize::try_from(b).ok().and_then(|b| b.checked_mul(8)).with_context(|| {
+            let at = usize::try_from(b).ok().and_then(|b| b.checked_mul(width)).with_context(|| {
                 format!("{}: KLSB tensor {}: index offset overflow at block {b}", self.path.display(), e.name)
             })?;
-            let raw = idx_s.get(at..at.checked_add(8).context("KLSB index offset overflow")?).with_context(|| {
+            let raw = idx_s.get(at..at.checked_add(width).context("KLSB index offset overflow")?).with_context(|| {
                 format!(
                     "{}: KLSB tensor {}: index entry for block {b} out of range (index slice {} bytes, nblocks {})",
                     self.path.display(), e.name, idx_s.len(), e.nblocks
                 )
             })?;
-            Ok(u64::from_le_bytes(raw.try_into().unwrap()))
+            Ok(match e.idx_width {
+                4 => u32::from_le_bytes(raw.try_into().unwrap()) as u64,
+                _ => u64::from_le_bytes(raw.try_into().unwrap()),
+            })
         };
         let check = |block: u64, cur: u64, next: u64| -> anyhow::Result<(usize, usize)> {
             unsafe {
@@ -1487,6 +2079,46 @@ impl Klsb {
 
     fn block_offset_checked_neighbor(&self, e: &KlsbEntry, block: u64, check_prev: bool) -> &[u8] {
         let (idx_s, rec_s) = self.entry_slices_strict(e);
+        if e.version == VERSION_V4 {
+            let raw_idx = |b: u64| -> u64 {
+                read_idx_entry(idx_s, b, e.idx_width).unwrap_or_else(|| panic!(
+                    "KLSB sidecar {}: tensor {}: malformed record index at block {b} (index entry out of range, nblocks {})",
+                    self.path.display(), e.name, e.nblocks
+                ))
+            };
+            let cur = raw_idx(block);
+            let next = if block + 1 < e.nblocks { raw_idx(block + 1) } else { e.rec_bytes };
+            if block == 0 && cur != 0 {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: malformed record index at block 0 (idx {cur}, expected 0, rec_bytes {})",
+                    self.path.display(), e.name, e.rec_bytes
+                );
+            }
+            if cur > next || next > e.rec_bytes {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: malformed record index at block {block} (idx {cur}, next {next}, rec_bytes {})",
+                    self.path.display(), e.name, e.rec_bytes
+                );
+            }
+            if check_prev && block > 0 {
+                let prev = raw_idx(block - 1);
+                if prev > cur {
+                    panic!(
+                        "KLSB sidecar {}: tensor {}: malformed record index at block {block} (idx {cur}, prev {prev})",
+                        self.path.display(), e.name
+                    );
+                }
+            }
+            let rs = usize::try_from(cur).unwrap_or_else(|_| panic!(
+                "KLSB sidecar {}: tensor {}: malformed record index at block {block} (offset overflow)",
+                self.path.display(), e.name
+            ));
+            let re = usize::try_from(next).unwrap_or_else(|_| panic!(
+                "KLSB sidecar {}: tensor {}: malformed record index at block {block} (offset overflow)",
+                self.path.display(), e.name
+            ));
+            return &rec_s[rs..re];
+        }
         match unsafe {
             validate_block_span_raw(
                 &self.path, &e.name, idx_s.as_ptr(), rec_s.as_ptr(), rec_s.len(),
@@ -1512,8 +2144,51 @@ impl Klsb {
             out.fill(0);
             return;
         }
+        if out.is_empty() {
+            return;
+        }
+        // Fast block-wise direct BF16 path when the supplied Q4_0 slice covers the whole range.
+        let need = end.div_ceil(Q4_0_ELEMS)
+            .checked_mul(Q4_0_BLOCK_BYTES as u64)
+            .and_then(|n| usize::try_from(n).ok());
+        if need.is_some_and(|need| q4.len() >= need) {
+            self.reconstruct_bf16_into(e, q4, elem0, out);
+            return;
+        }
+        // Historical short-Q4 fallback: out-of-range/missing groups decode as zero.
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = self.reconstruct_one(e, q4, elem0 + i as u64).unwrap_or(0);
+        }
+    }
+
+    /// Reconstruct `out.len()` exact BF16 bit patterns starting at flat element `elem0` directly
+    /// into `out` (no intermediate f32 row conversion). Out-of-range requests fill zeros; malformed
+    /// sidecar data panics with tensor/block context.
+    pub fn reconstruct_bf16_into(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
+        let len = match u64::try_from(out.len()) { Ok(n) => n, Err(_) => { out.fill(0); return; } };
+        let Some(end) = elem0.checked_add(len) else { out.fill(0); return; };
+        if end > e.n_elems {
+            out.fill(0);
+            return;
+        }
+        if out.is_empty() {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if elem0 % 32 == 0 && out.len() >= 32 && has_klsb_avx2() {
+            unsafe {
+                if self.version == VERSION_V4 {
+                    self.reconstruct_bf16_cached_avx2_v4(e, q4, elem0, out);
+                } else {
+                    self.reconstruct_bf16_cached_avx2_v2(e, q4, elem0, out);
+                }
+            }
+            return;
+        }
+        if self.version == VERSION_V4 {
+            self.reconstruct_bf16_cached_scalar_v4(e, q4, elem0, out);
+        } else {
+            self.reconstruct_bf16_cached_scalar_v2(e, q4, elem0, out);
         }
     }
 
@@ -1534,7 +2209,87 @@ impl Klsb {
             unsafe { self.reconstruct_f32_cached_avx2(e, q4, elem0, out); }
             return;
         }
-        self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
+        if self.version == VERSION_V4 {
+            self.reconstruct_f32_cached_scalar_v4(e, q4, elem0, out);
+        } else {
+            self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
+        }
+    }
+
+    fn reconstruct_bf16_cached_scalar_v2(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
+        let mut cached_blk = u64::MAX;
+        let mut rec: &[u8] = &[];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let elem = elem0 + i as u64;
+            let blk = elem / BLOCK_ELEMS;
+            if blk != cached_blk {
+                let neighbor_checked = cached_blk != u64::MAX && cached_blk + 1 == blk;
+                cached_blk = blk;
+                rec = self.block_offset_checked_neighbor(e, blk, !neighbor_checked);
+            }
+            *slot = self.reconstruct_one_rec(e, q4, elem, rec).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: element {elem} (block {blk}) cannot be decoded: Q4_0 data too short or malformed",
+                    self.path.display(), e.name
+                )
+            });
+        }
+    }
+
+    fn reconstruct_f32_cached_scalar_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
+        let end = elem0 + out.len() as u64;
+        let mut cur = elem0;
+        while cur < end {
+            let blk = cur / BLOCK_ELEMS;
+            let blk_start = blk * BLOCK_ELEMS;
+            let blk_end = (blk_start + BLOCK_ELEMS).min(end);
+            let rec = self.block_offset_checked_neighbor(e, blk, cur == blk_start);
+            let ctx = match validate_v4_record(&self.path, &e.name, blk, e.n_elems, q4, rec) {
+                Ok(ctx) => ctx,
+                Err(msg) => panic!("{msg}"),
+            };
+            let ok = walk_v4_block_bits(q4, e.n_elems, blk, &ctx, |local, bits| {
+                let g = blk_start + local as u64;
+                if g >= cur && g < blk_end {
+                    out[(g - elem0) as usize] = bf16_bits_to_f32(bits);
+                }
+            });
+            if !ok {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: element {cur} (block {blk}) cannot be decoded: Q4_0 data too short or malformed",
+                    self.path.display(), e.name
+                );
+            }
+            cur = blk_end;
+        }
+    }
+
+    fn reconstruct_bf16_cached_scalar_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
+        let end = elem0 + out.len() as u64;
+        let mut cur = elem0;
+        while cur < end {
+            let blk = cur / BLOCK_ELEMS;
+            let blk_start = blk * BLOCK_ELEMS;
+            let blk_end = (blk_start + BLOCK_ELEMS).min(end);
+            let rec = self.block_offset_checked_neighbor(e, blk, cur == blk_start);
+            let ctx = match validate_v4_record(&self.path, &e.name, blk, e.n_elems, q4, rec) {
+                Ok(ctx) => ctx,
+                Err(msg) => panic!("{msg}"),
+            };
+            let ok = walk_v4_block_bits(q4, e.n_elems, blk, &ctx, |local, bits| {
+                let g = blk_start + local as u64;
+                if g >= cur && g < blk_end {
+                    out[(g - elem0) as usize] = bits;
+                }
+            });
+            if !ok {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: element {cur} (block {blk}) cannot be decoded: Q4_0 data too short or malformed",
+                    self.path.display(), e.name
+                );
+            }
+            cur = blk_end;
+        }
     }
 
     fn reconstruct_f32_cached_scalar(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
@@ -1562,6 +2317,10 @@ impl Klsb {
     #[target_feature(enable = "avx2,popcnt")]
     unsafe fn reconstruct_f32_cached_avx2(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
         unsafe {
+            if self.version == VERSION_V4 {
+                self.reconstruct_f32_cached_avx2_v4(e, q4, elem0, out);
+                return;
+            }
             let len = out.len();
             let (idx_s, rec_s) = self.entry_slices_strict(e);
             let idx_need = usize::try_from(e.nblocks.checked_mul(8).unwrap_or_else(|| {
@@ -1719,6 +2478,489 @@ impl Klsb {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn reconstruct_f32_cached_avx2_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
+        unsafe {
+            let len = out.len();
+            let (idx_s, rec_s) = self.entry_slices_strict(e);
+            let idx_need = usize::try_from(e.nblocks.checked_mul(e.idx_width as u64).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index size overflows at block count {}",
+                    self.path.display(), e.name, e.nblocks
+                )
+            })).unwrap_or_else(|_| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index size {} bytes overflows usize",
+                    self.path.display(), e.name, e.nblocks
+                )
+            });
+            if idx_s.len() < idx_need {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index slice is {} bytes but {} bytes are required",
+                    self.path.display(), e.name, idx_s.len(), idx_need
+                );
+            }
+            let ng_full = len / 32;
+            let qbase = (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 byte offset overflows for element {elem0}",
+                    self.path.display(), e.name
+                )
+            });
+            let qend = (ng_full as u64).checked_mul(Q4_0_BLOCK_BYTES as u64)
+                .and_then(|n| qbase.checked_add(n))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "KLSB sidecar {}: tensor {}: Q4_0 byte range overflows for element {elem0} (len {len})",
+                        self.path.display(), e.name
+                    )
+                });
+            if qend > q4.len() as u64 {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 data too short for element {elem0}..{} (need {qend} bytes, have {})",
+                    self.path.display(), e.name, elem0 + len as u64, q4.len()
+                );
+            }
+            let lut = anchor_lut();
+            let lut_rows = lut.rows.as_ptr();
+            let lut_shuf = lut.shuf.as_ptr();
+            let lo_shuf = lut.lo_idx.as_ptr();
+            let onehot = lut.onehot.as_ptr();
+            let outp = out.as_mut_ptr();
+            let q4p = q4.as_ptr();
+            let idxp = idx_s.as_ptr();
+            let rec_base = rec_s.as_ptr();
+            let rec_len = rec_s.len();
+            let rec_bytes = e.rec_bytes;
+            let nblocks = e.nblocks;
+            let qbase = qbase as usize;
+            let msk = _mm_set1_epi8(0x0f);
+            let mut i = 0usize;
+            let aligned = elem0 % 256 == 0 && len % 256 == 0;
+            if aligned {
+                let blocks = len / 256;
+                let blk0 = elem0 >> 8;
+                for bi in 0..blocks {
+                    let blk = blk0 + bi as u64;
+                    let (rp, rlen) = resolve_block_v4_span_raw(
+                        &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
+                    );
+                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen);
+                    if let Some(pb) = blk.checked_add(32) {
+                        let qahead = qbase.saturating_add(
+                            (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                        );
+                        prefetch_klsb_v4_avx2(
+                            idxp, e.idx_width, rec_base, rec_len, rec_bytes, nblocks, pb,
+                            q4p, q4.len(), qahead,
+                        );
+                    }
+                    let mut rank = 0usize;
+                    let mut lo_off = 0usize;
+                    let mut qb = q4p.add(qbase + bi * 8 * Q4_0_BLOCK_BYTES);
+                    let xoff = bi * 256;
+                    for gi in 0..8usize {
+                        let loc = gi * 32;
+                        let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                        let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                        let tlo = _mm256_castsi256_si128(lrow);
+                        let thi = _mm256_extracti128_si256(lrow, 1);
+                        let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                        let idx0 = _mm_and_si128(qbytes, msk);
+                        let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                        let bits0 = decode_half_v4_avx2(
+                            &ctx, idx0, tlo, thi, loc, &mut lo_off, &mut rank,
+                            lo_shuf, lut_shuf, onehot,
+                        );
+                        let (v0, v1) = widen_bits16(bits0);
+                        _mm256_storeu_ps(outp.add(xoff + gi * 32), v0);
+                        _mm256_storeu_ps(outp.add(xoff + gi * 32 + 8), v1);
+                        let bits1 = decode_half_v4_avx2(
+                            &ctx, idx1, tlo, thi, loc + 16, &mut lo_off, &mut rank,
+                            lo_shuf, lut_shuf, onehot,
+                        );
+                        let (v2, v3) = widen_bits16(bits1);
+                        _mm256_storeu_ps(outp.add(xoff + gi * 32 + 16), v2);
+                        _mm256_storeu_ps(outp.add(xoff + gi * 32 + 24), v3);
+                        qb = qb.add(Q4_0_BLOCK_BYTES);
+                    }
+                }
+                i = blocks * 256;
+            } else {
+                let mut cur_blk = u64::MAX;
+                let mut ctx: Option<V4BlockCtx> = None;
+                let mut rank = 0usize;
+                let mut lo_off = 0usize;
+                while i < ng_full * 32 {
+                    let elem = elem0 + i as u64;
+                    let blk = elem >> 8;
+                    let loc = (elem & 255) as usize;
+                    if blk != cur_blk {
+                        let neighbor_checked = cur_blk != u64::MAX && cur_blk + 1 == blk;
+                        let (rp, rlen) = resolve_block_v4_span_raw(
+                            &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
+                        );
+                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen);
+                        let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
+                        rank = r;
+                        lo_off = lo;
+                        ctx = Some(c);
+                        cur_blk = blk;
+                        if let Some(pb) = blk.checked_add(32) {
+                            let qahead = qbase.saturating_add(
+                                ((i / 32) + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                            );
+                            prefetch_klsb_v4_avx2(
+                                idxp, e.idx_width, rec_base, rec_len, rec_bytes, nblocks, pb,
+                                q4p, q4.len(), qahead,
+                            );
+                        }
+                    }
+                    let c = ctx.as_ref().unwrap();
+                    let qb = q4p.add(qbase + (i / 32) * Q4_0_BLOCK_BYTES);
+                    let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                    let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                    let tlo = _mm256_castsi256_si128(lrow);
+                    let thi = _mm256_extracti128_si256(lrow, 1);
+                    let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                    let idx0 = _mm_and_si128(qbytes, msk);
+                    let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                    let bits0 = decode_half_v4_avx2(
+                        c, idx0, tlo, thi, loc, &mut lo_off, &mut rank, lo_shuf, lut_shuf, onehot,
+                    );
+                    let (v0, v1) = widen_bits16(bits0);
+                    _mm256_storeu_ps(outp.add(i), v0);
+                    _mm256_storeu_ps(outp.add(i + 8), v1);
+                    let bits1 = decode_half_v4_avx2(
+                        c, idx1, tlo, thi, loc + 16, &mut lo_off, &mut rank, lo_shuf, lut_shuf, onehot,
+                    );
+                    let (v2, v3) = widen_bits16(bits1);
+                    _mm256_storeu_ps(outp.add(i + 16), v2);
+                    _mm256_storeu_ps(outp.add(i + 24), v3);
+                    i += 32;
+                }
+            }
+            if i < len {
+                self.reconstruct_f32_cached_scalar_v4(e, q4, elem0 + i as u64, &mut out[i..]);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn reconstruct_bf16_cached_avx2_v2(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
+        unsafe {
+            let len = out.len();
+            let (idx_s, rec_s) = self.entry_slices_strict(e);
+            let idx_need = usize::try_from(e.nblocks.checked_mul(8).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index size overflows at block count {}",
+                    self.path.display(), e.name, e.nblocks
+                )
+            })).unwrap_or_else(|_| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index size {} bytes overflows usize",
+                    self.path.display(), e.name, e.nblocks
+                )
+            });
+            if idx_s.len() < idx_need {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index slice is {} bytes but {} bytes are required",
+                    self.path.display(), e.name, idx_s.len(), idx_need
+                );
+            }
+            let ng_full = len / 32;
+            let qbase = (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 byte offset overflows for element {elem0}",
+                    self.path.display(), e.name
+                )
+            });
+            let qend = (ng_full as u64).checked_mul(Q4_0_BLOCK_BYTES as u64)
+                .and_then(|n| qbase.checked_add(n))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "KLSB sidecar {}: tensor {}: Q4_0 byte range overflows for element {elem0} (len {len})",
+                        self.path.display(), e.name
+                    )
+                });
+            if qend > q4.len() as u64 {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 data too short for element {elem0}..{} (need {qend} bytes, have {})",
+                    self.path.display(), e.name, elem0 + len as u64, q4.len()
+                );
+            }
+            let lut = anchor_lut();
+            let lut_rows = lut.rows.as_ptr();
+            let lut_shuf = lut.shuf.as_ptr();
+            let onehot = lut.onehot.as_ptr();
+            let outp = out.as_mut_ptr();
+            let q4p = q4.as_ptr();
+            let idxp = idx_s.as_ptr();
+            let rec_base = rec_s.as_ptr();
+            let rec_len = rec_s.len();
+            let rec_bytes = e.rec_bytes;
+            let nblocks = e.nblocks;
+            let qbase = qbase as usize;
+            let msk = _mm_set1_epi8(0x0f);
+            let mut i = 0usize;
+            let aligned = elem0 % 256 == 0 && len % 256 == 0;
+            if aligned {
+                let blocks = len / 256;
+                let blk0 = elem0 >> 8;
+                for bi in 0..blocks {
+                    let blk = blk0 + bi as u64;
+                    let (rp, room) = resolve_block_avx2(
+                        &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
+                    );
+                    if let Some(pb) = blk.checked_add(32) {
+                        let qahead = qbase.saturating_add(
+                            (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                        );
+                        prefetch_klsb_avx2(
+                            idxp, rec_base, rec_len, rec_bytes, nblocks, pb,
+                            q4p, q4.len(), qahead,
+                        );
+                    }
+                    let mut rank = 0usize;
+                    let mut qb = q4p.add(qbase + bi * 8 * Q4_0_BLOCK_BYTES);
+                    let xoff = bi * 256;
+                    for gi in 0..8usize {
+                        let loc = gi * 32;
+                        let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                        let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                        let tlo = _mm256_castsi256_si128(lrow);
+                        let thi = _mm256_extracti128_si256(lrow, 1);
+                        let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                        let idx0 = _mm_and_si128(qbytes, msk);
+                        let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                        let bits0 = decode_half_avx2(
+                            rp, idx0, tlo, thi, loc, &mut rank, room, lut_shuf, onehot,
+                        );
+                        _mm256_storeu_si256(outp.add(xoff + gi * 32) as *mut __m256i, bits0);
+                        let bits1 = decode_half_avx2(
+                            rp, idx1, tlo, thi, loc + 16, &mut rank, room, lut_shuf, onehot,
+                        );
+                        _mm256_storeu_si256(outp.add(xoff + gi * 32 + 16) as *mut __m256i, bits1);
+                        qb = qb.add(Q4_0_BLOCK_BYTES);
+                    }
+                }
+                i = blocks * 256;
+            } else {
+                let mut cur_blk = u64::MAX;
+                let mut rec_p: *const u8 = core::ptr::null();
+                let mut pool_room = 0usize;
+                let mut rank = 0usize;
+                while i < ng_full * 32 {
+                    let elem = elem0 + i as u64;
+                    let blk = elem >> 8;
+                    let loc = (elem & 255) as usize;
+                    if blk != cur_blk {
+                        let neighbor_checked = cur_blk != u64::MAX && cur_blk + 1 == blk;
+                        let (rp, room) = resolve_block_avx2(
+                            &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
+                        );
+                        rec_p = rp;
+                        pool_room = room;
+                        cur_blk = blk;
+                        rank = if loc == 0 { 0 } else { rank_before_avx2(rp, loc) };
+                        if let Some(pb) = blk.checked_add(32) {
+                            let qahead = qbase.saturating_add(
+                                ((i / 32) + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                            );
+                            prefetch_klsb_avx2(
+                                idxp, rec_base, rec_len, rec_bytes, nblocks, pb,
+                                q4p, q4.len(), qahead,
+                            );
+                        }
+                    }
+                    let qb = q4p.add(qbase + (i / 32) * Q4_0_BLOCK_BYTES);
+                    let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                    let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                    let tlo = _mm256_castsi256_si128(lrow);
+                    let thi = _mm256_extracti128_si256(lrow, 1);
+                    let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                    let idx0 = _mm_and_si128(qbytes, msk);
+                    let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                    let bits0 = decode_half_avx2(
+                        rec_p, idx0, tlo, thi, loc, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    _mm256_storeu_si256(outp.add(i) as *mut __m256i, bits0);
+                    let bits1 = decode_half_avx2(
+                        rec_p, idx1, tlo, thi, loc + 16, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    _mm256_storeu_si256(outp.add(i + 16) as *mut __m256i, bits1);
+                    i += 32;
+                }
+            }
+            if i < len {
+                self.reconstruct_bf16_cached_scalar_v2(e, q4, elem0 + i as u64, &mut out[i..]);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn reconstruct_bf16_cached_avx2_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
+        unsafe {
+            let len = out.len();
+            let (idx_s, rec_s) = self.entry_slices_strict(e);
+            let idx_need = usize::try_from(e.nblocks.checked_mul(e.idx_width as u64).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index size overflows at block count {}",
+                    self.path.display(), e.name, e.nblocks
+                )
+            })).unwrap_or_else(|_| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index size {} bytes overflows usize",
+                    self.path.display(), e.name, e.nblocks
+                )
+            });
+            if idx_s.len() < idx_need {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index slice is {} bytes but {} bytes are required",
+                    self.path.display(), e.name, idx_s.len(), idx_need
+                );
+            }
+            let ng_full = len / 32;
+            let qbase = (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 byte offset overflows for element {elem0}",
+                    self.path.display(), e.name
+                )
+            });
+            let qend = (ng_full as u64).checked_mul(Q4_0_BLOCK_BYTES as u64)
+                .and_then(|n| qbase.checked_add(n))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "KLSB sidecar {}: tensor {}: Q4_0 byte range overflows for element {elem0} (len {len})",
+                        self.path.display(), e.name
+                    )
+                });
+            if qend > q4.len() as u64 {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 data too short for element {elem0}..{} (need {qend} bytes, have {})",
+                    self.path.display(), e.name, elem0 + len as u64, q4.len()
+                );
+            }
+            let lut = anchor_lut();
+            let lut_rows = lut.rows.as_ptr();
+            let lut_shuf = lut.shuf.as_ptr();
+            let lo_shuf = lut.lo_idx.as_ptr();
+            let onehot = lut.onehot.as_ptr();
+            let outp = out.as_mut_ptr();
+            let q4p = q4.as_ptr();
+            let idxp = idx_s.as_ptr();
+            let rec_base = rec_s.as_ptr();
+            let rec_len = rec_s.len();
+            let rec_bytes = e.rec_bytes;
+            let nblocks = e.nblocks;
+            let qbase = qbase as usize;
+            let msk = _mm_set1_epi8(0x0f);
+            let mut i = 0usize;
+            let aligned = elem0 % 256 == 0 && len % 256 == 0;
+            if aligned {
+                let blocks = len / 256;
+                let blk0 = elem0 >> 8;
+                for bi in 0..blocks {
+                    let blk = blk0 + bi as u64;
+                    let (rp, rlen) = resolve_block_v4_span_raw(
+                        &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
+                    );
+                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen);
+                    if let Some(pb) = blk.checked_add(32) {
+                        let qahead = qbase.saturating_add(
+                            (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                        );
+                        prefetch_klsb_v4_avx2(
+                            idxp, e.idx_width, rec_base, rec_len, rec_bytes, nblocks, pb,
+                            q4p, q4.len(), qahead,
+                        );
+                    }
+                    let mut rank = 0usize;
+                    let mut lo_off = 0usize;
+                    let mut qb = q4p.add(qbase + bi * 8 * Q4_0_BLOCK_BYTES);
+                    let xoff = bi * 256;
+                    for gi in 0..8usize {
+                        let loc = gi * 32;
+                        let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                        let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                        let tlo = _mm256_castsi256_si128(lrow);
+                        let thi = _mm256_extracti128_si256(lrow, 1);
+                        let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                        let idx0 = _mm_and_si128(qbytes, msk);
+                        let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                        let bits0 = decode_half_v4_avx2(
+                            &ctx, idx0, tlo, thi, loc, &mut lo_off, &mut rank,
+                            lo_shuf, lut_shuf, onehot,
+                        );
+                        _mm256_storeu_si256(outp.add(xoff + gi * 32) as *mut __m256i, bits0);
+                        let bits1 = decode_half_v4_avx2(
+                            &ctx, idx1, tlo, thi, loc + 16, &mut lo_off, &mut rank,
+                            lo_shuf, lut_shuf, onehot,
+                        );
+                        _mm256_storeu_si256(outp.add(xoff + gi * 32 + 16) as *mut __m256i, bits1);
+                        qb = qb.add(Q4_0_BLOCK_BYTES);
+                    }
+                }
+                i = blocks * 256;
+            } else {
+                let mut cur_blk = u64::MAX;
+                let mut ctx: Option<V4BlockCtx> = None;
+                let mut rank = 0usize;
+                let mut lo_off = 0usize;
+                while i < ng_full * 32 {
+                    let elem = elem0 + i as u64;
+                    let blk = elem >> 8;
+                    let loc = (elem & 255) as usize;
+                    if blk != cur_blk {
+                        let neighbor_checked = cur_blk != u64::MAX && cur_blk + 1 == blk;
+                        let (rp, rlen) = resolve_block_v4_span_raw(
+                            &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
+                        );
+                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen);
+                        let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
+                        rank = r;
+                        lo_off = lo;
+                        ctx = Some(c);
+                        cur_blk = blk;
+                        if let Some(pb) = blk.checked_add(32) {
+                            let qahead = qbase.saturating_add(
+                                ((i / 32) + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                            );
+                            prefetch_klsb_v4_avx2(
+                                idxp, e.idx_width, rec_base, rec_len, rec_bytes, nblocks, pb,
+                                q4p, q4.len(), qahead,
+                            );
+                        }
+                    }
+                    let c = ctx.as_ref().unwrap();
+                    let qb = q4p.add(qbase + (i / 32) * Q4_0_BLOCK_BYTES);
+                    let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                    let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                    let tlo = _mm256_castsi256_si128(lrow);
+                    let thi = _mm256_extracti128_si256(lrow, 1);
+                    let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                    let idx0 = _mm_and_si128(qbytes, msk);
+                    let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                    let bits0 = decode_half_v4_avx2(
+                        c, idx0, tlo, thi, loc, &mut lo_off, &mut rank, lo_shuf, lut_shuf, onehot,
+                    );
+                    _mm256_storeu_si256(outp.add(i) as *mut __m256i, bits0);
+                    let bits1 = decode_half_v4_avx2(
+                        c, idx1, tlo, thi, loc + 16, &mut lo_off, &mut rank, lo_shuf, lut_shuf, onehot,
+                    );
+                    _mm256_storeu_si256(outp.add(i + 16) as *mut __m256i, bits1);
+                    i += 32;
+                }
+            }
+            if i < len {
+                self.reconstruct_bf16_cached_scalar_v4(e, q4, elem0 + i as u64, &mut out[i..]);
+            }
+        }
+    }
+
     /// Exact KLSB dot of the row at flat element `elem0` with activation `x`: BF16-round `x`,
     /// dot directly over the sidecar via the fused AVX2/AVX-512 kernel when available (scalar
     /// reconstruction fallback otherwise), and apply `scale` once at the end.
@@ -1809,7 +3051,7 @@ impl Klsb {
             );
         }
         let (idx_s, rec_s) = self.entry_slices_strict(e);
-        let idx_need = usize::try_from(e.nblocks.checked_mul(8).unwrap_or_else(|| {
+        let idx_need = usize::try_from(e.nblocks.checked_mul(e.idx_width as u64).unwrap_or_else(|| {
             panic!(
                 "KLSB sidecar {}: tensor {}: index size overflows at block count {}",
                 self.path.display(), e.name, e.nblocks
@@ -1889,6 +3131,9 @@ impl Klsb {
                     return Some(0.0);
                 }
                 return None;
+            }
+            if self.version == VERSION_V4 {
+                return self.exact_dot_row_sidecar_v4_avx2(e, q4, elem0, cols, x);
             }
             let (idx_s, rec_s, qbase, ng) = self.fused_row_args(e, q4, elem0, cols, x)?;
             let lut = anchor_lut();
@@ -2046,6 +3291,185 @@ impl Klsb {
         }
     }
 
+    /// Fused decode-and-dot for v4 q==0-aware records (AVX2). Uses the same 32-lane
+    /// accumulator order and safe-accumulation rules as the v2 kernels.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn exact_dot_row_sidecar_v4_avx2(
+        &self,
+        e: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        x: &[f32],
+    ) -> Option<f32> {
+        unsafe {
+            if cols == 0 {
+                if x.is_empty() {
+                    return Some(0.0);
+                }
+                return None;
+            }
+            let (idx_s, rec_s, qbase, ng) = self.fused_row_args(e, q4, elem0, cols, x)?;
+            let lut = anchor_lut();
+            let lut_rows = lut.rows.as_ptr();
+            let lut_shuf = lut.shuf.as_ptr();
+            let lo_shuf = lut.lo_idx.as_ptr();
+            let onehot = lut.onehot.as_ptr();
+            let q4p = q4.as_ptr();
+            let xp = x.as_ptr();
+            let idxp = idx_s.as_ptr();
+            let rec_base = rec_s.as_ptr();
+            let rec_len = rec_s.len();
+            let rec_bytes = e.rec_bytes;
+            let nblocks = e.nblocks;
+            let msk = _mm_set1_epi8(0x0f);
+            let mut c1 = _mm256_setzero_ps();
+            let mut c2 = _mm256_setzero_ps();
+            let mut c3 = _mm256_setzero_ps();
+            let mut c4 = _mm256_setzero_ps();
+            if elem0 % 256 == 0 && cols % 256 == 0 {
+                let blocks = cols / 256;
+                let blk0 = elem0 >> 8;
+                for bi in 0..blocks {
+                    let blk = blk0 + bi as u64;
+                    let (rp, rlen) = resolve_block_v4_span_raw(
+                        &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
+                    );
+                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen);
+                    if let Some(pb) = blk.checked_add(32) {
+                        let qahead = qbase.saturating_add(
+                            (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                        );
+                        prefetch_klsb_v4_avx2(
+                            idxp, e.idx_width, rec_base, rec_len, rec_bytes, nblocks, pb,
+                            q4p, q4.len(), qahead,
+                        );
+                    }
+                    let mut rank = 0usize;
+                    let mut lo_off = 0usize;
+                    let mut qb = q4p.add(qbase + bi * 8 * Q4_0_BLOCK_BYTES);
+                    let xg = xp.add(bi * 256);
+                    for gi in 0..8usize {
+                        let loc = gi * 32;
+                        let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                        let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                        let tlo = _mm256_castsi256_si128(lrow);
+                        let thi = _mm256_extracti128_si256(lrow, 1);
+                        let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                        let idx0 = _mm_and_si128(qbytes, msk);
+                        let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                        let x0 = xg.add(gi * 32);
+                        let bits0 = decode_half_v4_avx2(
+                            &ctx, idx0, tlo, thi, loc, &mut lo_off, &mut rank,
+                            lo_shuf, lut_shuf, onehot,
+                        );
+                        let bits1 = decode_half_v4_avx2(
+                            &ctx, idx1, tlo, thi, loc + 16, &mut lo_off, &mut rank,
+                            lo_shuf, lut_shuf, onehot,
+                        );
+                        let zero_scale = (d4 & 0x7fff) == 0;
+                        let has_escape = ctx.has_escape_range(gi * 4, 4);
+                        let safe = zero_scale
+                            || (has_escape && group_needs_safe_avx2(bits0, bits1));
+                        let (w0, w1) = widen_bits16(bits0);
+                        if safe {
+                            c1 = accum8_safe_avx2(c1, w0, _mm256_loadu_ps(x0));
+                            c2 = accum8_safe_avx2(c2, w1, _mm256_loadu_ps(x0.add(8)));
+                        } else {
+                            c1 = _mm256_add_ps(c1, _mm256_mul_ps(w0, _mm256_loadu_ps(x0)));
+                            c2 = _mm256_add_ps(c2, _mm256_mul_ps(w1, _mm256_loadu_ps(x0.add(8))));
+                        }
+                        let (w2, w3) = widen_bits16(bits1);
+                        if safe {
+                            c3 = accum8_safe_avx2(c3, w2, _mm256_loadu_ps(x0.add(16)));
+                            c4 = accum8_safe_avx2(c4, w3, _mm256_loadu_ps(x0.add(24)));
+                        } else {
+                            c3 = _mm256_add_ps(c3, _mm256_mul_ps(w2, _mm256_loadu_ps(x0.add(16))));
+                            c4 = _mm256_add_ps(c4, _mm256_mul_ps(w3, _mm256_loadu_ps(x0.add(24))));
+                        }
+                        qb = qb.add(Q4_0_BLOCK_BYTES);
+                    }
+                }
+            } else {
+                let mut cur_blk = u64::MAX;
+                let mut ctx: Option<V4BlockCtx> = None;
+                let mut rank = 0usize;
+                let mut lo_off = 0usize;
+                let mut g = 0usize;
+                while g < ng {
+                    let elem = elem0 + (g as u64) * 32;
+                    let blk = elem >> 8;
+                    let loc = (elem & 255) as usize;
+                    if blk != cur_blk {
+                        let neighbor_checked = cur_blk != u64::MAX && cur_blk + 1 == blk;
+                        let (rp, rlen) = resolve_block_v4_span_raw(
+                            &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
+                        );
+                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen);
+                        let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
+                        rank = r;
+                        lo_off = lo;
+                        ctx = Some(c);
+                        cur_blk = blk;
+                        if let Some(pb) = blk.checked_add(32) {
+                            let qahead = qbase.saturating_add(
+                                (g + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                            );
+                            prefetch_klsb_v4_avx2(
+                                idxp, e.idx_width, rec_base, rec_len, rec_bytes, nblocks, pb,
+                                q4p, q4.len(), qahead,
+                            );
+                        }
+                    }
+                    let c = ctx.as_ref().unwrap();
+                    let qb = q4p.add(qbase + g * Q4_0_BLOCK_BYTES);
+                    let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                    let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                    let tlo = _mm256_castsi256_si128(lrow);
+                    let thi = _mm256_extracti128_si256(lrow, 1);
+                    let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                    let idx0 = _mm_and_si128(qbytes, msk);
+                    let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                    let x0 = xp.add(g * 32);
+                    let bits0 = decode_half_v4_avx2(
+                        c, idx0, tlo, thi, loc, &mut lo_off, &mut rank, lo_shuf, lut_shuf, onehot,
+                    );
+                    let bits1 = decode_half_v4_avx2(
+                        c, idx1, tlo, thi, loc + 16, &mut lo_off, &mut rank, lo_shuf, lut_shuf, onehot,
+                    );
+                    let zero_scale = (d4 & 0x7fff) == 0;
+                    let has_escape = c.has_escape_range(loc >> 3, 4);
+                    let safe = zero_scale
+                        || (has_escape && group_needs_safe_avx2(bits0, bits1));
+                    let (w0, w1) = widen_bits16(bits0);
+                    if safe {
+                        c1 = accum8_safe_avx2(c1, w0, _mm256_loadu_ps(x0));
+                        c2 = accum8_safe_avx2(c2, w1, _mm256_loadu_ps(x0.add(8)));
+                    } else {
+                        c1 = _mm256_add_ps(c1, _mm256_mul_ps(w0, _mm256_loadu_ps(x0)));
+                        c2 = _mm256_add_ps(c2, _mm256_mul_ps(w1, _mm256_loadu_ps(x0.add(8))));
+                    }
+                    let (w2, w3) = widen_bits16(bits1);
+                    if safe {
+                        c3 = accum8_safe_avx2(c3, w2, _mm256_loadu_ps(x0.add(16)));
+                        c4 = accum8_safe_avx2(c4, w3, _mm256_loadu_ps(x0.add(24)));
+                    } else {
+                        c3 = _mm256_add_ps(c3, _mm256_mul_ps(w2, _mm256_loadu_ps(x0.add(16))));
+                        c4 = _mm256_add_ps(c4, _mm256_mul_ps(w3, _mm256_loadu_ps(x0.add(24))));
+                    }
+                    g += 1;
+                }
+            }
+            let mut acc = [0f32; 32];
+            _mm256_storeu_ps(acc.as_mut_ptr(), c1);
+            _mm256_storeu_ps(acc.as_mut_ptr().add(8), c2);
+            _mm256_storeu_ps(acc.as_mut_ptr().add(16), c3);
+            _mm256_storeu_ps(acc.as_mut_ptr().add(24), c4);
+            Some(exact_tree(&acc))
+        }
+    }
+
     /// AVX-512 variant: same reconstruction and per-lane accumulation order, widened to 16 lanes.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
@@ -2063,6 +3487,9 @@ impl Klsb {
                     return Some(0.0);
                 }
                 return None;
+            }
+            if self.version == VERSION_V4 {
+                return self.exact_dot_row_sidecar_v4_avx2(e, q4, elem0, cols, x);
             }
             let (idx_s, rec_s, qbase, ng) = self.fused_row_args(e, q4, elem0, cols, x)?;
             let lut = anchor_lut();
@@ -2353,11 +3780,14 @@ impl Klsb {
 
     fn idx_at(&self, e: &KlsbEntry, block: u64) -> Option<u64> {
         if block >= e.nblocks { return None; }
-        let off = e.idx_off.checked_add(block.checked_mul(8)?)?;
+        let off = e.idx_off.checked_add(block.checked_mul(e.idx_width as u64)?)?;
         let off = usize::try_from(off).ok()?;
-        let end = off.checked_add(8)?;
+        let end = off.checked_add(e.idx_width as usize)?;
         let b = self.mmap.get(off..end)?;
-        Some(u64::from_le_bytes(b.try_into().ok()?))
+        Some(match e.idx_width {
+            4 => u32::from_le_bytes(b.try_into().ok()?) as u64,
+            _ => u64::from_le_bytes(b.try_into().ok()?),
+        })
     }
 
     fn reconstruct_one(&self, e: &KlsbEntry, q4: &[u8], elem: u64) -> Option<u16> {
@@ -2367,13 +3797,88 @@ impl Klsb {
         self.reconstruct_one_rec(e, q4, elem, rec)
     }
 
-    fn reconstruct_one_rec(&self, _e: &KlsbEntry, q4: &[u8], elem: u64, rec: &[u8]) -> Option<u16> {
+    fn reconstruct_one_rec(&self, e: &KlsbEntry, q4: &[u8], elem: u64, rec: &[u8]) -> Option<u16> {
         let within = (elem % BLOCK_ELEMS) as usize;
         let gi = within / 32;
         let p = within % 32;
         let qblk = elem / Q4_0_ELEMS;
         let qoff = usize::try_from(qblk.checked_mul(Q4_0_BLOCK_BYTES as u64)?).ok()?;
         let qb = q4.get(qoff..qoff.checked_add(Q4_0_BLOCK_BYTES)?)?;
+        if e.version == VERSION_V4 {
+            let blk = elem / BLOCK_ELEMS;
+            let rec_len = u64::try_from(rec.len()).ok()?;
+            let (mut esc_bmp, q0_count, real_in_block) = match v4_q0_mask_count(q4, e.n_elems, blk) {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            if within >= real_in_block || rec.len() < V4_REC_FIXED + q0_count {
+                return None;
+            }
+            let rem = rec.len() - V4_REC_FIXED - q0_count;
+            if rem % 2 != 0 {
+                panic!(
+                    "{}: KLSB tensor {}: malformed record framing at block {blk} (len {}, q0 escapes {q0_count})",
+                    self.path.display(), e.name, rec_len
+                );
+            }
+            let exc_count = rem / 2;
+            if q0_count + exc_count > 256 {
+                panic!(
+                    "{}: KLSB tensor {}: malformed record framing at block {blk}",
+                    self.path.display(), e.name
+                );
+            }
+            let exc_pos = &rec[..exc_count];
+            for (i, &pos) in exc_pos.iter().enumerate() {
+                if i > 0 && pos <= exc_pos[i - 1] {
+                    panic!(
+                        "{}: KLSB tensor {}: malformed record framing at block {blk} (exception positions not strictly ascending)",
+                        self.path.display(), e.name
+                    );
+                }
+                let pl = pos as usize;
+                if pl >= real_in_block {
+                    panic!(
+                        "{}: KLSB tensor {}: malformed record framing at block {blk} (exception position {pl} >= real elements {real_in_block})",
+                        self.path.display(), e.name
+                    );
+                }
+                let byte = pl >> 3;
+                let bit = 1u8 << (7 - (pl & 7));
+                if esc_bmp[byte] & bit != 0 {
+                    panic!(
+                        "{}: KLSB tensor {}: malformed record framing at block {blk} (exception position {pl} duplicates a q==0 escape)",
+                        self.path.display(), e.name
+                    );
+                }
+                esc_bmp[byte] |= bit;
+            }
+            let lo_len = 256 - q0_count - exc_count;
+            let pool_len = 2 * (q0_count + exc_count);
+            if rec.len() != exc_count + lo_len + pool_len {
+                panic!(
+                    "{}: KLSB tensor {}: malformed record framing at block {blk} (len {} != {})",
+                    self.path.display(), e.name, rec.len(), exc_count + lo_len + pool_len
+                );
+            }
+            let lo_ptr = unsafe { rec.as_ptr().add(exc_count) };
+            let pool_ptr = unsafe { rec.as_ptr().add(exc_count + lo_len) };
+            let rank = esc_before(&esc_bmp, within);
+            let lo_off = within - rank;
+            if (esc_bmp[within >> 3] >> (7 - (within & 7))) & 1 != 0 {
+                let off = 2 * rank;
+                // SAFETY: validated framing guarantees `rank < q0_count + exc_count`.
+                let entry = &rec[exc_count + lo_len + off..exc_count + lo_len + off + 2];
+                return Some(u16::from_le_bytes([entry[0], entry[1]]));
+            }
+            let _ = pool_ptr;
+            let delta = unsafe { *lo_ptr.add(lo_off) } as i32;
+            let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+            let qn = if p < 16 { qb[2 + p] & 0x0f } else { qb[2 + p - 16] >> 4 };
+            let anchor = bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);
+            let mask: i32 = if anchor >> 15 != 0 { -1 } else { 0 };
+            return Some((anchor as i32 + ((delta ^ mask) - mask)) as u16);
+        }
         let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
         let qn = if p < 16 { qb[2 + p] & 0x0f } else { qb[2 + p - 16] >> 4 };
         let anchor = bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);

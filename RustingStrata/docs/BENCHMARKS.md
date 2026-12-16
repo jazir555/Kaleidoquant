@@ -687,6 +687,46 @@ each file.
 
 Caveats: two runs a cell. The first run of a cell includes warm-up, which gives the wide ranges.
 
+## KLSB runtime defaults and tuning guidance
+
+The exact KLSB path (Q4_0 GGUF + KLSB sidecar) has conservative runtime defaults so RAM and VRAM go to the
+working set rather than competing caches. The real-model numbers in [KLSB.md](KLSB.md) were measured before
+these defaults changed; treat the percentages below as guidance from the follow-up survey, not as a restatement
+of those tables.
+
+- **Exact BF16 CPU cache**: off by default (`0` MiB). `--klsb-cache-mb MB` or `STRATA_KLSB_CACHE_MB=MB` opts in;
+  `0` explicitly disables it (the flag wins over the env). Budgets are capped by the `--max-ram`/`--ram-margin`
+  room after model allocations and `--cache-ram`. The old default (available RAM - 6 GiB) could hold ~3000
+  experts (~6.29 MB each), competing with the OS page cache for the 105 GB Q4+sidecar pair; use a small explicit
+  budget (1-2 GiB) only when routing reuses a hot set. A sidecar larger than available RAM prints a warning.
+- **Prefill chunk**: KLSB exact runs default to `--chunk 64` (calibrated values only when smaller; an explicit
+  `--chunk` always wins). On the RTX 4070 SUPER 12 GB survey, `--chunk 64` cut the prefill scratch from 1347 MB
+  at chunk 4096, leaving 960 expert slots instead of 760, raising decode expert hit rate from 54.2% to 64.8%
+  (about +5-11% decode) with identical full-prompt results.
+- **CPU threads**: GPU/fast-CPU/KLSB exact runs count physical cores, and on hybrid Windows CPUs the topology
+  check selects performance cores (8 P-cores on the i7-12700KF instead of 12 physical including 4 E-cores).
+  `--threads 8` can pin the count; explicit `--threads` and calibration values override the default.
+- **Speculation**: exact KLSB enables `ngram-mod` speculation by default (parent n_match 24, n_min 48, n_max 64)
+  so multi-token verify shares CPU expert weight reads; `--no-spec` or `STRATA_NO_SPEC=1` opts out. Explicit
+  `--spec-type`/`--spec-default` flags win, and MTP/DFlash/standalone draft behavior is unchanged. Greedy and
+  sampled token distributions remain exact.
+- **Profiling**: `STRATA_KLSB_PROF=1` prints the `klsb_prof` dump at `generate`/`bench`/`serve` finish
+  (`dense_mv`, `dense_mm`, `moe`, `reconstruct`, `fill`, dot/reconstruct times, CPU busy/wait split, exact share,
+  sidecar and cache budget) alongside the existing `klsb_gpu_prof` line on GPU runs.
+
+Common command lines for the exact sidecar:
+
+```bash
+# CPU exact, 8 P-cores, automatic ngram-mod speculation, no BF16 cache
+rustingstrata generate --model Qwen4-35B-A3B-Q4_0.gguf \
+  --klsb Qwen4-35B-A3B-engram.v2.klsb --prompt "The capital of France is" -n 64 --temp 0 --threads 8
+
+# GPU exact, small chunk by default, opt-in 1 GiB BF16 cache and profiling
+STRATA_KLSB_CACHE_MB=1024 STRATA_KLSB_PROF=1 \
+  rustingstrata bench --gpu --model Qwen4-35B-A3B-Q4_0.gguf \
+  --klsb Qwen4-35B-A3B-engram.v2.klsb --pp 512 --tg 64 --reps 2
+```
+
 ## Not yet measured
 
 - Qwen3-Next against llama.cpp in one table.

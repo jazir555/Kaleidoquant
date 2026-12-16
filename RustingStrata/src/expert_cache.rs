@@ -2,7 +2,7 @@
 //! expert's gate, up and down matrices back to back. A per-layer table maps expert id to slot (-1 = on the CPU).
 //! Routing counts decay over time; `adapt` swaps the coldest resident experts for the hottest missed ones.
 
-use crate::backend::{Backend, Buf};
+use crate::backend::{Backend, Buf, GpuTensor, KlsbSide};
 use crate::model::Model;
 use crate::quant::GgmlType;
 use anyhow::Context;
@@ -28,15 +28,20 @@ pub struct Mat {
     pub side_idx_bytes: usize,
     pub side_rec_cap: usize,
     pub side_blocks: usize,
+    /// Decoded BF16 layout in the slot (when nonzero): offset and bytes of this matrix.
+    pub bf16_off: usize,
+    pub bf16_bytes: usize,
 }
 
 pub(crate) const MAT_EMPTY: Mat = Mat {
     ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0, scale: 1.0,
     side_idx_off: 0, side_rec_off: 0, side_idx_bytes: 0, side_rec_cap: 0, side_blocks: 0,
+    bf16_off: 0, bf16_bytes: 0,
 };
 
 impl Mat {
     pub fn has_klsb_side(&self) -> bool { self.side_idx_bytes != 0 }
+    pub fn decoded_bf16(&self) -> bool { self.bf16_bytes != 0 }
 }
 
 #[derive(Clone, Copy)]
@@ -138,6 +143,40 @@ fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: 
     upload_klsb_expert_at(m, gpu, il, name, mat, e, n_expert, dst, dst_off + mat.side_idx_off, dst_off + mat.side_rec_off)
 }
 
+/// Reconstruct one expert matrix as exact BF16 bits on the host (fallback when no transient Q4 buffer fits in VRAM).
+fn decode_klsb_expert_cpu(ks: &crate::klsb::KlsbSlice<'_>, rows: usize, cols: usize) -> Vec<u8> {
+    let mut bits = vec![0u16; rows * cols];
+    ks.klsb.reconstruct_bf16_bits(ks.entry, ks.q4, ks.elem_base, &mut bits);
+    bits.iter().flat_map(|b| b.to_le_bytes()).collect()
+}
+
+/// Decode one expert matrix from its KLSB sidecar and Q4_0 bytes directly into the slot's BF16 region.
+fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
+                        n_expert: usize, dst: &Buf, dst_off: usize) -> anyhow::Result<()> {
+    let whole = m.w.layer(il, name)?;
+    let t = whole.expert(e, n_expert);
+    anyhow::ensure!(dst_off.checked_add(mat.bf16_bytes).is_some_and(|o| o <= dst.len()),
+        "klsb: expert {e} BF16 matrix exceeds destination slot");
+    let ks = m.klsb_slice(&t).with_context(|| format!("klsb: sidecar slice missing for expert {e} of blk.{il}.{name}"))?;
+    match gpu.alloc(t.data.len()) {
+        Ok(q4) => {
+            gpu.htod(t.data, &q4, 0)?;
+            let view = Buf::new(dst.addr() + dst_off as u64, mat.bf16_bytes, dst.clone());
+            let mut gt = GpuTensor::new(GgmlType::Q4_0, mat.rows, mat.cols, q4).with_scale(mat.scale);
+            gt.klsb = Some(KlsbSide { rec: view, idx: Buf::new(0, 0, ()), elem_base: 0, block_base: 0 });
+            gt.klsb_decoded = true;
+            gpu.attach_klsb(&mut gt, &ks)
+        }
+        Err(_) => {
+            let (bb, nb) = crate::backend::klsb_slice_geometry(&ks, mat.rows, mat.cols)?;
+            ks.klsb.validated_block_range(ks.entry, bb, nb)?;
+            let bytes = decode_klsb_expert_cpu(&ks, mat.rows, mat.cols);
+            anyhow::ensure!(bytes.len() == mat.bf16_bytes, "klsb: decoded BF16 size mismatch");
+            gpu.htod(&bytes, dst, dst_off)
+        }
+    }
+}
+
 pub struct LayerExperts {
     pub pool: usize,
     pub mats: [Mat; 3],
@@ -161,11 +200,15 @@ fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: u
     for (name, mat) in MATS.iter().zip(&mats) {
         let whole = m.w.layer(il, name)?;
         let t = whole.expert(e, n_expert);
-        let o = base + mat.off;
         debug_assert_eq!(t.data.len(), mat.bytes);
-        gpu.htod(t.data, &pool.buf, o)?;
-        if mat.has_klsb_side() {
-            upload_klsb_expert(m, gpu, il, name, mat, e, n_expert, &pool.buf, base)?;
+        if mat.decoded_bf16() {
+            place_decoded_expert(m, gpu, il, name, mat, e, n_expert, &pool.buf, base + mat.bf16_off)?;
+        } else {
+            let o = base + mat.off;
+            gpu.htod(t.data, &pool.buf, o)?;
+            if mat.has_klsb_side() {
+                upload_klsb_expert(m, gpu, il, name, mat, e, n_expert, &pool.buf, base)?;
+            }
         }
         match pages {
             Pages::Drop => crate::weights::drop_cached(t.data),
@@ -402,6 +445,8 @@ impl ExpertCache {
         struct PoolProto { key: (usize, [usize; 3]), cap: [usize; 3], count: usize, slot_bytes: usize }
         struct LayerProto { pid: usize, base_off: usize, mats: [Mat; 3], sides: [Option<SideNeed>; 3] }
         let klsb_on = gpu.supports_klsb() && m.w.g.klsb().is_some();
+        let decoded = klsb_on && gpu.name() == "cuda" && gpu.supports_klsb_grouped()
+            && std::env::var("STRATA_KLSB_EXPERT_BF16").as_deref() != Ok("0");
         let mut pool_protos: Vec<PoolProto> = Vec::new();
         let mut protos: Vec<Option<LayerProto>> = Vec::with_capacity(n_layers);
         for il in 0..n_layers {
@@ -414,6 +459,16 @@ impl ExpertCache {
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
             let base_off = off;
+            let mut bf16_base = 0usize;
+            if decoded {
+                for i in 0..3 {
+                    let bytes = mats[i].rows.checked_mul(mats[i].cols).and_then(|e| e.checked_mul(2))
+                        .context("klsb: expert BF16 matrix size overflow")?;
+                    mats[i].bf16_off = bf16_base;
+                    mats[i].bf16_bytes = bytes;
+                    bf16_base = (bf16_base + bytes).next_multiple_of(16);
+                }
+            }
             let mut sides = [None; 3];
             if klsb_on {
                 for i in 0..3 {
@@ -422,12 +477,13 @@ impl ExpertCache {
                     }
                 }
             }
-            let key = (base_off, sides.map(|s| s.map_or(0, |x| x.idx_bytes)));
+            let key = (if decoded { bf16_base } else { base_off }, sides.map(|s| s.map_or(0, |x| x.idx_bytes)));
             let pid = pool_protos.iter().position(|p| {
                 if p.key != key { return false; }
                 let mut cap = p.cap;
                 for i in 0..3 { if let Some(s) = sides[i] { cap[i] = cap[i].max(s.rec_cap); } }
-                (p.count + n) * pooled_slot_bytes(base_off, &key.1, &cap) <= MAX_POOL_FULL_BYTES
+                let slot = if decoded { bf16_base } else { pooled_slot_bytes(base_off, &key.1, &cap) };
+                (p.count + n) * slot <= MAX_POOL_FULL_BYTES
             }).unwrap_or_else(|| {
                 pool_protos.push(PoolProto { key, cap: [0; 3], count: 0, slot_bytes: 0 });
                 pool_protos.len() - 1
@@ -436,7 +492,9 @@ impl ExpertCache {
                 if let Some(s) = sides[i] { pool_protos[pid].cap[i] = pool_protos[pid].cap[i].max(s.rec_cap); }
             }
             pool_protos[pid].count += n;
-            pool_protos[pid].slot_bytes = pooled_slot_bytes(base_off, &pool_protos[pid].key.1, &pool_protos[pid].cap);
+            pool_protos[pid].slot_bytes = if decoded { bf16_base } else {
+                pooled_slot_bytes(base_off, &pool_protos[pid].key.1, &pool_protos[pid].cap)
+            };
             protos.push(Some(LayerProto { pid, base_off, mats, sides }));
         }
         let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::with_capacity(n_layers);
@@ -444,22 +502,32 @@ impl ExpertCache {
             let Some(p) = p else { layers.push(None); continue; };
             let pool = &pool_protos[p.pid];
             let mut mats = p.mats;
-            let mut o = p.base_off;
-            for i in 0..3 {
-                if let Some(s) = p.sides[i] {
-                    o = o.next_multiple_of(8);
-                    let idx_off = o;
-                    o += s.idx_bytes;
-                    let rec_off = o;
-                    o += pool.cap[i];
-                    mats[i].side_idx_off = idx_off;
-                    mats[i].side_rec_off = rec_off;
-                    mats[i].side_idx_bytes = s.idx_bytes;
-                    mats[i].side_rec_cap = pool.cap[i];
-                    mats[i].side_blocks = s.blocks;
+            if p.mats[0].decoded_bf16() {
+                for i in 0..3 {
+                    if let Some(s) = p.sides[i] {
+                        mats[i].side_idx_bytes = s.idx_bytes;
+                        mats[i].side_rec_cap = pool.cap[i];
+                        mats[i].side_blocks = s.blocks;
+                    }
                 }
+            } else {
+                let mut o = p.base_off;
+                for i in 0..3 {
+                    if let Some(s) = p.sides[i] {
+                        o = o.next_multiple_of(8);
+                        let idx_off = o;
+                        o += s.idx_bytes;
+                        let rec_off = o;
+                        o += pool.cap[i];
+                        mats[i].side_idx_off = idx_off;
+                        mats[i].side_rec_off = rec_off;
+                        mats[i].side_idx_bytes = s.idx_bytes;
+                        mats[i].side_rec_cap = pool.cap[i];
+                        mats[i].side_blocks = s.blocks;
+                    }
+                }
+                debug_assert_eq!(o.next_multiple_of(16), pool.slot_bytes);
             }
-            debug_assert_eq!(o.next_multiple_of(16), pool.slot_bytes);
             layers.push(Some((p.pid, mats)));
         }
         let mut pool_specs: Vec<(usize, usize)> = pool_protos.iter().map(|p| (p.slot_bytes, p.count)).collect();
@@ -809,15 +877,15 @@ impl ExpertCache {
     pub fn mat_addrs(&self, lx: &LayerExperts) -> [(u64, usize); 3] {
         match lx.host {
             Some(h) => [0, 1, 2].map(|i| (h[i], lx.mats[i].bytes)),
-            None => { let p = &self.pools[lx.pool]; lx.mats.map(|m| (p.buf.addr() + m.off as u64, p.slot_bytes)) }
+            None => { let p = &self.pools[lx.pool]; lx.mats.map(|m| (p.buf.addr() + (if m.decoded_bf16() { m.bf16_off } else { m.off }) as u64, p.slot_bytes)) }
         }
     }
     /// (record slot-0 address, index slot-0 address, slot stride) of each matrix's KLSB sidecar in the pool.
-    /// Zeros where the matrix has no sidecar (or in mapped mode, which KLSB disables).
+    /// Zeros where the matrix has no sidecar (or in mapped/decoded-BF16 slots).
     pub fn side_addrs(&self, lx: &LayerExperts) -> [(u64, u64, usize); 3] {
         if lx.host.is_some() { return [(0, 0, 0); 3]; }
         let p = &self.pools[lx.pool];
-        lx.mats.map(|m| if m.has_klsb_side() {
+        lx.mats.map(|m| if m.has_klsb_side() && !m.decoded_bf16() {
             (p.buf.addr() + m.side_rec_off as u64, p.buf.addr() + m.side_idx_off as u64, p.slot_bytes)
         } else { (0, 0, 0) })
     }

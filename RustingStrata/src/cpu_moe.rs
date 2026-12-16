@@ -4734,8 +4734,6 @@ struct KlsbTask { g: u32, which: u8, r0: u32, r1: u32 }
 #[derive(Default)]
 struct KlsbExpertWorkspace {
     order: Vec<usize>,
-    pair_slot: Vec<usize>,
-    slot_g: Vec<usize>,
     g_exp: Vec<usize>,
     g_start: Vec<usize>,
     g_len: Vec<usize>,
@@ -4752,6 +4750,9 @@ struct KlsbExpertWorkspace {
     hr: Vec<Vec<f32>>,
     gate_cap: Vec<f32>,
     up_cap: Vec<f32>,
+    left: Vec<std::sync::atomic::AtomicUsize>,
+    down_chunks: Vec<std::sync::atomic::AtomicUsize>,
+    down_left: Vec<std::sync::atomic::AtomicUsize>,
 }
 
 thread_local! {
@@ -4770,7 +4771,7 @@ fn klsb_expert_batch_impl(
     apply_lora: bool,
     capture: bool,
 ) -> KlsbExpertOut {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicUsize, Ordering::{AcqRel, Relaxed, Release}};
     let prof = crate::model::klsb_prof::enabled();
     let call_t0 = prof.then(std::time::Instant::now);
     if prof { crate::model::klsb_prof::record_threads(); }
@@ -4807,10 +4808,6 @@ fn klsb_expert_batch_impl(
         idx = end;
     }
     let ng = ws.g_exp.len();
-    ws.pair_slot.resize(k, 0);
-    ws.slot_g.clear();
-    for s in 0..k { ws.pair_slot[ws.order[s]] = s; }
-    for (gi, &gl) in ws.g_len.iter().enumerate() { for _ in 0..gl { ws.slot_g.push(gi); } }
 
     let ge_v: Vec<Tensor> = (0..ng).map(|gi| gate.expert(ws.g_exp[gi], n_exp)).collect();
     let ue_v: Vec<Tensor> = (0..ng).map(|gi| up.expert(ws.g_exp[gi], n_exp)).collect();
@@ -4849,10 +4846,29 @@ fn klsb_expert_batch_impl(
         }
     }
 
-    // Gate/up phase: row-major inside each expert group, [group][gate/up][row][token-in-group].
-    ws.gu.resize(2 * k * ff, 0.0);
-    ws.tasks.clear();
+    let any_down_klsb = kl_d.iter().any(Option::is_some);
+    let need_down_xq = kl_d.iter().zip(&de_v).any(|(kl, t)| kl.is_none() && int_dot(t.ty).is_some());
     let chunk = if k >= 32 { 8usize } else if k <= 2 { 32usize } else { 16usize };
+
+    ws.gu.resize(2 * k * ff, 0.0);
+    ws.act.resize(k * ff, 0.0);
+    if capture {
+        ws.gate_cap.resize(k * ff, 0.0);
+        ws.up_cap.resize(k * ff, 0.0);
+    }
+    if rot.is_some() {
+        ws.rot_act.resize(k * ff, 0.0);
+    }
+    if any_down_klsb {
+        ws.xb_down.resize(k * ff, 0.0);
+    }
+    if need_down_xq {
+        ws.xq_down.resize(k, Vec::new());
+    }
+    ws.down_buf.resize(k * ne, 0.0);
+
+    // Gate/up phase: row-major inside each expert group, [group][gate/up][row][token-in-group].
+    ws.tasks.clear();
     for gi in 0..ng {
         for r0 in (0..ff).step_by(chunk) {
             let r1 = (r0 + chunk).min(ff);
@@ -4861,7 +4877,20 @@ fn klsb_expert_batch_impl(
         }
     }
     let n_gu_tasks = ws.tasks.len();
+    let ga = 2 * ff.div_ceil(chunk);
+    let da = ne.div_ceil(chunk);
+    ws.left.resize_with(ng, || AtomicUsize::new(0));
+    ws.down_chunks.resize_with(ng, || AtomicUsize::new(0));
+    ws.down_left.resize_with(ng, || AtomicUsize::new(0));
+    for gi in 0..ng {
+        ws.left[gi].store(ga, Relaxed);
+        ws.down_chunks[gi].store(usize::MAX, Relaxed);
+        ws.down_left[gi].store(da, Relaxed);
+    }
+
+    let mut out = vec![0f32; k * ne];
     {
+        let order = &ws.order;
         let g_start = &ws.g_start;
         let g_len = &ws.g_len;
         let toks_flat = &ws.toks_flat;
@@ -4870,14 +4899,28 @@ fn klsb_expert_batch_impl(
         let xq_in = &ws.xq_in;
         let klsb_g = &kl_g;
         let klsb_u = &kl_u;
+        let klsb_d = &kl_d;
         let ge = &ge_v;
         let ue = &ue_v;
+        let de = &de_v;
         let hs_ref = hs;
         let hr = &ws.hr;
+        let left = &ws.left[..ng];
+        let down_chunks = &ws.down_chunks[..ng];
+        let down_left = &ws.down_left[..ng];
         let gu_ptr = SendPtr(ws.gu.as_mut_ptr());
+        let act_ptr = SendPtr(ws.act.as_mut_ptr());
+        let rot_ptr = SendPtr(ws.rot_act.as_mut_ptr());
+        let xb_down_ptr = SendPtr(ws.xb_down.as_mut_ptr());
+        let xq_down_ptr = SendPtr(ws.xq_down.as_mut_ptr());
+        let gate_cap_ptr = SendPtr(ws.gate_cap.as_mut_ptr());
+        let up_cap_ptr = SendPtr(ws.up_cap.as_mut_ptr());
+        let down_buf_ptr = SendPtr(ws.down_buf.as_mut_ptr());
+        let out_ptr = SendPtr(out.as_mut_ptr());
         let next = AtomicUsize::new(0);
         on_pool(|| {
-            let gu_ptr = gu_ptr;
+            let (gu_ptr, act_ptr, rot_ptr, xb_down_ptr, xq_down_ptr) = (gu_ptr, act_ptr, rot_ptr, xb_down_ptr, xq_down_ptr);
+            let (gate_cap_ptr, up_cap_ptr, down_buf_ptr, out_ptr) = (gate_cap_ptr, up_cap_ptr, down_buf_ptr, out_ptr);
             let mut rowbuf: Vec<f32> = Vec::new();
             loop {
                 let ti = next.fetch_add(1, Relaxed);
@@ -4927,136 +4970,64 @@ fn klsb_expert_batch_impl(
                         }
                     }
                 }
-            }
-        });
-    }
-
-    // SwiGLU activation (plain, pair-major) and optional gate/up capture.
-    ws.act.resize(k * ff, 0.0);
-    if capture {
-        ws.gate_cap.resize(k * ff, 0.0);
-        ws.up_cap.resize(k * ff, 0.0);
-    }
-    {
-        let gu = &ws.gu;
-        let pair_slot = &ws.pair_slot;
-        let slot_g = &ws.slot_g;
-        let g_start = &ws.g_start;
-        let g_len = &ws.g_len;
-        if capture {
-            let act_all = &mut ws.act[..];
-            let gate_cap = &mut ws.gate_cap[..];
-            let up_cap = &mut ws.up_cap[..];
-            act_all.par_chunks_exact_mut(ff).zip(gate_cap.par_chunks_exact_mut(ff)).zip(up_cap.par_chunks_exact_mut(ff))
-                .enumerate().for_each(|(p, ((act_p, gp), up_p))| {
-                    let s = pair_slot[p];
-                    let gi = slot_g[s];
-                    let at = g_start[gi];
-                    let gl = g_len[gi];
-                    let j = s - at;
-                    let base = 2 * ff * at;
-                    for r in 0..ff {
-                        let gv = gu[base + r * gl + j];
-                        let uv = gu[base + ff * gl + r * gl + j];
-                        gp[r] = gv;
-                        up_p[r] = uv;
-                        act_p[r] = ops::silu(gv) * uv;
+                if left[gi].fetch_sub(1, AcqRel) == 1 {
+                    let gbase = 2 * ff * at;
+                    for j in 0..gl {
+                        let s = at + j;
+                        let p = order[s];
+                        let pair_base = p * ff;
+                        for r in 0..ff {
+                            let gv = unsafe { *gu_ptr.0.add(gbase + r * gl + j) };
+                            let uv = unsafe { *gu_ptr.0.add(gbase + ff * gl + r * gl + j) };
+                            if capture {
+                                unsafe {
+                                    *gate_cap_ptr.0.add(pair_base + r) = gv;
+                                    *up_cap_ptr.0.add(pair_base + r) = uv;
+                                }
+                            }
+                            unsafe { *act_ptr.0.add(pair_base + r) = ops::silu(gv) * uv; }
+                        }
+                        if let Some(r) = rot {
+                            let act_p = unsafe { std::slice::from_raw_parts(act_ptr.0.add(pair_base), ff) };
+                            let rot_p = r.rotated(act_p);
+                            unsafe { std::ptr::copy_nonoverlapping(rot_p.as_ptr(), rot_ptr.0.add(pair_base), ff); }
+                        }
+                        let src_ptr = if rot.is_some() {
+                            unsafe { rot_ptr.0.add(pair_base) }
+                        } else {
+                            unsafe { act_ptr.0.add(pair_base) }
+                        };
+                        if any_down_klsb {
+                            let src = unsafe { std::slice::from_raw_parts(src_ptr, ff) };
+                            let dst = unsafe { std::slice::from_raw_parts_mut(xb_down_ptr.0.add(s * ff), ff) };
+                            bf16_round_into(src, dst);
+                        }
+                        if need_down_xq {
+                            let src = unsafe { std::slice::from_raw_parts(src_ptr, ff) };
+                            let q = quantize_q8k(src);
+                            unsafe { *xq_down_ptr.0.add(p) = q; }
+                        }
                     }
-                });
-        } else {
-            ws.act.par_chunks_exact_mut(ff).enumerate().for_each(|(p, act_p)| {
-                let s = pair_slot[p];
-                let gi = slot_g[s];
-                let at = g_start[gi];
-                let gl = g_len[gi];
-                let j = s - at;
-                let base = 2 * ff * at;
-                for r in 0..ff {
-                    let gv = gu[base + r * gl + j];
-                    let uv = gu[base + ff * gl + r * gl + j];
-                    act_p[r] = ops::silu(gv) * uv;
+                    down_chunks[gi].store(da, Release);
                 }
-            });
-        }
-    }
-
-    if rot.is_some() {
-        ws.rot_act.resize(k * ff, 0.0);
-        let r = rot.unwrap();
-        let src = &ws.act;
-        let dst = &mut ws.rot_act;
-        if k <= 4 {
-            for p in 0..k {
-                let rot_p = r.rotated(&src[p * ff..(p + 1) * ff]);
-                dst[p * ff..(p + 1) * ff].copy_from_slice(&rot_p);
             }
-        } else {
-            dst.par_chunks_exact_mut(ff).zip(src.par_chunks_exact(ff)).for_each(|(d, s)| {
-                let rot_p = r.rotated(s);
-                d.copy_from_slice(&rot_p);
-            });
-        }
-    }
-    let down_src = if rot.is_some() { &ws.rot_act } else { &ws.act };
-    let any_down_klsb = kl_d.iter().any(Option::is_some);
-    let need_down_xq = kl_d.iter().zip(&de_v).any(|(kl, t)| kl.is_none() && int_dot(t.ty).is_some());
-    if any_down_klsb {
-        ws.xb_down.resize(k * ff, 0.0);
-        for p in 0..k {
-            bf16_round_into(&down_src[p * ff..(p + 1) * ff], &mut ws.xb_down[p * ff..(p + 1) * ff]);
-        }
-    }
-    if need_down_xq {
-        ws.xq_down.resize(k, Vec::new());
-        for p in 0..k {
-            ws.xq_down[p] = quantize_q8k(&down_src[p * ff..(p + 1) * ff]);
-        }
-    }
-
-    // Down phase: row-major inside each expert group, [group][row][token-in-group].
-    ws.down_buf.resize(k * ne, 0.0);
-    ws.tasks.clear();
-    for gi in 0..ng {
-        for r0 in (0..ne).step_by(chunk) {
-            let r1 = (r0 + chunk).min(ne);
-            ws.tasks.push(KlsbTask { g: gi as u32, which: 0, r0: r0 as u32, r1: r1 as u32 });
-        }
-    }
-    let n_down_tasks = ws.tasks.len();
-    {
-        let order = &ws.order;
-        let g_start = &ws.g_start;
-        let g_len = &ws.g_len;
-        let tasks = &ws.tasks;
-        let xb_down = &ws.xb_down;
-        let xq_down = &ws.xq_down;
-        let klsb_d = &kl_d;
-        let de = &de_v;
-        let down_src_ref: &[f32] = down_src;
-        let down_ptr = SendPtr(ws.down_buf.as_mut_ptr());
-        let next = AtomicUsize::new(0);
-        on_pool(|| {
-            let down_ptr = down_ptr;
-            let mut rowbuf: Vec<f32> = Vec::new();
-            loop {
-                let ti = next.fetch_add(1, Relaxed);
-                if ti >= n_down_tasks { break; }
-                let task = tasks[ti];
-                let gi = task.g as usize;
+            let mut cursor = 0usize;
+            while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
                 let at = g_start[gi];
                 let gl = g_len[gi];
                 let t = &de[gi];
                 let cls = t.cols;
                 let base = ne * at;
+                let r_start = ch * chunk;
+                let r_end = ((ch + 1) * chunk).min(ne);
+                let down_src_ptr = if rot.is_some() { rot_ptr.0 } else { act_ptr.0 };
                 if let Some(ks) = klsb_d[gi].as_ref() {
-                    let toks = &order[at..at + gl];
-                    for r in task.r0 as usize..task.r1 as usize {
+                    let xs = unsafe { std::slice::from_raw_parts(xb_down_ptr.0.add(at * ff), gl * ff) };
+                    for r in r_start..r_end {
                         let tr = prof.then(std::time::Instant::now);
                         let dst = base + r * gl;
-                        let out = unsafe { std::slice::from_raw_parts_mut(down_ptr.0.add(dst), gl) };
-                        ks.dot(
-                            r, cls, xb_down, ff, toks, out, t.scale,
-                        );
+                        let out = unsafe { std::slice::from_raw_parts_mut(down_buf_ptr.0.add(dst), gl) };
+                        ks.dot_flat(r, cls, xs, out, t.scale);
                         if let Some(tr) = tr {
                             crate::model::klsb_prof::add_reconstruct_moe(1, cls, tr.elapsed());
                             crate::model::klsb_prof::add_moe_rows(1);
@@ -5066,45 +5037,37 @@ fn klsb_expert_batch_impl(
                     let dot = int_dot(t.ty);
                     let fdot = float_dot(t.ty);
                     let rb = t.row_bytes();
-                    for r in task.r0 as usize..task.r1 as usize {
+                    for r in r_start..r_end {
                         let w = &t.data[r * rb..(r + 1) * rb];
                         let dst = base + r * gl;
                         for j in 0..gl {
                             let p = order[at + j];
                             let v = if let Some(dot) = dot {
-                                dot(w, &xq_down[p]) * t.scale
+                                dot(w, unsafe { &*xq_down_ptr.0.add(p) }) * t.scale
                             } else if let Some(fdot) = fdot {
-                                fdot(w, &down_src_ref[p * ff..(p + 1) * ff]) * t.scale
+                                fdot(w, unsafe { std::slice::from_raw_parts(down_src_ptr.add(p * ff), ff) }) * t.scale
                             } else {
                                 if rowbuf.len() < cls { rowbuf.resize(cls, 0.0); }
                                 t.row(r, &mut rowbuf[..cls]);
-                                rowbuf[..cls].iter().zip(&down_src_ref[p * ff..(p + 1) * ff]).map(|(a, b)| a * b).sum()
+                                let src = unsafe { std::slice::from_raw_parts(down_src_ptr.add(p * ff), ff) };
+                                rowbuf[..cls].iter().zip(src).map(|(a, b)| a * b).sum()
                             };
-                            unsafe { *down_ptr.0.add(dst + j) = v; }
+                            unsafe { *down_buf_ptr.0.add(dst + j) = v; }
+                        }
+                    }
+                }
+                if down_left[gi].fetch_sub(1, AcqRel) == 1 {
+                    for j in 0..gl {
+                        let p = order[at + j];
+                        unsafe {
+                            let dst = std::slice::from_raw_parts_mut(out_ptr.0.add(p * ne), ne);
+                            for (r, v) in dst.iter_mut().enumerate() {
+                                *v = *down_buf_ptr.0.add(base + r * gl + j);
+                            }
                         }
                     }
                 }
             }
-        });
-    }
-
-    let mut out = vec![0f32; k * ne];
-    {
-        let order = &ws.order;
-        let pair_slot = &ws.pair_slot;
-        let slot_g = &ws.slot_g;
-        let g_start = &ws.g_start;
-        let g_len = &ws.g_len;
-        let down_buf = &ws.down_buf;
-        out.par_chunks_exact_mut(ne).enumerate().for_each(|(p, dst)| {
-            let s = pair_slot[p];
-            let gi = slot_g[s];
-            let at = g_start[gi];
-            let gl = g_len[gi];
-            let j = s - at;
-            let base = ne * at;
-            for r in 0..ne { dst[r] = down_buf[base + r * gl + j]; }
-            let _ = order;
         });
     }
     if apply_lora && !m.loras.is_empty() {
