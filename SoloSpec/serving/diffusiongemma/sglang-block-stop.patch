@@ -1,0 +1,20 @@
+diff --git a/python/sglang/srt/dllm/mixin/scheduler.py b/python/sglang/srt/dllm/mixin/scheduler.py
+--- a/python/sglang/srt/dllm/mixin/scheduler.py
++++ b/python/sglang/srt/dllm/mixin/scheduler.py
+@@ -408,6 +408,14 @@
+
+-                    req.output_ids.extend(accepted_tokens)
++                    # A stop inside a verified block takes effect before a later length cap.
++                    # Give the token at the cap the same finish priority as autoregressive decoding.
++                    remaining = req.sampling_params.max_new_tokens - len(req.output_ids)
++                    split_before_cap = 1 < remaining <= new_tokens
++                    count = remaining - 1 if split_before_cap else min(remaining, new_tokens)
++                    req.output_ids.extend(accepted_tokens if count == new_tokens else accepted_tokens[:count])
+                     if _prof:
+                         _settle_commit = time.perf_counter()
+-                    req.update_finish_state(new_accepted_len=new_tokens)
++                    req.update_finish_state(new_accepted_len=count)
++                    if split_before_cap and not req.finished():
++                        req.output_ids.append(accepted_tokens[count])
++                        req.update_finish_state()
+                     if _prof:

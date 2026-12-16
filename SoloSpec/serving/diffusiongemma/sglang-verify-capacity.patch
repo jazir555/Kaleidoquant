@@ -1,0 +1,50 @@
+--- a/python/sglang/srt/managers/tp_worker.py
++++ b/python/sglang/srt/managers/tp_worker.py
+@@ -774,6 +774,20 @@
+         # Draft worker: target's effective context length; the draft runs at
+         # absolute target positions. None keeps server_args.context_length.
+         self.context_length = context_length
++        self.gemma_verify_slots = 0
++        if (
++            not is_draft_worker
++            and context_length is None
++            and server_args.context_length is not None
++            and server_args.max_running_requests == 1
++            and server_args.dllm_algorithm == "GemmaSelfSpec"
++        ):
++            from sglang.srt.dllm.config import DllmConfig
++
++            # Request indexing, RoPE validation and attention scratch must cover
++            # the complete verification block after the last logical position.
++            self.gemma_verify_slots = DllmConfig.from_server_args(server_args).block_size
++            self.context_length = server_args.context_length + self.gemma_verify_slots
+
+         # MTP model runners
+         self.model_runner_list: List[ModelRunner] = []
+@@ -960,13 +974,25 @@
+             self.model_config.context_len - 1,
+             self.model_runner.effective_max_total_num_tokens - 1,
+         )
++        max_req_input_len = max_req_len - 5
++        if self.gemma_verify_slots:
++            # init_req_max_new_tokens subtracts input_len + 1 from max_req_len.
++            # validate_input_length rejects inputs at or above max_req_input_len.
++            logical_limit = min(
++                self.server_args.context_length,
++                self.model_runner.effective_max_total_num_tokens - self.gemma_verify_slots,
++            )
++            if logical_limit <= 0:
++                raise ValueError("Gemma KV capacity cannot hold one verification block")
++            max_req_len = logical_limit + 1
++            max_req_input_len = logical_limit
+         return (
+             self.model_runner.max_total_num_tokens,
+             self.server_args.max_prefill_tokens,
+             self.model_runner.max_running_requests,
+             self.server_args.max_queued_requests,
+             max_req_len,
+-            max_req_len - 5,
++            max_req_input_len,
+             self.random_seed,
+             self.device,
+             self.model_runner.forward_stream,

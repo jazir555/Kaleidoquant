@@ -1,0 +1,197 @@
+{
+  "license_copies": [
+    {
+      "component": "SGLang",
+      "repository": "sgl-project/sglang",
+      "ref": "fec613184480bd6fc5bfc9967bfb24a6125f684c",
+      "source": "https://raw.githubusercontent.com/sgl-project/sglang/fec613184480bd6fc5bfc9967bfb24a6125f684c/LICENSE",
+      "file": "LICENSES/SGLang.txt",
+      "sha256": "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747"
+    },
+    {
+      "component": "FlashInfer",
+      "repository": "flashinfer-ai/flashinfer",
+      "ref": "v0.6.15",
+      "source": "https://raw.githubusercontent.com/flashinfer-ai/flashinfer/v0.6.15/LICENSE",
+      "file": "LICENSES/FlashInfer.txt",
+      "sha256": "d76ef6f903c7545978e93f91d8a4c7c7574c3f9e80fc5bfba7412f60ad730184"
+    },
+    {
+      "component": "vLLM",
+      "repository": "vllm-project/vllm",
+      "ref": "v0.6.4.post1",
+      "source": "https://raw.githubusercontent.com/vllm-project/vllm/v0.6.4.post1/LICENSE",
+      "file": "LICENSES/vLLM.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "component": "FlashLinearAttention",
+      "repository": "fla-org/flash-linear-attention",
+      "ref": "106743f7cce8dfe478c73cdb08a3889656ebd75a",
+      "source": "https://raw.githubusercontent.com/fla-org/flash-linear-attention/106743f7cce8dfe478c73cdb08a3889656ebd75a/LICENSE",
+      "file": "LICENSES/FlashLinearAttention.txt",
+      "sha256": "41a83c8187efc1e3ccc21909e806a9e52338e69448554d9754706c3d1cd610e7"
+    },
+    {
+      "component": "FlashAttention",
+      "repository": "Dao-AILab/flash-attention",
+      "ref": "a135446e42dc6af8c8e9047d55ec7632dc09dfe9",
+      "source": "https://raw.githubusercontent.com/Dao-AILab/flash-attention/a135446e42dc6af8c8e9047d55ec7632dc09dfe9/LICENSE",
+      "file": "LICENSES/FlashAttention.txt",
+      "sha256": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73"
+    },
+    {
+      "component": "CausalConv1d",
+      "repository": "Dao-AILab/causal-conv1d",
+      "ref": "cd81f0413cad2fc1e6f17e785ac39f59aae690cd",
+      "source": "https://raw.githubusercontent.com/Dao-AILab/causal-conv1d/cd81f0413cad2fc1e6f17e785ac39f59aae690cd/LICENSE",
+      "file": "LICENSES/CausalConv1d.txt",
+      "sha256": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73"
+    },
+    {
+      "component": "Mamba",
+      "repository": "state-spaces/mamba",
+      "ref": "v2.2.4",
+      "source": "https://raw.githubusercontent.com/state-spaces/mamba/v2.2.4/LICENSE",
+      "file": "LICENSES/Mamba.txt",
+      "sha256": "760939b000194d04548ede6a857bbe735d1695d8422ec85955c8e2bd7f4b95c5"
+    },
+    {
+      "component": "Marlin",
+      "repository": "IST-DASLab/marlin",
+      "ref": "1f25790bdd49fba53106164a24666dade68d7c90",
+      "source": "https://raw.githubusercontent.com/IST-DASLab/marlin/1f25790bdd49fba53106164a24666dade68d7c90/LICENSE",
+      "file": "LICENSES/Marlin.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "component": "DeepEP",
+      "repository": "deepseek-ai/DeepEP",
+      "ref": "091d508330867de3e77c00c2c1afda14bb6e1219",
+      "source": "https://raw.githubusercontent.com/deepseek-ai/DeepEP/091d508330867de3e77c00c2c1afda14bb6e1219/LICENSE",
+      "file": "LICENSES/DeepEP.txt",
+      "sha256": "6c73a30c14a2938abaa6afe98ebb19e6d81dac5bd4ace0cb05c61c20afa37b85"
+    },
+    {
+      "component": "PyTorch",
+      "repository": "pytorch/pytorch",
+      "ref": "v2.11.0",
+      "source": "https://raw.githubusercontent.com/pytorch/pytorch/v2.11.0/LICENSE",
+      "file": "LICENSES/PyTorch.txt",
+      "sha256": "bd018feef8825e88181c84eb7e3aa4eafb8f08a20d9fd6ef948569610c4a3e43"
+    },
+    {
+      "component": "Transformers-5.8.1",
+      "repository": "huggingface/transformers",
+      "ref": "v5.8.1",
+      "source": "https://raw.githubusercontent.com/huggingface/transformers/v5.8.1/LICENSE",
+      "file": "LICENSES/Transformers-5.8.1.txt",
+      "sha256": "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049"
+    },
+    {
+      "component": "Transformers-5.12.1",
+      "repository": "huggingface/transformers",
+      "ref": "v5.12.1",
+      "source": "https://raw.githubusercontent.com/huggingface/transformers/v5.12.1/LICENSE",
+      "file": "LICENSES/Transformers-5.12.1.txt",
+      "sha256": "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049"
+    },
+    {
+      "component": "PEFT-0.14.0",
+      "repository": "huggingface/peft",
+      "ref": "v0.14.0",
+      "source": "https://raw.githubusercontent.com/huggingface/peft/v0.14.0/LICENSE",
+      "file": "LICENSES/PEFT-0.14.0.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "component": "PEFT-0.18.1",
+      "repository": "huggingface/peft",
+      "ref": "v0.18.1",
+      "source": "https://raw.githubusercontent.com/huggingface/peft/v0.18.1/LICENSE",
+      "file": "LICENSES/PEFT-0.18.1.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "component": "Triton",
+      "repository": "triton-lang/triton",
+      "ref": "v3.6.0",
+      "source": "https://raw.githubusercontent.com/triton-lang/triton/v3.6.0/LICENSE",
+      "file": "LICENSES/Triton.txt",
+      "sha256": "92640fb97222fd0a698ff28ce0c3782c172623f8d6c609b557636a80f28fb946"
+    },
+    {
+      "component": "Datasets",
+      "repository": "huggingface/datasets",
+      "ref": "484fb29a6d99bfba7e7a2d176f843e6274c52d09",
+      "source": "https://raw.githubusercontent.com/huggingface/datasets/484fb29a6d99bfba7e7a2d176f843e6274c52d09/LICENSE",
+      "file": "LICENSES/Datasets.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "component": "PyYAML",
+      "repository": "yaml/pyyaml",
+      "ref": "29d7735966c3dbb9043bb3975a372d12f3e2fe75",
+      "source": "https://raw.githubusercontent.com/yaml/pyyaml/29d7735966c3dbb9043bb3975a372d12f3e2fe75/LICENSE",
+      "file": "LICENSES/PyYAML.txt",
+      "sha256": "8d3928f9dc4490fd635707cb88eb26bd764102a7282954307d3e5167a577e8a4"
+    },
+    {
+      "component": "HuggingFaceHub",
+      "repository": "huggingface/huggingface_hub",
+      "ref": "092dc1e0538bd03abc3b649bb07f658a5085605d",
+      "source": "https://raw.githubusercontent.com/huggingface/huggingface_hub/092dc1e0538bd03abc3b649bb07f658a5085605d/LICENSE",
+      "file": "LICENSES/HuggingFaceHub.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "component": "DeepGEMM",
+      "repository": "deepseek-ai/DeepGEMM",
+      "ref": "09e7d8e7edfb12b84042526bff814844b2c1dbbf",
+      "source": "https://raw.githubusercontent.com/deepseek-ai/DeepGEMM/09e7d8e7edfb12b84042526bff814844b2c1dbbf/LICENSE",
+      "file": "LICENSES/DeepGEMM.txt",
+      "sha256": "6c73a30c14a2938abaa6afe98ebb19e6d81dac5bd4ace0cb05c61c20afa37b85"
+    },
+    {
+      "component": "Accelerate",
+      "repository": "huggingface/accelerate",
+      "ref": "v1.15.0",
+      "source": "https://raw.githubusercontent.com/huggingface/accelerate/v1.15.0/LICENSE",
+      "file": "LICENSES/Accelerate.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "component": "Safetensors",
+      "repository": "huggingface/safetensors",
+      "ref": "v0.8.0",
+      "source": "https://raw.githubusercontent.com/huggingface/safetensors/v0.8.0/LICENSE",
+      "file": "LICENSES/Safetensors.txt",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "component": "Pillow",
+      "repository": "python-pillow/Pillow",
+      "ref": "13.0.0",
+      "source": "https://raw.githubusercontent.com/python-pillow/Pillow/13.0.0/LICENSE",
+      "file": "LICENSES/Pillow.txt",
+      "sha256": "15181e7363dca9aed78b79bebebc7fde7f1814b8bd311ea3b87ae8ccadfc185b"
+    },
+    {
+      "component": "NumPy",
+      "repository": "numpy/numpy",
+      "ref": "v2.5.3",
+      "source": "https://raw.githubusercontent.com/numpy/numpy/v2.5.3/LICENSE.txt",
+      "file": "LICENSES/NumPy.txt",
+      "sha256": "1be1df33863f97a7bc1c4d67980bd6c69c9a6fef0a5ee76e6ad6cb91e56e8491"
+    }
+  ],
+  "upstream_notice_copies": [
+    {
+      "component": "FlashInfer",
+      "source": "https://raw.githubusercontent.com/flashinfer-ai/flashinfer/v0.6.15/NOTICE",
+      "file": "LICENSES/FlashInfer-NOTICE.txt",
+      "sha256": "90bb9e1dec06f26a34f8f8ce98c53ded10b4fd8e1a9e91e2360e6be354e81db3",
+      "status": 200
+    }
+  ]
+}

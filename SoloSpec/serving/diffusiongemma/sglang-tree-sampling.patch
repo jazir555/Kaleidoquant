@@ -1,0 +1,56 @@
+diff --git a/python/sglang/srt/dllm/algorithm/linear_spec.py b/python/sglang/srt/dllm/algorithm/linear_spec.py
+--- a/python/sglang/srt/dllm/algorithm/linear_spec.py
++++ b/python/sglang/srt/dllm/algorithm/linear_spec.py
+@@ -1222,7 +1222,7 @@
+     return _compiled_sample_probs
+
+
+-def _sample_verify_rows(logits, temperature, top_p, top_k):
++def _sample_verify_rows(logits, temperature, top_p, top_k, generator=None):
+     """Per-node ancestral sampling for tree verification (sample-and-match).
+
+     Each tree node's logits are conditioned on its exact ancestor path, so
+@@ -1244,7 +1244,7 @@
+         )
+         if sparse is None:  # guarded above; retain a fail-closed invariant
+             raise RuntimeError("finite top-k sampling produced no support")
+-        return _sample_sparse_rows(*sparse).tolist()
++        return _sample_sparse_rows(*sparse, generator=generator).tolist()
+     # Fast path: sample within the top-256 slice using EXACT full-vocab
+     # probabilities (full-row logsumexp normalizer; topk output is already
+     # sorted desc, so nucleus masking needs no extra sort). Rows whose slice
+@@ -1267,7 +1267,7 @@
+         if 0 < top_k < slice_k:
+             probs = probs.clone()
+             probs[:, top_k:] = 0.0
+-        choice = torch.multinomial(probs, 1)
++        choice = torch.multinomial(probs, 1, generator=generator)
+         picked = idx.gather(-1, choice).squeeze(-1)
+         flat = torch.stack([picked, covered_ok.long()]).cpu()  # ONE sync
+         picked_list, ok_list = flat[0].tolist(), flat[1].tolist()
+@@ -1275,13 +1275,13 @@
+             return picked_list
+         bad = [i for i, ok in enumerate(ok_list) if not ok]
+         redo = _sample_verify_rows_full(
+-            logits[bad].float() / max(temperature, 1e-6), top_p, top_k
++            logits[bad].float() / max(temperature, 1e-6), top_p, top_k, generator=generator
+         ).tolist()
+         for j, i in enumerate(bad):
+             picked_list[i] = int(redo[j])
+         return picked_list
+     return _sample_verify_rows_full(
+-        logits.float() / max(temperature, 1e-6), top_p, top_k
++        logits.float() / max(temperature, 1e-6), top_p, top_k, generator=generator
+     ).tolist()
+
+
+@@ -16446,7 +16446,8 @@
+             preds = None
+         elif _temp > 0.0 and not _device_sample_accept:
+             preds = _sample_verify_rows(
+-                verify_logits[:nodes], _temp, _top_p, _top_k
++                verify_logits[:nodes], _temp, _top_p, _top_k,
++                generator=self._linear_t1_generator(rids[0], _si, model_runner, device),
+             )  # returns a Python list (one fused D2H inside)
+             if _device_tree is not None:
+                 _tree_meta = torch.cat(

@@ -1,0 +1,79 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index e1dee61..bb9d022 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -825,6 +825,11 @@ async def generate_request(obj: GenerateReqInput, request: Request):
+     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
+         apply_header_overrides(obj, request.headers)
+     if obj.stream:
++        # Reject unsupported controls before sending streaming response headers.
++        try:
++            _global_state.tokenizer_manager.validate_solospec_sampling(obj)
++        except ValueError as e:
++            return _create_error_response(e)
+ 
+         async def stream_results() -> AsyncIterator[bytes]:
+             try:
+diff --git a/python/sglang/srt/entrypoints/openai/serving_tokenize.py b/python/sglang/srt/entrypoints/openai/serving_tokenize.py
+index 6eaddc5..57b27eb 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_tokenize.py
++++ b/python/sglang/srt/entrypoints/openai/serving_tokenize.py
+@@ -44,7 +44,7 @@ class OpenAIServingTokenize(OpenAIServingBase):
+     ) -> Union[TokenizeResponse, ErrorResponse]:
+         try:
+             tokenizer = self.tokenizer_manager.tokenizer
+-            max_model_len = getattr(tokenizer, "model_max_length", -1)
++            max_model_len = self.tokenizer_manager.context_len
+ 
+             if request.messages is not None:
+                 token_ids = self._tokenize_chat_request(request)
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 60b35ea..c88f889 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -621,6 +621,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         self.sampling_params_class = SamplingParams
+         self.signal_handler_class = SignalHandler
+ 
++    def validate_solospec_sampling(self, obj: GenerateReqInput) -> None:
++        if self.server_args.dllm_algorithm not in ("LinearSpec", "GemmaSelfSpec"):
++            return
++        params = obj.sampling_params
++        for entry in params if isinstance(params, list) else [params]:
++            values = {**(self.preferred_sampling_params or {}), **(entry or {})}
++            unsupported = []
++            if values.get("logit_bias"):
++                unsupported.append("logit_bias")
++            if values.get("min_new_tokens"):
++                unsupported.append("min_new_tokens (min_tokens in the OpenAI API)")
++            for name, neutral in (
++                ("presence_penalty", 0),
++                ("frequency_penalty", 0),
++                ("repetition_penalty", 1),
++            ):
++                if values.get(name) not in (None, neutral):
++                    unsupported.append(name)
++            # These four native fields all select a per-token grammar mask.
++            # OpenAI constrained response formats and tool choices lower to them.
++            for name in ("regex", "ebnf", "json_schema", "structural_tag"):
++                if values.get(name) is not None:
++                    unsupported.append(name)
++            if unsupported:
++                raise ValueError(
++                    "SoloSpec does not support " + ", ".join(unsupported)
++                    + ". Use ordinary autoregressive decoding for these controls."
++                )
++
+     async def generate_request(
+         self,
+         obj: Union[GenerateReqInput, EmbeddingReqInput],
+@@ -628,6 +657,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+     ):
+         self.auto_create_handle_loop()
+ 
++        if isinstance(obj, GenerateReqInput):
++            self.validate_solospec_sampling(obj)
++
+         # Normalize the request
+         obj.normalize_batch_and_arguments()
+         self._set_default_priority(obj)

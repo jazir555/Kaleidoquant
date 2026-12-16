@@ -1,0 +1,279 @@
+diff --git a/python/sglang/srt/entrypoints/anthropic/serving.py b/python/sglang/srt/entrypoints/anthropic/serving.py
+index d846142..c4db8fd 100644
+--- a/python/sglang/srt/entrypoints/anthropic/serving.py
++++ b/python/sglang/srt/entrypoints/anthropic/serving.py
+@@ -707,6 +707,17 @@ class AnthropicServing:
+ 
+         return chat_request
+ 
++    def _qwen_sampling_error(self, adapted_request) -> Optional[JSONResponse]:
++        manager = getattr(self.openai_serving_chat, "tokenizer_manager", None)
++        if getattr(manager, "uses_qwen_two_pass_sampling", False):
++            try:
++                manager.validate_solospec_sampling(adapted_request)
++            except ValueError as e:
++                return self._error_response(
++                    status_code=400, error_type="invalid_request_error", message=str(e)
++                )
++        return None
++
+     async def _handle_non_streaming(
+         self,
+         chat_request: ChatCompletionRequest,
+@@ -737,6 +748,9 @@ class AnthropicServing:
+             )
+             adapted_request.received_time = received_time
+ 
++            error = self._qwen_sampling_error(adapted_request)
++            if error is not None:
++                return error
+             # Get response from OpenAI handler
+             response = await self.openai_serving_chat._handle_non_streaming_request(
+                 adapted_request, processed_request, raw_request
+@@ -797,6 +811,10 @@ class AnthropicServing:
+                 exception_name=type(e).__name__,
+             )
+ 
++        error = self._qwen_sampling_error(adapted_request)
++        if error is not None:
++            return error
++
+         return StreamingResponse(
+             self._generate_anthropic_stream(
+                 adapted_request,
+diff --git a/python/sglang/srt/entrypoints/ollama/serving.py b/python/sglang/srt/entrypoints/ollama/serving.py
+index 786ff43..258f936 100644
+--- a/python/sglang/srt/entrypoints/ollama/serving.py
++++ b/python/sglang/srt/entrypoints/ollama/serving.py
+@@ -11,7 +11,7 @@ from typing import AsyncIterator, Union
+ 
+ import orjson
+ from fastapi import Request
+-from fastapi.responses import StreamingResponse
++from fastapi.responses import JSONResponse, StreamingResponse
+ 
+ from sglang.srt.entrypoints.ollama.protocol import (
+     OllamaChatRequest,
+@@ -54,6 +54,8 @@ class OllamaServing:
+                 "frequency_penalty": "frequency_penalty",
+                 "seed": "seed",
+             }
++            if self.tokenizer_manager.uses_qwen_two_pass_sampling:
++                param_mapping.update(min_p="min_p", seed="sampling_seed")
+             for ollama_param, sglang_param in param_mapping.items():
+                 if ollama_param in options:
+                     sampling_params[sglang_param] = options[ollama_param]
+@@ -65,9 +67,22 @@ class OllamaServing:
+ 
+         return sampling_params
+ 
++    def _prepare_generate_request(self, request, **prompt) -> Union[GenerateReqInput, JSONResponse]:
++        gen_request = GenerateReqInput(
++            **prompt,
++            sampling_params=self._convert_options_to_sampling_params(request.options),
++            stream=request.stream,
++        )
++        if self.tokenizer_manager.uses_qwen_two_pass_sampling:
++            try:
++                self.tokenizer_manager.validate_solospec_sampling(gen_request)
++            except ValueError as e:
++                return JSONResponse(status_code=400, content={"error": str(e)})
++        return gen_request
++
+     async def handle_chat(
+         self, request: OllamaChatRequest, raw_request: Request
+-    ) -> Union[OllamaChatResponse, StreamingResponse]:
++    ) -> Union[OllamaChatResponse, StreamingResponse, JSONResponse]:
+         """Handle /api/chat endpoint."""
+         model_name = self.tokenizer_manager.served_model_name
+ 
+@@ -77,21 +92,19 @@ class OllamaServing:
+         ]
+ 
+         # Apply chat template using tokenizer
++        template_options = {}
++        if self.tokenizer_manager.uses_qwen_two_pass_sampling:
++            template_options["return_dict"] = False
+         prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
+             messages,
+             tokenize=True,
+             add_generation_prompt=True,
++            **template_options,
+         )
+ 
+-        # Convert options to sampling params
+-        sampling_params = self._convert_options_to_sampling_params(request.options)
+-
+-        # Create SGLang request with input_ids
+-        gen_request = GenerateReqInput(
+-            input_ids=prompt_ids,
+-            sampling_params=sampling_params,
+-            stream=request.stream,
+-        )
++        gen_request = self._prepare_generate_request(request, input_ids=prompt_ids)
++        if isinstance(gen_request, JSONResponse):
++            return gen_request
+ 
+         if request.stream:
+             return await self._stream_chat_response(
+@@ -146,6 +159,15 @@ class OllamaServing:
+                 delta = text[len(previous_text) :]
+                 previous_text = text
+ 
++                # A completed SGLang chunk can still carry the last text delta.
++                if not is_done or (delta and self.tokenizer_manager.uses_qwen_two_pass_sampling):
++                    response = OllamaChatStreamResponse(
++                        model=model_name,
++                        created_at=self._get_timestamp(),
++                        message=OllamaMessage(role="assistant", content=delta),
++                        done=False,
++                    )
++                    yield orjson.dumps(response.model_dump()) + b"\n"
+                 if is_done:
+                     # Final chunk
+                     response = OllamaChatStreamResponse(
+@@ -155,15 +177,7 @@ class OllamaServing:
+                         done=True,
+                         done_reason="stop",
+                     )
+-                else:
+-                    response = OllamaChatStreamResponse(
+-                        model=model_name,
+-                        created_at=self._get_timestamp(),
+-                        message=OllamaMessage(role="assistant", content=delta),
+-                        done=False,
+-                    )
+-
+-                yield orjson.dumps(response.model_dump()) + b"\n"
++                    yield orjson.dumps(response.model_dump()) + b"\n"
+ 
+         return StreamingResponse(
+             generate_stream(),
+@@ -172,7 +186,7 @@ class OllamaServing:
+ 
+     async def handle_generate(
+         self, request: OllamaGenerateRequest, raw_request: Request
+-    ) -> Union[OllamaGenerateResponse, StreamingResponse]:
++    ) -> Union[OllamaGenerateResponse, StreamingResponse, JSONResponse]:
+         """Handle /api/generate endpoint."""
+         model_name = self.tokenizer_manager.served_model_name
+ 
+@@ -181,6 +195,10 @@ class OllamaServing:
+         if request.system:
+             prompt = f"{request.system}\n\n{prompt}"
+ 
++        gen_request = self._prepare_generate_request(request, text=prompt)
++        if isinstance(gen_request, JSONResponse):
++            return gen_request
++
+         # Handle empty prompt - Ollama CLI sends empty requests on initialization
+         if not prompt or not prompt.strip():
+             empty_response = OllamaGenerateResponse(
+@@ -201,16 +219,6 @@ class OllamaServing:
+                 )
+             return empty_response
+ 
+-        # Convert options to sampling params
+-        sampling_params = self._convert_options_to_sampling_params(request.options)
+-
+-        # Create SGLang request
+-        gen_request = GenerateReqInput(
+-            text=prompt,
+-            sampling_params=sampling_params,
+-            stream=request.stream,
+-        )
+-
+         if request.stream:
+             return await self._stream_generate_response(
+                 gen_request, raw_request, model_name
+@@ -263,23 +271,23 @@ class OllamaServing:
+                 delta = text[len(previous_text) :]
+                 previous_text = text
+ 
+-                if is_done:
++                if not is_done or (delta and self.tokenizer_manager.uses_qwen_two_pass_sampling):
+                     response = OllamaGenerateStreamResponse(
+                         model=model_name,
+                         created_at=self._get_timestamp(),
+-                        response="",
+-                        done=True,
+-                        done_reason="stop",
++                        response=delta,
++                        done=False,
+                     )
+-                else:
++                    yield orjson.dumps(response.model_dump()) + b"\n"
++                if is_done:
+                     response = OllamaGenerateStreamResponse(
+                         model=model_name,
+                         created_at=self._get_timestamp(),
+-                        response=delta,
+-                        done=False,
++                        response="",
++                        done=True,
++                        done_reason="stop",
+                     )
+-
+-                yield orjson.dumps(response.model_dump()) + b"\n"
++                    yield orjson.dumps(response.model_dump()) + b"\n"
+ 
+         return StreamingResponse(
+             generate_stream(),
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index 973123d..4a60563 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -364,6 +364,8 @@ class OpenAIServingResponses(OpenAIServingChat):
+                         extra_key=self._compute_extra_key(request),
+                         background=request.background,
+                     )
++                    # Streams and background jobs return before their generator starts.
++                    self.tokenizer_manager.validate_solospec_sampling(adapted_request)
+ 
+                     generator = self._generate_with_builtin_tools(
+                         request.request_id,
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index e738c1e..6de72e3 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -622,6 +622,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         self.sampling_params_class = SamplingParams
+         self.signal_handler_class = SignalHandler
+ 
++    @property
++    def uses_qwen_two_pass_sampling(self) -> bool:
++        return (
++            self.server_args.dllm_algorithm == "LinearSpec"
++            and os.environ.get("SGLANG_DLLM_TREE_T1_TARGET_SAMPLE_BRIDGE") == "1"
++            and self.model_config.hf_config.architectures[0] in (
++                "Qwen3_5ForConditionalGeneration", "Qwen3_5DllmForCausalLM",
++            )
++        )
++
+     def validate_solospec_sampling(self, obj: GenerateReqInput) -> None:
+         if self.server_args.dllm_algorithm not in ("LinearSpec", "GemmaSelfSpec"):
+             return
+@@ -629,6 +639,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         for entry in params if isinstance(params, list) else [params]:
+             values = {**(self.preferred_sampling_params or {}), **(entry or {})}
+             unsupported = []
++            if self.uses_qwen_two_pass_sampling:
++                # Use SGLang's own greedy, null and full-vocabulary normalization.
++                try:
++                    sampling = self.sampling_params_class(**values)
++                except TypeError as exc:
++                    raise ValueError(f"Invalid sampling parameters: {exc}") from exc
++                if not isinstance(sampling.top_k, int) or not 1 <= sampling.top_k < 2**31:
++                    raise ValueError("top_k must be -1 or a positive 32-bit integer.")
++                if 64 < sampling.top_k < self.model_config.vocab_size:
++                    unsupported.append(
++                        f"top_k={sampling.top_k} on Qwen two-pass (use 1 to 64, or -1 for the full vocabulary)"
++                    )
++                if sampling.min_p != 0:
++                    unsupported.append("nonzero min_p on Qwen two-pass (use min_p=0)")
++                seed = sampling.sampling_seed
++                if seed is not None and (type(seed) is not int or not -(2**63) <= seed < 2**63):
++                    raise ValueError("sampling_seed must be a signed 64-bit integer (seed in OpenAI or Ollama).")
+             if values.get("logit_bias"):
+                 unsupported.append("logit_bias")
+             if values.get("min_new_tokens"):

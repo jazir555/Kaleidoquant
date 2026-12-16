@@ -1,0 +1,10 @@
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -666,7 +666,4 @@
+                 if sampling.min_p != 0:
+                     unsupported.append("nonzero min_p on Qwen two-pass (use min_p=0)")
+-                seed = sampling.sampling_seed
+-                if seed is not None and (type(seed) is not int or not -(2**63) <= seed < 2**63):
+-                    raise ValueError("sampling_seed must be a signed 64-bit integer (seed in OpenAI or Ollama).")
+             if values.get("logit_bias"):
+                 unsupported.append("logit_bias")

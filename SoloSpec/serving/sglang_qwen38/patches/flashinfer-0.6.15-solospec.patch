@@ -1,0 +1,115 @@
+diff --git a/flashinfer/fused_moe/cute_dsl/b12x_moe.py b/flashinfer/fused_moe/cute_dsl/b12x_moe.py
+index 04ec04693f12a663098e2ec539912f2abf1023d0..0ed5ffd7406f17f70ddb264b920884a4cade9ca2 100644
+--- a/flashinfer/fused_moe/cute_dsl/b12x_moe.py
++++ b/flashinfer/fused_moe/cute_dsl/b12x_moe.py
+@@ -1,3 +1,7 @@
++# SoloSpec modifications: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# NVIDIA modifications are licensed under Apache-2.0.
++# Existing upstream copyrights and license terms remain applicable.
++
+ """
+ B12x fused MoE API for SM120/SM121.
+ 
+@@ -517,19 +521,24 @@ class B12xMoEWrapper:
+         """
+         num_tokens = token_selected_experts.size(0)
+ 
+-        if self.use_cuda_graph and num_tokens > self.max_num_tokens:
++        use_preallocated = self.use_cuda_graph and num_tokens <= self.max_num_tokens
++        if (
++            self.use_cuda_graph
++            and num_tokens > self.max_num_tokens
++            and _is_cuda_graph_capturing()
++        ):
+             raise ValueError(
+                 f"num_tokens ({num_tokens}) exceeds max_num_tokens "
+-                f"({self.max_num_tokens})"
++                f"({self.max_num_tokens}) during CUDA graph capture"
+             )
+ 
+-        if self.use_cuda_graph:
++        if use_preallocated:
+             moe_output = self._moe_output[:num_tokens]
+         else:
+             if _is_cuda_graph_capturing():
+                 raise RuntimeError(
+-                    "B12xMoEWrapper must be constructed with use_cuda_graph=True "
+-                    "to run during CUDA graph capture."
++                    "B12xMoEWrapper has no preallocated buffer large enough "
++                    "for this CUDA graph capture."
+                 )
+             moe_output = torch.empty(
+                 (num_tokens, self.hidden_size),
+@@ -550,7 +559,7 @@ class B12xMoEWrapper:
+         # count. launch_sm120_moe otherwise infers backend from workspace
+         # type, which would lock us to whichever one was allocated at init.
+         workspace = None
+-        if self.use_cuda_graph:
++        if use_preallocated:
+             if self.quant_mode == "w4a16":
+                 workspace = self._static_workspace
+             elif (
+diff --git a/flashinfer/gdn_kernels/gdn_decode_bf16_state.py b/flashinfer/gdn_kernels/gdn_decode_bf16_state.py
+index 62d71439a1fa73a9132ba1f71a840fb65564fdb7..d84caaea571a7b61467c20bd9c9c2010dddd325a 100644
+--- a/flashinfer/gdn_kernels/gdn_decode_bf16_state.py
++++ b/flashinfer/gdn_kernels/gdn_decode_bf16_state.py
+@@ -1,3 +1,7 @@
++# SoloSpec modifications: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# NVIDIA modifications are licensed under Apache-2.0.
++# Existing upstream copyrights and license terms remain applicable.
++
+ """
+ Copyright (c) 2025 by FlashInfer team.
+ 
+@@ -39,6 +43,7 @@ Both entries dispatch to one of:
+ """
+ 
+ import math
++import os
+ from typing import Optional
+ 
+ import cutlass
+@@ -2876,6 +2881,18 @@ def _get_bf16_mtp_config(
+ 
+     Returns ``(tile_v, ilp_rows)`` with ``ilp_rows == 4``.
+     """
++    import os as _os
++
++    tile_v_override = _os.environ.get("FLASHINFER_GDN_MTP_TILE_V")
++    if tile_v_override is not None:
++        tile_v = int(tile_v_override)
++        if tile_v not in (8, 16, 32, 64, 128) or v_dim % tile_v != 0:
++            raise ValueError(
++                "FLASHINFER_GDN_MTP_TILE_V must divide v_dim and be one of "
++                f"8,16,32,64,128; got tile_v={tile_v}, v_dim={v_dim}"
++            )
++        return tile_v, 4
++
+     work_units = batch_size * num_v_heads
+     if work_units <= 128:
+         # Tiny grid: small tile_v gives more CTAs to fill SMs.
+diff --git a/flashinfer/jit/moe_utils.py b/flashinfer/jit/moe_utils.py
+index f1f891ef90d03bdce5ad78a2e82112fb462c0693..cb0ba2d943c814c82d7e919dc2d219dad9887871 100644
+--- a/flashinfer/jit/moe_utils.py
++++ b/flashinfer/jit/moe_utils.py
+@@ -1,3 +1,7 @@
++# SoloSpec modifications: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# NVIDIA modifications are licensed under Apache-2.0.
++# Existing upstream copyrights and license terms remain applicable.
++
+ """
+ Copyright (c) 2025 by FlashInfer team.
+ 
+@@ -74,8 +78,11 @@ def gen_moe_utils_module() -> JitSpec:
+         "-DENABLE_FP4",
+     ]
+ 
++    # The CuTe-DSL B12x MoE path uses the same routing/sort helper on SM120.
++    # FlashInfer 0.6.15 ships the SM120 MoE kernels, but this helper was still
++    # restricted to SM100, causing JIT setup to fail before the kernel ran.
+     nvcc_flags += current_compilation_context.get_nvcc_flags_list(
+-        supported_major_versions=[10]
++        supported_major_versions=[10, 12]
+     )
+ 
+     return gen_jit_spec(

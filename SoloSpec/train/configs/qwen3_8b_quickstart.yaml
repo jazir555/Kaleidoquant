@@ -1,0 +1,32 @@
+# One-GPU Qwen3-8B quick start with four Nemotron Post-Training Dataset v2 prompt splits.
+# Run the first 300 steps of the full schedule with 16 slots and 32 blocks per step.
+# This took about 5 minutes on a 97 GB RTX PRO 6000 after the prompt download.
+# Read accept_len in the output directory’s metrics.jsonl for tokens committed per verifier call.
+model: Qwen/Qwen3-8B
+output_dir: runs/qwen3_8b_quickstart
+data:
+  - {path: "hf://datasets/nvidia/Nemotron-Post-Training-Dataset-v2/data/math-*.parquet", weight: 0.25}
+  - {path: "hf://datasets/nvidia/Nemotron-Post-Training-Dataset-v2/data/code-*.parquet", weight: 0.25}
+  - {path: "hf://datasets/nvidia/Nemotron-Post-Training-Dataset-v2/data/chat-*.parquet", weight: 0.25}
+  - {path: "hf://datasets/nvidia/Nemotron-Post-Training-Dataset-v2/data/stem-*.parquet", weight: 0.25}
+max_prompt_len: 2048
+max_new_tokens: 2048
+think_prob: 0.5
+lora_rank: 512
+lora_alpha: 1024
+block_len: 32
+carry_topk: 8
+slots_per_gpu: 16
+blocks_per_step: 32
+total_steps: 30000
+run_steps: 300
+lr: 5.0e-5
+weight_decay: 0.01
+max_grad_norm: 1.0
+el_weight: 2.7
+ce_weight: 0.3
+ce_position_decay: 0.043
+seed: 16341
+log_every: 10
+save_every: 300
+dist_backend: nccl                # torchrun: gloo where NCCL is unavailable

@@ -1,0 +1,778 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1344 648" width="1344" height="648" role="img" aria-labelledby="title desc" font-family="Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="18" fill="#d3d3d7" xml:space="preserve">
+  <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+       SPDX-License-Identifier: MIT -->
+  <title id="title">Autoregressive and SoloSpec decoding</title>
+  <desc id="desc">The left column shows the base model. The right column highlights SoloSpec blocks as they arrive. 87 tokens, 1.23 s, 70.7 tok/s / 118 tokens in 12 blocks (9.8/block), 0.40 s, 292.1 tok/s</desc>
+  <style>text { white-space: pre; font-variant-ligatures: none; }
+@media (prefers-reduced-motion: reduce) { .motion { display: none; } .still { display: inline; } }</style>
+  <rect width="1344" height="648" fill="#18181b" />
+  <text x="12" y="29" textLength="1243" lengthAdjust="spacingAndGlyphs">Prompt: Write a Python function that returns the n-th Fibonacci number using memoization, with a short docstring.</text>
+  <text x="12" y="50" textLength="1320" lengthAdjust="spacingAndGlyphs">------------------------------------------------------------------------------------------------------------------------</text>
+  <text x="12" y="92" textLength="1320" lengthAdjust="spacingAndGlyphs">------------------------------------------------------------------------------------------------------------------------</text>
+  <text x="12" y="533" textLength="1320" lengthAdjust="spacingAndGlyphs">------------------------------------------------------------------------------------------------------------------------</text>
+  <text x="12" y="71" textLength="220" lengthAdjust="spacingAndGlyphs">AR | Base model only</text>
+  <text x="683" y="71" textLength="605" lengthAdjust="spacingAndGlyphs">SoloSpec | Each color marks one verified LiteTree block</text>
+  <text x="661" y="71" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="113" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="134" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="155" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="176" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="197" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="218" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="239" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="260" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="281" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="302" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="323" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="344" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="365" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="386" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="407" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="428" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="449" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="470" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="491" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="512" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="661" y="554" textLength="11" lengthAdjust="spacingAndGlyphs">|</text>
+  <text x="12" y="575" textLength="1320" lengthAdjust="spacingAndGlyphs">Qwen3.8-27B-NVFP4, SGLang, NVIDIA GB300. Each decoder samples separately at temperature 1, top-k 20, top-p 1, seed 1234.</text>
+  <text x="12" y="596" textLength="1188" lengthAdjust="spacingAndGlyphs">Cap 256 tokens. AR met a stop condition. SoloSpec met a stop condition. Counts include any returned stop ID.</text>
+  <text x="12" y="617" textLength="1232" lengthAdjust="spacingAndGlyphs">1x replay of client arrivals. Timers run from request start through stream completion. Final frame held for 3 s.</text>
+  <g class="motion">
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.040002371531;1" values="visible;hidden;hidden" />
+      <text x="12" y="554" textLength="176" lengthAdjust="spacingAndGlyphs">0 tokens, 0.00 s</text>
+      <text x="683" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">0 tokens in 0 blocks, 0.00 s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.040002371531;0.042855690209;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="113" textLength="33" lengthAdjust="spacingAndGlyphs">```</text>
+      <text x="12" y="554" textLength="286" lengthAdjust="spacingAndGlyphs">1 token, 0.17 s, 5.9 tok/s</text>
+      <text x="683" y="554" textLength="429" lengthAdjust="spacingAndGlyphs">0 tokens in 0 blocks, 0.17 s, 0.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.042855690209;0.045744921862;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">2 tokens, 0.18 s, 11.0 tok/s</text>
+      <text x="683" y="554" textLength="429" lengthAdjust="spacingAndGlyphs">0 tokens in 0 blocks, 0.18 s, 0.0 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.042855690209;1" values="hidden;visible;visible" />
+      <text x="12" y="113" textLength="99" lengthAdjust="spacingAndGlyphs">```python</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.045744921862;0.04686311214;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">3 tokens, 0.19 s, 15.5 tok/s</text>
+      <text x="683" y="554" textLength="429" lengthAdjust="spacingAndGlyphs">0 tokens in 0 blocks, 0.19 s, 0.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.04686311214;0.04864351203;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">3 tokens, 0.20 s, 15.1 tok/s</text>
+      <text x="683" y="554" textLength="561" lengthAdjust="spacingAndGlyphs">6 tokens in 1 block (6.0/block), 0.20 s, 30.3 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.04686311214;1" values="hidden;visible;visible" />
+      <rect x="683" y="96" width="99" height="21" fill="#86ae00" />
+      <text x="683" y="113" textLength="99" lengthAdjust="spacingAndGlyphs" fill="#000000">```python</text>
+      <rect x="683" y="117" width="165" height="21" fill="#86ae00" />
+      <text x="683" y="134" textLength="165" lengthAdjust="spacingAndGlyphs" fill="#000000">def fibonacci(n</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.04864351203;0.051154860597;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">4 tokens, 0.21 s, 19.4 tok/s</text>
+      <text x="683" y="554" textLength="561" lengthAdjust="spacingAndGlyphs">6 tokens in 1 block (6.0/block), 0.21 s, 29.2 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.04864351203;0.051536617104;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="33" lengthAdjust="spacingAndGlyphs">def</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.051154860597;0.051536617104;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">4 tokens, 0.22 s, 18.5 tok/s</text>
+      <text x="683" y="554" textLength="583" lengthAdjust="spacingAndGlyphs">19 tokens in 2 blocks (9.5/block), 0.22 s, 87.8 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.051154860597;1" values="hidden;visible;visible" />
+      <rect x="848" y="117" width="154" height="21" fill="#005faf" />
+      <text x="848" y="134" textLength="154" lengthAdjust="spacingAndGlyphs" fill="#ffffff">: int) -&gt; int:</text>
+      <rect x="683" y="138" width="242" height="21" fill="#005faf" />
+      <text x="683" y="155" textLength="242" lengthAdjust="spacingAndGlyphs" fill="#ffffff">    """Return the n-th</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.051536617104;0.054445019479;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="143" lengthAdjust="spacingAndGlyphs">def fibonacci</text>
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">5 tokens, 0.22 s, 22.9 tok/s</text>
+      <text x="683" y="554" textLength="583" lengthAdjust="spacingAndGlyphs">19 tokens in 2 blocks (9.5/block), 0.22 s, 87.2 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.054445019479;0.055600065306;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">6 tokens, 0.23 s, 26.1 tok/s</text>
+      <text x="683" y="554" textLength="583" lengthAdjust="spacingAndGlyphs">19 tokens in 2 blocks (9.5/block), 0.23 s, 82.5 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.054445019479;0.057321654662;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="165" lengthAdjust="spacingAndGlyphs">def fibonacci(n</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.055600065306;0.057321654662;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">6 tokens, 0.24 s, 25.5 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">29 tokens in 3 blocks (9.7/block), 0.24 s, 123.3 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.055600065306;1" values="hidden;visible;visible" />
+      <rect x="925" y="138" width="264" height="21" fill="#86ae00" />
+      <text x="925" y="155" textLength="264" lengthAdjust="spacingAndGlyphs" fill="#000000"> Fibonacci number using </text>
+      <rect x="683" y="159" width="165" height="21" fill="#86ae00" />
+      <text x="683" y="176" textLength="165" lengthAdjust="spacingAndGlyphs" fill="#000000">memoization."""</text>
+      <rect x="683" y="180" width="88" height="21" fill="#86ae00" />
+      <text x="683" y="197" textLength="88" lengthAdjust="spacingAndGlyphs" fill="#000000">    if n</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.057321654662;0.060030895473;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">7 tokens, 0.24 s, 28.9 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">29 tokens in 3 blocks (9.7/block), 0.24 s, 119.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.057321654662;0.060232129914;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="176" lengthAdjust="spacingAndGlyphs">def fibonacci(n:</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.060030895473;0.060232129914;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">7 tokens, 0.25 s, 27.6 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">39 tokens in 4 blocks (9.8/block), 0.25 s, 153.6 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.060030895473;1" values="hidden;visible;visible" />
+      <rect x="771" y="180" width="55" height="21" fill="#005faf" />
+      <text x="771" y="197" textLength="55" lengthAdjust="spacingAndGlyphs" fill="#ffffff"> &lt; 0:</text>
+      <rect x="683" y="201" width="297" height="21" fill="#005faf" />
+      <text x="683" y="218" textLength="297" lengthAdjust="spacingAndGlyphs" fill="#ffffff">        raise ValueError("n</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.060232129914;0.06313055364;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="220" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int</text>
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">8 tokens, 0.25 s, 31.4 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">39 tokens in 4 blocks (9.8/block), 0.25 s, 153.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.06313055364;0.064448562001;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">9 tokens, 0.27 s, 33.7 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">39 tokens in 4 blocks (9.8/block), 0.27 s, 146.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.06313055364;0.066026616755;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="231" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int,</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.064448562001;0.066026616755;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="308" lengthAdjust="spacingAndGlyphs">9 tokens, 0.27 s, 33.0 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">45 tokens in 5 blocks (9.0/block), 0.27 s, 165.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.064448562001;0.068878136567;1" values="hidden;visible;hidden;hidden" />
+      <rect x="980" y="201" width="341" height="21" fill="#86ae00" />
+      <text x="980" y="218" textLength="341" lengthAdjust="spacingAndGlyphs" fill="#000000"> must be a non-negative integer</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.066026616755;0.068878136567;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">10 tokens, 0.28 s, 35.8 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">45 tokens in 5 blocks (9.0/block), 0.28 s, 161.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.066026616755;0.068946533515;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="286" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.068878136567;0.068946533515;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">10 tokens, 0.29 s, 34.3 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">49 tokens in 6 blocks (8.2/block), 0.29 s, 168.2 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.068878136567;1" values="hidden;visible;visible" />
+      <rect x="980" y="201" width="264" height="21" fill="#86ae00" />
+      <text x="980" y="218" textLength="264" lengthAdjust="spacingAndGlyphs" fill="#000000"> must be a non-negative </text>
+      <rect x="683" y="222" width="77" height="21" fill="#86ae00" />
+      <text x="683" y="239" textLength="77" lengthAdjust="spacingAndGlyphs" fill="#000000">integer</text>
+      <rect x="760" y="222" width="22" height="21" fill="#005faf" />
+      <text x="760" y="239" textLength="22" lengthAdjust="spacingAndGlyphs" fill="#ffffff">")</text>
+      <rect x="683" y="243" width="88" height="21" fill="#005faf" />
+      <text x="683" y="260" textLength="88" lengthAdjust="spacingAndGlyphs" fill="#ffffff">    memo</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.068946533515;0.071833034092;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="297" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo:</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">11 tokens, 0.29 s, 37.7 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">49 tokens in 6 blocks (8.2/block), 0.29 s, 168.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.071833034092;0.073320761271;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">12 tokens, 0.30 s, 39.5 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">49 tokens in 6 blocks (8.2/block), 0.30 s, 161.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.071833034092;0.074724149489;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="352" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo: dict</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.073320761271;0.074724149489;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">12 tokens, 0.31 s, 38.7 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">54 tokens in 7 blocks (7.7/block), 0.31 s, 174.1 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.073320761271;1" values="hidden;visible;visible" />
+      <rect x="771" y="243" width="55" height="21" fill="#86ae00" />
+      <text x="771" y="260" textLength="55" lengthAdjust="spacingAndGlyphs" fill="#000000"> = {}</text>
+      <rect x="683" y="264" width="44" height="21" fill="#86ae00" />
+      <rect x="683" y="285" width="33" height="21" fill="#86ae00" />
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.074724149489;0.077630441143;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="374" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo: dict =</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">13 tokens, 0.32 s, 41.1 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">54 tokens in 7 blocks (7.7/block), 0.32 s, 170.8 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.077630441143;0.077750343392;1" values="hidden;visible;hidden;hidden" />
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">54 tokens in 7 blocks (7.7/block), 0.33 s, 164.5 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.077630441143;0.080519582;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="418" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo: dict = {})</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">14 tokens, 0.33 s, 42.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.077750343392;0.080519582;1" values="hidden;visible;hidden;hidden" />
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">57 tokens in 8 blocks (7.1/block), 0.33 s, 173.3 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.077750343392;1" values="hidden;visible;visible" />
+      <rect x="716" y="285" width="143" height="21" fill="#005faf" />
+      <text x="716" y="302" textLength="143" lengthAdjust="spacingAndGlyphs" fill="#ffffff"> def helper(k</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.080519582;0.08218587941;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">15 tokens, 0.34 s, 44.0 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">57 tokens in 8 blocks (7.1/block), 0.34 s, 167.4 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.080519582;0.083441397655;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="451" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo: dict = {}) -&gt;</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.08218587941;0.083441397655;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">15 tokens, 0.35 s, 43.1 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">67 tokens in 9 blocks (7.4/block), 0.35 s, 192.7 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.08218587941;1" values="hidden;visible;visible" />
+      <rect x="859" y="285" width="154" height="21" fill="#86ae00" />
+      <text x="859" y="302" textLength="154" lengthAdjust="spacingAndGlyphs" fill="#000000">: int) -&gt; int:</text>
+      <rect x="683" y="306" width="132" height="21" fill="#86ae00" />
+      <text x="683" y="323" textLength="132" lengthAdjust="spacingAndGlyphs" fill="#000000">        if k</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.083441397655;0.086323245569;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="134" textLength="495" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo: dict = {}) -&gt; int</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">16 tokens, 0.35 s, 45.3 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">67 tokens in 9 blocks (7.4/block), 0.35 s, 189.8 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.086323245569;0.086622474572;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">17 tokens, 0.37 s, 46.6 tok/s</text>
+      <text x="683" y="554" textLength="594" lengthAdjust="spacingAndGlyphs">67 tokens in 9 blocks (7.4/block), 0.37 s, 183.5 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.086323245569;1" values="hidden;visible;visible" />
+      <text x="12" y="134" textLength="506" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo: dict = {}) -&gt; int:</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.086622474572;0.089220110604;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">17 tokens, 0.37 s, 46.4 tok/s</text>
+      <text x="683" y="554" textLength="605" lengthAdjust="spacingAndGlyphs">81 tokens in 10 blocks (8.1/block), 0.37 s, 221.1 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.086622474572;1" values="hidden;visible;visible" />
+      <rect x="815" y="306" width="66" height="21" fill="#005faf" />
+      <text x="815" y="323" textLength="66" lengthAdjust="spacingAndGlyphs" fill="#ffffff"> &lt;= 1:</text>
+      <rect x="683" y="327" width="220" height="21" fill="#005faf" />
+      <text x="683" y="344" textLength="220" lengthAdjust="spacingAndGlyphs" fill="#ffffff">            return k</text>
+      <rect x="683" y="348" width="209" height="21" fill="#005faf" />
+      <text x="683" y="365" textLength="209" lengthAdjust="spacingAndGlyphs" fill="#ffffff">        if k not in</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.089220110604;0.091034815128;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">18 tokens, 0.38 s, 47.7 tok/s</text>
+      <text x="683" y="554" textLength="605" lengthAdjust="spacingAndGlyphs">81 tokens in 10 blocks (8.1/block), 0.38 s, 214.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.091034815128;0.092125479279;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">18 tokens, 0.39 s, 46.7 tok/s</text>
+      <text x="683" y="554" textLength="616" lengthAdjust="spacingAndGlyphs">100 tokens in 11 blocks (9.1/block), 0.39 s, 259.7 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.091034815128;1" values="hidden;visible;visible" />
+      <rect x="892" y="348" width="66" height="21" fill="#86ae00" />
+      <text x="892" y="365" textLength="66" lengthAdjust="spacingAndGlyphs" fill="#000000"> memo:</text>
+      <rect x="683" y="369" width="539" height="21" fill="#86ae00" />
+      <text x="683" y="386" textLength="539" lengthAdjust="spacingAndGlyphs" fill="#000000">            memo[k] = helper(k - 1) + helper(k - </text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.092125479279;0.095019802372;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">19 tokens, 0.39 s, 48.8 tok/s</text>
+      <text x="683" y="554" textLength="616" lengthAdjust="spacingAndGlyphs">100 tokens in 11 blocks (9.1/block), 0.39 s, 256.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.095019802372;0.095464639103;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">20 tokens, 0.40 s, 49.8 tok/s</text>
+      <text x="683" y="554" textLength="616" lengthAdjust="spacingAndGlyphs">100 tokens in 11 blocks (9.1/block), 0.40 s, 248.8 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.095019802372;0.097924270776;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="77" lengthAdjust="spacingAndGlyphs">    """</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.095464639103;0.095491957656;1" values="hidden;visible;hidden;hidden" />
+      <text x="683" y="554" textLength="616" lengthAdjust="spacingAndGlyphs">118 tokens in 12 blocks (9.8/block), 0.40 s, 292.2 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.095464639103;0.097924270776;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">20 tokens, 0.40 s, 49.5 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.095464639103;1" values="hidden;visible;visible" />
+      <rect x="1222" y="369" width="22" height="21" fill="#005faf" />
+      <text x="1222" y="386" textLength="22" lengthAdjust="spacingAndGlyphs" fill="#ffffff">2)</text>
+      <rect x="683" y="390" width="242" height="21" fill="#005faf" />
+      <text x="683" y="407" textLength="242" lengthAdjust="spacingAndGlyphs" fill="#ffffff">        return memo[k]</text>
+      <rect x="683" y="411" width="44" height="21" fill="#005faf" />
+      <rect x="683" y="432" width="220" height="21" fill="#005faf" />
+      <text x="683" y="449" textLength="220" lengthAdjust="spacingAndGlyphs" fill="#ffffff">    return helper(n)</text>
+      <rect x="683" y="453" width="33" height="21" fill="#005faf" />
+      <text x="683" y="470" textLength="33" lengthAdjust="spacingAndGlyphs" fill="#ffffff">```</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.095491957656;1" values="hidden;visible;visible" />
+      <text x="683" y="554" textLength="616" lengthAdjust="spacingAndGlyphs">118 tokens in 12 blocks (9.8/block), 0.40 s, 292.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.097924270776;0.100816536115;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="143" lengthAdjust="spacingAndGlyphs">    """Return</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">21 tokens, 0.41 s, 50.7 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.100816536115;0.103722116383;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="187" lengthAdjust="spacingAndGlyphs">    """Return the</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">22 tokens, 0.43 s, 51.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.103722116383;0.1066303977;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="209" lengthAdjust="spacingAndGlyphs">    """Return the n</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">23 tokens, 0.44 s, 52.4 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.1066303977;0.109538890844;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="242" lengthAdjust="spacingAndGlyphs">    """Return the n-th</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">24 tokens, 0.45 s, 53.2 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.109538890844;0.112443676994;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="352" lengthAdjust="spacingAndGlyphs">    """Return the n-th Fibonacci</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">25 tokens, 0.46 s, 54.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.112443676994;0.115331925161;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="429" lengthAdjust="spacingAndGlyphs">    """Return the n-th Fibonacci number</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">26 tokens, 0.48 s, 54.7 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.115331925161;0.118245963672;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="495" lengthAdjust="spacingAndGlyphs">    """Return the n-th Fibonacci number using</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">27 tokens, 0.49 s, 55.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.118245963672;0.121141837652;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="550" lengthAdjust="spacingAndGlyphs">    """Return the n-th Fibonacci number using memo</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">28 tokens, 0.50 s, 56.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.121141837652;0.124045223985;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="155" textLength="627" lengthAdjust="spacingAndGlyphs">    """Return the n-th Fibonacci number using memoization</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">29 tokens, 0.51 s, 56.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.124045223985;0.126957514919;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">30 tokens, 0.52 s, 57.2 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.124045223985;1" values="hidden;visible;visible" />
+      <text x="12" y="155" textLength="506" lengthAdjust="spacingAndGlyphs">    """Return the n-th Fibonacci number using </text>
+      <text x="12" y="176" textLength="165" lengthAdjust="spacingAndGlyphs">memoization."""</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.126957514919;0.12988953638;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">31 tokens, 0.54 s, 57.7 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.12988953638;0.132758795405;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">32 tokens, 0.55 s, 58.2 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.132758795405;0.135674944636;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="197" textLength="66" lengthAdjust="spacingAndGlyphs">    if</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">33 tokens, 0.56 s, 58.8 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.135674944636;0.138576364218;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="197" textLength="88" lengthAdjust="spacingAndGlyphs">    if n</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">34 tokens, 0.57 s, 59.2 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.138576364218;0.141499291958;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="197" textLength="121" lengthAdjust="spacingAndGlyphs">    if n in</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">35 tokens, 0.59 s, 59.7 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.141499291958;0.144391617818;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="197" textLength="176" lengthAdjust="spacingAndGlyphs">    if n in memo</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">36 tokens, 0.60 s, 60.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.144391617818;0.14731553686;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">37 tokens, 0.61 s, 60.6 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.144391617818;1" values="hidden;visible;visible" />
+      <text x="12" y="197" textLength="187" lengthAdjust="spacingAndGlyphs">    if n in memo:</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.14731553686;0.150230369722;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">38 tokens, 0.62 s, 61.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.150230369722;0.153131221681;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">39 tokens, 0.64 s, 61.4 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.153131221681;0.156054066441;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="218" textLength="154" lengthAdjust="spacingAndGlyphs">        return</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">40 tokens, 0.65 s, 61.8 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.156054066441;0.158962922729;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="218" textLength="209" lengthAdjust="spacingAndGlyphs">        return memo</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">41 tokens, 0.66 s, 62.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.158962922729;0.16187543281;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="218" textLength="231" lengthAdjust="spacingAndGlyphs">        return memo[n</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">42 tokens, 0.67 s, 62.5 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.16187543281;0.16480924726;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">43 tokens, 0.68 s, 62.8 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.16187543281;1" values="hidden;visible;visible" />
+      <text x="12" y="218" textLength="242" lengthAdjust="spacingAndGlyphs">        return memo[n]</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.16480924726;0.167721772712;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">44 tokens, 0.70 s, 63.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.167721772712;0.170629834634;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">45 tokens, 0.71 s, 63.4 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.170629834634;0.173545363511;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="239" textLength="66" lengthAdjust="spacingAndGlyphs">    if</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">46 tokens, 0.72 s, 63.7 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.173545363511;0.176481712334;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="239" textLength="88" lengthAdjust="spacingAndGlyphs">    if n</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">47 tokens, 0.73 s, 64.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.176481712334;0.179402362925;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="239" textLength="110" lengthAdjust="spacingAndGlyphs">    if n &lt;</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">48 tokens, 0.75 s, 64.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.179402362925;0.182322952994;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="239" textLength="121" lengthAdjust="spacingAndGlyphs">    if n &lt; </text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">49 tokens, 0.76 s, 64.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.182322952994;0.185251971044;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="239" textLength="132" lengthAdjust="spacingAndGlyphs">    if n &lt; 2</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">50 tokens, 0.77 s, 64.8 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.185251971044;0.188162484126;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">51 tokens, 0.78 s, 65.1 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.185251971044;1" values="hidden;visible;visible" />
+      <text x="12" y="239" textLength="143" lengthAdjust="spacingAndGlyphs">    if n &lt; 2:</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.188162484126;0.191073239295;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">52 tokens, 0.80 s, 65.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.191073239295;0.193980158859;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">53 tokens, 0.81 s, 65.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.193980158859;0.196909592759;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="260" textLength="154" lengthAdjust="spacingAndGlyphs">        return</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">54 tokens, 0.82 s, 65.8 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.196909592759;0.19982508382;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">55 tokens, 0.83 s, 66.0 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.196909592759;1" values="hidden;visible;visible" />
+      <text x="12" y="260" textLength="176" lengthAdjust="spacingAndGlyphs">        return n</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.19982508382;0.20274559823;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">56 tokens, 0.85 s, 66.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.20274559823;0.205674101831;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">57 tokens, 0.86 s, 66.5 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.205674101831;0.2085953879;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="88" lengthAdjust="spacingAndGlyphs">    memo</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">58 tokens, 0.87 s, 66.7 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.2085953879;0.211509562592;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="110" lengthAdjust="spacingAndGlyphs">    memo[n</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">59 tokens, 0.88 s, 66.9 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.211509562592;0.214428904615;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="121" lengthAdjust="spacingAndGlyphs">    memo[n]</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">60 tokens, 0.89 s, 67.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.214428904615;0.217352369497;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="143" lengthAdjust="spacingAndGlyphs">    memo[n] =</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">61 tokens, 0.91 s, 67.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.217352369497;0.220323761051;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="253" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">62 tokens, 0.92 s, 67.4 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.220323761051;0.223200192209;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="275" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">63 tokens, 0.93 s, 67.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.223200192209;0.226130602027;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="297" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n -</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">64 tokens, 0.94 s, 67.8 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.226130602027;0.229051911036;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="308" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - </text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">65 tokens, 0.96 s, 68.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.229051911036;0.231980353882;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="319" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">66 tokens, 0.97 s, 68.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.231980353882;0.234921620162;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="330" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1,</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">67 tokens, 0.98 s, 68.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.234921620162;0.237865799317;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="385" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">68 tokens, 0.99 s, 68.4 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.237865799317;0.240776902494;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="396" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo)</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">69 tokens, 1.01 s, 68.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.240776902494;0.24369638802;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="418" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) +</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">70 tokens, 1.02 s, 68.7 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.24369638802;0.246628492708;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="528" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) + fibonacci</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">71 tokens, 1.03 s, 68.9 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.246628492708;0.2495879611;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="550" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) + fibonacci(n</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">72 tokens, 1.04 s, 69.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.2495879611;0.252509822374;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="572" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) + fibonacci(n -</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">73 tokens, 1.06 s, 69.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.252509822374;0.255426470917;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="583" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - </text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">74 tokens, 1.07 s, 69.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.255426470917;0.258370559056;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="594" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">75 tokens, 1.08 s, 69.4 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.258370559056;0.261318339051;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="281" textLength="605" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2,</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">76 tokens, 1.09 s, 69.5 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.261318339051;0.264248075808;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="302" textLength="44" lengthAdjust="spacingAndGlyphs">memo</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">77 tokens, 1.11 s, 69.7 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.261318339051;1" values="hidden;visible;visible" />
+      <text x="12" y="281" textLength="616" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, </text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.264248075808;0.267201878023;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">78 tokens, 1.12 s, 69.8 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.264248075808;1" values="hidden;visible;visible" />
+      <text x="12" y="302" textLength="55" lengthAdjust="spacingAndGlyphs">memo)</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.267201878023;0.270104417037;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">79 tokens, 1.13 s, 69.9 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.270104417037;0.273022722375;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">80 tokens, 1.14 s, 70.0 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.273022722375;0.275968051458;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="323" textLength="110" lengthAdjust="spacingAndGlyphs">    return</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">81 tokens, 1.15 s, 70.1 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.275968051458;0.278930470555;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="323" textLength="165" lengthAdjust="spacingAndGlyphs">    return memo</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">82 tokens, 1.17 s, 70.2 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.278930470555;0.281843207599;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="323" textLength="187" lengthAdjust="spacingAndGlyphs">    return memo[n</text>
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">83 tokens, 1.18 s, 70.3 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.281843207599;0.284768677515;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">84 tokens, 1.19 s, 70.5 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.281843207599;1" values="hidden;visible;visible" />
+      <text x="12" y="323" textLength="198" lengthAdjust="spacingAndGlyphs">    return memo[n]</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.284768677515;0.287747135297;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">85 tokens, 1.20 s, 70.6 tok/s</text>
+    </g>
+    <g visibility="hidden">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.287747135297;0.290735269091;1" values="hidden;visible;hidden;hidden" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">86 tokens, 1.22 s, 70.7 tok/s</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.287747135297;1" values="hidden;visible;visible" />
+      <text x="12" y="344" textLength="33" lengthAdjust="spacingAndGlyphs">```</text>
+    </g>
+    <g visibility="visible">
+      <animate attributeName="visibility" calcMode="discrete" repeatCount="indefinite" dur="4.229837369989s" keyTimes="0;0.290735269091;1" values="hidden;visible;visible" />
+      <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">87 tokens, 1.23 s, 70.7 tok/s</text>
+    </g>
+  </g>
+  <g class="still" display="none">
+    <text x="12" y="113" textLength="99" lengthAdjust="spacingAndGlyphs">```python</text>
+    <text x="12" y="134" textLength="506" lengthAdjust="spacingAndGlyphs">def fibonacci(n: int, memo: dict = {}) -&gt; int:</text>
+    <text x="12" y="155" textLength="506" lengthAdjust="spacingAndGlyphs">    """Return the n-th Fibonacci number using </text>
+    <text x="12" y="176" textLength="165" lengthAdjust="spacingAndGlyphs">memoization."""</text>
+    <text x="12" y="197" textLength="187" lengthAdjust="spacingAndGlyphs">    if n in memo:</text>
+    <text x="12" y="218" textLength="242" lengthAdjust="spacingAndGlyphs">        return memo[n]</text>
+    <text x="12" y="239" textLength="143" lengthAdjust="spacingAndGlyphs">    if n &lt; 2:</text>
+    <text x="12" y="260" textLength="176" lengthAdjust="spacingAndGlyphs">        return n</text>
+    <text x="12" y="281" textLength="616" lengthAdjust="spacingAndGlyphs">    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, </text>
+    <text x="12" y="302" textLength="55" lengthAdjust="spacingAndGlyphs">memo)</text>
+    <text x="12" y="323" textLength="198" lengthAdjust="spacingAndGlyphs">    return memo[n]</text>
+    <text x="12" y="344" textLength="33" lengthAdjust="spacingAndGlyphs">```</text>
+    <text x="12" y="554" textLength="319" lengthAdjust="spacingAndGlyphs">87 tokens, 1.23 s, 70.7 tok/s</text>
+    <rect x="683" y="96" width="99" height="21" fill="#86ae00" />
+    <text x="683" y="113" textLength="99" lengthAdjust="spacingAndGlyphs" fill="#000000">```python</text>
+    <rect x="683" y="117" width="165" height="21" fill="#86ae00" />
+    <text x="683" y="134" textLength="165" lengthAdjust="spacingAndGlyphs" fill="#000000">def fibonacci(n</text>
+    <rect x="848" y="117" width="154" height="21" fill="#005faf" />
+    <text x="848" y="134" textLength="154" lengthAdjust="spacingAndGlyphs" fill="#ffffff">: int) -&gt; int:</text>
+    <rect x="683" y="138" width="242" height="21" fill="#005faf" />
+    <text x="683" y="155" textLength="242" lengthAdjust="spacingAndGlyphs" fill="#ffffff">    """Return the n-th</text>
+    <rect x="925" y="138" width="264" height="21" fill="#86ae00" />
+    <text x="925" y="155" textLength="264" lengthAdjust="spacingAndGlyphs" fill="#000000"> Fibonacci number using </text>
+    <rect x="683" y="159" width="165" height="21" fill="#86ae00" />
+    <text x="683" y="176" textLength="165" lengthAdjust="spacingAndGlyphs" fill="#000000">memoization."""</text>
+    <rect x="683" y="180" width="88" height="21" fill="#86ae00" />
+    <text x="683" y="197" textLength="88" lengthAdjust="spacingAndGlyphs" fill="#000000">    if n</text>
+    <rect x="771" y="180" width="55" height="21" fill="#005faf" />
+    <text x="771" y="197" textLength="55" lengthAdjust="spacingAndGlyphs" fill="#ffffff"> &lt; 0:</text>
+    <rect x="683" y="201" width="297" height="21" fill="#005faf" />
+    <text x="683" y="218" textLength="297" lengthAdjust="spacingAndGlyphs" fill="#ffffff">        raise ValueError("n</text>
+    <rect x="980" y="201" width="264" height="21" fill="#86ae00" />
+    <text x="980" y="218" textLength="264" lengthAdjust="spacingAndGlyphs" fill="#000000"> must be a non-negative </text>
+    <rect x="683" y="222" width="77" height="21" fill="#86ae00" />
+    <text x="683" y="239" textLength="77" lengthAdjust="spacingAndGlyphs" fill="#000000">integer</text>
+    <rect x="760" y="222" width="22" height="21" fill="#005faf" />
+    <text x="760" y="239" textLength="22" lengthAdjust="spacingAndGlyphs" fill="#ffffff">")</text>
+    <rect x="683" y="243" width="88" height="21" fill="#005faf" />
+    <text x="683" y="260" textLength="88" lengthAdjust="spacingAndGlyphs" fill="#ffffff">    memo</text>
+    <rect x="771" y="243" width="55" height="21" fill="#86ae00" />
+    <text x="771" y="260" textLength="55" lengthAdjust="spacingAndGlyphs" fill="#000000"> = {}</text>
+    <rect x="683" y="264" width="44" height="21" fill="#86ae00" />
+    <rect x="683" y="285" width="33" height="21" fill="#86ae00" />
+    <rect x="716" y="285" width="143" height="21" fill="#005faf" />
+    <text x="716" y="302" textLength="143" lengthAdjust="spacingAndGlyphs" fill="#ffffff"> def helper(k</text>
+    <rect x="859" y="285" width="154" height="21" fill="#86ae00" />
+    <text x="859" y="302" textLength="154" lengthAdjust="spacingAndGlyphs" fill="#000000">: int) -&gt; int:</text>
+    <rect x="683" y="306" width="132" height="21" fill="#86ae00" />
+    <text x="683" y="323" textLength="132" lengthAdjust="spacingAndGlyphs" fill="#000000">        if k</text>
+    <rect x="815" y="306" width="66" height="21" fill="#005faf" />
+    <text x="815" y="323" textLength="66" lengthAdjust="spacingAndGlyphs" fill="#ffffff"> &lt;= 1:</text>
+    <rect x="683" y="327" width="220" height="21" fill="#005faf" />
+    <text x="683" y="344" textLength="220" lengthAdjust="spacingAndGlyphs" fill="#ffffff">            return k</text>
+    <rect x="683" y="348" width="209" height="21" fill="#005faf" />
+    <text x="683" y="365" textLength="209" lengthAdjust="spacingAndGlyphs" fill="#ffffff">        if k not in</text>
+    <rect x="892" y="348" width="66" height="21" fill="#86ae00" />
+    <text x="892" y="365" textLength="66" lengthAdjust="spacingAndGlyphs" fill="#000000"> memo:</text>
+    <rect x="683" y="369" width="539" height="21" fill="#86ae00" />
+    <text x="683" y="386" textLength="539" lengthAdjust="spacingAndGlyphs" fill="#000000">            memo[k] = helper(k - 1) + helper(k - </text>
+    <rect x="1222" y="369" width="22" height="21" fill="#005faf" />
+    <text x="1222" y="386" textLength="22" lengthAdjust="spacingAndGlyphs" fill="#ffffff">2)</text>
+    <rect x="683" y="390" width="242" height="21" fill="#005faf" />
+    <text x="683" y="407" textLength="242" lengthAdjust="spacingAndGlyphs" fill="#ffffff">        return memo[k]</text>
+    <rect x="683" y="411" width="44" height="21" fill="#005faf" />
+    <rect x="683" y="432" width="220" height="21" fill="#005faf" />
+    <text x="683" y="449" textLength="220" lengthAdjust="spacingAndGlyphs" fill="#ffffff">    return helper(n)</text>
+    <rect x="683" y="453" width="33" height="21" fill="#005faf" />
+    <text x="683" y="470" textLength="33" lengthAdjust="spacingAndGlyphs" fill="#ffffff">```</text>
+    <text x="683" y="554" textLength="616" lengthAdjust="spacingAndGlyphs">118 tokens in 12 blocks (9.8/block), 0.40 s, 292.1 tok/s</text>
+  </g>
+</svg>

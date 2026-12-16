@@ -1,0 +1,123 @@
+diff --git a/python/sglang/srt/models/gemma_dllm.py b/python/sglang/srt/models/gemma_dllm.py
+--- a/python/sglang/srt/models/gemma_dllm.py
++++ b/python/sglang/srt/models/gemma_dllm.py
+@@ -65,12 +65,19 @@
+                 # causal attention outside the DLLM draft phase even when the
+                 # server itself has no --dllm-algorithm config (MTP/DFlash).
+                 attn._dllm_phase_causal = True
++                if attn.sliding_window_size > 0:
++                    attn._dllm_bidirectional_window = text_config.sliding_window
+                 self._n_encoder_only += 1
+
+         self.logits_processor = LogitsProcessor(
+             text_config,
+             return_full_logits=True,
+         )
++
++    def get_attention_sliding_window_size(self):
++        # The KV index builder counts retained rows. Decode already includes self;
++        # the bidirectional draft needs this many prior rows in addition to self.
++        return self.config.sliding_window
+
+     def forward(
+         self,
+diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
+--- a/python/sglang/srt/layers/attention/triton_backend.py
++++ b/python/sglang/srt/layers/attention/triton_backend.py
+@@ -81,6 +81,17 @@
+     sm_cap = next_power_of_2(sm_count)
+     ctx_cap = next_power_of_2(triton.cdiv(max_context_len, _MLA_DECODE_MIN_BLOCK_KV))
+     return max(base_max_kv_splits, min(sm_cap, ctx_cap))
++
++
++def _extend_window_size(layer, forward_batch):
++    if (
++        hasattr(layer, "_dllm_bidirectional_window")
++        and forward_batch.forward_mode.is_dllm_extend()
++        and not forward_batch.dllm_causal_kv_update
++        and not forward_batch.dllm_tree_verify
++    ):
++        return layer._dllm_bidirectional_window
++    return layer.sliding_window_size
+
+
+ def logit_capping_mod(logit_capping_method, logit_cap):
+@@ -1797,9 +1808,7 @@
+             kv_indices = self.forward_metadata.kv_indices
+             window_kv_offsets = self.forward_metadata.window_kv_offsets
+         elif layer.sliding_window_size is not None and layer.sliding_window_size > -1:
+-            sliding_window_size = (
+-                layer.sliding_window_size
+-            )  # Needed for sliding window mask
++            sliding_window_size = _extend_window_size(layer, forward_batch)
+             kv_indptr = self.forward_metadata.window_kv_indptr
+             kv_indices = self.forward_metadata.window_kv_indices
+             window_kv_offsets = self.forward_metadata.window_kv_offsets
+@@ -2293,7 +2302,7 @@
+
+         # Determine sliding window settings
+         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
+-            sliding_window_size = layer.sliding_window_size
++            sliding_window_size = _extend_window_size(layer, forward_batch)
+             # Note: for unified kernel, we use full kv_indptr (not window)
+             prefix_kv_indptr = self.forward_metadata.window_kv_indptr
+             prefix_kv_indices = self.forward_metadata.window_kv_indices
+diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
+--- a/python/sglang/kernels/ops/attention/extend_attention.py
++++ b/python/sglang/kernels/ops/attention/extend_attention.py
+@@ -339,6 +339,7 @@
+     SKIP_EXTEND: tl.constexpr,
+     STORE_TRANSPOSE: tl.constexpr,
+     HAS_SINK: tl.constexpr,
++    TREE_DEPTH_WIDTH: tl.constexpr,
+     PAGE_SIZE: tl.constexpr = 1,
+ ):
+     cur_seq = tl.program_id(0)
+@@ -352,6 +353,7 @@
+     cur_seq_len_prefix = tl.load(kv_indptr + cur_seq + 1) - cur_seq_kv_start_idx
+     cur_seq_len = cur_seq_len_prefix + cur_seq_len_extend
+
++    cur_seq_mask_start_idx = 0
+     if USE_CUSTOM_MASK:
+         cur_seq_mask_start_idx = tl.load(mask_indptr + cur_seq)
+
+@@ -396,6 +398,19 @@
+             + offs_dpe[None, :]
+         )
+         qpe = tl.load(Q_Extend + offs_qpe, mask=mask_m[:, None], other=0.0)
++
++    # A packed tree row can be a shallow sibling of an earlier row. Its
++    # causal prefix window follows its depth, the number of ancestors.
++    query_depth = cur_block_m * BLOCK_M + offs_m
++    if TREE_DEPTH_WIDTH > 0:
++        cols = tl.arange(0, TREE_DEPTH_WIDTH)
++        row_start = cur_seq_mask_start_idx + query_depth * (cur_seq_len + window_kv_offset)
++        tail = tl.load(
++            mask_ptr + row_start[:, None] + window_kv_offset + cur_seq_len_prefix + cols[None, :],
++            mask=mask_m[:, None] & (cols[None, :] < cur_seq_len_extend),
++            other=0,
++        )
++        query_depth = tl.sum(tail.to(tl.int32), axis=1) - 1
+
+     # stage 1: compute scores with prefix
+     offs_n = tl.arange(0, BLOCK_N)
+@@ -427,7 +442,7 @@
+             # Add mask where q_id <= kv_id + sliding_window_size
+             # q_id = prefix_len + cur_m, kv_id = cur_n
+             window_mask = (
+-                cur_seq_len_prefix + cur_block_m * BLOCK_M + offs_m[:, None]
++                cur_seq_len_prefix + query_depth[:, None]
+             ) <= (start_n + offs_n[None, :] + SLIDING_WINDOW_SIZE)
+             final_mask &= window_mask
+
+@@ -1049,6 +1064,10 @@
+         SKIP_EXTEND=skip_extend,
+         HAS_SINK=HAS_SINK,
+         STORE_TRANSPOSE=_is_hip,
++        TREE_DEPTH_WIDTH=(
++            triton.next_power_of_2(max_len_extend)
++            if custom_mask_logical_depth and USE_CUSTOM_MASK and sliding_window_size > 0 else 0
++        ),
+         PAGE_SIZE=page_size,
+         num_warps=num_warps,
+         num_stages=num_stages,

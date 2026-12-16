@@ -1,0 +1,85 @@
+--- a/python/sglang/srt/dllm/config.py
++++ b/python/sglang/srt/dllm/config.py
+@@ -7,4 +7,13 @@
+ from sglang.srt.configs.model_config import ModelConfig
+ from sglang.srt.server_args import ServerArgs
++
++
++def uses_qwen_twopass_capacity(server_args: ServerArgs, model_config: ModelConfig) -> bool:
++    """The two-pass Qwen profile executes full blocks at the request boundary."""
++    return (
++        server_args.dllm_algorithm == "LinearSpec"
++        and server_args.max_running_requests == 1
++        and getattr(model_config.hf_text_config, "model_type", None) == "qwen3_5_text"
++    )
+
+
+--- a/python/sglang/srt/managers/tp_worker.py
++++ b/python/sglang/srt/managers/tp_worker.py
+@@ -780,4 +780,21 @@
+
+         self._init_model_config()
++        self._qwen_scratch_tokens = 0
++        if not is_draft_worker and context_length is None:
++            from sglang.srt.dllm.config import DllmConfig, uses_qwen_twopass_capacity
++
++            if uses_qwen_twopass_capacity(server_args, self.model_config):
++                dllm = DllmConfig.from_server_args(server_args)
++                # Two-pass stages the next full draft while the previous verifier block is live.
++                self._qwen_scratch_tokens = 2 * dllm.block_size
++                self._qwen_logical_context = self.model_config.context_len
++                physical = self._qwen_logical_context + self._qwen_scratch_tokens
++                # ModelConfig owns this worker's copy of the HF config.
++                # Request rows, attention scratch, and rotary tables all need
++                # the temporary positions, including at the model's native cap.
++                self.model_config.context_len = physical
++                self.model_config.hf_config.context_len = physical
++                text = self.model_config.hf_text_config
++                text.max_position_embeddings = max(text.max_position_embeddings, physical)
+         self._init_model_runner()
+
+@@ -961,4 +978,15 @@
+             self.model_runner.effective_max_total_num_tokens - 1,
+         )
++        max_req_input_len = max_req_len - 5
++        if self._qwen_scratch_tokens:
++            # The scheduler rejects input_len >= max_req_input_len and caps
++            # output at max_req_len - input_len - 1.
++            max_req_input_len = min(
++                self._qwen_logical_context,
++                self.model_runner.effective_max_total_num_tokens - self._qwen_scratch_tokens,
++            )
++            if max_req_input_len < 2:
++                raise ValueError("Qwen KV capacity cannot hold a request and its speculative blocks")
++            max_req_len = max_req_input_len + 1
+         return (
+             self.model_runner.max_total_num_tokens,
+@@ -967,5 +995,5 @@
+             self.server_args.max_queued_requests,
+             max_req_len,
+-            max_req_len - 5,
++            max_req_input_len,
+             self.random_seed,
+             self.device,
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -356,4 +356,19 @@
+         self.validate_total_tokens = True
+
++    @property
++    def max_req_input_len(self):
++        return self._max_req_input_len
++
++    @max_req_input_len.setter
++    def max_req_input_len(self, value):
++        self._max_req_input_len = value
++        if value is not None:
++            from sglang.srt.dllm.config import uses_qwen_twopass_capacity
++
++            if uses_qwen_twopass_capacity(self.server_args, self.model_config):
++                # The scheduler handshake can lower the logical limit on a
++                # small KV pool. Admission and /v1/models advertise that limit.
++                self.context_len = self.model_config.context_len = value
++
+     def init_tokenizer_and_processor(self):
+         server_args = self.server_args

@@ -1,0 +1,1567 @@
+[
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/attention/extend_attention.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/attention/extend_attention_kvsplit.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/attention/q36_sparse_draft.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/attention/fla/chunk.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py",
+      "# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/attention/fla/layernorm_gated.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright (c) 2024, Tri Dao."
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/attention/fla/gdn_accepted_path_replay.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/attention/fla/chunk_delta_h.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Adapted from https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_delta_h.py",
+      "# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/memory/common.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/layernorm/elementwise.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/mamba/mamba_state_scatter_triton.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/mamba/causal_conv1d_triton.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+      "# Copyright (c) 2024, Tri Dao.",
+      "# Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/mamba/triton_ops/mamba_ssm.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Adapted from: https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/layers/mamba/ops/mamba_ssm.py",
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+      "# Copyright (c) 2024, Tri Dao, Albert Gu.",
+      "# Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/selective_state_update.py"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/quantization/fp8_kernel.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");",
+      "# Copied and adapted from https://github.com/triton-lang/triton/blob/main/python/tutorials/10-block-scaled-matmul.py",
+      "# Copied and adapted from https://github.com/triton-lang/triton/blob/main/python/tutorials/10-block-scaled-matmul.py",
+      "# Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/compressed_tensors/triton_scaled_mm.py"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/kernels/ops/moe/__init__.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/moe_wna16_marlin.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/per_token_group_quant_8bit_v2.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/nvfp4.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/gdn_tree_smem.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/rmsnorm_hf.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/gdn_reference_norm.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/moe_align.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/attention/gdn_tree_smem.cuh",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/per_token_group_quant_8bit_v2.cuh",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "// Copied from DeepEP."
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/marlin/gptq_marlin.cuh",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      " * Copyright (C) Marlin.2024 Elias Frantar",
+      " * Licensed under the Apache License, Version 2.0 (the \"License\");",
+      " * Adapted from https://github.com/IST-DASLab/marlin"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/marlin_moe/kernel.h",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/marlin_moe/marlin_template.h",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      " * Copyright (C) Marlin.2024 Elias Frantar",
+      " * Licensed under the Apache License, Version 2.0 (the \"License\");",
+      " * Adapted from https://github.com/IST-DASLab/marlin"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/marlin_moe/moe_wna16_marlin.cuh",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      " * Copyright (C) Marlin.2024 Elias Frantar",
+      " * Licensed under the Apache License, Version 2.0 (the \"License\");",
+      " * Adapted from https://github.com/IST-DASLab/marlin"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/nvfp4/nvfp4_scaled_mm_common.cuh",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "/* Copyright 2026 SGLang Team. All Rights Reserved.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/nvfp4/nvfp4_scaled_mm_sm120.cuh",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "/* Copyright 2026 SGLang Team. All Rights Reserved.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/nvfp4/nvfp4_scaled_mm_kernels.cuh",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "/* Copyright 2026 SGLang Team. All Rights Reserved.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/nvfp4/nvfp4_scaled_mm_entry.cuh",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "/* Copyright 2025 SGLang Team. All Rights Reserved.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/nvfp4/nvfp4_scaled_mm_sm100.cuh",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "/* Copyright 2026 SGLang Team. All Rights Reserved.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/gemm/fp8_blockwise/fp8_blockwise_scaled_mm_sm120.cuh",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "/* Copyright 2026 SGLang Team. All Rights Reserved.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/elementwise/rmsnorm_hf.cuh",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/elementwise/gdn_reference_norm.cuh",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/csrc/moe/moe_align_kernel.cu",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "/* Copyright 2025 SGLang Team. All Rights Reserved.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");",
+      "  // Adapted from"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/triton/pvd_moe_expert_affinity.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/triton/pvd_mixed_topk.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/triton/gdn_prefix_gather.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/triton/gdn_fused_proj.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/jit_kernel/triton/gdn_lane_pack.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/server_args.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/qwen38_compact_gdn.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/state_capturer/routed_experts.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/config.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/lora_input_rms.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/lora_epilogue.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/marlin_mixed_topk_bench.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/persistent_bs1_kv_arena.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/lora_projected_covariance.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/draft_fp8_weight.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/pipeline_contract.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/lora_fusion.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/mixin/scheduler.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/mixin/req.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/dual_weight_swap.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/gemma_self_spec.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/linear_spec.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/numba_ngram_tree.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/__init__.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/pvd_predicted_shift.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/linear_spec_dev.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/adaptive_verify_width.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/dllm/algorithm/_linear_spec_accept_jit.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/logits_processor.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/rolling_tree_topology.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/tree_accept.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/layernorm.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/linear.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+      "\"\"\"Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/layers/linear.py\"\"\""
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/fast_topk_lse.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/carry_soft.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/full_q_tree_accept.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/device_best_first_tree.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/tree_accept_dev.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/rolling_tree_mask.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/adaptive_confidence.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/radix_linear_attention.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2025-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/triton_backend.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/flashinfer_backend.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/hybrid_attn_backend.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/linear/gdn_backend.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/mamba/mamba2_metadata.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+      "# Copyright 2025 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");",
+      "# Adapted from https://github.com/vllm-project/vllm/blob/2c58742dff8613a3bd7496f2008ce927e18d38d1/vllm/model_executor/layers/mamba/mamba2_metadata.py"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/attention/mamba/mamba.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/marlin_utils_fp4.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/fp8.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+      "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/layers/quantization/fp8.py"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/fp4_utils.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/unquant.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/fp8_utils.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copied from DeepGEMM tests",
+      "# COPIED FROM DeepGEMM",
+      "# COPIED FROM DeepGEMM"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/modelopt_quant.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+      "# Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/modelopt.py"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/nvfp4_online.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Adapted from https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/layers/quantization/compressed_tensors",
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Adapted from https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/layers/quantization/compressed_tensors",
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4_moe.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_scheme.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Adapted from https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/layers/quantization/compressed_tensors",
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/moe/fused_moe_triton/fused_marlin_moe.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/moe/moe_runner/marlin.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/moe/moe_runner/flashinfer_cutedsl.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_6_0/E=128,N=1856,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Max-Q_Workstation_Edition.json",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_6_0/E=128,N=704,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Max-Q_Workstation_Edition.json",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_6_0/E=128,N=1856,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Max-Q_Workstation_Edition,dtype=fp8_w8a8,block_shape=[64, 64]_down.json",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_6_0/E=128,N=1856,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Max-Q_Workstation_Edition,dtype=fp8_w8a8,block_shape=[64, 64].json",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/managers/tp_worker.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/managers/utils.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/managers/scheduler.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/managers/schedule_batch.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/managers/schedule_policy.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/managers/scheduler_components/metrics_reporter.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/managers/scheduler_components/batch_result_processor.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/managers/scheduler_components/output_streamer.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/model_runner.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/cuda_graph_buffer_registry.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/forward_batch_info.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");",
+      "    # adapted from https://github.com/vllm-project/vllm/blob/d14e98d924724b284dc5eaf8070d935e214e50c0/vllm/sequence.py#L1103"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/runner/base_runner.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/runner/eager_runner.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/runner/flashinfer_autotune.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/model_runner_components/cuda_graph_setup.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/sampling/sampling_batch_info.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/utils/hf_transformers/tokenizer.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/models/gemma_dllm.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/models/nemotron_h.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+      "# Copyright 2023-2025 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");",
+      "# Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/nemotron_h.py"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/models/qwen3_5.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2025 Qwen Team",
+      "# Copyright 2025 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/models/gemma4_causal.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2025 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/models/qwen3_5_dllm.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/models/qwen2_moe.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");",
+      "# Adapted from"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/mem_cache/kv_cache_configurator.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/mem_cache/memory_pool.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "Copyright 2023-2024 SGLang Team",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/mem_cache/swa_memory_pool.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/mem_cache/common.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/mem_cache/unified_memory_pool.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/mem_cache/allocation.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/configs/model_config.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");",
+      "    # adapted from https://github.com/vllm-project/vllm/blob/main/vllm/config.py#L289",
+      "    # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py",
+      "    # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py",
+      "# adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py",
+      "# adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/speculative/dflash_worker_v2.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/speculative/dflash_utils.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/speculative/dflash_info_v2.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/speculative/eagle_worker_v2.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "python/sglang/srt/arg_groups/overrides.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-solospec.patch",
+    "path": "sgl-kernel/csrc/speculative/linear_spec_accept.cu",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "flashinfer-0.6.15-solospec.patch",
+    "path": "flashinfer/gdn_kernels/gdn_decode_bf16_state.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "Copyright (c) 2025 by FlashInfer team.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "flashinfer-0.6.15-solospec.patch",
+    "path": "flashinfer/fused_moe/cute_dsl/b12x_moe.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "flashinfer-0.6.15-solospec.patch",
+    "path": "flashinfer/jit/moe_utils.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "Copyright (c) 2025 by FlashInfer team.",
+      "Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/dllm/algorithm/linear_spec.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/dllm/tree_lattice.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/layers/device_best_first_tree.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/layers/hedge_accept.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/layers/hedge_noise.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project"
+    ]
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/layers/hedge_rows.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/layers/lattice_tree_fast.py",
+    "change": "added",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/layers/logits_processor.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-litetree.patch",
+    "path": "python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2026 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-block-stop.patch",
+    "path": "python/sglang/srt/dllm/mixin/scheduler.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "onepass.patch",
+    "path": "python/sglang/srt/dllm/algorithm/linear_spec.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "onepass.patch",
+    "path": "python/sglang/srt/layers/logits_processor.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "onepass.patch",
+    "path": "python/sglang/srt/models/qwen3_5_dllm.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "onepass.patch",
+    "path": "python/sglang/srt/layers/attention/linear/gdn_backend.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "onepass.patch",
+    "path": "python/sglang/srt/dllm/mixin/scheduler.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-gemma-window.patch",
+    "path": "python/sglang/srt/models/gemma_dllm.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-gemma-window.patch",
+    "path": "python/sglang/srt/layers/attention/triton_backend.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-gemma-window.patch",
+    "path": "python/sglang/kernels/ops/attention/extend_attention.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-tree-sampling.patch",
+    "path": "python/sglang/srt/dllm/algorithm/linear_spec.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-qwen-request-seed.patch",
+    "path": "python/sglang/srt/dllm/algorithm/linear_spec.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-request-controls.patch",
+    "path": "python/sglang/srt/entrypoints/http_server.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-request-controls.patch",
+    "path": "python/sglang/srt/entrypoints/openai/serving_tokenize.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-request-controls.patch",
+    "path": "python/sglang/srt/managers/tokenizer_manager.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sampling.patch",
+    "path": "python/sglang/srt/dllm/algorithm/linear_spec.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-qwen-twopass-controls.patch",
+    "path": "python/sglang/srt/entrypoints/anthropic/serving.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-qwen-twopass-controls.patch",
+    "path": "python/sglang/srt/entrypoints/ollama/serving.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-qwen-twopass-controls.patch",
+    "path": "python/sglang/srt/entrypoints/openai/serving_responses.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# SPDX-License-Identifier: Apache-2.0",
+      "# Adapted from vLLM's OpenAIServingResponses"
+    ]
+  },
+  {
+    "patch": "sglang-qwen-twopass-controls.patch",
+    "path": "python/sglang/srt/managers/tokenizer_manager.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-qwen-twopass-seed-kernel.patch",
+    "path": "python/sglang/srt/layers/hedge_accept.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-request-seed-dispatch.patch",
+    "path": "python/sglang/srt/managers/tokenizer_manager.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-qwen-ignore-eos.patch",
+    "path": "python/sglang/srt/dllm/algorithm/linear_spec.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-qwen-ignore-eos.patch",
+    "path": "python/sglang/srt/model_executor/forward_batch_info.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");",
+      "    # adapted from https://github.com/vllm-project/vllm/blob/d14e98d924724b284dc5eaf8070d935e214e50c0/vllm/sequence.py#L1103"
+    ]
+  },
+  {
+    "patch": "sglang-verify-capacity.patch",
+    "path": "python/sglang/srt/managers/tp_worker.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-qwen-twopass-capacity.patch",
+    "path": "python/sglang/srt/dllm/config.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": []
+  },
+  {
+    "patch": "sglang-qwen-twopass-capacity.patch",
+    "path": "python/sglang/srt/managers/tp_worker.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-qwen-twopass-capacity.patch",
+    "path": "python/sglang/srt/managers/tokenizer_manager.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-parallel-seed.patch",
+    "path": "python/sglang/srt/managers/tokenizer_manager.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-sampling-seed-range.patch",
+    "path": "python/sglang/srt/managers/tokenizer_manager.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-qwen-shared-seed-check.patch",
+    "path": "python/sglang/srt/managers/tokenizer_manager.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  },
+  {
+    "patch": "sglang-ar-request-seeds.patch",
+    "path": "python/sglang/srt/managers/tokenizer_manager.py",
+    "change": "modified",
+    "nvidia_changes_license": "Apache-2.0",
+    "upstream_notices": [
+      "# Copyright 2023-2024 SGLang Team",
+      "# Licensed under the Apache License, Version 2.0 (the \"License\");"
+    ]
+  }
+]

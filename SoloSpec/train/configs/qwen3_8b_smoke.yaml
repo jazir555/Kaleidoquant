@@ -1,0 +1,26 @@
+# Two optimizer steps with your own prompts. Run from the repository root.
+model: Qwen/Qwen3-8B
+output_dir: runs/qwen3_8b_smoke
+data:
+  - {path: prompts.jsonl, weight: 1.0}
+max_prompt_len: 128
+max_new_tokens: 64
+think_prob: 0.0
+lora_rank: 4
+lora_alpha: 8
+block_len: 32
+carry_topk: 8
+slots_per_gpu: 1
+blocks_per_step: 1
+total_steps: 30000
+run_steps: 2
+lr: 5.0e-5
+weight_decay: 0.01
+max_grad_norm: 1.0
+el_weight: 2.7
+ce_weight: 0.3
+ce_position_decay: 0.043
+seed: 16341
+log_every: 1
+save_every: 2
+dist_backend: nccl                # torchrun: gloo where NCCL is unavailable

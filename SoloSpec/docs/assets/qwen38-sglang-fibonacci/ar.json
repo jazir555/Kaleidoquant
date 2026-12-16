@@ -1,0 +1,686 @@
+{
+  "mode": "ar",
+  "target": "nvidia/Qwen3.8-27B-NVFP4",
+  "target_revision": "482ca0f3832238542f8f5295dde86b5f22711d80",
+  "prompt": "Write a Python function that returns the n-th Fibonacci number using memoization, with a short docstring.",
+  "input_ids": [
+    248045,
+    846,
+    198,
+    7734,
+    264,
+    12654,
+    709,
+    421,
+    4523,
+    279,
+    307,
+    7324,
+    76938,
+    1324,
+    1608,
+    20781,
+    1954,
+    11,
+    440,
+    264,
+    2716,
+    4479,
+    889,
+    13,
+    248046,
+    198,
+    248045,
+    74455,
+    198,
+    248068,
+    271,
+    248069,
+    271
+  ],
+  "thinking": false,
+  "sampling": {
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 1.0,
+    "sampling_seed": 1234,
+    "max_new_tokens": 256
+  },
+  "hardware": "NVIDIA GB300",
+  "events": [
+    {
+      "time": 0.16920352599117905,
+      "ids": [
+        71093
+      ],
+      "text": "```"
+    },
+    {
+      "time": 0.18127259996253997,
+      "ids": [
+        12305
+      ],
+      "text": "```python"
+    },
+    {
+      "time": 0.19349357997998595,
+      "ids": [
+        198
+      ],
+      "text": "```python\n"
+    },
+    {
+      "time": 0.20575414499035105,
+      "ids": [
+        727
+      ],
+      "text": "```python\ndef"
+    },
+    {
+      "time": 0.217991508950945,
+      "ids": [
+        73111
+      ],
+      "text": "```python\ndef fibonacci"
+    },
+    {
+      "time": 0.23029357800260186,
+      "ids": [
+        1393
+      ],
+      "text": "```python\ndef fibonacci(n"
+    },
+    {
+      "time": 0.24246127699734643,
+      "ids": [
+        25
+      ],
+      "text": "```python\ndef fibonacci(n:"
+    },
+    {
+      "time": 0.254772113985382,
+      "ids": [
+        514
+      ],
+      "text": "```python\ndef fibonacci(n: int"
+    },
+    {
+      "time": 0.26703197497408837,
+      "ids": [
+        11
+      ],
+      "text": "```python\ndef fibonacci(n: int,"
+    },
+    {
+      "time": 0.27928185096243396,
+      "ids": [
+        20781
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo"
+    },
+    {
+      "time": 0.29163262399379164,
+      "ids": [
+        25
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo:"
+    },
+    {
+      "time": 0.3038420520024374,
+      "ids": [
+        6249
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict"
+    },
+    {
+      "time": 0.3160709999501705,
+      "ids": [
+        283
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict ="
+    },
+    {
+      "time": 0.32836414099438116,
+      "ids": [
+        36464
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {})"
+    },
+    {
+      "time": 0.34058473695768043,
+      "ids": [
+        1411
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) ->"
+    },
+    {
+      "time": 0.3529435420059599,
+      "ids": [
+        514
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int"
+    },
+    {
+      "time": 0.36513329000445083,
+      "ids": [
+        25
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:"
+    },
+    {
+      "time": 0.3773865579860285,
+      "ids": [
+        198
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n"
+    },
+    {
+      "time": 0.389675794984214,
+      "ids": [
+        262
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n   "
+    },
+    {
+      "time": 0.40191831096308306,
+      "ids": [
+        4071
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\""
+    },
+    {
+      "time": 0.41420373995788395,
+      "ids": [
+        5423
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return"
+    },
+    {
+      "time": 0.42643755197059363,
+      "ids": [
+        279
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the"
+    },
+    {
+      "time": 0.43872768396977335,
+      "ids": [
+        307
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n"
+    },
+    {
+      "time": 0.45102924096863717,
+      "ids": [
+        7324
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th"
+    },
+    {
+      "time": 0.4633316939580254,
+      "ids": [
+        76938
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci"
+    },
+    {
+      "time": 0.4756184669677168,
+      "ids": [
+        1324
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number"
+    },
+    {
+      "time": 0.48783528700005263,
+      "ids": [
+        1608
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using"
+    },
+    {
+      "time": 0.5001611959887668,
+      "ids": [
+        20781
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memo"
+    },
+    {
+      "time": 0.5124102719710208,
+      "ids": [
+        1954
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization"
+    },
+    {
+      "time": 0.5246911239810288,
+      "ids": [
+        71483
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\""
+    },
+    {
+      "time": 0.5370096410042606,
+      "ids": [
+        198
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n"
+    },
+    {
+      "time": 0.5494116149493493,
+      "ids": [
+        262
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n   "
+    },
+    {
+      "time": 0.56154811399756,
+      "ids": [
+        413
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if"
+    },
+    {
+      "time": 0.5738829509937204,
+      "ids": [
+        307
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n"
+    },
+    {
+      "time": 0.5861554839648306,
+      "ids": [
+        303
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in"
+    },
+    {
+      "time": 0.5985189929488115,
+      "ids": [
+        20781
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo"
+    },
+    {
+      "time": 0.6107530609588139,
+      "ids": [
+        25
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:"
+    },
+    {
+      "time": 0.6231207629898563,
+      "ids": [
+        198
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n"
+    },
+    {
+      "time": 0.6354500319575891,
+      "ids": [
+        285
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n       "
+    },
+    {
+      "time": 0.6477201639791019,
+      "ids": [
+        460
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return"
+    },
+    {
+      "time": 0.6600833219708875,
+      "ids": [
+        20781
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo"
+    },
+    {
+      "time": 0.6723873110022396,
+      "ids": [
+        7426
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n"
+    },
+    {
+      "time": 0.6847067549824715,
+      "ids": [
+        60
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]"
+    },
+    {
+      "time": 0.6971163129783235,
+      "ids": [
+        198
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n"
+    },
+    {
+      "time": 0.7094358219765127,
+      "ids": [
+        262
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n   "
+    },
+    {
+      "time": 0.7217364509706385,
+      "ids": [
+        413
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if"
+    },
+    {
+      "time": 0.734068663965445,
+      "ids": [
+        307
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n"
+    },
+    {
+      "time": 0.7464889419497922,
+      "ids": [
+        361
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n <"
+    },
+    {
+      "time": 0.7588428189628758,
+      "ids": [
+        220
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < "
+    },
+    {
+      "time": 0.7711964399786666,
+      "ids": [
+        17
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2"
+    },
+    {
+      "time": 0.7835857099853456,
+      "ids": [
+        25
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:"
+    },
+    {
+      "time": 0.795896706986241,
+      "ids": [
+        198
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n"
+    },
+    {
+      "time": 0.8082087279763073,
+      "ids": [
+        285
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n       "
+    },
+    {
+      "time": 0.8205045249778777,
+      "ids": [
+        460
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return"
+    },
+    {
+      "time": 0.8328955539618619,
+      "ids": [
+        307
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n"
+    },
+    {
+      "time": 0.8452276070020162,
+      "ids": [
+        198
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n"
+    },
+    {
+      "time": 0.8575809079920873,
+      "ids": [
+        262
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n   "
+    },
+    {
+      "time": 0.8699680019635707,
+      "ids": [
+        20781
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo"
+    },
+    {
+      "time": 0.8823245669482276,
+      "ids": [
+        7426
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n"
+    },
+    {
+      "time": 0.8946510519599542,
+      "ids": [
+        60
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n]"
+    },
+    {
+      "time": 0.9069993939483538,
+      "ids": [
+        283
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] ="
+    },
+    {
+      "time": 0.9193651749519631,
+      "ids": [
+        73111
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci"
+    },
+    {
+      "time": 0.9319336779881269,
+      "ids": [
+        1393
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n"
+    },
+    {
+      "time": 0.9441005139960907,
+      "ids": [
+        471
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n -"
+    },
+    {
+      "time": 0.9564956709509715,
+      "ids": [
+        220
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - "
+    },
+    {
+      "time": 0.9688523329677992,
+      "ids": [
+        16
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1"
+    },
+    {
+      "time": 0.9812391699524596,
+      "ids": [
+        11
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1,"
+    },
+    {
+      "time": 0.993680247978773,
+      "ids": [
+        20781
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo"
+    },
+    {
+      "time": 1.0061336469952948,
+      "ids": [
+        8
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo)"
+    },
+    {
+      "time": 1.018447139998898,
+      "ids": [
+        478
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) +"
+    },
+    {
+      "time": 1.0307960889767855,
+      "ids": [
+        73111
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci"
+    },
+    {
+      "time": 1.0431984149618074,
+      "ids": [
+        1393
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n"
+    },
+    {
+      "time": 1.055716484959703,
+      "ids": [
+        471
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n -"
+    },
+    {
+      "time": 1.0680754829663783,
+      "ids": [
+        220
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - "
+    },
+    {
+      "time": 1.0804124319693074,
+      "ids": [
+        17
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2"
+    },
+    {
+      "time": 1.09286544600036,
+      "ids": [
+        11
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2,"
+    },
+    {
+      "time": 1.1053340759826824,
+      "ids": [
+        20781
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo"
+    },
+    {
+      "time": 1.117726386000868,
+      "ids": [
+        8
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)"
+    },
+    {
+      "time": 1.1302204889943823,
+      "ids": [
+        198
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n"
+    },
+    {
+      "time": 1.1424977569840848,
+      "ids": [
+        262
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n   "
+    },
+    {
+      "time": 1.1548417139565572,
+      "ids": [
+        460
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n    return"
+    },
+    {
+      "time": 1.167299976979848,
+      "ids": [
+        20781
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n    return memo"
+    },
+    {
+      "time": 1.179830527980812,
+      "ids": [
+        7426
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n    return memo[n"
+    },
+    {
+      "time": 1.1921509319799952,
+      "ids": [
+        60
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n    return memo[n]"
+    },
+    {
+      "time": 1.204525193956215,
+      "ids": [
+        198
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n    return memo[n]\n"
+    },
+    {
+      "time": 1.2171235859859735,
+      "ids": [
+        71093
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n    return memo[n]\n```"
+    },
+    {
+      "time": 1.2297629059758037,
+      "ids": [
+        248046
+      ],
+      "text": "```python\ndef fibonacci(n: int, memo: dict = {}) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = fibonacci(n - 1, memo) + fibonacci(n - 2, memo)\n    return memo[n]\n```"
+    }
+  ],
+  "elapsed_seconds": 1.2298373699886724,
+  "completion_tokens": 87,
+  "finish_reason": "stop",
+  "stop_token_id": 248046,
+  "server": {
+    "version": "0.0.0.dev1+gd59c1ddf7",
+    "tp_size": 1,
+    "max_running_requests": 1,
+    "dtype": "auto",
+    "quantization": "modelopt_mixed",
+    "kv_cache_dtype": "auto",
+    "prefill_attention_backend": "flashinfer",
+    "decode_attention_backend": "triton",
+    "fp4_gemm_runner_backend": "flashinfer_cutedsl",
+    "disable_radix_cache": true,
+    "cuda_graph_bs_decode": [
+      1
+    ],
+    "random_seed": 1234,
+    "stream_interval": 1,
+    "incremental_streaming_output": false,
+    "enable_deterministic_inference": true,
+    "sampling_backend": "pytorch",
+    "disable_overlap_schedule": false
+  }
+}

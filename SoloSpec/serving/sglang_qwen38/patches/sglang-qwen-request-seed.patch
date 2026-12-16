@@ -1,0 +1,24 @@
+diff --git a/python/sglang/srt/dllm/algorithm/linear_spec.py b/python/sglang/srt/dllm/algorithm/linear_spec.py
+index 22c0427..44c9870 100644
+--- a/python/sglang/srt/dllm/algorithm/linear_spec.py
++++ b/python/sglang/srt/dllm/algorithm/linear_spec.py
+@@ -37231,16 +37231,9 @@ class LinearSpec(DllmAlgorithm):
+         si = getattr(forward_batch, "sampling_info", None)
+         if si is None or getattr(si, "is_all_greedy", True):
+             return -1
+-        rids = getattr(forward_batch, "rids", None) or [None]
+-        cache = self.__dict__.setdefault("_hedge_seed_cache", {})
+-        if rids[0] not in cache:
+-            cache.clear()
+-            cache[rids[0]] = int(
+-                _full_q_seed_value(
+-                    si, getattr(model_runner.server_args, "random_seed", 0)
+-                )
+-            ) & 0x7FFFFFFFFFFFFFFF
+-        return cache[rids[0]]
++        return _full_q_seed_value(
++            si, getattr(model_runner.server_args, "random_seed", 0)
++        ) & 0x7FFFFFFFFFFFFFFF
+ 
+     def _hedge_update_seed(self, model_runner, forward_batch):
+         seed = self._hedge_seed_of(model_runner, forward_batch)

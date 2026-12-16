@@ -1,0 +1,209 @@
+--- a/python/sglang/srt/dllm/algorithm/linear_spec.py
++++ b/python/sglang/srt/dllm/algorithm/linear_spec.py
+@@ -3900,6 +3900,10 @@
+     def __init__(self, config: DllmConfig) -> None:
+         super().__init__(config)
+         cfg = config.algorithm_config
++        self._onepass_litetree = cfg.get("qwen_onepass_litetree", False)
++        self._onepass_head = None
++        if self._onepass_litetree and cfg.get("rolling_cuda_graph", False):
++            raise ValueError("Qwen one-pass LiteTree requires eager packed forwards.")
+         self.causal_context: bool = config.causal_context
+         self._seed_tokens: Dict[str, int] = {}
+         self._eos_token_id: Optional[int] = None
+@@ -20461,7 +20465,11 @@
+         # oracle, and fallback paths only.
+         if not graph_fixed_route:
+             self._rolling_restore_base(model_runner)
+-            self._rolling_set_lora_lane(lora_start, lora_width)
++            if self._onepass_litetree and lora_start == 32 and lora_width == 32:
++                # P' repeats the verifier root using unmodified weights.
++                self._rolling_set_lora_lane(33, 31)
++            else:
++                self._rolling_set_lora_lane(lora_start, lora_width)
+         forward_batch.dllm_seed_causal_mask = mask
+         forward_batch.dllm_seed_causal_mask_indptr = mask_indptr
+         forward_batch.dllm_carry_embed = None
+@@ -20698,7 +20706,7 @@
+         forward_batch.dllm_rolling_soft_start = (
+             active_width
+             + int(self._rolling_duplicate_lora_pending)
+-            if soft_ids is not None
++            if soft_ids is not None or self._onepass_litetree
+             else 0
+         )
+         # The explicit mixed mask, not a global causal flag, defines the two
+@@ -23309,6 +23317,18 @@
+             else:
+                 predicted_shift_draft_parent = int(trusted_path_cpu[-1])
+                 predicted_shift_route = "shared_p_physical_trusted_terminal"
++        if self._onepass_litetree:
++            from sglang.srt.layers.logits_processor import DLLM_HEAD_INPUT_STASH
++            DLLM_HEAD_INPUT_STASH["enabled"] = True
++            self._sync_qwen35_mrope_positions(model_runner, forward_batch)
++            if width != 32 or physical_refiner_width != 32 or self._rolling_split_attention:
++                raise RuntimeError("Qwen one-pass LiteTree requires a unified 32+32 layout.")
++            # V follows tree ancestry. P' sees only its own position after the
++            # committed prefix. Draft positions see V and each other, excluding P'.
++            from qwen_onepass_runtime import set_draft_attention
++            set_draft_attention(packed_mask)
++            DLLM_HEAD_INPUT_STASH.pop("onepass_lanes", None)
++            DLLM_HEAD_INPUT_STASH.pop("last_packed_onepass", None)
+         packed_out = self._rolling_forward(
+             model_runner,
+             forward_batch,
+@@ -23437,6 +23457,10 @@
+             if self._rolling_pre_sync:
+                 self._rolling_packed_seconds += time.perf_counter() - packed_begin
+ 
++        if self._onepass_litetree:
++            onepass_lanes = DLLM_HEAD_INPUT_STASH.get("onepass_lanes")
++            if onepass_lanes is None:
++                raise RuntimeError("The packed Qwen model did not execute the isolated GDN route.")
+         all_logits = packed_out.logits_output.full_logits
+         verifier_logits = all_logits[:width]
+         refiner_logits_start = width + int(duplicate_lora_pending)
+@@ -23525,6 +23549,8 @@
+                     / max(rolling_sample_temperature, 1e-6),
+                     rolling_sample_top_p,
+                     rolling_sample_top_k,
++                    generator=(self._linear_t1_generator(rid, sampling_info, model_runner, device)
++                               if self._onepass_litetree else None),
+                 )
+             else:
+                 verifier_ids = verifier_logits.argmax(dim=-1)
+@@ -29184,7 +29210,27 @@
+                             # rebuild the selected geometry below.  Every
+                             # non-transition block keeps the fast pre-sync path.
+                             rolling_presync_tree_buffers = None
+-                    if rolling_presync_tree_buffers is not None:
++                    if self._onepass_litetree:
++                        from qwen_onepass_runtime import PackedTree
++                        from sglang.srt.layers.logits_processor import DLLM_HEAD_INPUT_STASH
++
++                        if self._onepass_head is None:
++                            self._onepass_head = PackedTree(model_runner.model.model.embed_tokens.weight, self._lora_path)
++                        hidden = DLLM_HEAD_INPUT_STASH.get("last_packed_onepass")
++                        if hidden is None or hidden.shape != (64, 5120):
++                            raise RuntimeError("One-pass LiteTree needs the current packed LM-head input.")
++                        tree_tokens, tree_parents, tree_depths, learned_nodes = self._onepass_head.build(
++                            refiner_logits, hidden[33:], committed, bonus,
++                        )
++                        tree_tokens_device = torch.as_tensor(tree_tokens, dtype=canvas.dtype, device=device)
++                        tree_parents_device = torch.as_tensor(tree_parents, dtype=torch.int32, device=device)
++                        tree_depths_device = torch.as_tensor(tree_depths, dtype=forward_batch.positions.dtype, device=device)
++                        tree_next_child_device = torch.empty_like(tree_parents_device)
++                        tree_next_sibling_device = torch.empty_like(tree_parents_device)
++                        tree_traversal_device = torch.empty_like(tree_parents_device)
++                        _tree_recurrent_links_device(tree_parents_device, tree_next_child_device,
++                            tree_next_sibling_device, tree_width, tree_traversal_device)
++                    elif rolling_presync_tree_buffers is not None:
+                         # Acceptance metadata selected the row offset and seed
+                         # entirely on device before the D2H synchronization.
+                         # Reuse those persistent outputs directly; all of the
+@@ -29829,6 +29875,7 @@
+                         tree_next_sibling_device = fallback_links["next_sibling"]
+                         tree_traversal_device = fallback_links["traversal_order"]
+                     self._rolling_trees[rid] = {
++                        "onepass_learned_nodes": learned_nodes if self._onepass_litetree else None,
+                         "tokens_cpu": tree_tokens,
+                         "parents_cpu": tree_parents,
+                         "depths_cpu": tree_depths,
+@@ -30269,6 +30316,13 @@
+                         "block_gen_positions": width,
+                         "acceptance_rate": committed / width,
+                         "mode": "rolling_canvas",
++                        **({"request_id": rid, "qwen_onepass_litetree": True,
++                            "learned_verifier_nodes": (rolling_tree or {}).get("onepass_learned_nodes", 0),
++                            "verifier_parents": (rolling_tree or {}).get("parents_cpu"),
++                            "verifier_tokens": (rolling_tree or {}).get("tokens_cpu"),
++                            "verifier_depths": (rolling_tree or {}).get("depths_cpu"),
++                            "packed_lanes": onepass_lanes}
++                           if self._onepass_litetree else {}),
+                         "policy": self._rolling_policy,
+                         "physical_verify_width": width,
+                         "refiner_width": refiner_width,
+@@ -32709,6 +32763,12 @@
+                 for _rid in forward_batch.rids:
+                     self._carry.pop(_rid, None)
+                 self._pending_topk = None
++            if self._onepass_litetree:
++                # The one-request profile can retire state from an externally stopped
++                # request before the next prefill reuses its KV and recurrent slots.
++                for state in (self._rolling_canvases, self._rolling_trees, self._rolling_soft_carries,
++                              self._seed_tokens, self._linear_t1_generators, self._sampling_param_cache, self._tree_req_cache):
++                    state.clear()
+             if self._rolling_canvas_enabled:
+                 for _rid in forward_batch.rids:
+                     self._rolling_canvases.pop(_rid, None)
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -1234,6 +1234,8 @@
+                     _buf = torch.empty(hidden_states.shape, dtype=hidden_states.dtype, device=hidden_states.device)
+                 DLLM_HEAD_INPUT_STASH["bufs"][_key] = _buf
+             _buf.copy_(hidden_states)
++            if os.environ.get("SOLOSPEC_QWEN_ONEPASS") == "1" and hidden_states.shape == (64, 5120):
++                DLLM_HEAD_INPUT_STASH["last_packed_onepass"] = _buf
+         compact_in_model = (
+             os.environ.get("SGLANG_DLLM_COMPACT_LOGITS_IN_MODEL", "0") == "1"
+             and (
+--- a/python/sglang/srt/models/qwen3_5_dllm.py
++++ b/python/sglang/srt/models/qwen3_5_dllm.py
+@@ -498,6 +498,13 @@
+                         == "1"
+                     ),
+                 )
++            if os.environ.get("SOLOSPEC_QWEN_ONEPASS") == "1":
++                from sglang.srt.layers.logits_processor import DLLM_HEAD_INPUT_STASH
++                from qwen_onepass_runtime import check_packed_lanes
++                DLLM_HEAD_INPUT_STASH["onepass_lanes"] = check_packed_lanes(
++                    input_ids, positions, verifier_width, refiner_width, duplicate_pending, soft_start,
++                    batched_metadata, rolling_soft_ids is not None,
++                )
+             verifier_metadata = lane_metadata(
+                 verifier_width, tree_lane=rolling_tree_active
+             )
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -411,8 +411,12 @@
+         decode_backend = get_linear_attn_decode_backend()
+         prefill_backend = get_linear_attn_prefill_backend()
+         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
++        checkpoint_slots = self.req_to_token_pool.size
++        if os.environ.get("SOLOSPEC_QWEN_ONEPASS") == "1":
++            # One request runs two GDN scans, each with its own checkpoint row.
++            checkpoint_slots = max(checkpoint_slots, 2)
+         self.verify_intermediate_state_indices = torch.arange(
+-            self.req_to_token_pool.size, dtype=torch.int32, device=model_runner.device
++            checkpoint_slots, dtype=torch.int32, device=model_runner.device
+         )
+         self.rolling_batched_verifier_only_indices = torch.tensor(
+             [0, -1], dtype=torch.int32, device=model_runner.device
+@@ -1365,6 +1369,15 @@
+                 ):
+                     checkpoint_ssm_states = ssm_states
+                     checkpoint_ssm_cache_indices = direct_source_indices
++            if os.environ.get("SOLOSPEC_QWEN_ONEPASS") == "1" and batch_size == 2 and layer.layer_id == 0:
++                from qwen_onepass_runtime import check_recurrent_slots
++                from sglang.srt.layers.logits_processor import DLLM_HEAD_INPUT_STASH
++
++                DLLM_HEAD_INPUT_STASH["onepass_lanes"].update(check_recurrent_slots(
++                    checkpoint_conv_states, checkpoint_ssm_states, checkpoint_conv_cache_indices,
++                    checkpoint_ssm_cache_indices, checkpoint_intermediate_state_indices,
++                    intermediate_conv_window_cache, intermediate_state_cache,
++                ))
+             if direct_pvd_sources:
+                 dense_index_vectors = (
+                     checkpoint_conv_cache_indices,
+--- a/python/sglang/srt/dllm/mixin/scheduler.py
++++ b/python/sglang/srt/dllm/mixin/scheduler.py
+@@ -352,6 +352,9 @@
+                         if _prof and _direct_bs1_free:
+                             _direct_free_elapsed += time.perf_counter() - _free0
+                         req.kv_committed_len = free_start
++                        if os.environ.get("SOLOSPEC_QWEN_ONEPASS") == "1":
++                            # The rejected physical rows do not belong to the computed prefix.
++                            req.already_computed = min(req.already_computed, free_start)
+                         if _arena is None:
+                             req.kv.kv_allocated_len = free_start
+ 

@@ -1,0 +1,22 @@
+diff --git a/python/sglang/srt/layers/hedge_accept.py b/python/sglang/srt/layers/hedge_accept.py
+index 2506e4b023905a64b52f3fe21a680f30e772268e..c5ea22eed2b187e402923ea4f412e8070be8eba5 100644
+--- a/python/sglang/srt/layers/hedge_accept.py
++++ b/python/sglang/srt/layers/hedge_accept.py
+@@ -51,8 +51,9 @@
+     tl.store(result + 2, 0)
+     support_offsets = tl.arange(0, SUPPORT_BLOCK)
+     support_mask = support_offsets < SUPPORT
+-    seed64 = seed.to(tl.int64)
+-    root64 = root_pos.to(tl.int64)
++    # Triton can specialize a scalar argument equal to one as a compile-time constant.
++    seed64 = tl.cast(seed, tl.int64)
++    root64 = tl.cast(root_pos, tl.int64)
+     for depth in tl.range(0, DRAFT_ROWS, num_stages=1):
+         step_active = active & (depth < max_depth)
+         p_ids = tl.load(target_ids + current * SUPPORT + support_offsets, mask=support_mask, other=-1)
+@@ -144,4 +145,4 @@
+     m = offs < SUPPORT
+     ids = tl.load(target_ids + r * SUPPORT + offs, mask=m, other=-1)
+     w = tl.load(target_weights + r * SUPPORT + offs, mask=m, other=0.0).to(tl.float64)
+-    tl.store(out + r, _gumbel_argmax(ids, w, m, seed.to(tl.int64) + r, pos.to(tl.int64), SUPPORT_BLOCK))
++    tl.store(out + r, _gumbel_argmax(ids, w, m, tl.cast(seed, tl.int64) + r, tl.cast(pos, tl.int64), SUPPORT_BLOCK))

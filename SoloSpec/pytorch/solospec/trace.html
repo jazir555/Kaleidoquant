@@ -1,0 +1,67 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+     SPDX-License-Identifier: MIT
+-->
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SoloSpec · Qwen3.8-27B decode replay</title>
+<style>
+:root {color-scheme:light dark;font:16px/1.55 system-ui,sans-serif;}
+body {max-width:66rem;margin:5vh auto;padding:0 1.25rem;}
+h1,h2,p {margin-block:.35rem .8rem;} h2 {font-size:1.13rem;}
+header,section {border-bottom:1px solid #90948766;padding:1rem 0;}
+.columns {display:grid;grid-template-columns:1fr 1fr;gap:2rem;}
+mark {background:#d4f3aa;color:#183324;padding:.04em 0;}
+.output {white-space:pre-wrap;overflow-wrap:anywhere;min-height:9rem;}
+button,select,input {font:inherit;} button {padding:.25rem .8rem;} input {min-width:8rem;flex:1;}
+.controls {display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:1rem 0;}
+time,.count {font:normal .875rem ui-monospace,monospace;}
+@media(max-width:600px){.columns{grid-template-columns:1fr;gap:.25rem;}.output{min-height:3rem;}}
+</style>
+<main><header><h1>Qwen3.8-27B decode replay</h1><p id="prompt"></p></header>
+<div class="controls"><button id="play" type="button">Play</button>
+<input id="position" type="range" min="0" value="0" step="0.001" aria-label="Playback position in seconds">
+<time id="clock"></time><label>Speed <select id="speed"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option></select>×</label></div>
+<div class="columns"><section><h2>Autoregressive</h2><p class="count" id="ar-count"></p><div class="output" id="ar-text"></div></section>
+<section><h2>SoloSpec · two-pass</h2><p class="count" id="spec-count"></p><div class="output" id="spec-text"></div></section></div>
+<p id="summary"></p></main>
+<script type="application/json" id="run">SOLOSPEC_TRACE_JSON</script>
+<script>
+const run = JSON.parse(document.getElementById('run').textContent);
+const byId = id => document.getElementById(id);
+const duration = Math.max(run.ar_end ?? run.ar.at(-1)?.time ?? 0, run.spec_end ?? run.blocks.at(-1)?.time ?? 0);
+byId('position').max = Math.ceil(duration * 1000) / 1000;
+byId('prompt').textContent = run.prompt;
+byId('summary').textContent = run.matches
+  ? 'The two runs generated identical greedy token IDs.'
+  : 'The greedy token sequences differ.';
+let active = false, lastFrame;
+function draw(t) {
+  for (const [prefix, events, unit] of [['ar', run.ar, 'token steps'], ['spec', run.blocks, 'verifier calls']]) {
+    const elapsed = events.filter(event => event.time <= t);
+    const text = elapsed.at(-1)?.text || '';
+    const previous = elapsed.at(-2)?.text || '';
+    let common = 0;
+    while (common < previous.length && previous[common] === text[common]) common++;
+    const added = document.createElement('mark');
+    added.textContent = text.slice(common);
+    byId(prefix + '-text').replaceChildren(document.createTextNode(text.slice(0, common)), added);
+    const count = elapsed.reduce((n, event) => n + event.ids.length, 0);
+    byId(prefix + '-count').textContent = count + ' tokens · ' + elapsed.filter(event => !event.prefill).length + ' ' + unit;
+  }
+  byId('clock').textContent = t.toFixed(2) + ' / ' + duration.toFixed(2) + ' s';
+}
+function pause() { active = false; cancelAnimationFrame(frameId); byId('play').textContent = 'Play'; }
+let frameId;
+function frame(now) {
+  const t = Math.min(duration, Number(byId('position').value) + (now-lastFrame)/1000 * Number(byId('speed').value));
+  byId('position').value = t; draw(t); lastFrame = now;
+  if (t >= duration) pause(); else frameId = requestAnimationFrame(frame);
+}
+byId('play').onclick = () => {
+  if (active) { pause(); return; }
+  if (Number(byId('position').value) >= duration - .001) byId('position').value = 0;
+  lastFrame = performance.now(); active = true; byId('play').textContent = 'Pause'; frameId = requestAnimationFrame(frame);
+};
+byId('position').oninput = e => { pause(); draw(Math.min(duration, Number(e.target.value))); };
+draw(0);
+</script></html>

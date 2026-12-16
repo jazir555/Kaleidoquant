@@ -1,0 +1,47 @@
+diff --git a/python/sglang/srt/dllm/algorithm/linear_spec.py b/python/sglang/srt/dllm/algorithm/linear_spec.py
+--- a/python/sglang/srt/dllm/algorithm/linear_spec.py
++++ b/python/sglang/srt/dllm/algorithm/linear_spec.py
+@@ -11876,7 +11876,9 @@
+                 n_o_proj,
+             )
+
+-    def _get_eos_id(self, model_runner: ModelRunner) -> Optional[int]:
++    def _get_eos_id(self, model_runner: ModelRunner, forward_batch: ForwardBatch) -> Optional[int]:
++        if forward_batch.dllm_ignore_eos:
++            return None
+         if self._eos_token_id is None:
+             try:
+                 model_config = model_runner.model_config
+@@ -32606,7 +32608,7 @@
+
+         batch_size = forward_batch.batch_size
+         bs = self.block_size
+-        eos_id = self._get_eos_id(model_runner)
++        eos_id = self._get_eos_id(model_runner, forward_batch)
+
+         # ----------------------------------------------------------------
+         # Fast path: no masks → single forward (STAGING_PREFILL phase)
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -544,6 +544,7 @@
+     # device-pipelined verifier may use the already-reserved next logical
+     # window directly instead of copying a completed scratch block into it.
+     dllm_persistent_bs1_kv_arena: bool = False
++    dllm_ignore_eos: bool = False
+     # A worker-resident follow-up SoloSpec block may accept only the space
+     # left in its outer scheduler settlement window. Zero means uncapped.
+     dllm_worker_burst_accept_cap: int = 0
+@@ -811,6 +812,12 @@
+             # Compound (carry their own device tensors)
+             sampling_info=batch.sampling_info,
+             spec_info=batch.spec_info,
++            # The worker has one EOS sentinel. In a mixed batch the scheduler
++            # applies each request's stop policy to its own verified block.
++            dllm_ignore_eos=(
++                batch.dllm_config is not None
++                and any(req.sampling_params.ignore_eos for req in batch.reqs)
++            ),
+             dllm_pipeline_workspace=(
+                 getattr(batch.reqs[0], "_dllm_pipeline_workspace", None)
+                 if len(batch.reqs) == 1

@@ -1,0 +1,14 @@
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1412,6 +1412,10 @@
+     def _assign_dllm_sampling_seed(self, tokenized_obj, sample_index=0):
++        algorithm = self.server_args.dllm_algorithm
++        use_request_seeds = algorithm in ("LinearSpec", "GemmaSelfSpec") or (
++            algorithm is None and os.environ.get("SGLANG_DLLM_GEMMA_AR_REQUEST_SEEDS") == "1"
++        )
+         if (
+-            self.server_args.dllm_algorithm not in ("LinearSpec", "GemmaSelfSpec")
++            not use_request_seeds
+             or not isinstance(tokenized_obj, TokenizedGenerateReqInput)
+             or tokenized_obj.sampling_params.top_k == 1
+         ):

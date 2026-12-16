@@ -1,0 +1,16 @@
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -634,7 +634,11 @@
+     def validate_solospec_sampling(self, obj: GenerateReqInput) -> None:
+-        if self.server_args.dllm_algorithm not in ("LinearSpec", "GemmaSelfSpec"):
+-            return
++        uses_solospec = self.server_args.dllm_algorithm in ("LinearSpec", "GemmaSelfSpec")
+         params = obj.sampling_params
+         for entry in params if isinstance(params, list) else [params]:
+             values = {**(self.preferred_sampling_params or {}), **(entry or {})}
++            seed = values.get("sampling_seed")
++            if seed is not None and (type(seed) is not int or not -(2**63) <= seed < 2**63):
++                raise ValueError("sampling_seed must be a signed 64-bit integer.")
++            if not uses_solospec:
++                continue
+             unsupported = []

@@ -1,0 +1,1189 @@
+diff --git a/python/sglang/srt/dllm/algorithm/linear_spec.py b/python/sglang/srt/dllm/algorithm/linear_spec.py
+index f837fb8d7655307f0f39b0fcb0250e90d080170f..9e74a4614f010aa4bce7caac34dc96bb93911fb1 100644
+--- a/python/sglang/srt/dllm/algorithm/linear_spec.py
++++ b/python/sglang/srt/dllm/algorithm/linear_spec.py
+@@ -3882,6 +3882,9 @@ def _scatter_tree_ancestry_tail_device_prefix(
+     )
+ 
+ 
++from sglang.srt.dllm import tree_lattice as _tree_lattice
++
++
+ class LinearSpec(DllmAlgorithm):
+     """
+     LinearSpec: diffusion model as speculator for speculative decoding.
+@@ -8461,6 +8464,7 @@ class LinearSpec(DllmAlgorithm):
+             }
+             fp4_owned_params = []
+             logged_weight_quant_quality = False
++            logged_modelopt_fp8_quality = False
+ 
+             if self._draft_nvfp4_fp4_method is None:
+                 logger.warning(
+@@ -8566,18 +8570,43 @@ class LinearSpec(DllmAlgorithm):
+                     # used by the ModelOpt-MSE Gemma target.  It builds a
+                     # separate draft-only NVFP4 copy and leaves verifier
+                     # storage/methods untouched.
++                    # ModelOpt stores these per-tensor FP8 projections transposed.
++                    # Prepare NVFP4 copies for the draft and merge its LoRA delta
++                    # into the output projections. Match projection suffixes
++                    # because full-attention layers can own them directly.
++                    quant_method_class = type(
++                        getattr(module, "quant_method", None)
++                    ).__name__
+                     is_transposed_fp8_candidate = bool(
+-                        os.environ.get(
+-                            "SGLANG_DLLM_DRAFT_NVFP4_TRANSPOSED_FP8", "0"
+-                        )
+-                        == "1"
+-                        and is_attention_module
+-                        and weight is not None
++                        weight is not None
+                         and weight.dtype == torch.float8_e4m3fn
+-                        and type(getattr(module, "quant_method", None)).__name__
+-                        == "Fp8LinearMethod"
+                         and hasattr(module, "weight_scale")
+                         and not hasattr(module, "weight_scale_inv")
++                        and (
++                            (
++                                os.environ.get(
++                                    "SGLANG_DLLM_DRAFT_NVFP4_TRANSPOSED_FP8", "0"
++                                )
++                                == "1"
++                                and is_attention_module
++                                and quant_method_class == "Fp8LinearMethod"
++                            )
++                            or (
++                                os.environ.get(
++                                    "SGLANG_DLLM_DRAFT_NVFP4_MODELOPT_FP8", "0"
++                                )
++                                == "1"
++                                and quant_method_class == "ModelOptFp8LinearMethod"
++                                and module_name.endswith(
++                                    (
++                                        ".qkv_proj",
++                                        ".o_proj",
++                                        ".in_proj_qkvz",
++                                        ".out_proj",
++                                    )
++                                )
++                            )
++                        )
+                     )
+                     if weight is None or (
+                         weight.dtype
+@@ -8723,6 +8752,40 @@ class LinearSpec(DllmAlgorithm):
+                             )
+                             del dequant_weight, base_float, delta_float
+                             logged_weight_quant_quality = True
++                        if (
++                            not logged_modelopt_fp8_quality
++                            and delta is not None
++                            and quant_method_class == "ModelOptFp8LinearMethod"
++                        ):
++                            # First LoRA-merged ModelOpt FP8 projection: the
++                            # draft copy must carry the delta (rel > 0) and
++                            # quantize like the block-FP8 path's copies.
++                            dequant_weight = qtensor.dequantize(
++                                dtype=torch.float32,
++                                scale=weight_scale,
++                                double_scale=weight_scale_2.reshape(()),
++                                block_sizes=[1, 16],
++                            )
++                            draft_float = draft_weight.float()
++                            logger.info(
++                                "DRAFT_NVFP4_MODELOPT_FP8 weight gate %s "
++                                "shape=%s cosine=%.4f rel=%.4f "
++                                "delta/draft rel=%.4f",
++                                module_name,
++                                tuple(draft_weight.shape),
++                                F.cosine_similarity(
++                                    dequant_weight.flatten(),
++                                    draft_float.flatten(),
++                                    dim=0,
++                                ).item(),
++                                (
++                                    (dequant_weight - draft_float).norm()
++                                    / draft_float.norm()
++                                ).item(),
++                                (delta.float().norm() / draft_float.norm()).item(),
++                            )
++                            del dequant_weight, draft_float
++                            logged_modelopt_fp8_quality = True
+ 
+                         if is_lm_head_module:
+                             # Preserve BF16 activations for the vocabulary
+@@ -8906,6 +8969,20 @@ class LinearSpec(DllmAlgorithm):
+                     )
+                     self._draft_nvfp4_attn_ops.append(module)
+ 
++            modelopt_fp8_ops = [
++                module
++                for module in self._draft_nvfp4_attn_ops
++                if type(module._dllm_draft_nvfp4_orig_quant_method).__name__
++                == "ModelOptFp8LinearMethod"
++            ]
++            if modelopt_fp8_ops:
++                logger.info(
++                    "DRAFT_NVFP4_MODELOPT_FP8: %d per-tensor FP8 attention / "
++                    "GDN projections got draft-only NVFP4 copies (%d with "
++                    "LoRA delta); verify keeps ModelOptFp8LinearMethod",
++                    len(modelopt_fp8_ops),
++                    sum(id(module) in delta_by_module for module in modelopt_fp8_ops),
++                )
+             if fp4_owned_params:
+                 owned_ids = {id(param) for param in fp4_owned_params}
+                 self._dual_weights = [
+@@ -16468,7 +16545,10 @@ class LinearSpec(DllmAlgorithm):
+                 if _target_sparse is not None:
+                     _target_ids, _target_weights = _target_sparse
+                     if self._tree_t1_fused_target_sample:
+-                        _target_uniforms = torch.rand(
++                        # Position-keyed Gumbel-max draws use the request seed directly.
++                        _target_uniforms = None if os.environ.get(
++                            "SGLANG_DLLM_HEDGE", "0"
++                        ) == "1" else torch.rand(
+                             nodes,
+                             dtype=torch.float32,
+                             device=device,
+@@ -16598,19 +16678,39 @@ class LinearSpec(DllmAlgorithm):
+                         _target_uniforms,
+                         _target_result,
+                     ) = _fused_target_sample
+-                    target_sample_match_tree_accept_state_out(
+-                        _td[0],
+-                        _td[2],
+-                        _td[1] - int(pos0),
+-                        _target_ids,
+-                        _target_weights,
+-                        _target_uniforms,
+-                        _target_result,
+-                        _accepted_d,
+-                        _accept_perm_d,
+-                        _accept_meta_d,
+-                        eos_id if eos_id is not None else -1,
+-                    )
++                    if _target_uniforms is None:
++                        from sglang.srt.layers.hedge_accept import (
++                            gumbel_sample_match_tree_accept_state_out,
++                        )
++
++                        gumbel_sample_match_tree_accept_state_out(
++                            _td[0],
++                            _td[2],
++                            _td[1] - int(pos0),
++                            _target_ids,
++                            _target_weights,
++                            self._hedge_seed_of(model_runner, forward_batch),
++                            int(pos0),
++                            _target_result,
++                            _accepted_d,
++                            _accept_perm_d,
++                            _accept_meta_d,
++                            eos_id if eos_id is not None else -1,
++                        )
++                    else:
++                        target_sample_match_tree_accept_state_out(
++                            _td[0],
++                            _td[2],
++                            _td[1] - int(pos0),
++                            _target_ids,
++                            _target_weights,
++                            _target_uniforms,
++                            _target_result,
++                            _accepted_d,
++                            _accept_perm_d,
++                            _accept_meta_d,
++                            eos_id if eos_id is not None else -1,
++                        )
+                     from sglang.srt.layers.tree_accept import (
+                         tree_carry_source_out,
+                     )
+@@ -18365,6 +18465,11 @@ class LinearSpec(DllmAlgorithm):
+                 "accepted_branch_steps": _accepted_branch_steps,
+                 "accepted_terminal_node": _accepted_terminal_node,
+             }
++            if _tree_lattice.ACTIVE:
++                _stats_record["request_id"] = rids[0]
++                _stats_record["tree_lattice"] = (
++                    _tree_lattice.MODE if _prebuilt_device_tree else "stock_eager"
++                )
+             if self._carry_enabled and self._carry_source == "verify":
+                 # Per-block proof that the ancestry replacement actually ran,
+                 # rather than that it matches when it is called.
+@@ -37061,6 +37166,45 @@ class LinearSpec(DllmAlgorithm):
+ 
+         return logits_output, next_token_ids_list, can_run_graph
+ 
++    def _hedge_seed_of(self, model_runner, forward_batch):
++        """Return the request sampling seed, or -1 for a greedy request."""
++        si = getattr(forward_batch, "sampling_info", None)
++        if si is None or getattr(si, "is_all_greedy", True):
++            return -1
++        rids = getattr(forward_batch, "rids", None) or [None]
++        cache = self.__dict__.setdefault("_hedge_seed_cache", {})
++        if rids[0] not in cache:
++            cache.clear()
++            cache[rids[0]] = int(
++                _full_q_seed_value(
++                    si, getattr(model_runner.server_args, "random_seed", 0)
++                )
++            ) & 0x7FFFFFFFFFFFFFFF
++        return cache[rids[0]]
++
++    def _hedge_update_seed(self, model_runner, forward_batch):
++        seed = self._hedge_seed_of(model_runner, forward_batch)
++        if seed == self.__dict__.get("_hedge_seed_last"):
++            return
++        # The decode graph runner owns the captured draft bridge buffers.
++        graph_runner = getattr(model_runner, "decode_cuda_graph_runner", None) or getattr(model_runner, "graph_runner", None)
++        states = getattr(graph_runner, "_dllm_tree_draft_bridge_states", {}) or {}
++        n_set = 0
++        for st in states.values():
++            hs = st.get("hedge_seed")
++            if hs is not None:
++                hs.fill_(seed)
++                n_set += 1
++        torch.cuda.current_stream().synchronize()   # once per request: visible to every stream's next bridge replay
++        self._hedge_seed_last = seed
++        # A sampler-only run does not allocate a seed buffer for draft rows.
++        if seed >= 0 and n_set == 0 and os.environ.get("SGLANG_DLLM_HEDGE_SAMPLER_ONLY", "0") != "1":
++            raise RuntimeError("P7 hedge: SGLANG_DLLM_HEDGE=1 but no captured draft bridge carries a hedge seed")
++        n_log = self.__dict__.get("_hedge_n_logged", 0)
++        if n_log < 4:
++            logger.info("P7 hedge: request seed %d -> %d bridge states", seed, n_set)
++            self._hedge_n_logged = n_log + 1
++
+     def run(
+         self,
+         model_runner: ModelRunner,
+@@ -37068,6 +37212,8 @@ class LinearSpec(DllmAlgorithm):
+         algo_states=None,
+     ):
+         """Adapt the optimized self-spec loop to the July DLLM worker ABI."""
++        if os.environ.get("SGLANG_DLLM_HEDGE", "0") == "1":
++            self._hedge_update_seed(model_runner, forward_batch)
+         logits_output, next_token_ids, can_run_graph = self._run_selfspec(
+             model_runner, forward_batch
+         )
+diff --git a/python/sglang/srt/dllm/tree_lattice.py b/python/sglang/srt/dllm/tree_lattice.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..59f2e098a03190f7b538b44663f14c67a0fc4bd7
+--- /dev/null
++++ b/python/sglang/srt/dllm/tree_lattice.py
+@@ -0,0 +1,90 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Per-parent scores for the two-pass draft tree.
++
++A provider returns a contiguous float32 tensor indexed by draft depth, parent
++slot and candidate rank. The score of a child extends its parent's path score.
++Each depth uses the drafter's top-K tokens. Parents use their rank in the
++preceding top-K, with a separate final slot reserved for the root.
++
++Set SGLANG_DLLM_TREE_LATTICE to 'drafter' to broadcast marginal log-probabilities
++over parents, or to 'file:<path.py>' to load a module defining make_provider.
++Its scores method runs inside CUDA graph capture. Enable
++SGLANG_DLLM_STASH_HEAD_INPUT when the provider consumes hidden states.
++"""
++from __future__ import annotations
++
++import importlib.util
++import logging
++import os
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++MODE = os.environ.get("SGLANG_DLLM_TREE_LATTICE", "").strip()
++ACTIVE = bool(MODE)
++# Captured graphs reuse the provider's tensors on every replay.
++_KEEPALIVE = []
++
++
++def nslot_for(k: int) -> int:
++    return max(9, int(k) + 1)
++
++
++class DrafterLattice:
++    """S[j, s, c] = lp[j, c] for every parent slot s (the drafter's own marginal scores)."""
++
++    needs_hidden = False
++
++    def __init__(self, k: int):
++        self.k = int(k)
++        self.nslot = nslot_for(self.k)
++
++    def scores(self, ids, lp, root, hidden):
++        return lp[:, None, :].expand(lp.shape[0], self.nslot, self.k).contiguous()
++
++
++def provider(model_runner, branch_k: int, rows: int, device):
++    """The lattice provider for the bridge, or None when SGLANG_DLLM_TREE_LATTICE is unset."""
++    if not ACTIVE:
++        return None
++    k = int(os.environ.get("SGLANG_DLLM_TREE_LATTICE_K", str(branch_k)))
++    if not 1 <= k <= 64:
++        raise ValueError(f"SGLANG_DLLM_TREE_LATTICE_K must be in [1, 64], got {k}")
++    if MODE == "drafter":
++        prov = DrafterLattice(k)
++    elif MODE.startswith("file:"):
++        path = MODE[len("file:"):]
++        spec = importlib.util.spec_from_file_location("sglang_dllm_tree_lattice_provider", path)
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        prov = module.make_provider(model_runner, k, nslot_for(k), rows, device)
++        if int(prov.k) != k:
++            raise ValueError(f"lattice provider K {prov.k} != SGLANG_DLLM_TREE_LATTICE_K {k}")
++    else:
++        raise ValueError(f"unknown SGLANG_DLLM_TREE_LATTICE={MODE!r} (drafter | file:<path.py>)")
++    if prov.needs_hidden:
++        from sglang.srt.layers.logits_processor import DLLM_HEAD_INPUT_STASH
++
++        if not DLLM_HEAD_INPUT_STASH["enabled"]:
++            raise ValueError("this lattice provider needs SGLANG_DLLM_STASH_HEAD_INPUT=1")
++    _KEEPALIVE.append(prov)
++    logger.info("TREE LATTICE: mode=%s K=%d NSLOT=%d rows=%d (branch_k=%d)", MODE, k, nslot_for(k), rows, branch_k)
++    return prov
++
++
++def draft_hidden(draft_rows: int):
++    """LM-head input of draft rows 1..D-1 from the stash buffer written inside the draft forward (graph-safe).
++
++    The stash is keyed by (shape, verify pass); graph variants of the same shape share one buffer (each replay rewrites
++    it before the bridge reads it). Refuses to choose when buffers of different shapes match the row count."""
++    from sglang.srt.layers.logits_processor import DLLM_HEAD_INPUT_STASH
++
++    hits = [(shape, buf) for (shape, is_verify), buf in DLLM_HEAD_INPUT_STASH["bufs"].items()
++            if not is_verify and shape[0] == draft_rows]
++    if len(hits) != 1:
++        raise RuntimeError(f"stashed draft LM-head inputs with {draft_rows} rows: {[s for s, _ in hits]} (need exactly 1)")
++    logger.info("TREE LATTICE: draft hidden from stash buffer %s", hits[0][0])
++    return hits[0][1][1:draft_rows]
+diff --git a/python/sglang/srt/layers/device_best_first_tree.py b/python/sglang/srt/layers/device_best_first_tree.py
+index 02e62386fafa0586d1e325e510e0bd953f7ec4ec..0dc4780ec5d9051e64e92c098c9d364e6617e9cd 100644
+--- a/python/sglang/srt/layers/device_best_first_tree.py
++++ b/python/sglang/srt/layers/device_best_first_tree.py
+@@ -1006,3 +1006,151 @@ def build_ngram_best_first_tree_out(
+         STORE_SCORES=out_scores is not None,
+         MIN_CONTEXT_COUNT=int(min_context_count),
+     )
++
++
++# ---------------------------------------------------------------------------
++# Construct a best-first tree from per-parent lattice scores S[j, s, c].
++#   row j    = depth of the parent (0..ROWS-1); scores the candidates of draft row j + 1
++#   slot s   = the parent's rank among row j's top-K candidates (0..K-1); the root uses ROOT = NSLOT - 1
++#              (NSLOT = max(9, K + 1), the final slot represents the root)
++#   cand c   = rank among draft row j + 1's top-K; the child's token is token_rows[j, c]
++# child path score = parent path score + S[j, slot(parent), c] (+ the same bonuses as the stock kernel).
++# A node's slot is its own rank, recovered as (work slot % K) because node n's children live at n * K + rank.
++# Everything else (FP64 frontier, stable insertion-order ties, outputs) is _best_first_tree_kernel's, so a lattice
++# with S[j, s, c] = score_rows[j, c] for every s reproduces build_best_first_tree_out bitwise.
++# ---------------------------------------------------------------------------
++@triton.jit(do_not_specialize=["ROWS"])
++def _best_first_tree_lattice_kernel(
++    lattice,
++    token_rows,
++    seed,
++    out_tokens,
++    out_parents,
++    out_depths,
++    work_scores,
++    work_tokens,
++    work_parents,
++    work_depths,
++    ROWS,
++    K: tl.constexpr,
++    NSLOT: tl.constexpr,
++    RANK_BLOCK: tl.constexpr,
++    BUDGET: tl.constexpr,
++    CAPACITY: tl.constexpr,
++    BLOCK: tl.constexpr,
++    TOP1_LOG_BONUS: tl.constexpr,
++    EDGE_LOG_BONUS: tl.constexpr,
++):
++    offsets = tl.arange(0, BLOCK)
++    active = offsets < CAPACITY
++    tl.store(work_scores + offsets, -float("inf"), mask=active)
++
++    tl.store(out_tokens, seed)
++    tl.store(out_parents, -1)
++    tl.store(out_depths, 0)
++
++    ranks = tl.arange(0, RANK_BLOCK)
++    rank_active = ranks < K
++    root_scores = tl.load(
++        lattice + (NSLOT - 1) * K + ranks, mask=rank_active, other=-float("inf")
++    )
++    root_scores += EDGE_LOG_BONUS
++    root_scores += tl.where(ranks == 0, TOP1_LOG_BONUS, 0.0)
++    root_tokens = tl.load(token_rows + ranks, mask=rank_active, other=0)
++    tl.store(work_scores + ranks, root_scores, mask=rank_active)
++    tl.store(work_tokens + ranks, root_tokens, mask=rank_active)
++    tl.store(work_parents + ranks, 0, mask=rank_active)
++    tl.store(work_depths + ranks, 1, mask=rank_active)
++
++    for node in tl.range(1, BUDGET, num_stages=1):
++        frontier = tl.load(work_scores + offsets, mask=active, other=-float("inf"))
++        maximum = tl.max(frontier, axis=0)
++        # Preserve stable offer order for exact-score ties.
++        winner = tl.min(tl.where(frontier == maximum, offsets, BLOCK), axis=0)
++        token = tl.load(work_tokens + winner)
++        parent = tl.load(work_parents + winner)
++        depth = tl.load(work_depths + winner)
++        cumulative = tl.load(work_scores + winner)
++        tl.store(work_scores + winner, -float("inf"))
++        slot = winner % K
++
++        tl.store(out_tokens + node, token)
++        tl.store(out_parents + node, parent)
++        tl.store(out_depths + node, depth)
++
++        child_ranks = tl.arange(0, RANK_BLOCK)
++        child_rank_active = child_ranks < K
++        child_slots = node * K + child_ranks
++        has_children = (depth < ROWS) & child_rank_active
++        lattice_offsets = (depth * NSLOT + slot) * K + child_ranks
++        row_offsets = depth * K + child_ranks
++        child_scores = tl.load(lattice + lattice_offsets, mask=has_children, other=0.0)
++        child_scores += EDGE_LOG_BONUS
++        child_scores += tl.where(child_ranks == 0, TOP1_LOG_BONUS, 0.0)
++        child_tokens = tl.load(token_rows + row_offsets, mask=has_children, other=0)
++        tl.store(
++            work_scores + child_slots,
++            cumulative + child_scores,
++            mask=has_children,
++        )
++        tl.store(work_tokens + child_slots, child_tokens, mask=has_children)
++        tl.store(work_parents + child_slots, node, mask=has_children)
++        tl.store(work_depths + child_slots, depth + 1, mask=has_children)
++
++
++def build_best_first_tree_lattice_out(
++    out_tokens: torch.Tensor,
++    out_parents: torch.Tensor,
++    out_depths: torch.Tensor,
++    work_scores: torch.Tensor,
++    work_tokens: torch.Tensor,
++    work_parents: torch.Tensor,
++    work_depths: torch.Tensor,
++    lattice: torch.Tensor,
++    token_rows: torch.Tensor,
++    seed: int,
++    top1_log_bonus: float = 0.0,
++    edge_log_bonus: float = 0.0,
++) -> None:
++    """Lattice variant of :func:`build_best_first_tree_out` (fixed budget, CUDA-graph-safe buffers).
++
++    lattice [ROWS, NSLOT, K] fp32 contiguous, token_rows [ROWS, K] contiguous, NSLOT = max(9, K + 1).
++    """
++
++    rows, k = token_rows.shape
++    if lattice.ndim != 3 or lattice.shape[0] != rows or lattice.shape[2] != k:
++        raise ValueError(f"lattice {tuple(lattice.shape)} does not match token rows {tuple(token_rows.shape)}")
++    nslot = lattice.shape[1]
++    if nslot != max(9, k + 1):
++        raise ValueError(f"lattice needs NSLOT = max(9, K + 1) = {max(9, k + 1)}, got {nslot}")
++    if not lattice.is_contiguous() or not token_rows.is_contiguous():
++        raise ValueError("lattice tree inputs must be contiguous")
++    if lattice.dtype != torch.float32:
++        raise ValueError("lattice must be float32 (the stock edge scores are float32)")
++    budget = out_tokens.numel()
++    capacity = budget * k
++    block = triton.next_power_of_2(capacity)
++    if work_scores.numel() < block:
++        raise ValueError(f"tree workspace needs {block} entries")
++    _best_first_tree_lattice_kernel[(1,)](
++        lattice,
++        token_rows,
++        seed,
++        out_tokens,
++        out_parents,
++        out_depths,
++        work_scores,
++        work_tokens,
++        work_parents,
++        work_depths,
++        ROWS=rows,
++        K=k,
++        NSLOT=nslot,
++        RANK_BLOCK=triton.next_power_of_2(k),
++        BUDGET=budget,
++        CAPACITY=capacity,
++        BLOCK=block,
++        TOP1_LOG_BONUS=float(top1_log_bonus),
++        EDGE_LOG_BONUS=float(edge_log_bonus),
++        num_warps=1,
++    )
+diff --git a/python/sglang/srt/layers/hedge_accept.py b/python/sglang/srt/layers/hedge_accept.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2506e4b023905a64b52f3fe21a680f30e772268e
+--- /dev/null
++++ b/python/sglang/srt/layers/hedge_accept.py
+@@ -0,0 +1,147 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Verify a candidate tree using position-keyed Gumbel-max draws.
++
++The verifier draws from each node's filtered target distribution, matches the
++sample against its children, and emits the terminal draw as the bonus token.
++The key for a draw uses the request seed, the sampled token's absolute position,
++and the candidate token ID. Draft hedging uses the same key. This variant of
++full_q_tree_accept uses the same output buffers and acceptance metadata.
++"""
++import torch
++import triton
++import triton.language as tl
++
++try:
++    from sglang.srt.layers.hedge_noise import gumbel32
++except ImportError:
++    from hedge_noise import gumbel32
++
++
++@triton.jit
++def _gumbel_argmax(ids, weights, mask, seed, pos, SUPPORT_BLOCK: tl.constexpr):
++    offs = tl.arange(0, SUPPORT_BLOCK)
++    ok = mask & (weights > 0.0)
++    g = gumbel32(seed + offs * 0, pos + offs * 0, tl.where(ok, ids, 0).to(tl.int64)).to(tl.float64)
++    score = tl.where(ok, tl.log(weights) + g, -float("inf"))
++    best = tl.max(score, axis=0)
++    rank = tl.min(tl.where(ok & (score == best), offs, SUPPORT_BLOCK), axis=0)
++    return rank
++
++
++@triton.jit
++def _gumbel_sample_match_kernel(tree_tokens, tree_parents, tree_depths, target_ids, target_weights, seed, root_pos, result,
++                                committed, permutation, meta, eos_id, NODES: tl.constexpr, NODE_BLOCK: tl.constexpr,
++                                DRAFT_ROWS: tl.constexpr, SUPPORT: tl.constexpr, SUPPORT_BLOCK: tl.constexpr):
++    node_offsets = tl.arange(0, NODE_BLOCK)
++    node_mask = node_offsets < NODES
++    all_tokens = tl.load(tree_tokens + node_offsets, mask=node_mask, other=-1)
++    all_parents = tl.load(tree_parents + node_offsets, mask=node_mask, other=-2)
++    all_depths = tl.load(tree_depths + node_offsets, mask=node_mask, other=0)
++    max_depth = tl.max(all_depths, axis=0)
++    current = 0
++    current_depth = 0
++    path_len = 1
++    path = tl.where(node_offsets == 0, 0, -1)
++    active = True
++    branch_steps = 0
++    bonus = tl.full((), 0, tl.int64)
++    termination = tl.full((), 0, tl.int64)
++    tl.store(result + 2, 0)
++    support_offsets = tl.arange(0, SUPPORT_BLOCK)
++    support_mask = support_offsets < SUPPORT
++    seed64 = seed.to(tl.int64)
++    root64 = root_pos.to(tl.int64)
++    for depth in tl.range(0, DRAFT_ROWS, num_stages=1):
++        step_active = active & (depth < max_depth)
++        p_ids = tl.load(target_ids + current * SUPPORT + support_offsets, mask=support_mask, other=-1)
++        p_weights = tl.load(target_weights + current * SUPPORT + support_offsets, mask=support_mask, other=0.0).to(tl.float64)
++        target_rank = _gumbel_argmax(p_ids, p_weights, support_mask, seed64, root64 + depth + 1, SUPPORT_BLOCK)
++        target_rank = tl.minimum(target_rank, SUPPORT - 1)
++        proposal = tl.sum(tl.where(support_offsets == target_rank, p_ids, 0), axis=0).to(tl.int64)
++        matches = node_mask & step_active & (all_parents == current) & (all_tokens == proposal)
++        child = tl.min(tl.where(matches, node_offsets, NODE_BLOCK), axis=0)
++        first_child = tl.min(tl.where(node_mask & step_active & (all_parents == current), node_offsets, NODE_BLOCK), axis=0)
++        found = step_active & (child < NODE_BLOCK)
++        missing = step_active & ~found
++        termination = tl.where(missing, 2, termination)
++        bonus = tl.where(missing, proposal, bonus)
++        path = tl.where((node_offsets == path_len) & found, child, path)
++        tl.store(result + 2 + path_len, child, mask=found)
++        path_len += found.to(tl.int32)
++        branch_steps += (found & (child != first_child)).to(tl.int32)
++        current_depth += found.to(tl.int32)
++        current = tl.where(found, child, current)
++        active = tl.where(step_active, found, active)
++    terminal_ids = tl.load(target_ids + current * SUPPORT + support_offsets, mask=support_mask, other=-1)
++    terminal_weights = tl.load(target_weights + current * SUPPORT + support_offsets, mask=support_mask, other=0.0).to(tl.float64)
++    terminal_rank = _gumbel_argmax(terminal_ids, terminal_weights, support_mask, seed64, root64 + current_depth + 1,
++                                   SUPPORT_BLOCK)
++    terminal_rank = tl.minimum(terminal_rank, SUPPORT - 1)
++    terminal_bonus = tl.sum(tl.where(support_offsets == terminal_rank, terminal_ids, 0), axis=0)
++    bonus = tl.where(active, terminal_bonus, bonus)
++    full_path_mask = node_offsets < path_len
++    full_path_tokens = tl.load(tree_tokens + path, mask=full_path_mask, other=-1)
++    eos_position = tl.min(tl.where(full_path_mask & (eos_id >= 0) & (full_path_tokens == eos_id), node_offsets, NODE_BLOCK),
++                          axis=0)
++    path_len = tl.minimum(path_len, eos_position + 1)
++    tl.store(result, path_len)
++    tl.store(result + 1, bonus)
++    path_mask = node_offsets < path_len
++    path_tokens = tl.load(tree_tokens + path, mask=path_mask, other=0)
++    tl.store(committed + node_offsets, path_tokens, mask=path_mask)
++    tl.store(permutation + node_offsets, path, mask=path_mask)
++    tl.store(meta + 2 + node_offsets, path_tokens, mask=node_mask)
++    in_path = tl.zeros((NODE_BLOCK,), dtype=tl.int1)
++    for j in tl.static_range(0, NODE_BLOCK):
++        path_node = tl.sum(tl.where(node_offsets == j, path, 0), axis=0)
++        in_path = in_path | ((j < path_len) & (node_offsets == path_node))
++    non_path = node_mask & ~in_path
++    non_path_rank = tl.cumsum(non_path.to(tl.int32), axis=0) - 1
++    tl.store(permutation + path_len + non_path_rank, node_offsets, mask=non_path)
++    terminal = tl.sum(tl.where(node_offsets == path_len - 1, path, 0), axis=0)
++    tl.store(meta, path_len)
++    tl.store(meta + 1, bonus)
++    tl.store(meta + 2 + NODES, branch_steps)
++    tl.store(meta + 3 + NODES, terminal)
++    tl.store(result + DRAFT_ROWS + 3, termination)
++
++
++def gumbel_sample_match_tree_accept_state_out(tree_tokens, tree_parents, tree_depths, target_ids, target_weights, seed: int,
++                                              root_pos: int, result, committed, permutation, meta, eos_id: int = -1):
++    nodes = tree_tokens.numel()
++    if nodes < 1 or nodes > 64:
++        raise ValueError("gumbel sample-match supports 1<=N<=64")
++    if target_ids.shape != target_weights.shape or target_ids.ndim != 2 or target_ids.shape[0] < nodes:
++        raise ValueError("target id / weight shapes")
++    support = target_ids.shape[1]
++    if support < 1 or support > 64:
++        raise ValueError("gumbel sample-match supports K<=64")
++    draft_rows = max(nodes - 1, 1)
++    if result.numel() < draft_rows + 4 or committed.numel() < nodes or permutation.numel() < nodes or meta.numel() < nodes + 4:
++        raise ValueError("buffer sizes")
++    _gumbel_sample_match_kernel[(1,)](tree_tokens, tree_parents, tree_depths, target_ids, target_weights, int(seed),
++                                      int(root_pos), result, committed, permutation, meta, int(eos_id), NODES=nodes,
++                                      NODE_BLOCK=triton.next_power_of_2(nodes), DRAFT_ROWS=draft_rows, SUPPORT=support,
++                                      SUPPORT_BLOCK=triton.next_power_of_2(support), num_warps=1, num_stages=1)
++    return result, committed, permutation, meta
++
++
++def sample_only(target_ids, target_weights, seed: int, pos: int):
++    """Test helper: one Gumbel-max draw per row of [R, K] supports, row r keyed (seed + r, pos) -> ranks [R]."""
++    R, K = target_ids.shape
++    out = torch.empty(R, dtype=torch.int64, device=target_ids.device)
++    _sample_rows_kernel[(R,)](target_ids, target_weights, int(seed), int(pos), out, SUPPORT=K,
++                              SUPPORT_BLOCK=triton.next_power_of_2(K))
++    return out
++
++
++@triton.jit
++def _sample_rows_kernel(target_ids, target_weights, seed, pos, out, SUPPORT: tl.constexpr, SUPPORT_BLOCK: tl.constexpr):
++    r = tl.program_id(0)
++    offs = tl.arange(0, SUPPORT_BLOCK)
++    m = offs < SUPPORT
++    ids = tl.load(target_ids + r * SUPPORT + offs, mask=m, other=-1)
++    w = tl.load(target_weights + r * SUPPORT + offs, mask=m, other=0.0).to(tl.float64)
++    tl.store(out + r, _gumbel_argmax(ids, w, m, seed.to(tl.int64) + r, pos.to(tl.int64), SUPPORT_BLOCK))
+diff --git a/python/sglang/srt/layers/hedge_noise.py b/python/sglang/srt/layers/hedge_noise.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8b57767c289c5f94004b477cbb4a99da45be15f
+--- /dev/null
++++ b/python/sglang/srt/layers/hedge_noise.py
+@@ -0,0 +1,102 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# SPDX-License-Identifier: Apache-2.0
++
++"""Generate shared Gumbel noise by request seed, absolute position and token ID.
++
++Adapted from the float32 sampler in vLLM's v1/worker/gpu/sample/gumbel.py,
++revision 3f1bcfd82bb2e93fcd364fc7a5491718453a77e2. The Triton routines here
++expose the domain-zero MurmurHash3 noise for draft and verifier tree kernels.
++A split 16-bit conversion produces the uniform variate. A degree-eight series
++evaluates log1p(-u) for u < 0.25 to preserve precision.
++"""
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _rotl32(x, s: tl.constexpr):
++    return ((x << s) | (x >> (32 - s))) & 0xFFFFFFFF
++
++
++@triton.jit
++def _mix32(h, k):
++    k = (k * 0xCC9E2D51) & 0xFFFFFFFF
++    k = _rotl32(k, 15)
++    k = (k * 0x1B873593) & 0xFFFFFFFF
++    h = h ^ k
++    h = _rotl32(h, 13)
++    return (h * 5 + 0xE6546B64) & 0xFFFFFFFF
++
++
++@triton.jit
++def murmur3_hash32(seed, pos, tok):
++    """Hash broadcastable seed, position and token tensors in domain zero."""
++    s_lo = (seed & 0xFFFFFFFF).to(tl.uint64)
++    s_hi = ((seed >> 32) & 0xFFFFFFFF).to(tl.uint64)
++    p_lo = (pos & 0xFFFFFFFF).to(tl.uint64)
++    o32 = (tok & 0xFFFFFFFF).to(tl.uint64)
++    h = s_lo * 0                                   # uint64 zeros of the broadcast shape (domain 0)
++    h = _mix32(h, s_lo)
++    h = _mix32(h, s_hi)
++    h = _mix32(h, p_lo)
++    h = _mix32(h, o32)
++    h = h ^ 16
++    h = h ^ (h >> 16)
++    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
++    h = h ^ (h >> 13)
++    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
++    return h ^ (h >> 16)
++
++
++@triton.jit
++def gumbel32(seed, pos, tok):
++    r = murmur3_hash32(seed, pos, tok)
++    hi = (r >> 16).to(tl.int32).to(tl.float32)
++    lo = (r & 0xFFFF).to(tl.int32).to(tl.float32)
++    u = hi * 1.52587890625e-05 + (lo + 0.5) * 2.3283064365386963e-10
++    poly = tl.full(u.shape, 0.125, tl.float32)
++    poly = u * poly + 0.14285714285714285
++    poly = u * poly + 0.16666666666666666
++    poly = u * poly + 0.2
++    poly = u * poly + 0.25
++    poly = u * poly + 0.3333333333333333
++    poly = u * poly + 0.5
++    poly = u * poly + 1.0
++    series = (-u) * poly
++    one_m = tl.maximum(1.0 - u, 5.960464477539063e-08)
++    x = tl.where(u < 0.25, series, tl.log(one_m))
++    return -tl.log(-x)
++
++
++@triton.jit
++def _gumbel_grid_kernel(seed_p, pos_p, tok_p, out_p, n, BLOCK: tl.constexpr):
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    m = i < n
++    s = tl.load(seed_p + i, mask=m, other=0)
++    p = tl.load(pos_p + i, mask=m, other=0)
++    t = tl.load(tok_p + i, mask=m, other=0)
++    tl.store(out_p + i, gumbel32(s, p, t), mask=m)
++
++
++@triton.jit
++def _hash_grid_kernel(seed_p, pos_p, tok_p, out_p, n, BLOCK: tl.constexpr):
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    m = i < n
++    s = tl.load(seed_p + i, mask=m, other=0)
++    p = tl.load(pos_p + i, mask=m, other=0)
++    t = tl.load(tok_p + i, mask=m, other=0)
++    tl.store(out_p + i, murmur3_hash32(s, p, t).to(tl.int64), mask=m)
++
++
++def gumbel_flat(seed, pos, tok):
++    """Test helper: int64 tensors of one shape -> fp32 G (and the int64 hash) on their device."""
++    import torch
++    seed, pos, tok = (x.contiguous().view(-1).long() for x in (seed, pos, tok))
++    n = seed.numel()
++    g = torch.empty(n, dtype=torch.float32, device=seed.device)
++    h = torch.empty(n, dtype=torch.int64, device=seed.device)
++    grid = (triton.cdiv(n, 1024),)
++    _gumbel_grid_kernel[grid](seed, pos, tok, g, n, BLOCK=1024)
++    _hash_grid_kernel[grid](seed, pos, tok, h, n, BLOCK=1024)
++    return g, h
+diff --git a/python/sglang/srt/layers/hedge_rows.py b/python/sglang/srt/layers/hedge_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..163594d601c0d245e8edf4100b0afd2180b9b497
+--- /dev/null
++++ b/python/sglang/srt/layers/hedge_rows.py
+@@ -0,0 +1,70 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Adjust draft edge scores with the verifier's position-keyed noise.
++
++Adapted from Ali Taghibakhsh's SoloSpec hedged-row reference. Each draft row
++selects its nucleus by decreasing probability and then increasing token ID.
++For each parent, mix the original probabilities on that nucleus with a
++noise-perturbed softmax. Preserve the total mass of the nucleus and the scores
++outside it. A negative request seed bypasses the adjustment for greedy decoding.
++"""
++import torch
++import triton
++import triton.language as tl
++
++try:
++    from sglang.srt.layers.hedge_noise import gumbel32
++except ImportError:
++    from hedge_noise import gumbel32
++
++
++@triton.jit
++def _hedge_rows_kernel(S, ids, lp, seed_p, pos_p, out, NS: tl.constexpr, K: tl.constexpr, BK: tl.constexpr,
++                       W: tl.constexpr, TOP_P: tl.constexpr):
++    j = tl.program_id(0)
++    c = tl.arange(0, BK)
++    cm = c < K
++    v = tl.load(lp + j * K + c, mask=cm, other=-float("inf")).to(tl.float32)
++    t = tl.load(ids + j * K + c, mask=cm, other=0).to(tl.int64)
++    mx = tl.max(tl.where(cm, v, -float("inf")), axis=0)
++    e = tl.where(cm, tl.exp(v - mx), 0.0)
++    p = e / tl.sum(e, axis=0)
++    # exclusive cumulative mass in the canonical order (value desc, id asc): sum of p over entries ranked before c
++    vr = tl.reshape(v, (1, BK)); tr = tl.reshape(t, (1, BK)); pr = tl.reshape(p, (1, BK)); mr = tl.reshape(cm, (1, BK))
++    vc = tl.reshape(v, (BK, 1)); tcol = tl.reshape(t, (BK, 1))
++    before = mr & ((vr > vc) | ((vr == vc) & (tr < tcol)))
++    excl = tl.sum(tl.where(before, pr, 0.0), axis=1)
++    kept = cm & (excl < TOP_P)
++    seed = tl.load(seed_p).to(tl.int64)
++    pos = tl.load(pos_p).to(tl.int64) + j + 1
++    g = gumbel32(seed + c * 0, pos + c * 0, t)
++    for s in tl.static_range(0, NS):
++        x = tl.load(S + (j * NS + s) * K + c, mask=cm, other=-float("inf"))
++        q = tl.exp(x)
++        M = tl.sum(tl.where(kept, q, 0.0), axis=0)
++        z = tl.where(kept, x + g, -float("inf"))
++        mz = tl.max(z, axis=0)
++        mz = tl.where(mz == -float("inf"), 0.0, mz)
++        ez = tl.where(kept, tl.exp(z - mz), 0.0)
++        den = tl.sum(ez, axis=0)
++        cc = tl.where(den > 0, ez / tl.where(den > 0, den, 1.0), 0.0)
++        h = tl.log((1.0 - W) * q + W * M * cc)
++        tl.store(out + (j * NS + s) * K + c, tl.where(kept & (seed >= 0), h, x), mask=cm)
++
++
++class HedgeRows:
++    """Persistent output buffer per shape (allocated before graph capture by the first, eager call)."""
++
++    def __init__(self, w=0.5, top_p=0.95):
++        self.w, self.top_p, self.buf = float(w), float(top_p), {}
++
++    def __call__(self, S, ids, lp, seed, root_pos):
++        rows, NS, K = S.shape
++        key = (S.device, rows, NS, K)
++        out = self.buf.get(key)
++        if out is None:
++            out = self.buf[key] = torch.empty_like(S)
++        _hedge_rows_kernel[(rows,)](S.contiguous(), ids.contiguous(), lp.contiguous(), seed, root_pos, out, NS=NS, K=K,
++                                    BK=triton.next_power_of_2(K), W=self.w, TOP_P=self.top_p, num_warps=1)
++        return out
+diff --git a/python/sglang/srt/layers/lattice_tree_fast.py b/python/sglang/srt/layers/lattice_tree_fast.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..583724a08e60ee386d7a50f85f08a54ce31a98f4
+--- /dev/null
++++ b/python/sglang/srt/layers/lattice_tree_fast.py
+@@ -0,0 +1,175 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++"""CUDA-graph-compatible Triton builders for a bounded best-first tree.
++
++The register implementation stores its FP64 frontier and associated tokens,
++parents and depths in registers. The lazy-sibling implementation keeps only
++the best remaining child of each expanded parent on the frontier. Both break
++score ties in the builder's original insertion order.
++"""
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit(do_not_specialize=["ROWS"])
++def _lattice_tree_regs_kernel(lattice, token_rows, seed, out_tokens, out_parents, out_depths, ROWS,
++                              K: tl.constexpr, NSLOT: tl.constexpr, BUDGET: tl.constexpr, CAPACITY: tl.constexpr,
++                              BLOCK: tl.constexpr, TOP1_LOG_BONUS: tl.constexpr, EDGE_LOG_BONUS: tl.constexpr):
++    offsets = tl.arange(0, BLOCK)
++    active = offsets < CAPACITY
++    tl.store(out_tokens, seed)
++    tl.store(out_parents, -1)
++    tl.store(out_depths, 0)
++    rank = offsets % K
++    root_slot = offsets < K
++    sc = tl.load(lattice + (NSLOT - 1) * K + offsets, mask=root_slot, other=-float("inf"))
++    sc += EDGE_LOG_BONUS
++    sc += tl.where(rank == 0, TOP1_LOG_BONUS, 0.0)
++    work = tl.where(root_slot, sc.to(tl.float64), -float("inf"))
++    wtok = tl.load(token_rows + offsets, mask=root_slot, other=0)
++    wpar = tl.zeros((BLOCK,), dtype=tl.int32)
++    wdep = tl.where(root_slot, 1, 0)
++    for node in tl.range(1, BUDGET, num_stages=1):
++        maximum = tl.max(work, axis=0)
++        winner = tl.min(tl.where(work == maximum, offsets, BLOCK), axis=0)
++        sel = offsets == winner
++        token = tl.sum(tl.where(sel, wtok, 0), axis=0)
++        parent = tl.sum(tl.where(sel, wpar, 0), axis=0)
++        depth = tl.sum(tl.where(sel, wdep, 0), axis=0)
++        work = tl.where(sel, -float("inf"), work)
++        slot = winner % K
++        tl.store(out_tokens + node, token)
++        tl.store(out_parents + node, parent)
++        tl.store(out_depths + node, depth)
++        kid = (offsets >= node * K) & (offsets < node * K + K) & (depth < ROWS) & active
++        cs = tl.load(lattice + (depth * NSLOT + slot) * K + rank, mask=kid, other=0.0)
++        cs += EDGE_LOG_BONUS
++        cs += tl.where(rank == 0, TOP1_LOG_BONUS, 0.0)
++        ct = tl.load(token_rows + depth * K + rank, mask=kid, other=0)
++        work = tl.where(kid, (maximum + cs.to(tl.float64)), work)
++        wtok = tl.where(kid, ct, wtok)
++        wpar = tl.where(kid, node, wpar)
++        wdep = tl.where(kid, depth + 1, wdep)
++
++
++def build_lattice_tree_fast(out_tokens, out_parents, out_depths, work_scores, work_tokens, work_parents, work_depths,
++                            lattice, token_rows, seed, top1_log_bonus=0.0, edge_log_bonus=0.0, num_warps=1):
++    rows, k = token_rows.shape
++    nslot = lattice.shape[1]
++    assert lattice.shape == (rows, nslot, k) and nslot == max(9, k + 1) and lattice.dtype == torch.float32
++    assert lattice.is_contiguous() and token_rows.is_contiguous()
++    budget = out_tokens.numel()
++    capacity = budget * k
++    _lattice_tree_regs_kernel[(1,)](
++        lattice, token_rows, seed, out_tokens, out_parents, out_depths, ROWS=rows, K=k, NSLOT=nslot, BUDGET=budget,
++        CAPACITY=capacity, BLOCK=triton.next_power_of_2(capacity), TOP1_LOG_BONUS=float(top1_log_bonus),
++        EDGE_LOG_BONUS=float(edge_log_bonus), num_warps=num_warps)
++
++
++# ---------------------------------------------------------------------------------------------------------------------
++# Lazy-sibling builder: frontier of <= BUDGET entries. Pass 1 (grid ROWS) sorts every
++# (row, slot)'s K adjusted child scores (fp32 S + EDGE + TOP1 * [rank 0], exactly the stock child score) by
++# (score desc, rank asc) via an int64 key. Pass 2 (one program): entry e = an expanded node (e = its output index,
++# entry 0 = the root) pointing at its best not-yet-popped child; pop = max fp64 score, ties to the lowest stock slot
++# offset parent * K + rank (equal scores within one parent are already rank-ordered by the sort), then advance the
++# popped entry's pointer and open an entry for the popped node. Each step: reductions over BUDGET lanes plus 5
++# independent gathers.
++# ---------------------------------------------------------------------------------------------------------------------
++@triton.jit
++def _lattice_sort_kernel(lattice, srank, sscore, K: tl.constexpr, NSLOT: tl.constexpr, BS: tl.constexpr,
++                         BC: tl.constexpr, TOP1_LOG_BONUS: tl.constexpr, EDGE_LOG_BONUS: tl.constexpr):
++    j = tl.program_id(0)
++    s = tl.arange(0, BS)
++    c = tl.arange(0, BC)
++    m = (s[:, None] < NSLOT) & (c[None, :] < K)
++    x = tl.load(lattice + (j * NSLOT + s[:, None]) * K + c[None, :], mask=m, other=-float("inf"))
++    x += EDGE_LOG_BONUS
++    x += tl.where(c[None, :] == 0, TOP1_LOG_BONUS, 0.0)
++    x = tl.where(m, x, -float("inf"))
++    i = x.to(tl.int32, bitcast=True)
++    o = tl.where(i >= 0, i, i ^ 0x7FFFFFFF).to(tl.int64)
++    key = o * 64 + (63 - c[None, :]).to(tl.int64)
++    key = tl.sort(key, dim=1, descending=True)
++    rk = (63 - (key & 63)).to(tl.int32)
++    o2 = (key >> 6).to(tl.int32)
++    xs = tl.where(o2 >= 0, o2, o2 ^ 0x7FFFFFFF).to(tl.float32, bitcast=True)
++    tl.store(srank + (j * NSLOT + s[:, None]) * K + c[None, :], rk, mask=m)
++    tl.store(sscore + (j * NSLOT + s[:, None]) * K + c[None, :], xs, mask=m)
++
++
++@triton.jit(do_not_specialize=["ROWS"])
++def _lattice_tree_lazy_kernel(srank, sscore, token_rows, seed, out_tokens, out_parents, out_depths, ROWS,
++                              K: tl.constexpr, NSLOT: tl.constexpr, BUDGET: tl.constexpr, FB: tl.constexpr):
++    e = tl.arange(0, FB)
++    tl.store(out_tokens, seed)
++    tl.store(out_parents, -1)
++    tl.store(out_depths, 0)
++    r0 = tl.load(srank + (NSLOT - 1) * K)
++    s0 = tl.load(sscore + (NSLOT - 1) * K).to(tl.float64)
++    root = e == 0
++    sc = tl.where(root, s0, -float("inf"))              # entry score (fp64 cumulative of its current child)
++    cum = tl.zeros((FB,), dtype=tl.float64)              # entry's parent cumulative (root 0.0: 0.0 + x == x)
++    row = tl.zeros((FB,), dtype=tl.int32)                # lattice row of the entry's children
++    slot = tl.where(root, NSLOT - 1, 0)
++    ptr = tl.zeros((FB,), dtype=tl.int32)
++    rk = tl.where(root, r0, 0)
++    for node in tl.range(1, BUDGET, num_stages=1):
++        mx = tl.max(sc, axis=0)
++        off = tl.where(sc == mx, e * K + rk, FB * K + K)
++        best = tl.min(off, axis=0)
++        w = best // K
++        sel = e == w
++        rank = best % K
++        r_w = tl.sum(tl.where(sel, row, 0), axis=0)
++        s_w = tl.sum(tl.where(sel, slot, 0), axis=0)
++        p_w = tl.sum(tl.where(sel, ptr, 0), axis=0)
++        c_w = tl.sum(tl.where(sel, cum, 0.0), axis=0)
++        depth = r_w + 1
++        token = tl.load(token_rows + r_w * K + rank)
++        tl.store(out_tokens + node, token)
++        tl.store(out_parents + node, w)
++        tl.store(out_depths + node, depth)
++        nxt = p_w + 1
++        has_n = nxt < K
++        base = (r_w * NSLOT + s_w) * K
++        nr = tl.load(srank + base + nxt, mask=has_n, other=0)
++        ns = tl.load(sscore + base + nxt, mask=has_n, other=0.0)
++        has_c = depth < ROWS
++        cbase = (depth * NSLOT + rank) * K
++        cr = tl.load(srank + cbase, mask=has_c, other=0)
++        cs = tl.load(sscore + cbase, mask=has_c, other=0.0)
++        sc = tl.where(sel, tl.where(has_n, c_w + ns.to(tl.float64), -float("inf")), sc)
++        rk = tl.where(sel, nr, rk)
++        ptr = tl.where(sel, nxt, ptr)
++        newe = e == node
++        sc = tl.where(newe, tl.where(has_c, mx + cs.to(tl.float64), -float("inf")), sc)
++        cum = tl.where(newe, mx, cum)
++        row = tl.where(newe, depth, row)
++        slot = tl.where(newe, rank, slot)
++        ptr = tl.where(newe, 0, ptr)
++        rk = tl.where(newe, cr, rk)
++
++
++_lazy_ws = {}
++
++
++def build_lattice_tree_lazy(out_tokens, out_parents, out_depths, work_scores, work_tokens, work_parents, work_depths,
++                            lattice, token_rows, seed, top1_log_bonus=0.0, edge_log_bonus=0.0, num_warps=1):
++    rows, k = token_rows.shape
++    nslot = lattice.shape[1]
++    assert lattice.shape == (rows, nslot, k) and nslot == max(9, k + 1) and lattice.dtype == torch.float32
++    assert lattice.is_contiguous() and token_rows.is_contiguous() and nslot <= 32 and k <= 32
++    key = (lattice.device, rows, nslot, k)
++    if key not in _lazy_ws:     # allocated once per shape, before graph capture (the warm-up call)
++        _lazy_ws[key] = (torch.empty(rows, nslot, k, dtype=torch.int32, device=lattice.device),
++                         torch.empty(rows, nslot, k, dtype=torch.float32, device=lattice.device))
++    srank, sscore = _lazy_ws[key]
++    _lattice_sort_kernel[(rows,)](lattice, srank, sscore, K=k, NSLOT=nslot, BS=32, BC=32,
++                                  TOP1_LOG_BONUS=float(top1_log_bonus), EDGE_LOG_BONUS=float(edge_log_bonus),
++                                  num_warps=4)
++    budget = out_tokens.numel()
++    _lattice_tree_lazy_kernel[(1,)](srank, sscore, token_rows, seed, out_tokens, out_parents, out_depths, ROWS=rows,
++                                    K=k, NSLOT=nslot, BUDGET=budget, FB=triton.next_power_of_2(budget),
++                                    num_warps=num_warps)
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 02c370b0de7174e6c8a53603fd533514e7b95a85..2e84bae26f459580e1f2d7648ef59bf1ca9992a7 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -339,6 +339,10 @@ class LogitsMetadata:
+         )
+ 
+ 
++# Store the most recent draft or verifier LM-head input for graph replay.
++DLLM_HEAD_INPUT_STASH = {"enabled": os.environ.get("SGLANG_DLLM_STASH_HEAD_INPUT", "0") == "1", "bufs": {}}
++
++
+ class LogitsProcessor(nn.Module):
+     def __init__(
+         self,
+@@ -1219,6 +1223,17 @@ class LogitsProcessor(nn.Module):
+             logits_metadata.dllm_tree_verify
+             or logits_metadata.dllm_causal_kv_update
+         )
++        if DLLM_HEAD_INPUT_STASH["enabled"]:
++            # Copy the LM-head input rows into a persistent buffer per (shape, pass).
++            # the copy is captured with the forward graph, so after a replay the buffer holds that replay's rows.
++            # Two-pass draft and verify forwards have the same row count, hence the pass in the key.
++            _key = (tuple(hidden_states.shape), is_verify_pass)
++            _buf = DLLM_HEAD_INPUT_STASH["bufs"].get(_key)
++            if _buf is None:
++                with torch.inference_mode(False):
++                    _buf = torch.empty(hidden_states.shape, dtype=hidden_states.dtype, device=hidden_states.device)
++                DLLM_HEAD_INPUT_STASH["bufs"][_key] = _buf
++            _buf.copy_(hidden_states)
+         compact_in_model = (
+             os.environ.get("SGLANG_DLLM_COMPACT_LOGITS_IN_MODEL", "0") == "1"
+             and (
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index 015598ae932976b9e323a63cb626ab399b27caef..fa99cd2e3150d1781426ee63f37a973205d6e743 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -3266,9 +3266,34 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         )
+         from sglang.srt.layers.device_best_first_tree import (
+             build_best_first_tree_out,
++            build_best_first_tree_lattice_out,
+         )
++        # The lazy builder retains only the best remaining sibling per parent.
++        if os.environ.get("SGLANG_DLLM_TREE_LATTICE_BUILDER", "") == "lazy":
++            from sglang.srt.layers.lattice_tree_fast import (
++                build_lattice_tree_lazy as build_best_first_tree_lattice_out,
++            )
++        from sglang.srt.dllm import tree_lattice as _tree_lattice
++
++        # Score each candidate conditional on its parent in the draft tree.
++        _lattice_provider = _tree_lattice.provider(
++            self.model_runner, branch_k, draft_num_tokens - 1, graph_input.device
++        )
++        _lattice_k = branch_k if _lattice_provider is None else _lattice_provider.k
++        # Use the verifier's position-keyed noise to hedge draft scores.
++        _hedge = None
++        _hedge_seed = None
++        if os.environ.get("SGLANG_DLLM_HEDGE", "0") == "1" and _lattice_provider is not None:
++            from sglang.srt.layers.hedge_rows import HedgeRows
++
++            _hedge = HedgeRows(w=float(os.environ.get("SGLANG_DLLM_HEDGE_W", "0.5")))
++            _hedge_seed = torch.full(
++                (1,), -1, dtype=torch.int64, device=graph_input.device
++            )
++        if _lattice_provider is not None:
++            bridge_top_k = max(bridge_top_k, _lattice_k)
+ 
+-        capacity = 1 << max(0, (num_tokens * branch_k - 1).bit_length())
++        capacity = 1 << max(0, (num_tokens * max(branch_k, _lattice_k) - 1).bit_length())
+         for draft_label in active_labels:
+             draft_key = self._make_graph_key(bs, stream_idx, draft_label)
+             draft_lifetime = self._dllm_capture_lifetimes.get(draft_key)
+@@ -3360,20 +3385,54 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                 edge_tokens = top_ids[1:, :branch_k].contiguous()
+                 # The dynamic pending token is copied after construction; the
+                 # no-ngram best-first topology depends only on edge scores.
+-                build_best_first_tree_out(
+-                    device_tree["tokens"],
+-                    device_tree["parents"],
+-                    device_tree["depths"],
+-                    device_tree["wf"],
+-                    device_tree["wl"],
+-                    device_tree["wp"],
+-                    device_tree["wd"],
+-                    edge_scores,
+-                    edge_tokens,
+-                    0,
+-                    tree_top1_log_bonus,
+-                    tree_edge_log_bonus,
+-                )
++                if _lattice_provider is None:
++                    build_best_first_tree_out(
++                        device_tree["tokens"],
++                        device_tree["parents"],
++                        device_tree["depths"],
++                        device_tree["wf"],
++                        device_tree["wl"],
++                        device_tree["wp"],
++                        device_tree["wd"],
++                        edge_scores,
++                        edge_tokens,
++                        0,
++                        tree_top1_log_bonus,
++                        tree_edge_log_bonus,
++                    )
++                else:
++                    _lat_tokens = top_ids[1:, :_lattice_k].contiguous()
++                    _lat_lp = (top_vals[1:, :_lattice_k].float() - lse).contiguous()
++                    _lat_hidden = (
++                        _tree_lattice.draft_hidden(draft_num_tokens)
++                        if _lattice_provider.needs_hidden
++                        else None
++                    )
++                    _lat_S = _lattice_provider.scores(
++                        _lat_tokens, _lat_lp, seed, _lat_hidden
++                    )
++                    if _hedge is not None:
++                        _lat_S = _hedge(
++                            _lat_S,
++                            _lat_tokens,
++                            _lat_lp,
++                            _hedge_seed,
++                            position_snapshot[:1],
++                        )
++                    build_best_first_tree_lattice_out(
++                        device_tree["tokens"],
++                        device_tree["parents"],
++                        device_tree["depths"],
++                        device_tree["wf"],
++                        device_tree["wl"],
++                        device_tree["wp"],
++                        device_tree["wd"],
++                        _lat_S,
++                        _lat_tokens,
++                        0,
++                        tree_top1_log_bonus,
++                        tree_edge_log_bonus,
++                    )
+                 device_tree["tokens"][0].copy_(seed)
+                 _tree_recurrent_links_device(
+                     device_tree["parents"],
+@@ -3503,6 +3562,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                 "combo_key": combo_key,
+                 "capture_tensors": combo_output,
+             }
++            if _hedge is not None:
++                state["hedge_seed"] = _hedge_seed
+             if combined:
+                 verify_output = combo_output["verify_output"]
+                 state.update(

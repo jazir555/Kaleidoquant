@@ -1,0 +1,187 @@
+SoloSpec third-party notices
+===========================
+
+NVIDIA-original standalone SoloSpec code is under the root MIT LICENSE.
+NVIDIA SoloSpec additions and modifications within the SGLang and FlashInfer
+patches are under Apache-2.0, consistent with those upstream projects.
+Existing upstream copyright and license terms continue to apply, including
+MIT and BSD exceptions. No upstream material is relicensed by the root LICENSE.
+
+The patches contain source excerpts, context and modified code. Upstream notices
+are preserved in the patched files. LICENSES/patch-attribution.json maps every
+patched file to the notices found in its source, including notice-free JSON
+configuration files. NVIDIA patch changes: Copyright (c) 2026 NVIDIA CORPORATION
+& AFFILIATES. All rights reserved.
+
+License copies in LICENSES/ are reproduced from the sources listed below.
+LICENSES/sources.json records their download URLs and SHA-256 hashes. License
+reference versions are evidence for the copied license texts, not assertions
+about the exact provenance revision of every inherited fragment or runtime
+package. Original per-file notices and source links remain authoritative.
+
+A. Third-party material in distributed source patches
+---------------------------------------------------
+
+SGLang
+  Use: Source excerpts and modifications in serving/sglang_qwen38/patches/sglang-solospec.patch; SGLang Team and contributors. Pinned upstream fec613184480bd6fc5bfc9967bfb24a6125f684c.
+  Supplemental patches under serving/sglang_qwen38, serving/sglang_qwen38_onepass
+  and serving/diffusiongemma apply to the same pinned SGLang source. See the
+  per-file attribution inventory in LICENSES/patch-attribution.json.
+  License: Apache-2.0
+  License copy: LICENSES/SGLang.txt
+  License source: https://raw.githubusercontent.com/sgl-project/sglang/fec613184480bd6fc5bfc9967bfb24a6125f684c/LICENSE
+
+FlashInfer
+  Use: Source excerpts and modifications in serving/sglang_qwen38/patches/flashinfer-0.6.15-solospec.patch; FlashInfer team and contributors. Upstream v0.6.15.
+  License: Apache-2.0
+  License copy: LICENSES/FlashInfer.txt
+  License source: https://raw.githubusercontent.com/flashinfer-ai/flashinfer/v0.6.15/LICENSE
+  Upstream NOTICE: LICENSES/FlashInfer-NOTICE.txt (https://raw.githubusercontent.com/flashinfer-ai/flashinfer/v0.6.15/NOTICE)
+
+vLLM
+  The eager Lightning scorer in serving/nemotron_lightning/head.py adapts the PyTorch reference and best-first tree selection from vLLM. Modified for greedy, standalone inference with the public Lightning head.
+  Sources: https://github.com/askliar/vllm/blob/40bf9672f46dc485bb08519dd16d1e6876934500/tests/models/nemotron_h/utils.py and https://github.com/askliar/vllm/blob/40bf9672f46dc485bb08519dd16d1e6876934500/tests/v1/spec_decode/test_litetree_head.py
+  Use: SGLang patch adaptations in linear.py, fp8.py, modelopt_quant.py, compressed_tensors, Mamba, model and configuration code. Copyright contributors to the vLLM project; original source links remain in the patch.
+  The supplemental SGLang patch adapts vLLM's float32 Gumbel sampler in layers/hedge_noise.py.
+  Source: https://github.com/vllm-project/vllm/blob/3f1bcfd82bb2e93fcd364fc7a5491718453a77e2/vllm/v1/worker/gpu/sample/gumbel.py
+  License: Apache-2.0
+  License copy: LICENSES/vLLM.txt
+  License source: https://raw.githubusercontent.com/vllm-project/vllm/v0.6.4.post1/LICENSE
+
+FlashLinearAttention
+  Use: SGLang patch: kernels/ops/attention/fla/chunk.py and chunk_delta_h.py. Copyright (c) 2023-2025, Songlin Yang, Yu Zhang; the current upstream license copy includes additional upstream copyright years and holders.
+  License: MIT
+  License copy: LICENSES/FlashLinearAttention.txt
+  License source: https://raw.githubusercontent.com/fla-org/flash-linear-attention/106743f7cce8dfe478c73cdb08a3889656ebd75a/LICENSE
+
+FlashAttention
+  Use: SGLang patch: kernels/ops/attention/fla/layernorm_gated.py. Copyright (c) 2024, Tri Dao. Upstream FlashAttention license retained for the Tri Dao layer-normalization implementation.
+  License: BSD-3-Clause
+  License copy: LICENSES/FlashAttention.txt
+  License source: https://raw.githubusercontent.com/Dao-AILab/flash-attention/a135446e42dc6af8c8e9047d55ec7632dc09dfe9/LICENSE
+
+CausalConv1d
+  Use: SGLang patch: kernels/ops/mamba/causal_conv1d_triton.py. Copyright (c) 2024, Tri Dao; includes vLLM attribution.
+  License: BSD-3-Clause
+  License copy: LICENSES/CausalConv1d.txt
+  License source: https://raw.githubusercontent.com/Dao-AILab/causal-conv1d/cd81f0413cad2fc1e6f17e785ac39f59aae690cd/LICENSE
+
+Mamba
+  Use: SGLang patch: kernels/ops/mamba/triton_ops/mamba_ssm.py. Copyright (c) 2024, Tri Dao, Albert Gu; includes vLLM attribution.
+  License: Apache-2.0
+  License copy: LICENSES/Mamba.txt
+  License source: https://raw.githubusercontent.com/state-spaces/mamba/v2.2.4/LICENSE
+
+Marlin
+  Use: SGLang patch: jit_kernel/csrc/gemm/marlin and marlin_moe. Copyright (C) Marlin.2024 Elias Frantar.
+  License: Apache-2.0
+  License copy: LICENSES/Marlin.txt
+  License source: https://raw.githubusercontent.com/IST-DASLab/marlin/1f25790bdd49fba53106164a24666dade68d7c90/LICENSE
+
+DeepEP
+  Use: SGLang patch: jit_kernel/csrc/gemm/per_token_group_quant_8bit_v2.cuh. Upstream source says copied from DeepEP. Copyright (c) 2025 DeepSeek.
+  License: MIT
+  License copy: LICENSES/DeepEP.txt
+  License source: https://raw.githubusercontent.com/deepseek-ai/DeepEP/091d508330867de3e77c00c2c1afda14bb6e1219/LICENSE
+
+Triton
+  Use: SGLang patch: kernels/ops/quantization/fp8_kernel.py includes adaptations of the block-scaled matrix-multiplication tutorial. Copyright 2018-2020 Philippe Tillet; Copyright 2020-2022 OpenAI. Also an independently installed runtime dependency.
+  License: MIT
+  License copy: LICENSES/Triton.txt
+  License source: https://raw.githubusercontent.com/triton-lang/triton/v3.6.0/LICENSE
+
+DeepGEMM
+  Use: SGLang patch: srt/layers/quantization/fp8_utils.py includes routines identified as copied from DeepGEMM tests. See license copy for DeepSeek copyright.
+  License: MIT
+  License copy: LICENSES/DeepGEMM.txt
+  License source: https://raw.githubusercontent.com/deepseek-ai/DeepGEMM/09e7d8e7edfb12b84042526bff814844b2c1dbbf/LICENSE
+
+B. Separately installed dependencies
+-----------------------------------
+
+The README/setup instructions install dependencies separately; their full source
+and binary distributions are not bundled here. The following license copies
+cover the documented standalone Python dependencies, in addition to Triton and
+the serving projects above. Transitive packages, container contents, CUDA and
+model/data downloads remain subject to the licenses supplied with those artifacts.
+These references are not a complete inventory of an installed container.
+
+vLLM (Nemotron Lightning serving recipe)
+  Use: The reader downloads and combines the public SoloSpec tree and shared-routing revisions on the user's machine. It uses the compiled libraries in the documented vLLM image.
+  Tree revision: https://github.com/askliar/vllm/commit/40bf9672f46dc485bb08519dd16d1e6876934500
+  Routing revision: https://github.com/askliar/vllm/commit/f49c23c6d0d1f20a8776bbb2f7e09f2a7fecb5d8
+  License: Apache-2.0, with the notices in each upstream file.
+  License copy: LICENSES/vLLM.txt
+
+NumPy
+  Use: Separately installed Python dependency for checking tensor bytes in the PyTorch inference examples.
+  Project: https://github.com/numpy/numpy
+  License: BSD-3-Clause
+  License copy: LICENSES/NumPy.txt
+  License source: https://raw.githubusercontent.com/numpy/numpy/v2.5.3/LICENSE.txt
+
+PyTorch
+  Project: https://github.com/pytorch/pytorch
+  License: BSD-style; additional bundled licenses in the copied license file
+  License copy (including any copyright notices): LICENSES/PyTorch.txt
+  License source: https://raw.githubusercontent.com/pytorch/pytorch/v2.11.0/LICENSE
+
+Transformers-5.8.1
+  Project: https://github.com/huggingface/transformers
+  License: Apache-2.0
+  License copy (including any copyright notices): LICENSES/Transformers-5.8.1.txt
+  License source: https://raw.githubusercontent.com/huggingface/transformers/v5.8.1/LICENSE
+
+Transformers-5.12.1
+  Project: https://github.com/huggingface/transformers
+  License: Apache-2.0
+  License copy (including any copyright notices): LICENSES/Transformers-5.12.1.txt
+  License source: https://raw.githubusercontent.com/huggingface/transformers/v5.12.1/LICENSE
+
+PEFT-0.14.0
+  Project: https://github.com/huggingface/peft
+  License: Apache-2.0
+  License copy (including any copyright notices): LICENSES/PEFT-0.14.0.txt
+  License source: https://raw.githubusercontent.com/huggingface/peft/v0.14.0/LICENSE
+
+PEFT-0.18.1
+  Project: https://github.com/huggingface/peft
+  License: Apache-2.0
+  License copy (including any copyright notices): LICENSES/PEFT-0.18.1.txt
+  License source: https://raw.githubusercontent.com/huggingface/peft/v0.18.1/LICENSE
+
+Datasets
+  Project: https://github.com/huggingface/datasets
+  License: Apache-2.0
+  License copy (including any copyright notices): LICENSES/Datasets.txt
+  License source: https://raw.githubusercontent.com/huggingface/datasets/484fb29a6d99bfba7e7a2d176f843e6274c52d09/LICENSE
+
+PyYAML
+  Project: https://github.com/yaml/pyyaml
+  License: MIT
+  License copy (including any copyright notices): LICENSES/PyYAML.txt
+  License source: https://raw.githubusercontent.com/yaml/pyyaml/29d7735966c3dbb9043bb3975a372d12f3e2fe75/LICENSE
+
+HuggingFaceHub
+  Project: https://github.com/huggingface/huggingface_hub
+  License: Apache-2.0
+  License copy (including any copyright notices): LICENSES/HuggingFaceHub.txt
+  License source: https://raw.githubusercontent.com/huggingface/huggingface_hub/092dc1e0538bd03abc3b649bb07f658a5085605d/LICENSE
+
+Accelerate
+  Project: https://github.com/huggingface/accelerate
+  License: Apache-2.0
+  License copy: LICENSES/Accelerate.txt
+  License source: https://raw.githubusercontent.com/huggingface/accelerate/v1.15.0/LICENSE
+
+Safetensors
+  Project: https://github.com/huggingface/safetensors
+  License: Apache-2.0
+  License copy: LICENSES/Safetensors.txt
+  License source: https://raw.githubusercontent.com/huggingface/safetensors/v0.8.0/LICENSE
+
+Pillow
+  Project: https://github.com/python-pillow/Pillow
+  License: MIT-CMU
+  License copy: LICENSES/Pillow.txt
+  License source: https://raw.githubusercontent.com/python-pillow/Pillow/13.0.0/LICENSE

@@ -1,0 +1,109 @@
+diff --git a/python/sglang/srt/dllm/algorithm/linear_spec.py b/python/sglang/srt/dllm/algorithm/linear_spec.py
+index 44c9870..8f6e120 100644
+--- a/python/sglang/srt/dllm/algorithm/linear_spec.py
++++ b/python/sglang/srt/dllm/algorithm/linear_spec.py
+@@ -23536,9 +23536,20 @@ class LinearSpec(DllmAlgorithm):
+             verifier_ids = None
+             refiner_ids = None
+         else:
+-            verifier_logits[:, self.mask_id] = -1e9
++            sample_onepass = self._onepass_litetree and rolling_sample_temperature > 0.0
++            if not sample_onepass:
++                verifier_logits[:, self.mask_id] = -1e9
+             refiner_logits[:, self.mask_id] = -1e9
+-            if rolling_full_q_rejection:
++            if sample_onepass:
++                from qwen_onepass_runtime import sample_target_rows
++
++                # One draw per physical verifier node supplies both the accepted
++                # children and the bonus at the first unmatched or terminal node.
++                verifier_ids = sample_target_rows(
++                    verifier_logits, sampling_info,
++                    self._linear_t1_generator(rid, sampling_info, model_runner, device),
++                )
++            elif rolling_full_q_rejection:
+                 # Exact p/q sampling below owns all T1 randomness.  This
+                 # argmax is diagnostic/carry metadata only and must not
+                 # consume an unrelated target sample first.
+@@ -23549,8 +23560,6 @@ class LinearSpec(DllmAlgorithm):
+                     / max(rolling_sample_temperature, 1e-6),
+                     rolling_sample_top_p,
+                     rolling_sample_top_k,
+-                    generator=(self._linear_t1_generator(rid, sampling_info, model_runner, device)
+-                               if self._onepass_litetree else None),
+                 )
+             else:
+                 verifier_ids = verifier_logits.argmax(dim=-1)
+@@ -23915,16 +23924,15 @@ class LinearSpec(DllmAlgorithm):
+                     rolling_sample_top_k,
+                     self.mask_id,
+                 )
++        # Only the leading learned nodes are proposals. The remaining physical
++        # rows must never match a target draw, even when it is the mask token.
++        onepass_nodes = (rolling_tree or {}).get("onepass_learned_nodes")
+         if (
+-            rolling_full_q_rejection
++            (self._onepass_litetree or rolling_full_q_rejection)
+             and needs_compact_prefix_init
+             and self._rolling_one_pass_startup
+         ):
+-            # The one-pass cold canvas is [P, MASK, ...], not a sample from q,
+-            # so exact rejection sampling has no proposal distribution to
+-            # consult yet. Commit only authoritative P and use the verifier's
+-            # root prediction as the bonus. The refiner logits from this same
+-            # packed call construct the first sampled q/tree below.
++            # Cold [P, MASK, ...] has only the root. Its draw is always the bonus.
+             committed = 1
+             accepted_tail = 0
+             bonus = int(verifier_ids[0].item())
+@@ -25545,7 +25553,7 @@ class LinearSpec(DllmAlgorithm):
+                     permutation_device,
+                     carry_source_device,
+                     accept_meta_device,
+-                    width,
++                    width if onepass_nodes is None else onepass_nodes,
+                     eos_id if eos_id is not None else -1,
+                     req_to_token=(request_to_token if _inline_tree_kv else None),
+                     kv_row_start=kv_row_start,
+@@ -26887,8 +26895,8 @@ class LinearSpec(DllmAlgorithm):
+             rolling_device_accept_host_eos_checked = True
+         elif rolling_tree is not None:
+             rolling_tree_path, bonus = _rolling_tree_accept_cpu(
+-                rolling_tree["tokens_cpu"],
+-                rolling_tree["parents_cpu"],
++                rolling_tree["tokens_cpu"][:onepass_nodes],
++                rolling_tree["parents_cpu"][:onepass_nodes],
+                 verifier_ids.detach().cpu().tolist(),
+             )
+             committed = len(rolling_tree_path)
+@@ -27399,7 +27407,7 @@ class LinearSpec(DllmAlgorithm):
+             tree_parents_cpu = rolling_tree["parents"].detach().cpu().tolist()
+             verifier_cpu = verifier_ids.detach().cpu().tolist()
+             cpu_path, cpu_bonus = _rolling_tree_accept_cpu(
+-                tree_tokens_cpu, tree_parents_cpu, verifier_cpu
++                tree_tokens_cpu[:onepass_nodes], tree_parents_cpu[:onepass_nodes], verifier_cpu
+             )
+             if path_nodes != cpu_path or bonus != cpu_bonus:
+                 raise RuntimeError(
+@@ -32914,7 +32922,20 @@ class LinearSpec(DllmAlgorithm):
+                 seed_logits_no_mask = seed_logits.clone()
+                 seed_logits_no_mask[:, self.mask_id] = -np.inf
+                 seed_sampling_info = getattr(forward_batch, "sampling_info", None)
+-                if seed_sampling_info is not None and not getattr(
++                if self._onepass_litetree and seed_sampling_info is not None and not seed_sampling_info.is_all_greedy:
++                    from qwen_onepass_runtime import sample_target_rows
++
++                    seeds = torch.cat([
++                        sample_target_rows(
++                            seed_logits[i : i + 1], seed_sampling_info,
++                            self._linear_t1_generator(
++                                rid, seed_sampling_info, model_runner, seed_logits.device, index=i
++                            ),
++                            request_index=i,
++                        )
++                        for i, rid in enumerate(rids)
++                    ])
++                elif seed_sampling_info is not None and not getattr(
+                     seed_sampling_info, "is_all_greedy", True
+                 ):
+                     seed_params = self._sampling_param_cache.get(rids[0])

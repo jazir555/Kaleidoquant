@@ -1,0 +1,116 @@
+name: SoloSpec Model Optimizer guide
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+concurrency: solospec-modelopt-guide
+
+jobs:
+  check-guide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pages: write
+    outputs:
+      live: ${{ steps.publish.outputs.live }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STACK_FILTER: is:pr author:h-guo18 head:haoguo/solospec
+    steps:
+      - name: Check the upstream SoloSpec PR stack
+        id: stack
+        run: |
+          gh api --method GET --paginate --slurp search/issues \
+            -f q="repo:NVIDIA/Model-Optimizer $STACK_FILTER" -F per_page=100 > "$RUNNER_TEMP/stack.json"
+
+          # Include the original PRs even if their branches disappear from search after merge.
+          numbers=$(jq -er '
+            (map(.items[].number) | unique) as $found
+            | if ($found | length) > 0 and all(.[]; .incomplete_results == false and .total_count == ($found | length))
+              then ($found + [3708, 3835, 3836, 3837, 3838, 3709, 3710, 3711, 3712, 3713, 3714, 3722] | unique[])
+              else error("Empty or incomplete SoloSpec PR search")
+              end' "$RUNNER_TEMP/stack.json")
+
+          pending=()
+          while read -r number; do
+            merged=$(gh api "repos/NVIDIA/Model-Optimizer/pulls/$number" --jq .merged)
+            if [[ "$merged" != true ]]; then pending+=("$number"); fi
+          done <<< "$numbers"
+          if (( ${#pending[@]} )); then
+            echo "Waiting for upstream PRs to merge: ${pending[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the website
+        if: steps.stack.outputs.merged == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: project-page
+
+      - name: Publish the upstream documentation link
+        id: publish
+        if: steps.stack.outputs.merged == 'true'
+        env:
+          GUIDE_PATH: examples/speculative_decoding/doc/solospec.md
+        run: |
+          raw="https://raw.githubusercontent.com/NVIDIA/Model-Optimizer/main/$GUIDE_PATH"
+          status=$(curl -sSL --retry 2 -w '%{http_code}' -o "$RUNNER_TEMP/modelopt.md" "$raw")
+          if [[ "$status" == 404 ]]; then
+            echo "Waiting for $GUIDE_PATH on upstream main." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          elif [[ "$status" != 200 ]]; then
+            echo "Could not read $GUIDE_PATH (HTTP $status)." >&2
+            exit 1
+          fi
+          if ! grep -Eiq '^#{1,6}[[:space:]]+.*solospec' "$RUNNER_TEMP/modelopt.md"; then
+            echo "Waiting for SoloSpec instructions in $GUIDE_PATH." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          export GUIDE_URL="https://github.com/NVIDIA/Model-Optimizer/blob/main/$GUIDE_PATH"
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from urllib.parse import quote_plus
+
+          page = Path("index.html")
+          html = page.read_text()
+          stack_url = "https://github.com/NVIDIA/Model-Optimizer/pulls?q=" + quote_plus(os.environ["STACK_FILTER"])
+          old = f'id="modelopt-resource" href="{stack_url}"'
+          new = f'id="modelopt-resource" href="{os.environ["GUIDE_URL"]}"'
+          if html.count(old) == 1:
+              page.write_text(html.replace(old, new))
+          elif html.count(new) != 1:
+              raise SystemExit("The resource link changed. Check its current destination.")
+          PY
+
+          if ! git diff --quiet -- index.html; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add index.html
+            git commit -m 'Point Model Optimizer to the merged SoloSpec guide'
+            git push origin HEAD:project-page
+          fi
+          # A push using GITHUB_TOKEN does not trigger a branch-based Pages build.
+          curl -fsSL --retry 2 "https://nvlabs.github.io/SoloSpec/?revision=$(git rev-parse HEAD)" -o "$RUNNER_TEMP/solospec-live.html"
+          if grep -Fq "id=\"modelopt-resource\" href=\"$GUIDE_URL\"" "$RUNNER_TEMP/solospec-live.html"; then
+            echo "live=true" >> "$GITHUB_OUTPUT"
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+          fi
+          echo "Model Optimizer guide: $GUIDE_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  finish:
+    needs: check-guide
+    if: needs.check-guide.outputs.live == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Stop watching once the guide is live
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable modelopt-guide.yml --repo "$GITHUB_REPOSITORY"

@@ -1,0 +1,38 @@
+# Full on-policy training recipe for Qwen3-8B.
+# One-GPU quick start with public prompts only: configs/qwen3_8b_quickstart.yaml.
+model: Qwen/Qwen3-8B             # revision b968826d
+output_dir: runs/qwen3_8b
+
+# Prompts: 20 % Nemotron post-training v2 (5 % each split), 80 % Nemotron-Cascade-2 prompt pools (40 % each).
+# Set the two Cascade-2 paths below to local prompt pools built from nvidia/Nemotron-Cascade-2-SFT-Data
+# and nvidia/Nemotron-Cascade-2-RL-data. Each path can be a save_to_disk directory or a JSONL file with a messages field.
+data:
+  - {path: "hf://datasets/nvidia/Nemotron-Post-Training-Dataset-v2/data/math-*.parquet", weight: 0.05}
+  - {path: "hf://datasets/nvidia/Nemotron-Post-Training-Dataset-v2/data/code-*.parquet", weight: 0.05}
+  - {path: "hf://datasets/nvidia/Nemotron-Post-Training-Dataset-v2/data/chat-*.parquet", weight: 0.05}
+  - {path: "hf://datasets/nvidia/Nemotron-Post-Training-Dataset-v2/data/stem-*.parquet", weight: 0.05}
+  - {path: data/cascade2_noncode, weight: 0.40}
+  - {path: data/cascade2_code, weight: 0.40}
+max_prompt_len: 2048
+max_new_tokens: 2048
+think_prob: 0.5
+
+lora_rank: 512
+lora_alpha: 1024
+block_len: 32
+carry_topk: 8
+
+slots_per_gpu: 16                # fits 80-97 GB at 4K context; blocks_per_step / (slots_per_gpu x GPUs) = gradient accumulation
+blocks_per_step: 512
+total_steps: 30000
+lr: 5.0e-5
+weight_decay: 0.01
+max_grad_norm: 1.0
+el_weight: 2.7
+ce_weight: 0.3
+ce_position_decay: 0.043
+
+seed: 16341
+log_every: 10
+save_every: 500
+dist_backend: nccl                # torchrun: gloo where NCCL is unavailable
