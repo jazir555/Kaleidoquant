@@ -4815,9 +4815,11 @@ fn klsb_expert_batch_impl(
     let ge_v: Vec<Tensor> = (0..ng).map(|gi| gate.expert(ws.g_exp[gi], n_exp)).collect();
     let ue_v: Vec<Tensor> = (0..ng).map(|gi| up.expert(ws.g_exp[gi], n_exp)).collect();
     let de_v: Vec<Tensor> = (0..ng).map(|gi| down.expert(ws.g_exp[gi], n_exp)).collect();
-    let kl_g: Vec<Option<KlsbSlice>> = ge_v.iter().map(|t| m.klsb_slice(t)).collect();
-    let kl_u: Vec<Option<KlsbSlice>> = ue_v.iter().map(|t| m.klsb_slice(t)).collect();
-    let kl_d: Vec<Option<KlsbSlice>> = de_v.iter().map(|t| m.klsb_slice(t)).collect();
+    let matrix = |t: &Tensor| m.klsb_slice(t).map(|s| klslb::experts::Matrix::new(s, t.rows * t.cols));
+    let kl_g: Vec<_> = ge_v.iter().map(matrix).collect();
+    let kl_u: Vec<_> = ue_v.iter().map(matrix).collect();
+    let kl_d: Vec<_> = de_v.iter().map(matrix).collect();
+    klslb::experts::fill_missing(kl_g.iter().chain(&kl_u).chain(&kl_d).flatten());
 
     // Rotated inputs for Gyro files (routed experts read rotated inputs; LoRA reads the plain activation).
     if let Some(r) = rot {
@@ -4893,7 +4895,7 @@ fn klsb_expert_batch_impl(
                         let tr = prof.then(std::time::Instant::now);
                         let dst = base + r * gl;
                         let out = unsafe { std::slice::from_raw_parts_mut(gu_ptr.0.add(dst), gl) };
-                        ks.exact_dot_row_multi_bf16_indexed_stride(
+                        ks.dot(
                             r, cols, xb_in, ne, toks, out, t.scale,
                         );
                         if let Some(tr) = tr {
@@ -5052,7 +5054,7 @@ fn klsb_expert_batch_impl(
                         let tr = prof.then(std::time::Instant::now);
                         let dst = base + r * gl;
                         let out = unsafe { std::slice::from_raw_parts_mut(down_ptr.0.add(dst), gl) };
-                        ks.exact_dot_row_multi_bf16_indexed_stride(
+                        ks.dot(
                             r, cls, xb_down, ff, toks, out, t.scale,
                         );
                         if let Some(tr) = tr {
@@ -7521,6 +7523,14 @@ mod tests {
             }
             let two = expert_rows_two_pass(&m, 0, &hs, &pairs);
             assert_eq!(two, expect, "{tag} two_pass grouped bits");
+            // Cover both reuse and a working set larger than the cache. A batch
+            // holding all four experts must stream the matrices that cannot fit.
+            let matrices = if tag == "all_q4" { 12 } else { 5 };
+            g.klsb().unwrap().set_expert_cache(matrices * 256 * 256 * 2);
+            for _ in 0..2 {
+                let cached = expert_rows_two_pass(&m, 0, &hs, &pairs);
+                assert!(cached.iter().zip(&two).all(|(a, b)| a.to_bits() == b.to_bits()), "{tag} cached rows");
+            }
             let fused = expert_rows_fused(&m, 0, &hs, &pairs).expect("exact fused");
             assert_eq!(fused, expect, "{tag} fused grouped bits");
             let rows = expert_rows(&m, 0, &hs, &pairs);

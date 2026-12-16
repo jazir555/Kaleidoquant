@@ -9000,18 +9000,14 @@ __device__ __forceinline__ float klsb_fadd(float a, float b) { return __fadd_rn(
 __device__ __forceinline__ float klsb_fmul(float a, float b) { return __fmul_rn(a, b); }
 #endif
 
-// Weight for lane p (element p of the 32-element Q4 group starting at slice-flat element `sflat`).
-__device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const u64* idx, u64 sflat,
-                                              u64 elem_base, u64 block_base, int p) {
-    u64 ge = elem_base + sflat;
-    u64 b = (ge >> 8) - block_base;
-    const u8* rp = rec + idx[b];
+// Each warp walks consecutive groups. Carry the number of preceding escapes so even a
+// sparse escape costs one popcount, without a divergent scan of up to 28 bitmap bytes.
+__device__ __forceinline__ float klsb_group_lane(const u8* qb, const u8* rp, u32 gi, int p, int& prefix) {
     const u8* bmp = rp;
     const u8* lob = rp + 32;
-    u32 gi = (u32)((ge >> 5) & 7u);
     u16 d4 = (u16)qb[0] | ((u16)qb[1] << 8);
     float d = h2f(d4);
-    int qn = (p < 16) ? (qb[2 + p] & 0x0F) : (qb[2 + p - 16] >> 4);
+    int qn = (qb[2 + (p & 15)] >> ((p >> 4) * 4)) & 15;
     u16 anchor = klsb_bf16_ceil_bits(((float)(qn - 8) - 0.5f) * d);
     u32 loff = gi * 32u + (u32)p;
     int delta = lob[loff];
@@ -9019,29 +9015,106 @@ __device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const 
     u16 bits = (u16)((int)anchor + ((delta ^ mask) - mask));
     u32 G = ((u32)bmp[gi * 4] << 24) | ((u32)bmp[gi * 4 + 1] << 16) |
             ((u32)bmp[gi * 4 + 2] << 8) | (u32)bmp[gi * 4 + 3];
+    int base = prefix;
+    prefix += klsb_popc(G);
     if ((G >> (31 - p)) & 1u) {
-        int base = 0;
-        for (int by = 0; by < (int)(gi * 4); by++) base += klsb_popc((unsigned)bmp[by]);
-        int within = (p == 0) ? 0 : klsb_popc(G >> (32 - p));
-        int rank = base + within;
+        int rank = base + klsb_popc(G & ~(0xffffffffu >> p));
         const u8* pl = rp + 288 + 2 * rank;
         bits = (u16)((u16)pl[0] | ((u16)pl[1] << 8));
     }
     return __uint_as_float(((u32)bits) << 16);
 }
 
-// The fixed reference tree over 32 lane accumulators.
-__device__ __forceinline__ float klsb_reduce_tree(const float* p) {
-    float cv[8];
-#pragma unroll
-    for (int k = 0; k < 8; k++) {
-        float a0 = p[k], a1 = p[16 + k], a2 = p[8 + k], a3 = p[24 + k];
-        cv[k] = klsb_fadd(klsb_fadd(a0, a1), klsb_fadd(a2, a3));
+// Subviews and rows can start partway through a record. Count those earlier groups
+// once, then reset at every record boundary. All callers visit the row in order.
+__device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const u64* idx, u64 sflat,
+                                             u64 elem_base, u64 block_base, int p, int g, int& prefix) {
+    u64 ge = elem_base + sflat;
+    const u8* rp = rec + idx[(ge >> 8) - block_base];
+    u32 gi = (u32)((ge >> 5) & 7u);
+    if (!gi) prefix = 0;
+    else if (!g) {
+        for (u32 by = 0; by < gi * 4; by++) prefix += klsb_popc(rp[by]);
     }
-    float g0 = klsb_fadd(cv[0], cv[4]), g1 = klsb_fadd(cv[1], cv[5]);
-    float g2 = klsb_fadd(cv[2], cv[6]), g3 = klsb_fadd(cv[3], cv[7]);
-    return klsb_fadd(klsb_fadd(g0, g2), klsb_fadd(g1, g3));
+    return klsb_group_lane(qb, rp, gi, p, prefix);
 }
+
+// Lane zero sees exactly ((0+16)+(8+24)), then the 4, 2 and 1 folds of the CPU tree.
+// All lanes of this warp must participate even though only lane zero stores the result.
+__device__ __forceinline__ float klsb_reduce_tree(float v) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+        v = klsb_fadd(v, __shfl_xor_sync(0xffffffffu, v, d));
+    return v;
+}
+
+// Decode: one index load for eight groups, with independent loads within a block.
+// Keep the 32 products per group on their own lanes and accumulate in group order.
+__device__ __forceinline__ float klsb_dot_blocks(const u8* q4, const u8* rec, const u64* idx,
+                                                 const float* x, int blocks, int lane) {
+    float acc = 0.0f;
+    for (int b = 0; b < blocks; b++) {
+        const u8* rp = rec + idx[b];
+        int prefix = 0;
+#pragma unroll
+        for (int gi = 0; gi < 8; gi++) {
+            float w = klsb_group_lane(q4 + (size_t)b * 144 + gi * 18, rp, gi, lane, prefix);
+            float xv = klsb_round_f32_to_bf16(x[(size_t)b * 256 + gi * 32 + lane]);
+            acc = klsb_fadd(klsb_fmul(w, xv), acc);
+        }
+    }
+    return klsb_reduce_tree(acc);
+}
+
+#if !STRATA_HIP
+// Reconstruct a dense slice once, before its compressed device buffers are released.
+// One warp per record, with partial records at either end of a subview.
+extern "C" __global__ void klsb_unpack(const u8* q4, const u8* rec, const u64* idx,
+                                       int skip, u64 groups, u16* out) {
+    size_t block = (size_t)blockIdx.x * KLSB_WPB + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (block * 8 >= groups + skip) return;
+    const u8* rp = rec + idx[block];
+    int prefix = 0;
+    for (int gi = 0; gi < 8; gi++) {
+        size_t g = block * 8 + gi;
+        if (g < skip) {
+            for (int j = 0; j < 4; j++) prefix += klsb_popc(rp[gi * 4 + j]);
+            continue;
+        }
+        g -= skip;
+        if (g >= groups) break;
+        float v = klsb_group_lane(q4 + g * 18, rp, gi, lane, prefix);
+        out[g * 32 + lane] = (u16)(__float_as_uint(v) >> 16);
+    }
+}
+
+// BF16 storage only. Conventional float GEMV has a different rounding and reduction order.
+extern "C" __global__ void klsb_bf16(const u16* __restrict__ w, const int* __restrict__ ids,
+                                     const float* __restrict__ x, int xs, float* __restrict__ y,
+                                     int ys, int rows, int cols, float scale, int act) {
+    int i = (int)blockIdx.x * KLSB_WPB + (threadIdx.x >> 5);
+    if (i >= rows) return;
+    int row = ids ? ids[i] : i;
+    if (row < 0) return;
+    int lane = threadIdx.x & 31;
+    const u16* wr = w + (size_t)row * cols;
+    const float* xr = x + (size_t)blockIdx.y * xs;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int c = lane; c < cols; c += 32) {
+        float v = __uint_as_float((u32)wr[c] << 16);
+        acc = klsb_fadd(klsb_fmul(v, klsb_round_f32_to_bf16(xr[c])), acc);
+    }
+    float v = klsb_fmul(klsb_reduce_tree(acc), scale);
+    if (!lane) {
+        float* dst = y + (size_t)blockIdx.y * ys + i;
+        if (act == 0) *dst = v;
+        else if (act == 1) *dst = klsb_fmul(silu(*dst), v);
+        else *dst = klsb_fadd(*dst, v);
+    }
+}
+#endif
 
 // Dense exact matvec/matmul: y[t * y_stride + row] = dot(row, x[t]) * scale, with gemm_q's act 0/1/2.
 // One warp per (row, chunk of KLSB_NTW tokens); each lane owns element `lane` of every 32-element group.
@@ -9050,7 +9123,6 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
                                        const float* __restrict__ x, int x_stride, int nt,
                                        float* __restrict__ y, int y_stride, int rows, int cols,
                                        float scale, int act) {
-    __shared__ float sh[KLSB_WPB * KLSB_NTW * 32];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row = (int)blockIdx.x * KLSB_WPB + warp;
     int t0 = (int)blockIdx.y * KLSB_NTW;
@@ -9062,10 +9134,21 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
     int ng = cols >> 5;
     size_t row_bytes = (size_t)(cols >> 5) * 18;
     const u8* q4row = q4 + (size_t)row * row_bytes;
+    if (nt == 1 && !(cols & 255) && !(elem_base & 255)) {
+        u64 b0 = (elem_base >> 8) - block_base + (u64)row * (cols >> 8);
+        float v = klsb_fmul(klsb_dot_blocks(q4row, rec, idx + b0, x, cols >> 8, lane), scale);
+        if (lane == 0) {
+            if (act == 0) y[row] = v;
+            else if (act == 1) y[row] = klsb_fmul(silu(y[row]), v);
+            else y[row] = klsb_fadd(y[row], v);
+        }
+        return;
+    }
+    int prefix = 0;
     for (int g = 0; g < ng; g++) {
         const u8* qb = q4row + (size_t)g * 18;
         u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
-        float wv = klsb_w_lane(qb, rec, idx, sflat, elem_base, block_base, lane);
+        float wv = klsb_w_lane(qb, rec, idx, sflat, elem_base, block_base, lane, g, prefix);
         size_t xo = (size_t)g * 32 + lane;
 #pragma unroll
         for (int c = 0; c < KLSB_NTW; c++) {
@@ -9076,14 +9159,9 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
             }
         }
     }
-#pragma unroll
-    for (int c = 0; c < KLSB_NTW; c++)
-        if (c < num) sh[(warp * KLSB_NTW + c) * 32 + lane] = acc[c];
-    __syncwarp();
-    if (lane == 0) {
-        for (int c = 0; c < num; c++) {
-            const float* p = sh + (warp * KLSB_NTW + c) * 32;
-            float res = klsb_reduce_tree(p);
+    for (int c = 0; c < num; c++) {
+        float res = klsb_reduce_tree(acc[c]);
+        if (lane == 0) {
             float v = klsb_fmul(res, scale);
             float* yp = y + (size_t)(t0 + c) * (size_t)y_stride + row;
             if (act == 0) *yp = v;
@@ -9100,7 +9178,6 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
                                          const int* __restrict__ ids, const float* __restrict__ x,
                                          int x_stride, int xg, float* __restrict__ y,
                                          int rows, int cols, float scale) {
-    __shared__ float sh[KLSB_WPB * 32];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row = (int)blockIdx.x * KLSB_WPB + warp;
     int j = (int)blockIdx.y;
@@ -9112,22 +9189,23 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
     const u8* rec = rec0 + s;
     const u64* idx = (const u64*)(idx0 + s);
     int ng = cols >> 5;
+    if (!(cols & 255)) {
+        float v = klsb_dot_blocks(q4row, rec, idx + (size_t)row * (cols >> 8), xr, cols >> 8, lane);
+        if (lane == 0) y[(size_t)j * rows + row] = klsb_fmul(v, scale);
+        return;
+    }
     float acc = 0.0f;
+    int prefix = 0;
     for (int g = 0; g < ng; g++) {
         const u8* qb = q4row + (size_t)g * 18;
         u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
-        float wv = klsb_w_lane(qb, rec, idx, sflat, 0, 0, lane);
+        float wv = klsb_w_lane(qb, rec, idx, sflat, 0, 0, lane, g, prefix);
         size_t xo = (size_t)g * 32 + lane;
         float xv = klsb_round_f32_to_bf16(xr[xo]);
         acc = klsb_fadd(klsb_fmul(wv, xv), acc);
     }
-    sh[warp * 32 + lane] = acc;
-    __syncwarp();
-    if (lane == 0) {
-        const float* p = sh + warp * 32;
-        float res = klsb_reduce_tree(p);
-        y[(size_t)j * (size_t)rows + row] = klsb_fmul(res, scale);
-    }
+    float res = klsb_reduce_tree(acc);
+    if (lane == 0) y[(size_t)j * rows + row] = klsb_fmul(res, scale);
 }
 
 // Exact indexed-row GEMV for sidecar-backed heads (MTP/DFlash shortlist): y[t * rows + i] = dot(W[ids[i]], x[t]) * scale.
@@ -9137,7 +9215,6 @@ extern "C" __global__ void klsb_gemv_rows(const u8* __restrict__ q4, const u8* _
                                           const int* __restrict__ ids,
                                           const float* __restrict__ x, int x_stride, int nt,
                                           float* __restrict__ y, int rows, int cols, float scale) {
-    __shared__ float sh[KLSB_WPB * KLSB_NTW * 32];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int i = (int)blockIdx.x * KLSB_WPB + warp;
     int t0 = (int)blockIdx.y * KLSB_NTW;
@@ -9150,10 +9227,11 @@ extern "C" __global__ void klsb_gemv_rows(const u8* __restrict__ q4, const u8* _
     for (int c = 0; c < KLSB_NTW; c++) acc[c] = 0.0f;
     int ng = cols >> 5;
     const u8* q4row = q4 + (size_t)row * (size_t)ng * 18;
+    int prefix = 0;
     for (int g = 0; g < ng; g++) {
         const u8* qb = q4row + (size_t)g * 18;
         u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
-        float wv = klsb_w_lane(qb, rec, idx, sflat, elem_base, block_base, lane);
+        float wv = klsb_w_lane(qb, rec, idx, sflat, elem_base, block_base, lane, g, prefix);
         size_t xo = (size_t)g * 32 + lane;
 #pragma unroll
         for (int c = 0; c < KLSB_NTW; c++) {
@@ -9164,14 +9242,9 @@ extern "C" __global__ void klsb_gemv_rows(const u8* __restrict__ q4, const u8* _
             }
         }
     }
-#pragma unroll
-    for (int c = 0; c < KLSB_NTW; c++)
-        if (c < num) sh[(warp * KLSB_NTW + c) * 32 + lane] = acc[c];
-    __syncwarp();
-    if (lane == 0) {
-        for (int c = 0; c < num; c++) {
-            const float* p = sh + (warp * KLSB_NTW + c) * 32;
-            float res = klsb_reduce_tree(p);
+    for (int c = 0; c < num; c++) {
+        float res = klsb_reduce_tree(acc[c]);
+        if (lane == 0) {
             y[(size_t)(t0 + c) * (size_t)rows + i] = klsb_fmul(res, scale);
         }
     }
@@ -9185,9 +9258,10 @@ extern "C" __global__ void klsb_dequant(const u8* __restrict__ q4, const u8* __r
     if (row >= rows) return;
     int ng = cols >> 5;
     const u8* q4row = q4 + (size_t)row * (size_t)(cols >> 5) * 18;
+    int prefix = 0;
     for (int g = 0; g < ng; g++) {
         u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
-        float wv = klsb_w_lane(q4row + (size_t)g * 18, rec, idx, sflat, elem_base, block_base, lane);
+        float wv = klsb_w_lane(q4row + (size_t)g * 18, rec, idx, sflat, elem_base, block_base, lane, g, prefix);
         out[(size_t)row * (size_t)cols + (size_t)g * 32 + lane] = klsb_fmul(wv, scale);
     }
 }
@@ -9202,7 +9276,6 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
                                              int x_stride, const int* __restrict__ xrow,
                                              float* __restrict__ y, int y_stride,
                                              int rows, int cols, float scale, int act) {
-    __shared__ float sh[KLSB_WPB * KLSB_NTW * 32];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int t = (int)blockIdx.z;
     u64 q4a = tiles[4 * t], reca = tiles[4 * t + 1], idxa = tiles[4 * t + 2], mc = tiles[4 * t + 3];
@@ -9219,10 +9292,11 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
 #pragma unroll
     for (int c = 0; c < KLSB_NTW; c++) acc[c] = 0.0f;
     int ng = cols >> 5;
+    int prefix = 0;
     for (int g = 0; g < ng; g++) {
         const u8* qb = q4row + (size_t)g * 18;
         u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
-        float wv = klsb_w_lane(qb, rec, idx, sflat, 0, 0, lane);
+        float wv = klsb_w_lane(qb, rec, idx, sflat, 0, 0, lane, g, prefix);
         size_t xo = (size_t)g * 32 + lane;
 #pragma unroll
         for (int c = 0; c < KLSB_NTW; c++) {
@@ -9234,14 +9308,9 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
             }
         }
     }
-#pragma unroll
-    for (int c = 0; c < KLSB_NTW; c++)
-        if (c < num) sh[(warp * KLSB_NTW + c) * 32 + lane] = acc[c];
-    __syncwarp();
-    if (lane == 0) {
-        for (int c = 0; c < num; c++) {
-            const float* p = sh + (warp * KLSB_NTW + c) * 32;
-            float res = klsb_reduce_tree(p);
+    for (int c = 0; c < num; c++) {
+        float res = klsb_reduce_tree(acc[c]);
+        if (lane == 0) {
             float v = klsb_fmul(res, scale);
             float* yp = y + (size_t)(m0 + c0 + c) * (size_t)y_stride + row;
             if (act == 0) *yp = v;

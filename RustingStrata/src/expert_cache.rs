@@ -542,7 +542,15 @@ impl ExpertCache {
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
         for &i in &order {
-            for name in MATS { let t = m.w.layer(i / n, name)?.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); }
+            for name in MATS {
+                let t = m.w.layer(i / n, name)?.expert(i % n, n);
+                rs.push((t.data.as_ptr() as usize, t.data.len()));
+                if let Some(ks) = m.klsb_slice(&t)
+                    && let Some(rec) = ks.expert_records(t.rows * t.cols)
+                {
+                    rs.push((rec.as_ptr() as usize, rec.len()));
+                }
+            }
         }
         pre.send(rs);
         // The hottest two thirds leave the page cache once on the card (`drop_cached`): loading a model larger than
@@ -557,6 +565,29 @@ impl ExpertCache {
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
         }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
+        if load && std::env::var("STRATA_KLSB_PRELOAD").as_deref() == Ok("1")
+            && let Some(side) = m.w.g.klsb()
+            && side.expert_cache_free() > 0
+        {
+            // With a saved routing profile, warm the CPU tier in descending
+            // frequency, excluding the matrices already served from VRAM.
+            let mut ids: Vec<_> = (0..self.layers.len() * n).filter(|&i| {
+                self.counts[i] > 0.0 && self.layers[i / n].as_ref().is_some_and(|l| l.table[i % n] < 0)
+            }).collect();
+            ids.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]));
+            let mut hot = Vec::new();
+            let before = side.expert_cache_free();
+            'experts: for i in ids {
+                for name in MATS {
+                    let t = m.w.layer(i / n, name)?.expert(i % n, n);
+                    let Some(ks) = m.klsb_slice(&t) else { continue };
+                    if t.rows * t.cols * 2 > side.expert_cache_free() { break 'experts; }
+                    hot.push(crate::klsb::experts::Matrix::new(ks, t.rows * t.cols));
+                }
+            }
+            crate::say!("KLSB: loading {} MiB of CPU expert weights from the routing profile", (before - side.expert_cache_free()) >> 20);
+            crate::klsb::experts::fill_missing(hot.iter());
+        }
         Ok(())
     }
 

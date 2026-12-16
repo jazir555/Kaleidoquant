@@ -1040,6 +1040,20 @@ impl Engine {
                 self.cache_ram = (room >> 20) as usize;
             }
         }
+        if let Some(side) = m.w.g.klsb() {
+            // Leave room for the GPU driver, other apps and demand-paged weights.
+            let available = memory::available_ram().unwrap_or(0).saturating_sub(6 << 30);
+            let room = self.ram_cap().unwrap_or(u64::MAX)
+                .saturating_sub(m.ram_estimate() as u64)
+                .saturating_sub((self.cache_ram as u64) << 20);
+            let mb = std::env::var("STRATA_KLSB_CACHE_MB").ok()
+                .map(|s| s.parse::<u64>().context("STRATA_KLSB_CACHE_MB must be a whole number of MiB"))
+                .transpose()?.unwrap_or(available >> 20).min(room >> 20);
+            if mb > 0 && m.cfg.n_expert > 0 {
+                side.set_expert_cache((mb << 20) as usize);
+                say!("KLSB: caching exact CPU expert weights on demand, up to {mb} MiB");
+            }
+        }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         if let Some(p) = self.spec_draft_p_min { unsafe { std::env::set_var("STRATA_DFLASH_PMIN", p.to_string()) } }
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new

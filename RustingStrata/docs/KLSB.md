@@ -143,7 +143,59 @@ benchmarks):
 `tools/klsb_parity.py` checks RustingStrata against a reference BF16 run or a
 recorded SHA-256 (see Tooling below).
 
-## RustingStrata real-model measurements
+## Exact decode performance
+
+The GPU kernels in `cuda/kernels.cu` carry each record's escape count across
+its eight Q4 groups. Warp shuffles with offsets 16, 8, 4, 2 and 1 implement
+the same reduction tree as the CPU. Single-token aligned rows read the
+record index once per block.
+
+CUDA unpacks dense KLSB tensors into unscaled BF16 on the device at upload.
+Once conversion completes, it releases the Q4 and record/index buffers for
+that tensor. A dedicated kernel still handles activation rounding, separate
+multiply/add, the reduction tree and final scaling. If the temporary
+allocation fails, the compressed exact path remains active. Set
+`STRATA_KLSB_DENSE=0` to keep all dense tensors compressed. Expert slots on
+the GPU retain their compressed representation.
+
+For CPU expert work, the CLI caches decoded BF16 matrices on demand. Each
+miss still validates the records as it decodes. Cached weights can be used
+across tokens and prompts in the same process. The CPU cache is separate
+from the conversation state cache. Its default budget is available host RAM
+less 6 GiB, capped by the remaining `--max-ram` or `--ram-margin` budget
+after model allocations and `--cache-ram`. The cache grows as matrices are
+used. A matrix that cannot fit takes the streaming exact path.
+
+- `STRATA_KLSB_CACHE_MB` sets the CPU weight budget in MiB within the host
+  cap. Set it to `0` to disable this cache.
+- `STRATA_KLSB_PRELOAD=1` fills the CPU cache at GPU model load using the
+  saved routing profile, skipping experts already on the GPU. This trades
+  startup time for fewer cold reads during generation. It requires a
+  profile and has no effect with `--fixed-experts`.
+
+### Comparing with Unsloth
+
+Run from the RustingStrata directory after a native release build. Pass the
+first shard of the reference GGUF. The benchmark starts with empty routing
+profiles, then reruns each model with its learned profile. These are fresh
+processes, so the in-memory caches start empty on each invocation. The
+operating system can retain file pages between runs. Wall time includes
+model load and any first-run CUDA compilation.
+
+```
+python tools/klsb_speed.py --q4 ../Qwen4-35B-A3B-Q4_0.gguf \
+  --klsb ../Qwen4-35B-A3B-engram.v2.klsb \
+  --reference "../Unsloth reference quant/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+```
+
+Use `--before-bin PATH` to include an earlier RustingStrata build and
+`--profiles DIR` to seed every run from a snapshot of `profile-*.f32`.
+Compare the actual generated token counts as well as tokens/s. The
+reference quant is lossy and can produce different continuations. A change
+in available VRAM can also change the CPU/GPU expert split and hence
+the order in which their contributions are added.
+
+## Earlier RustingStrata real-model measurements
 
 Machine: i7-12700KF (20 threads), 32 GB RAM, RTX 4070 SUPER 12 GB, release
 binary built with `RUSTFLAGS="-C target-cpu=native"` (a generic release build

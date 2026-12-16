@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 
 use crate::gguf::Gguf;
 
+pub(crate) mod experts;
+
 const MAGIC: &[u8; 4] = b"KLSB";
 const VERSION: u32 = 2;
 const HEADER_BYTES: usize = 20;
@@ -1041,6 +1043,7 @@ pub struct Klsb {
     by_name: HashMap<String, usize>,
     path: PathBuf,
     slices: std::sync::RwLock<Vec<SliceRange>>,
+    experts: OnceLock<std::sync::Mutex<experts::Cache>>,
 }
 
 #[derive(Debug)]
@@ -1233,7 +1236,8 @@ impl Klsb {
             by_name.insert(entry.name.clone(), entries.len());
             entries.push(entry);
         }
-        Ok(Self { mmap, entries, by_name, path: path.to_path_buf(), slices: std::sync::RwLock::new(Vec::new()) })
+        Ok(Self { mmap, entries, by_name, path: path.to_path_buf(), slices: std::sync::RwLock::new(Vec::new()),
+            experts: OnceLock::new() })
     }
 
     pub fn len(&self) -> usize {

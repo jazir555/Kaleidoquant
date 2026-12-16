@@ -138,17 +138,19 @@ pub struct GpuTensor {
     pub cols: usize,
     pub ptr: u64,
     pub scale: f32,
-    /// Exact KLSB sidecar for a Q4_0 tensor that matches a sidecar entry (CUDA only).
+    /// Compressed KLSB sidecar for a Q4_0 tensor that matches a sidecar entry.
     pub klsb: Option<KlsbSide>,
+    /// Dense BF16 storage reconstructed at upload. Still requires KLSB's exact dot.
+    pub(crate) klsb_decoded: bool,
     _buf: Buf,
 }
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
-    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, klsb: None, _buf: buf } }
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, klsb: None, klsb_decoded: false, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
     pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
-    pub fn has_klsb(&self) -> bool { self.klsb.is_some() }
+    pub fn has_klsb(&self) -> bool { self.klsb_decoded || self.klsb.is_some() }
 }
 
 /// Values copied to and from device memory as raw bytes.

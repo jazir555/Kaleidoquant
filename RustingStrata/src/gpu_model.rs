@@ -643,7 +643,7 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
     let c = &m.cfg;
     if c.n_vocab <= 65536 || !gpu.supports_gemv_rows() { return Ok(None); }
     let Some(out) = output else { return Ok(None); };
-    if out.ty.float_x() { return Ok(None); }
+    if out.ty.float_x() && !out.has_klsb() { return Ok(None); }
     let Ok(crate::gguf::Value::Arr(arr)) = m.w.g.get("tokenizer.ggml.tokens") else { return Ok(None); };
     if arr.len() != c.n_vocab { return Ok(None); }
 
@@ -4209,7 +4209,7 @@ impl<'a> GpuModel<'a> {
                 g.rms_norm_q(df.x.addr(), ne, dl.post_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, post_res)?;
                 let m_in = conv_prepare(dl.mlp_conv.as_ref(), df.h.addr(), false, true)?;
                 g.batch(&mut || g.gemvq2(&dl.gate, &dl.up, m_in, ne, hq, df.ge.addr(), df.ue.addr(), b_len))?;
-                let dq = if dl.down.ty.float_x() || dl.down.klsb.is_some() {
+                let dq = if dl.down.ty.float_x() || dl.down.has_klsb() {
                     g.swiglu(df.ge.addr(), df.ue.addr(), b_len * dc.n_ff)?;
                     0
                 } else {
@@ -5466,7 +5466,7 @@ impl<'a> GpuModel<'a> {
                             g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), down.cols, r.block, nt)?;
                             self.mv(down, p("ge"), down.cols, p("ye"), ne, nt)?;
                         } else {
-                            let q = if down.klsb.is_some() {
+                            let q = if down.has_klsb() {
                                 g.swiglu(p("ge"), p("ue"), nt * down.cols)?;
                                 0
                             } else {
@@ -5524,7 +5524,7 @@ impl<'a> GpuModel<'a> {
                         },
                     };
                     let sw_shared = |s: &Shared| -> anyhow::Result<u64> {
-                        if s.down.klsb.is_some() {
+                        if s.down.has_klsb() {
                             g.swiglu(p("shg"), p("shu"), nt * c.n_ff_shexp)?;
                             Ok(0)
                         } else {
@@ -5576,7 +5576,7 @@ impl<'a> GpuModel<'a> {
                     // A backend whose batch runs in order (HIP) does the routed and the shared SwiGLU in one launch.
                     let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps() && !md.ty.float_x() && !kl_d
                         && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0
-                        && shared.as_ref().is_some_and(|s| !s.down.ty.float_x() && s.down.klsb.is_none());
+                        && shared.as_ref().is_some_and(|s| !s.down.ty.float_x() && !s.down.has_klsb());
                     g.batch(&mut || {
                         if kl_g || kl_u {
                             if kl_g {

@@ -894,7 +894,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1392,6 +1392,38 @@ impl Gpu {
 
     /// Exact KLSB dense matvec/matmul over a sidecar-backed Q4_0 `GpuTensor`.
     #[allow(clippy::too_many_arguments)]
+    fn klsb_decoded_dot(&self, w: &GpuTensor, ids: u64, rows: usize, nt: usize, x: u64, xs: usize,
+                        y: u64, ys: usize, act: i32) -> anyhow::Result<()> {
+        if nt == 0 || rows == 0 { return Ok(()); }
+        debug_assert!(w.klsb_decoded && w.ty == GgmlType::BF16);
+        for t in (0..nt).step_by(65535) {
+            let grid = (rows.div_ceil(8) as u32, (nt - t).min(65535) as u32);
+            launch!(self, "klsb_bf16", cfg(grid, 256, 0),
+                w.ptr, ids, x + (t * xs * 4) as u64, xs as i32, y + (t * ys * 4) as u64, ys as i32,
+                rows as i32, w.cols as i32, w.scale, act & 3);
+        }
+        crate::backend::klsb_gpu_prof::add_exact_kernel(rows as u64 * w.cols as u64 * nt as u64);
+        Ok(())
+    }
+
+    // Try a transient allocation while the compressed inputs are still live. If it
+    // cannot fit above the VRAM floor the ordinary compressed path remains exact.
+    fn klsb_decode_dense(&self, gt: &mut GpuTensor) -> anyhow::Result<()> {
+        let side = gt.klsb.as_ref().context("KLSB: missing dense sidecar")?;
+        let elems = gt.rows.checked_mul(gt.cols).context("KLSB dense element count overflow")?;
+        let bytes = elems.checked_mul(2).context("KLSB dense byte count overflow")?;
+        let skip = ((side.elem_base % 256) / 32) as usize;
+        let groups = elems / 32;
+        let grid = (groups + skip).div_ceil(8 * 8);
+        let Ok(buf) = self.alloc(bytes) else { return Ok(()) };
+        launch!(self, "klsb_unpack", cfg((grid as u32, 1), 256, 0), gt.ptr, side.rec.addr(),
+            side.idx.addr(), skip as i32, groups as u64, buf.addr());
+        self.sync()?;
+        *gt = GpuTensor::new(GgmlType::BF16, gt.rows, gt.cols, buf).with_scale(gt.scale);
+        gt.klsb_decoded = true;
+        Ok(())
+    }
+
     fn klsb_matvec_side(&self, w: &GpuTensor, side: &KlsbSide, nt: usize, x: u64, x_stride: usize,
                         y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         anyhow::ensure!(w.ty == GgmlType::Q4_0, "klsb exact matvec: weight type {} is not Q4_0", w.ty.name());
@@ -2030,6 +2062,7 @@ impl Backend for Gpu {
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if w.klsb_decoded { return self.klsb_decoded_dot(w, 0, w.rows, n, x, x_stride, y, y_stride, act); }
         if let Some(side) = &w.klsb {
             return self.klsb_matvec_side(w, side, n, x, x_stride, y, y_stride, act);
         }
@@ -2039,7 +2072,7 @@ impl Backend for Gpu {
     fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) }
 
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
-        if w.klsb.is_some() { return Ok(()); }
+        if w.has_klsb() { return Ok(()); }
         let mut q8 = self.q8.lock().unwrap();
         self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
         Ok(())
@@ -2061,10 +2094,14 @@ impl Backend for Gpu {
         let idx_buf = self.klsb_alloc(range.idx.len()).context("klsb: dense sidecar index buffer")?;
         self.htod(&range.idx, &idx_buf, 0)?;
         gt.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base, block_base });
+        if std::env::var("STRATA_KLSB_DENSE").as_deref() != Ok("0") {
+            self.klsb_decode_dense(gt)?;
+        }
         Ok(())
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
+        if w.klsb_decoded { return self.klsb_decoded_dot(w, 0, w.rows, 1, x, w.cols, y, w.rows, 0); }
         if let Some(side) = &w.klsb {
             return self.klsb_matvec_side(w, side, 1, x, w.cols, y, w.rows, 0);
         }
@@ -2079,6 +2116,7 @@ impl Backend for Gpu {
     }
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+        if w.klsb_decoded { return self.klsb_decoded_dot(w, 0, w.rows, nt, x, x_stride, y, y_stride, 0); }
         if let Some(side) = &w.klsb {
             return self.klsb_matvec_side(w, side, nt, x, x_stride, y, y_stride, 0);
         }
@@ -2087,7 +2125,7 @@ impl Backend for Gpu {
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
-        if nt != 1 || !Self::float_ty(a.ty) || a.klsb.is_some() || b.klsb.is_some() || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        if nt != 1 || !Self::float_ty(a.ty) || a.has_klsb() || b.has_klsb() || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
@@ -2097,7 +2135,7 @@ impl Backend for Gpu {
 
     // One launch for both matrices.
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
-        if a.klsb.is_some() || b.klsb.is_some() || a.ty != b.ty || a.cols != b.cols {
+        if a.has_klsb() || b.has_klsb() || a.ty != b.ty || a.cols != b.cols {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
         }
@@ -2183,6 +2221,7 @@ impl Backend for Gpu {
 
     /// `y[t * n_rows + i] = W[ids[i]] x[t]`: gemvn's launch over the rows named by `ids` (i32), four inputs a launch.
     fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
+        if w.klsb_decoded { return self.klsb_decoded_dot(w, ids, n_rows, nt, x, x_stride, y, n_rows, 0); }
         if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
@@ -3460,9 +3499,34 @@ mod tests {
         let sy: Vec<f32> = b.get(&sy_buf, 0, nr).unwrap();
         for i in 0..nr { assert_eq!(sy[i].to_bits(), ry[i].to_bits(), "backend gemv_rows nt=1 i={i}"); }
 
-        // Split-view sidecar through the backend dispatch: elem_base=256, block_base=1, 3x256 view with rebased
-        // records/index.
-        let (eb, vr, vc) = (256u64, 3usize, 256usize);
+        // Compare the dense decode fast path and the cached BF16 path with the
+        // strided compressed result above. Junk xq must never influence either.
+        let mut decoded = w.clone();
+        gpu.klsb_decode_dense(&mut decoded).unwrap();
+        assert!(decoded.klsb_decoded && decoded.has_klsb());
+        let same_bits = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            for (i, (u, v)) in a.iter().zip(b).enumerate() {
+                assert_eq!(u.to_bits(), v.to_bits(), "KLSB result at {i}");
+            }
+        };
+        let dst = b.zeros::<f32>(nt * ys).unwrap();
+        for wt in [&w, &decoded] {
+            b.gemv(wt, x_buf.addr(), dst.addr()).unwrap();
+            same_bits(&b.get::<f32>(&dst, 0, 4).unwrap(), &y[..4]);
+        }
+        b.gemvq(&decoded, x_buf.addr(), xs, junk_xq.addr(), dst.addr(), ys, nt).unwrap();
+        same_bits(&b.get::<f32>(&dst, 0, nt * ys).unwrap(), &y);
+        for act in [1, 2] {
+            b.gemm_dense(&w, nt, x_buf.addr(), xs, y_buf.addr(), ys, act).unwrap();
+            b.gemm_dense(&decoded, nt, x_buf.addr(), xs, dst.addr(), ys, act).unwrap();
+            same_bits(&b.get::<f32>(&dst, 0, nt * ys).unwrap(), &b.get::<f32>(&y_buf, 0, nt * ys).unwrap());
+        }
+        b.gemv_rows_n(&decoded, x_buf.addr(), xs, junk_xq.addr(), rid_buf.addr(), nr, dst.addr(), nt).unwrap();
+        same_bits(&b.get::<f32>(&dst, 0, nt * nr).unwrap(), &ry);
+
+        // A rebased index and partial records on both ends of a split view.
+        let (eb, vr, vc) = (352u64, 3usize, 256usize);
         let vbb = eb / 256;
         let vlast = (eb + (vr * vc) as u64 - 1) / 256;
         let vidx_at = |bl: u64| -> usize { u64::from_le_bytes(idx[bl as usize * 8..bl as usize * 8 + 8].try_into().unwrap()) as usize };
@@ -3484,6 +3548,14 @@ mod tests {
         let vy_buf = b.zeros::<f32>(nt * vids.len()).unwrap();
         b.gemv_rows_n(&wv, vx_buf.addr(), vc, 0, vids_buf.addr(), vids.len(), vy_buf.addr(), nt).unwrap();
         let vy: Vec<f32> = b.get(&vy_buf, 0, nt * vids.len()).unwrap();
+        gpu.klsb_decode_dense(&mut wv).unwrap();
+        assert!(wv.klsb_decoded);
+        let unscaled = b.zeros::<f32>(vr * vc).unwrap();
+        b.dequant(&wv, vr, unscaled.addr()).unwrap();
+        let want: Vec<f32> = weights[eb as usize..eb as usize + vr * vc].iter().map(|w| w * 0.75).collect();
+        same_bits(&b.get::<f32>(&unscaled, 0, vr * vc).unwrap(), &want);
+        b.gemv_rows_n(&wv, vx_buf.addr(), vc, 0, vids_buf.addr(), vids.len(), dst.addr(), nt).unwrap();
+        same_bits(&b.get::<f32>(&dst, 0, nt * vids.len()).unwrap(), &vy);
         for t in 0..nt {
             let xr = crate::klsb::bf16_round_vec(&vx[t * vc..(t + 1) * vc]);
             for i in 0..vids.len() {

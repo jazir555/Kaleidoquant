@@ -192,7 +192,15 @@ impl CpuWorker {
                         // Gate and up first: they are read first.
                         let rs: Vec<_> = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
                             .filter_map(|s| m.w.layer(il, s).ok())
-                            .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
+                            .flat_map(|t| missed.iter().filter_map(move |&e| {
+                                let mat = t.expert(e, m.cfg.n_expert);
+                                // Reading the Q4 mapping again for cached BF16 matrices
+                                // competes with genuine misses for the OS page cache.
+                                if m.klsb_slice(&mat).is_some_and(|ks| ks.expert_cached(mat.rows * mat.cols)) {
+                                    return None;
+                                }
+                                Some((mat.data.as_ptr() as usize, mat.data.len()))
+                            }).collect::<Vec<_>>())
                             .collect();
                         // A verify of more than two tokens reads many experts: queueing all their reads before the
                         // compute threads fault on them reads a cold drive about twice as fast as racing them (the
