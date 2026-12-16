@@ -112,24 +112,17 @@ pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, nam
                                     n_expert: usize, dst: &Buf, idx_off: usize, rec_off: usize) -> anyhow::Result<()> {
     let whole = m.w.layer(il, name)?;
     let ks = m.klsb_slice(&whole).with_context(|| format!("klsb: sidecar slice missing for blk.{il}.{name}"))?;
-    let elems = (mat.rows as u64) * (mat.cols as u64);
-    let blocks = (elems / 256) as u64;
-    let b0 = (ks.elem_base + e as u64 * elems) / 256;
+    let elems = (mat.rows as u64).checked_mul(mat.cols as u64).context("klsb: expert matrix size overflow")?;
+    anyhow::ensure!(elems > 0 && elems % 256 == 0 && ks.elem_base == 0,
+        "klsb: expert {} of blk.{il}.{name} geometry mismatch (elems {elems}, sidecar base {})", e, ks.elem_base);
+    let blocks = elems / 256;
+    let b0 = e as u64 * blocks;
     anyhow::ensure!(e < n_expert && mat.side_blocks as u64 == blocks, "klsb: expert {e} geometry mismatch");
-    let idx = ks.klsb.idx_slice(ks.entry).context("klsb: expert index slice unavailable")?;
-    let start = klsb_idx_at(idx, b0)?;
-    let end = if b0 + blocks < ks.entry.nblocks { klsb_idx_at(idx, b0 + blocks)? } else { ks.entry.rec_bytes };
-    anyhow::ensure!(start <= end && end <= ks.entry.rec_bytes, "klsb: expert record range out of bounds");
-    let rec_all = ks.klsb.rec_slice(ks.entry).context("klsb: expert record slice unavailable")?;
-    let rs = usize::try_from(start).context("klsb: record offset overflow")?;
-    let re = usize::try_from(end).context("klsb: record end overflow")?;
-    let rec = rec_all.get(rs..re).context("klsb: expert record slice out of range")?;
+    let range = ks.klsb.validated_block_range(ks.entry, b0, blocks)
+        .with_context(|| format!("klsb: malformed sidecar for expert {e} of blk.{il}.{name} (blocks {b0}..{})", b0 + blocks))?;
+    let rec = range.rec;
+    let idx_buf = range.idx;
     anyhow::ensure!(rec.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds capacity {}", rec.len(), mat.side_rec_cap);
-    let mut idx_buf = Vec::with_capacity(mat.side_blocks * 8);
-    for i in 0..blocks {
-        let v = klsb_idx_at(idx, b0 + i)?.checked_sub(start).context("klsb: expert index below record base")?;
-        idx_buf.extend_from_slice(&v.to_le_bytes());
-    }
     anyhow::ensure!(idx_buf.len() <= mat.side_idx_bytes, "klsb: expert index exceeds capacity");
     anyhow::ensure!(rec_off.checked_add(rec.len()).is_some_and(|e| e <= dst.len()), "klsb: expert record exceeds destination buffer");
     anyhow::ensure!(idx_off.checked_add(idx_buf.len()).is_some_and(|e| e <= dst.len()), "klsb: expert index exceeds destination buffer");
@@ -1343,5 +1336,77 @@ mod tests {
         c.blend_prompt(true);
         let s: f32 = c.counts.iter().sum();
         assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
+    }
+
+    #[test]
+    fn upload_klsb_expert_validates_slab_range_and_rejects_malformed_sidecar() {
+        let dir = std::env::temp_dir().join(format!("strata-ec-klsb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let kpath = dir.join("model.klsb");
+        crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, 128, 128, 2, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+        crate::cpu_moe::klsb_test_util::write_klsb_for_q4(
+            &kpath, &g, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"],
+        );
+        g.attach_klsb(&kpath).unwrap();
+        let m = Model::load(&g).unwrap();
+        let name = MATS[0];
+        let entry_name = "blk.0.ffn_gate_exps.weight";
+        let t = m.w.layer(0, name).unwrap().expert(0, 2);
+        assert_eq!(t.ty, GgmlType::Q4_0);
+        let mut mat = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off: 0, bytes: t.data.len(), scale: t.scale, ..MAT_EMPTY };
+        let need = klsb_side_need(&m, 0, name, &mat, 2).unwrap().expect("sidecar-backed experts");
+        mat.side_idx_bytes = need.idx_bytes;
+        mat.side_rec_cap = need.rec_cap;
+        mat.side_blocks = need.blocks;
+        mat.side_idx_off = 0;
+        mat.side_rec_off = need.idx_bytes;
+        let dst = Buf::new(0x10000, 1 << 20, ());
+        let stub = StubPin::new(|_| Ok(false), vec![]);
+        upload_klsb_expert_at(&m, &stub, 0, name, &mat, 0, 2, &dst, 0, need.idx_bytes).unwrap();
+        upload_klsb_expert_at(&m, &stub, 0, name, &mat, 1, 2, &dst, 0, need.idx_bytes).unwrap();
+
+        let raw = std::fs::read(&kpath).unwrap();
+        let k = g.klsb().unwrap();
+        let e = k.get(entry_name).unwrap();
+        let blocks = need.blocks as u64;
+        let idx_at = |b: u64| {
+            let off = e.idx_off as usize + b as usize * 8;
+            u64::from_le_bytes(raw[off..off + 8].try_into().unwrap())
+        };
+
+        let mut bad = raw.clone();
+        bad[e.rec_off as usize] ^= 1;
+        let bad_path = dir.join("bad-framing.klsb");
+        std::fs::write(&bad_path, &bad).unwrap();
+        let mut gb = crate::gguf::Gguf::open_plain(&path).unwrap();
+        gb.attach_klsb(&bad_path).unwrap();
+        let mb = Model::load(&gb).unwrap();
+        let err = upload_klsb_expert_at(&mb, &stub, 0, name, &mat, 0, 2, &dst, 0, need.idx_bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("malformed record framing") && msg.contains(entry_name), "{msg}");
+
+        let first_idx = idx_at(blocks);
+        let mut bad = raw;
+        let at = e.idx_off as usize + (blocks + 1) as usize * 8;
+        bad[at..at + 8].copy_from_slice(&first_idx.to_le_bytes());
+        let bad_path = dir.join("bad-index.klsb");
+        std::fs::write(&bad_path, &bad).unwrap();
+        let mut gb2 = crate::gguf::Gguf::open_plain(&path).unwrap();
+        gb2.attach_klsb(&bad_path).unwrap();
+        let mb2 = Model::load(&gb2).unwrap();
+        let err = upload_klsb_expert_at(&mb2, &stub, 0, name, &mat, 1, 2, &dst, 0, need.idx_bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("malformed") && msg.contains(entry_name), "{msg}");
+
+        drop(mb2);
+        drop(gb2);
+        drop(mb);
+        drop(gb);
+        drop(m);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

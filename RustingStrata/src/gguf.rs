@@ -1688,20 +1688,24 @@ mod tests {
         b.extend(0u64.to_le_bytes());
         let entry_len = 2 + 1 + 1 + 8 + 2 * 8 + 5 * 8 + 8 + name.len();
         let data_off = 20 + entry_len;
+        let rec_off = data_off.next_multiple_of(8);
+        let rec_bytes = 288u64;
+        let idx_off = (rec_off as u64 + rec_bytes).next_multiple_of(8);
         b.extend((name.len() as u16).to_le_bytes());
         b.push(2);
         b.push(0);
         b.extend(32u64.to_le_bytes());
         for d in dims { b.extend(d.to_le_bytes()); }
-        b.extend((data_off as u64).to_le_bytes());
-        b.extend((data_off as u64).to_le_bytes());
+        b.extend((rec_off as u64).to_le_bytes());
+        b.extend(idx_off.to_le_bytes());
         b.extend(0u64.to_le_bytes());
         b.extend(0u64.to_le_bytes());
-        b.extend(0u64.to_le_bytes());
+        b.extend(rec_bytes.to_le_bytes());
         b.extend(0u64.to_le_bytes());
         b.extend(name);
         assert_eq!(b.len(), data_off);
-        b.extend([0u8; 8]);
+        b.resize(rec_off + rec_bytes as usize, 0);
+        b.resize(idx_off as usize + 8, 0);
         std::fs::write(path, &b).unwrap();
     }
 

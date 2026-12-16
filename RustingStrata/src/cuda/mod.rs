@@ -2051,40 +2051,15 @@ impl Backend for Gpu {
 
     fn attach_klsb(&self, gt: &mut GpuTensor, ks: &crate::klsb::KlsbSlice<'_>) -> anyhow::Result<()> {
         if gt.ty != GgmlType::Q4_0 || gt.rows == 0 || gt.cols == 0 { return Ok(()); }
-        let elems = (gt.rows as u64).checked_mul(gt.cols as u64).context("KLSB tensor element count overflow")?;
-        anyhow::ensure!(elems % 32 == 0, "klsb: tensor slice has {elems} elements, not a multiple of 32");
         let e = ks.entry;
         let elem_base = ks.elem_base;
-        anyhow::ensure!(elem_base % 32 == 0, "klsb: sidecar slice base {elem_base} is not a multiple of 32");
-        let last_elem = elem_base.checked_add(elems - 1).context("klsb: sidecar slice range overflow")?;
-        let last_block = last_elem / 256;
-        let block_base = elem_base / 256;
-        anyhow::ensure!(last_block < e.nblocks, "klsb: tensor slice blocks {block_base}..={last_block} outside entry {} ({} blocks)", e.name, e.nblocks);
-        let nblocks = last_block - block_base + 1;
-        let idx_all = ks.klsb.idx_slice(e).context("klsb: entry index slice unavailable")?;
-        let idx_at = |b: u64| -> anyhow::Result<u64> {
-            let at = usize::try_from(b).ok().and_then(|b| b.checked_mul(8)).context("klsb: index offset overflow")?;
-            let bytes = idx_all.get(at..at.checked_add(8).context("klsb: index offset overflow")?).context("klsb: index block out of range")?;
-            Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
-        };
-        let rec_start = idx_at(block_base)?;
-        let rec_end = if last_block + 1 < e.nblocks { idx_at(last_block + 1)? } else { e.rec_bytes };
-        anyhow::ensure!(rec_start <= rec_end && rec_end <= e.rec_bytes,
-            "klsb: entry {} record range {rec_start}..{rec_end} outside rec_bytes {}", e.name, e.rec_bytes);
-        let rec_all = ks.klsb.rec_slice(e).context("klsb: entry record slice unavailable")?;
-        let rs = usize::try_from(rec_start).context("klsb: record offset overflow")?;
-        let re = usize::try_from(rec_end).context("klsb: record end overflow")?;
-        let rec_host = rec_all.get(rs..re).context("klsb: record slice out of range")?;
-        let mut idx_host = Vec::with_capacity(nblocks as usize * 8);
-        for b in 0..nblocks {
-            let v = idx_at(block_base + b)?.checked_sub(rec_start).context("klsb: index below record base")?;
-            idx_host.extend_from_slice(&v.to_le_bytes());
-        }
-        crate::backend::klsb_gpu_prof::add_sidecar_upload(rec_host.len() + idx_host.len());
-        let rec_buf = self.klsb_alloc(rec_host.len()).context("klsb: dense sidecar record buffer")?;
-        self.htod(rec_host, &rec_buf, 0)?;
-        let idx_buf = self.klsb_alloc(idx_host.len()).context("klsb: dense sidecar index buffer")?;
-        self.htod(&idx_host, &idx_buf, 0)?;
+        let (block_base, nblocks) = crate::backend::klsb_slice_geometry(ks, gt.rows, gt.cols)?;
+        let range = ks.klsb.validated_block_range(e, block_base, nblocks)?;
+        crate::backend::klsb_gpu_prof::add_sidecar_upload(range.rec.len() + range.idx.len());
+        let rec_buf = self.klsb_alloc(range.rec.len()).context("klsb: dense sidecar record buffer")?;
+        self.htod(range.rec, &rec_buf, 0)?;
+        let idx_buf = self.klsb_alloc(range.idx.len()).context("klsb: dense sidecar index buffer")?;
+        self.htod(&range.idx, &idx_buf, 0)?;
         gt.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base, block_base });
         Ok(())
     }

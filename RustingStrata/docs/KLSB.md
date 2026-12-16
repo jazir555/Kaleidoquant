@@ -13,11 +13,32 @@ rustingstrata generate --model Qwen4-35B-A3B-Q4_0.gguf \
   --klsb Qwen4-35B-A3B-engram.v2.klsb --prompt "The capital of France is" -n 64 --temp 0
 ```
 
-`KALEIDOSCOPE_KLSB=<path>` does the same as `--klsb`. The sidecar is validated
-against the GGUF at load: every sidecar entry must name a Q4_0 tensor with
-matching dims/element count and in-bounds, well-framed records/indices. Subset
-sidecars are accepted (unlisted Q4_0 tensors keep their ordinary kernels), so
-`klsb_tool build --only` output loads and validates directly.
+`KALEIDOSCOPE_KLSB=<path>` does the same as `--klsb`. Default load-time
+validation is O(entries) and metadata/structural only: every sidecar entry must
+name a Q4_0 tensor with matching dims, element count, block count and byte
+length, with in-bounds, overflow-checked index/record ranges. It does not scan
+records or index entries and completes in milliseconds even on the full 73.8 GB
+Qwen4 sidecar. Subset sidecars are accepted (unlisted Q4_0 tensors keep their
+ordinary kernels), so `klsb_tool build --only` output loads and validates
+directly.
+
+Malformed per-block data cannot produce wrong values silently: on CPU every
+block actually accessed validates exact v2 index consistency/contiguity, bounds
+and record framing (`record_len == 288 + 2 * popcount(bmp)`) and panics with
+tensor/block/offset context instead of falling back to zeros; on GPU the exact
+block range being uploaded is validated from the bytes already being copied
+(dense `attach_klsb`/`klsb_host_side` and expert pool/staging uploads), failing
+with context before any kernel can read it. Only genuinely unsupported
+shapes/architectures take the scalar fallback. `Klsb::validate_metadata_against`
+is the metadata-only helper.
+
+Complete eager validation remains available explicitly: `klsb_tool verify`
+streams full Q4/BF16/sidecar verification, `Klsb::validate_deep_against`
+streams every `u64` index entry (strict v2 contiguous layout: `idx[0] == 0`,
+`idx[b+1] == idx[b] + record_len`, final end `== rec_bytes`) and every record
+bitmap, and `KLSB_FULL_VALIDATE=1` selects that eager full scan at load. The
+full scan is optional and costs about 106 s cold on the 73.8 GB Qwen4 sidecar
+on the development machine; it is not run by default.
 `rustingstrata generate` has no `--greedy` flag; `--temp 0` is greedy.
 
 ## Semantics
@@ -45,18 +66,24 @@ sidecars are accepted (unlisted Q4_0 tensors keep their ordinary kernels), so
   `per_layer_token_embd` (embedding/PLE), exact MoE paths for all CPU expert
   wrappers (`experts`, `expert_rows*`, `DecodeExpertScratch`,
   `MultiExpertScratch`). This overrides the Q8_K/FMA `--fast-cpu` kernels when
-  a sidecar entry is present.
-- CUDA (`src/cuda/kernels.cu`, `src/cuda/mod.rs`, `src/expert_cache.rs`,
-  `src/gpu_model.rs`, `src/gpu_model/prefill.rs`): `klsb_matvec` (dense
-  GEMV/GEMM and `act` 0/1/2), `klsb_moe_gemv` (expert decode, slot-addressed
-  with per-slot sidecar index and record sections in the expert pools),
-  `klsb_dequant`. Dense sidecar buffers are uploaded per tensor (mapped host
-  fallback if VRAM/margin refuses them). Sidecar-backed dense SwiGLU writes
-  f32 activations instead of quantized ones. KLSB expert prefill is routed to
-  the CPU exact path. Mapped experts / host-share are disabled when KLSB is
-  active on CUDA.
-- Non-CUDA backends (Vulkan/HIP) have no exact path and warn once when a KLSB
-  sidecar is attached; the ordinary Q4_0 kernels run.
+  a sidecar entry is present. Fused single/batched row-dot helpers decode each
+  row once across tokens without a row-buffer round trip.
+- CUDA/HIP/Vulkan (`src/cuda/kernels.cu`, `cuda/mod.rs`, `hip/mod.rs`,
+  `vulkan/mod.rs`, `vulkan/shaders/klsb*.comp`, `expert_cache.rs`,
+  `gpu_model.rs`, `gpu_model/prefill.rs`): `klsb_matvec` (dense GEMV/GEMM and
+  `act` 0/1/2), `klsb_gemv_rows` (indexed/shortlist rows), `klsb_moe_gemv`
+  (expert decode, slot-addressed with per-slot sidecar index and record
+  sections in the expert pools), `klsb_gemm_grouped` (exact grouped MoE
+  prefill), `klsb_dequant`. Dense sidecar buffers are uploaded per tensor
+  (mapped host fallback if VRAM/margin refuses them). Sidecar-backed dense
+  SwiGLU writes f32 activations instead of quantized ones. Mapped experts /
+  host-share are disabled when KLSB is active. CUDA/HIP compile the KLSB
+  kernels from `kernels.cu` (`STRATA_HIP` guards); Vulkan uses dedicated
+  GLSL compute shaders with `NoContraction` and committed SPIR-V. HIP runtime
+  is not exercised on NVIDIA-only machines; Vulkan exact kernels are validated
+  on NVIDIA Vulkan, with AMD/Intel driver behavior untested.
+- Non-CUDA/HIP/Vulkan backends fall back to the ordinary Q4_0 kernels and warn
+  once when a KLSB sidecar is attached.
 
 ## Canonical validation reference
 
@@ -92,20 +119,53 @@ cargo test --lib gpu_model::prefill::tests
 Avoid unfiltered `cargo test --lib`: pre-existing CUDA/NVRTC/GPU tests are slow
 (a full NVRTC source compile test can take minutes).
 
+The real-sidecar test (`KLSB_PATH=...`) calls default `validate_against` and
+asserts it completes quickly (milliseconds, no deep scan); set
+`KLSB_FULL_VALIDATE=1` to opt into the complete deep validation there (and for
+load-time eager full validation generally).
+
+AVX-512 runtime coverage: the AVX-512 kernels (fused single-token sidecar dot,
+plain/flags single- and two-token row dots, safe accumulate, and batched/
+indexed/stride matvec/matmul dispatch) are exercised on non-AVX-512 hosts
+under Intel SDE 10.13.1 (Windows kit `sde.exe`, no install needed):
+
+```
+KLSB_REQUIRE_AVX512=1 sde.exe -spr -- <test-exe> klsb::tests:: --test-threads=1
+```
+
+(`<test-exe>` is the `cargo test --lib klsb --no-run` binary; the test prints
+`KLSB AVX-512 runtime path active` and checks AVX-512 results bit-identically
+against AVX2/scalar, with the existing NaN-payload caveat. `-spr` emulates an
+AVX-512-capable CPU; the requirement env makes the test fail rather than skip
+if feature detection is false.)
+
 ## Costs / limits
 
+- Validation: default load is O(entries) metadata only (milliseconds on the
+  73.8 GB Qwen4 sidecar). CPU block checks and GPU upload-range validation are
+  lazy and piggyback on bytes already read/copied; eager full scan is explicit
+  (`KLSB_FULL_VALIDATE=1` or `validate_deep_against`, ~106 s cold on 73.8 GB),
+  and `klsb_tool verify` remains the full streaming verifier.
 - Expert sidecar pool per slot adds the record slice (~2.3x record bytes) plus
   8 B per 256 elements of index, so fewer experts fit in VRAM.
 - Expert matrices need a positive multiple of 256 elements.
-- Exact CPU path is correctness-first: on x86_64 it uses AVX2 fast paths
-  (split-byte anchor LUT, cached record reconstruction, fused decode-and-dot,
-  batched multi-token fused decode-once-per-row helpers for dense matmul and MoE
-  groups, BF16 activation rounding, 32-block-ahead sidecar/Q4 prefetch) with scalar fallbacks;
-  other targets use the scalar path. No RustingStrata speed numbers are claimed
+- Exact CPU path: on x86_64 it uses AVX2 fast paths (split anchor LUT,
+  branchless escape gather, fused decode-and-dot, batched multi-token fused
+  helpers, subnormal-safe accumulation, BF16 activation rounding, 32-block
+  prefetch) with scalar fallbacks, and a runtime-gated AVX-512 path
+  (AVX2/AVX-512 bit-parity exercised under Intel SDE on this non-AVX-512
+  host). Other targets use scalar. No RustingStrata speed numbers are claimed
   here; parent C/llama.cpp measurements are attributed in
   [KLSB_FORMAT.md](KLSB_FORMAT.md) §6.
-- KLSB expert prefill runs on CPU; GPU exact prefill uses the warp kernel
-  re-reading weights per 8-token chunk.
+- KLSB routed-expert prefill runs on GPU with the exact grouped kernel when
+  `supports_klsb_grouped()` holds (CUDA/HIP/Vulkan); mixed sidecar layers,
+  grouped backends not supporting it, or low-VRAM cases fall back to the CPU
+  exact path. Early GPU staging of sidecar sections is enabled where the
+  backend overlaps copies.
+- Vulkan KLSB SPIR-V was generated with a newer `glslc` (MSYS2 shaderc) than
+  the pre-existing 84 committed SPVs, which were left untouched;
+  `tests/backend.rs` `spirv_is_fresh` requires matching the original
+  project glslc version for a clean byte-for-byte regeneration.
 - Sidecar format is v2 only at runtime (`Klsb::open` rejects other versions).
   The parent `kaleido_accel.c` currently contains experimental v3
   magnitude/bits-space delta code; its artifacts are not accepted by

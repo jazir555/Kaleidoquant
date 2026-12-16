@@ -186,7 +186,26 @@ required: the largest tensor (`per_layer_token_embd.weight`, 20.48 Gelem) has
 a ~26.4 GB record stream. A record's length is
 `idx[b+1] - idx[b]` (or `rec_bytes - idx[b]` for the last block), so it must
 equal `288 + 2 * popcount(bmp)`. `idx[0] = 0`, offsets are monotonic, and
-`idx[n_blocks]` is implicitly `rec_bytes`.
+`idx[n_blocks]` is implicitly `rec_bytes`. Because records are tightly packed
+with no padding inside the stream, validation enforces the stronger contiguous
+form: `idx[b+1] == idx[b] + record_len(b)` for every block and the last record
+ends exactly at `rec_bytes`.
+
+Validation is lazy and zero-cost by default. Load-time `validate_against` is
+O(entries) metadata/structural only (header/entries, Q4_0 tensor name/dims/
+element/block/byte-length match, index/record ranges, bounds and overflow;
+subset sidecars allowed), completing in milliseconds on the 73.8 GB Qwen4
+sidecar. Runtime CPU access resolves each accessed block with the same exact
+index/contiguity/bounds/framing checks and panics with tensor/block/offset
+context on malformed data instead of falling back to zero reconstruction. GPU
+host uploads validate each exact block range they slice (dense `attach_klsb`/
+`klsb_host_side` and expert pool/staging uploads) on the bytes already being
+read, returning a clear error before any kernel can use malformed records. The
+complete eager scan of every block is explicit only:
+`Klsb::validate_deep_against` / `KLSB_FULL_VALIDATE=1` (about 106 s cold on the
+73.8 GB sidecar; optional), and `klsb_tool verify` streams full verification.
+`Klsb::validate_metadata_against` exposes the metadata-only check for tests and
+tools.
 
 Alignment and ordering rules used by the writer (`src/bin/klsb_tool.rs`):
 
@@ -360,19 +379,22 @@ unaccepted on-disk variant mentioned in §1.
 - **Tensor slices:** row sub-views (`attn_qkv_gate`, `hc_*_down_inject`,
   expert slices) resolve their flat `elem_base` through `Klsb::match_slice`;
   slice boundaries must align to Q4_0 rows.
-- **CUDA** (`src/cuda/kernels.cu`, `src/cuda/mod.rs`, `src/expert_cache.rs`,
-  `src/gpu_model.rs`, `src/gpu_model/prefill.rs`): `klsb_matvec` for dense
-  GEMV/GEMM (`act` 0/1/2), `klsb_moe_gemv` for expert decode (slot-addressed
-  with per-slot sidecar index and record sections in the expert pools), and
-  `klsb_dequant`. Dense sidecar buffers are uploaded per tensor (mapped host
-  fallback if VRAM/margin refuses them). Sidecar-backed dense SwiGLU writes
-  f32 activations. KLSB expert prefill is routed to the CPU exact path; GPU
-  exact prefill uses the warp kernel re-reading weights per 8-token chunk.
-  Mapped experts / host-share are disabled while KLSB is active on CUDA.
-- **Non-CUDA backends** (Vulkan/HIP) have no exact KLSB kernel path: they warn
-  once when a sidecar is attached and continue with the ordinary Q4_0 kernels.
-  Alternate forward engines that upload `GpuTensor` outside `GpuModel`
-  (DeepSeek/Inkling/Vision helpers) do not attach dense sidecars.
+- **CUDA/HIP/Vulkan** (`src/cuda/kernels.cu`, `cuda/mod.rs`, `hip/mod.rs`,
+  `vulkan/mod.rs`, `vulkan/shaders/klsb*.comp`, `expert_cache.rs`,
+  `gpu_model.rs`, `gpu_model/prefill.rs`): `klsb_matvec` for dense GEMV/GEMM
+  (`act` 0/1/2), `klsb_gemv_rows` for indexed/shortlist rows, `klsb_moe_gemv`
+  for expert decode (slot-addressed with per-slot sidecar index and record
+  sections in the expert pools), `klsb_gemm_grouped` for exact grouped MoE
+  prefill, and `klsb_dequant`. Dense sidecar buffers are uploaded per tensor
+  (mapped host fallback if VRAM/margin refuses them). Sidecar-backed dense
+  SwiGLU writes f32 activations. Routed KLSB expert prefill runs on GPU exact
+  when `supports_klsb_grouped()` holds (CUDA/HIP/Vulkan); mixed layers,
+  non-grouped backends, or low-VRAM cases fall back to CPU exact. Mapped
+  experts / host-share are disabled while KLSB is active.
+- **Other backends** warn once when a sidecar is attached and continue with
+  the ordinary Q4_0 kernels. Alternate forward engines that upload `GpuTensor`
+  outside `GpuModel` (DeepSeek/Inkling/Vision helpers) do not attach dense
+  sidecars.
 - **Parent runtime (historical):** the patched llama.cpp runtime swaps
   `GGML_TYPE_Q4_0` `vec_dot` for `ggml_vec_dot_q4_0_klsb` when
   `KALEIDOSCOPE_KLSB=<file>` is set, forces repacking off (raw Q4 blocks are

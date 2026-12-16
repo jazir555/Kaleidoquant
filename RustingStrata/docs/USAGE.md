@@ -163,8 +163,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `--fast-cpu`: on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s against 2.5 tok/s on Vulkan. Greedy
   text can differ from the CPU reference at a near tie.
-- DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore `--fast-cpu`. Models with multiple PLE layers and
-  SenseNova-Loop (`sensenova_loop`) prefill token by token.
+- DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore `--fast-cpu`. Batched CPU prefill and speculative
+  verify also cover multi-PLE Qwen4 models and SenseNova-Loop (`sensenova_loop`) mHC: matrices read their rows once
+  per chunk, while the shared PLE history spans run token-major so the bits stay identical to `step`.
 - Q1_0, PQ2_0, Q8_1, Q8_K and MXFP4 files run only on the CPU. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
   at load: 34/28 of the file's size in RAM, 6.3 GB for the 27B.
 - `--ple`: a model file with no table (`per_layer_token_embd.weight`, a `-noPLE` file) takes the one `.gguf` next to
@@ -388,7 +389,12 @@ flags work with the Qwen-family models only.
   `--spec-default --spec-ngram-mod-n-min 8 --spec-ngram-mod-n-max 24 --spec-ngram-mod-n-match 8`. `n_min 4` regressed
   to 0.7 t/s there, so tune per workload. Explicit `--spec-type` wins over `--spec-default`'s automatic `ngram-mod`
   when another type is named; explicit `--spec-ngram-mod-*` flags override the defaults.
-- The CPU runner does not speculate: `--spec-*` drafts need `--gpu` (Inkling 2 also shares the GPU-only rule).
+- The CPU runner speculates as well: `--spec-type`, `--spec-default`, `--spec-ngram-*`, `--spec-draft-n-max` and
+  `--lookup-cache-*` drive the same `NgramDrafter`. It runs when the sampler is unconstrained (no grammar or
+  `logit_bias`) and not under `--parallel`; greedy (`temp 0`) and sampled (`temp > 0`, exact speculative sampling via
+  the sampler) both work, drafts are capped by the request's remaining token budget, and a verify keeps the accepted
+  prefix and rolls back the rest. MTP, DFlash/DSpark and standalone draft models remain GPU-only (Inkling 2 also
+  shares the GPU-only drafting rule).
 - Auxiliary GGUFs (`--mtp-model`, `--draft-model`, mmproj) open without attaching `--klsb`/`KALEIDOSCOPE_KLSB`; the
   sidecar belongs to the target model only.
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
@@ -713,7 +719,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_VK_F16_TRUNC=1` | Only `tests/kernels.rs` reads this. It makes the reference round f16 values toward zero for Vulkan drivers that do so. Any value enables it, including `0`. Unset it to turn it off. It has no effect on inference. |
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
-| `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
+| `STRATA_CPU_PREFILL_CHUNK` | Tokens per CPU prefill/verify chunk (default 32; also the batch size of CPU N-gram speculative verify). |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |

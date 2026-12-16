@@ -106,6 +106,31 @@ pub struct KlsbSide {
     pub block_base: u64,
 }
 
+/// Geometry of the sidecar blocks a dense GPU tensor slice covers: `(block_base, block_count)`.
+pub fn klsb_slice_geometry(ks: &crate::klsb::KlsbSlice<'_>, rows: usize, cols: usize) -> anyhow::Result<(u64, u64)> {
+    use anyhow::Context as _;
+    let elems = (rows as u64).checked_mul(cols as u64).context("KLSB tensor element count overflow")?;
+    anyhow::ensure!(elems > 0, "klsb: tensor slice is empty");
+    anyhow::ensure!(elems % 32 == 0, "klsb: tensor slice has {elems} elements, not a multiple of 32");
+    let e = ks.entry;
+    let elem_base = ks.elem_base;
+    anyhow::ensure!(elem_base % 32 == 0, "klsb: sidecar slice base {elem_base} is not a multiple of 32");
+    let last_elem = elem_base.checked_add(elems - 1).context("klsb: sidecar slice range overflow")?;
+    anyhow::ensure!(
+        last_elem < e.n_elems,
+        "klsb: tensor slice elements {elem_base}..={last_elem} outside entry {} ({} elements)",
+        e.name, e.n_elems
+    );
+    let block_base = elem_base / 256;
+    let last_block = last_elem / 256;
+    anyhow::ensure!(
+        last_block < e.nblocks,
+        "klsb: tensor slice blocks {block_base}..={last_block} outside entry {} ({} blocks)",
+        e.name, e.nblocks
+    );
+    Ok((block_base, last_block - block_base + 1))
+}
+
 #[derive(Clone)]
 pub struct GpuTensor {
     pub ty: GgmlType,

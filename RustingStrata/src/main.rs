@@ -488,18 +488,91 @@ struct Hosting {
     slot_save_path: Option<PathBuf>,
 }
 
+/// CPU runner state: the reference model, its sequence state, and optional N-gram speculative drafting
+/// (`--spec-*` works on the CPU runner when the sampler is unconstrained; MTP/DFlash remain GPU-only).
+struct CpuRunner<'a> {
+    m: &'a Model<'a>,
+    st: State,
+    ng: Option<rusting_strata::ngram::NgramDrafter>,
+    drafts: (usize, usize),
+}
+
+impl CpuRunner<'_> {
+    /// Speculative N-gram step on the CPU. Greedy (`temp <= 0`) verifies with the same per-row sampler
+    /// `pick_mut`; sampled (`temp > 0`) uses exact speculative sampling via `accept_mut`. `max_draft` caps drafts by
+    /// the request's remaining token budget so a verify never overshoots `n`.
+    fn spec_step(&mut self, t: u32, smp: &mut Sampler, max_draft: usize) -> anyhow::Result<(Vec<u32>, u32)> {
+        let draft = match self.ng.as_mut() {
+            Some(ng) if max_draft > 0 => ng.draft(t, max_draft),
+            _ => Vec::new(),
+        };
+        if draft.is_empty() {
+            if let Some(ng) = self.ng.as_mut() { ng.accept(&[t]); }
+            let mut logits = self.m.step(&mut self.st, t);
+            let next = smp.pick_mut(&mut logits)? as u32;
+            return Ok((vec![t], next));
+        }
+        let m = draft.len();
+        let mut toks = Vec::with_capacity(m + 1);
+        toks.push(t);
+        toks.extend_from_slice(&draft);
+        let snap = self.st.snapshot_recurrent();
+        let start = self.st.pos;
+        let mut logits = self.m.verify_tokens(&mut self.st, &toks)?;
+        anyhow::ensure!(logits.len() == toks.len(), "CPU verify returned {} rows for {} tokens", logits.len(), toks.len());
+        let (n, next) = if smp.temp <= 0.0 {
+            let mut n = 0;
+            let next;
+            loop {
+                if n == m { next = smp.pick_mut(&mut logits[n])? as u32; break; }
+                let picked = smp.pick_mut(&mut logits[n])? as u32;
+                if picked == toks[n + 1] { n += 1; } else { next = picked; break; }
+            }
+            (n, next)
+        } else {
+            let mut n = 0;
+            let next;
+            loop {
+                if n == m { next = smp.pick_mut(&mut logits[n])? as u32; break; }
+                match smp.accept_mut(&mut logits[n], toks[n + 1] as usize)? {
+                    None => n += 1,
+                    Some(x) => { next = x as u32; break; }
+                }
+            }
+            (n, next)
+        };
+        self.drafts.0 += m;
+        self.drafts.1 += n;
+        if n < m { self.m.rollback_after_verify(&mut self.st, &snap, start, n + 1, &toks); }
+        toks.truncate(n + 1);
+        if let Some(ng) = self.ng.as_mut() { ng.accept(&toks); }
+        Ok((toks, next))
+    }
+}
+
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
-enum Runner<'a> { Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
+enum Runner<'a> { Cpu(CpuRunner<'a>), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
 
 impl Runner<'_> {
+    fn drafts(&self) -> (usize, usize) {
+        match self { Runner::Cpu(c) => c.drafts, Runner::Gpu(g) => g.drafts, _ => (0, 0) }
+    }
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self { Runner::Cpu(c) => Ok(c.m.step(&mut c.st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+    }
+    /// Keep the CPU N-gram drafter's history in sync when a token is fed outside speculation.
+    fn note_cpu_ngram(&mut self, ts: &[u32]) {
+        if let Runner::Cpu(c) = self && let Some(ng) = c.ng.as_mut() { ng.accept(ts); }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
         match self {
-            Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
+            Runner::Cpu(c) => {
+                let logits = c.m.prefill(&mut c.st, ts, &mut term::prefilled);
+                if let Some(ng) = c.ng.as_mut() { ng.begin(ts); }
+                Ok(logits)
+            }
             Runner::Gpu(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
         }
@@ -535,7 +608,13 @@ impl Runner<'_> {
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
-            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Cpu(c) => {
+                c.st = State::new(&c.m.cfg);
+                if let Some(ng) = c.ng.as_mut() { ng.reset(); }
+                let logits = vision::feed_prompt(c.m, &mut c.st, p, embs)?;
+                if let Some(ng) = c.ng.as_mut() { ng.begin(&p.ids); }
+                Ok((logits, 0))
+            }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
@@ -559,7 +638,11 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self {
+            Runner::Cpu(c) => { c.st = State::new(&c.m.cfg); if let Some(ng) = c.ng.as_mut() { ng.reset(); } Ok(()) }
+            Runner::Gpu(g) => g.reset(),
+            Runner::Slot(_) | Runner::Own(_) => Ok(()),
+        }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -632,6 +715,14 @@ impl Runner<'_> {
             }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
+        if let Runner::Cpu(c) = self {
+            if let Some(ng) = c.ng.as_mut() { let _ = ng.save_dynamic(); }
+            if c.drafts.0 > 0 {
+                term::quality(None, Some(c.drafts));
+                let kind = serve::draft_kind(serve::DraftModel::None, true);
+                say!("{kind} drafts accepted {}/{} ({:.1}%)", c.drafts.1, c.drafts.0, 100.0 * c.drafts.1 as f64 / c.drafts.0 as f64);
+            }
+        }
         Ok(())
     }
 }
@@ -645,6 +736,19 @@ fn gpu_draft_kind(g: &GpuModel) -> &'static str {
         serve::DraftModel::Mtp
     };
     serve::draft_kind(model, serve::ngram_enabled(g.ngram.as_ref()))
+}
+
+fn cpu_draft_kind(c: &CpuRunner) -> Option<&'static str> {
+    c.ng.as_ref().filter(|ng| ng.cfg.is_enabled()).map(|_| serve::draft_kind(serve::DraftModel::None, true))
+}
+
+/// Draft kind and cumulative `(proposed, accepted)` counters for either speculative runner.
+fn runner_draft_info(r: &Runner) -> Option<(&'static str, (usize, usize))> {
+    match r {
+        Runner::Gpu(g) => Some((gpu_draft_kind(g), g.drafts)),
+        Runner::Cpu(c) => c.ng.as_ref().filter(|ng| ng.cfg.is_enabled()).map(|_| (serve::draft_kind(serve::DraftModel::None, true), c.drafts)),
+        _ => None,
+    }
 }
 
 /// Chunk variables an `own_calib` call set, with the value each had before it. `serve` loads several models in one
@@ -1018,7 +1122,11 @@ impl Engine {
             for n in notes { say!("{n}"); }
             self.mtp = Some(mtp);
             settings(self, 0, mtp);
-            return Ok(Runner::Cpu(m, State::new(&m.cfg)));
+            let ng = if ngram_cfg.is_enabled() && self.parallel <= 1 {
+                let tok = Tokenizer::from_gguf(&m.w.g).ok();
+                Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?)
+            } else { None };
+            return Ok(Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0) }));
         };
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
@@ -3160,7 +3268,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let unix_time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let mut record = bench_record(&meta, &results, r.expert_summary().as_ref(), unix_time);
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
-                let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
+                let drafts = r.drafts();
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
@@ -5295,7 +5403,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
             g.mark_reply(fed.len(), row)?;
         }
+        // CPU drafts never overshoot the requested length: `first` may already be in `out`, else `next` is still to
+        // be emitted from `toks[0]`.
+        let cpu_room = n.saturating_sub(out.len() + usize::from(!first));
         let toks = match r {
+            Runner::Cpu(c) if free && c.ng.is_some() && cpu_room > 0 => {
+                let (toks, nx) = c.spec_step(next, smp, cpu_room)?;
+                ahead = Some(nx);
+                toks
+            }
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
@@ -5330,7 +5446,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }
-            _ => { logits = r.step(next)?; vec![next] }
+            _ => { logits = r.step(next)?; r.note_cpu_ngram(&[next]); vec![next] }
         };
         fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
@@ -5356,7 +5472,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 ahead = None;
                 match r {
                     Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
-                    Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
+                    Runner::Cpu(_) => {
+                        for &ct in &close_ids { logits = r.step(ct)?; }
+                        r.note_cpu_ngram(&close_ids);
+                    }
+                    Runner::Slot(..) | Runner::Own(..) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
                 }
@@ -5374,8 +5494,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             smp.temp = smp.phase_temp(false, base_temp);
         }
     }
-    if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
-        let _ = ng.save_dynamic();
+    match r {
+        Runner::Gpu(g) => { if let Some(ng) = g.ngram.as_mut() { let _ = ng.save_dynamic(); } }
+        Runner::Cpu(c) => { if let Some(ng) = c.ng.as_mut() { let _ = ng.save_dynamic(); } }
+        _ => {}
     }
     if let Runner::Gpu(g) = r {
         let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
@@ -6317,6 +6439,10 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
+        Runner::Cpu(c) => {
+            s.drafts = (c.drafts.0 > 0).then_some((c.drafts.0 as u64, c.drafts.1 as u64));
+            s.draft_kind = (c.drafts.0 > 0).then(|| cpu_draft_kind(c)).flatten();
+        }
         Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
         _ => {}
     }
@@ -6887,7 +7013,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let hits = |r: &Runner| r.expert_summary().map(|s| (s.hits, s.misses));
             let h0 = hits(r);
             // The request's own draft acceptance, from the counters before and after it.
-            let drafts_of = |r: &Runner| match r { Runner::Gpu(g) => Some((gpu_draft_kind(g), g.drafts)), _ => None };
+            let drafts_of = |r: &Runner| runner_draft_info(r);
             let d0 = drafts_of(r);
             let mut smp = e.sampler();
             smp.temp = req.temperature.unwrap_or(smp.temp);
@@ -7012,7 +7138,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Ok(hold.stopped)
                 })
             })();
-            let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
+            let draft_counts = runner_draft_info(r).map(|(_, d)| d);
             term::server_quality(hits(r), draft_counts);
             {
                 let mut st = s.stats.lock().unwrap();
@@ -9193,5 +9319,308 @@ mod reply_cache_tests {
         assert_eq!(think_close_str(true, "hello\n"), "</think>\n\n");
         assert!(!Template::Qwen4 { effort: None }.think_close_newlines());
         assert!(Template::Xml.think_close_newlines());
+    }
+}
+
+#[cfg(test)]
+mod cpu_spec_tests {
+    use super::*;
+    use rusting_strata::gguf::Gguf;
+    use rusting_strata::model::{Model, State};
+    use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
+
+    fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) {
+        b.extend((k.len() as u64).to_le_bytes());
+        b.extend(k.as_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend((v.len() as u64).to_le_bytes());
+        b.extend(v.as_bytes());
+    }
+    fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) {
+        b.extend((k.len() as u64).to_le_bytes());
+        b.extend(k.as_bytes());
+        b.extend(4u32.to_le_bytes());
+        b.extend(v.to_le_bytes());
+    }
+    fn kv_f32(b: &mut Vec<u8>, k: &str, v: f32) {
+        b.extend((k.len() as u64).to_le_bytes());
+        b.extend(k.as_bytes());
+        b.extend(6u32.to_le_bytes());
+        b.extend(v.to_le_bytes());
+    }
+    fn kv_str_arr(b: &mut Vec<u8>, k: &str, vals: &[&str]) {
+        b.extend((k.len() as u64).to_le_bytes());
+        b.extend(k.as_bytes());
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend((vals.len() as u64).to_le_bytes());
+        for v in vals {
+            b.extend((v.len() as u64).to_le_bytes());
+            b.extend(v.as_bytes());
+        }
+    }
+    fn kv_u32_arr(b: &mut Vec<u8>, k: &str, vals: &[u32]) {
+        b.extend((k.len() as u64).to_le_bytes());
+        b.extend(k.as_bytes());
+        b.extend(9u32.to_le_bytes());
+        b.extend(4u32.to_le_bytes());
+        b.extend((vals.len() as u64).to_le_bytes());
+        for &v in vals { b.extend(v.to_le_bytes()); }
+    }
+
+    fn make_tiny_qwen3_tok(path: &std::path::Path) { make_qwen3_tok(path, false); }
+
+    /// Tiny qwen3 with an 8-token byte-level tokenizer, enough for a real CPU `decode` run. `constant` makes every
+    /// position predict token 3 (zero mixer/FFN weights, equal embeddings), for repetitive-prompt benchmarks.
+    fn make_qwen3_tok(path: &std::path::Path, constant: bool) {
+        let mut kvs = Vec::new();
+        let mut n_kv = 0u64;
+        let mut add = |f: &mut dyn FnMut(&mut Vec<u8>)| { let mut tmp = Vec::new(); f(&mut tmp); kvs.extend(tmp); n_kv += 1; };
+        add(&mut |b| kv_str(b, "general.architecture", "qwen3"));
+        add(&mut |b| kv_str(b, "tokenizer.ggml.model", "gpt2"));
+        add(&mut |b| kv_str(b, "tokenizer.ggml.pre", "qwen2"));
+        add(&mut |b| kv_str_arr(b, "tokenizer.ggml.tokens", &["a", "b", "c", "d", "e", "f", "g", "h"]));
+        add(&mut |b| kv_str_arr(b, "tokenizer.ggml.merges", &[]));
+        add(&mut |b| kv_u32_arr(b, "tokenizer.ggml.token_type", &[1, 1, 1, 1, 1, 1, 1, 1]));
+        add(&mut |b| kv_u32(b, "qwen3.block_count", 1));
+        add(&mut |b| kv_u32(b, "qwen3.embedding_length", 64));
+        add(&mut |b| kv_u32(b, "qwen3.feed_forward_length", 64));
+        add(&mut |b| kv_u32(b, "qwen3.attention.head_count", 1));
+        add(&mut |b| kv_u32(b, "qwen3.attention.head_count_kv", 1));
+        add(&mut |b| kv_u32(b, "qwen3.attention.key_length", 64));
+        add(&mut |b| kv_f32(b, "qwen3.attention.layer_norm_rms_epsilon", 1e-6));
+
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut n_tensors = 0u64;
+        let mut seed = 1usize;
+        let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+            hdr.extend((name.len() as u64).to_le_bytes());
+            hdr.extend(name.as_bytes());
+            hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes());
+            hdr.extend((body.len() as u64).to_le_bytes());
+            let n: usize = dims.iter().product::<u64>() as usize;
+            let cols = dims[0] as usize;
+            for i in 0..n {
+                let v = if constant {
+                    if name == "token_embd.weight" { 0.5 }
+                    else if name.ends_with("_norm.weight") || name == "output_norm.weight" { 1.0 }
+                    else if name == "output.weight" { if i / cols == 3 { 1.0 } else { 0.0 } }
+                    else { 0.0 }
+                } else if scale == 0.0 { 1.0f32 } else { (((seed * 29 + i * 13 + 3) % 89) as f32 - 44.0) * scale };
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            seed += 1;
+            n_tensors += 1;
+            while body.len() % 32 != 0 { body.push(0); }
+        };
+        add_t("token_embd.weight", &[64, 8], 0.02);
+        add_t("output_norm.weight", &[64], 0.0);
+        add_t("output.weight", &[64, 8], 0.02);
+        add_t("blk.0.attn_norm.weight", &[64], 0.0);
+        add_t("blk.0.ffn_norm.weight", &[64], 0.0);
+        add_t("blk.0.attn_q_norm.weight", &[64], 0.0);
+        add_t("blk.0.attn_k_norm.weight", &[64], 0.0);
+        add_t("blk.0.attn_q.weight", &[64, 64], 0.01);
+        add_t("blk.0.attn_k.weight", &[64, 64], 0.01);
+        add_t("blk.0.attn_v.weight", &[64, 64], 0.01);
+        add_t("blk.0.attn_output.weight", &[64, 64], 0.01);
+        add_t("blk.0.ffn_gate.weight", &[64, 64], 0.01);
+        add_t("blk.0.ffn_up.weight", &[64, 64], 0.01);
+        add_t("blk.0.ffn_down.weight", &[64, 64], 0.01);
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(n_tensors.to_le_bytes());
+        gg.extend(n_kv.to_le_bytes());
+        gg.extend(kvs);
+        gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        gg.extend(body);
+        std::fs::write(path, &gg).unwrap();
+    }
+
+    fn ngram_cfg() -> NgramConfig {
+        NgramConfig {
+            types: vec![SpecType::NgramSimple],
+            draft_max: 4,
+            size_n: 1,
+            size_m: 48,
+            min_hits: 1,
+            n_vocab: 8,
+            ..Default::default()
+        }
+    }
+
+    fn cpu_runner<'a>(m: &'a Model<'a>, ng: Option<NgramDrafter>) -> Runner<'a> {
+        Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0) })
+    }
+
+    #[test]
+    fn cpu_spec_matches_greedy_and_accepts_drafts() {
+        let path = std::env::temp_dir().join(format!("strata-cpu-spec-{}.gguf", std::process::id()));
+        make_tiny_qwen3_tok(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let prompt = [1u32, 2, 3, 4, 5, 6, 1, 2];
+        let n = 20usize;
+
+        // Non-spec greedy continuation.
+        let mut r_plain = cpu_runner(&m, None);
+        let mut smp_plain = Sampler::greedy();
+        let logits = r_plain.prefill(&prompt).unwrap();
+        let (plain, _) = decode(&mut r_plain, &tok, false, &mut smp_plain, logits, n, None, &mut |_| Ok(false)).unwrap();
+        assert!(plain.len() >= 4, "expected a continuation, got {}", plain.len());
+
+        // Spec runner with a synthetic history whose n=1 n-gram starts with the known continuation g0 -> g1.
+        let mut st = State::new(&m.cfg);
+        let logits = m.prefill(&mut st, &prompt, &mut |_| {});
+        let mut ng = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
+        ng.history = vec![0, plain[0], plain[1]];
+        let mut r_spec = Runner::Cpu(CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0) });
+        let mut smp_spec = Sampler::greedy();
+        let (spec, _) = decode(&mut r_spec, &tok, false, &mut smp_spec, logits, n, None, &mut |_| Ok(false)).unwrap();
+        assert_eq!(spec, plain, "CPU speculative greedy output differs from non-spec");
+        let (made, accepted) = r_spec.drafts();
+        assert!(made > 0 && accepted > 0, "speculative drafts not accepted: made={made} accepted={accepted}");
+
+        // A wrong draft is rejected and rolled back: output still equals non-spec greedy, with a replacement token.
+        let mut st2 = State::new(&m.cfg);
+        let logits2 = m.prefill(&mut st2, &prompt, &mut |_| {});
+        let bad = (0u32..8).find(|&t| t != plain[1]).unwrap();
+        let mut ng2 = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
+        ng2.history = vec![0, plain[0], bad];
+        let mut r_bad = Runner::Cpu(CpuRunner { m: &m, st: st2, ng: Some(ng2), drafts: (0, 0) });
+        let mut smp_bad = Sampler::greedy();
+        let (mismatch, _) = decode(&mut r_bad, &tok, false, &mut smp_bad, logits2, n, None, &mut |_| Ok(false)).unwrap();
+        assert_eq!(mismatch, plain, "CPU speculative mismatch output differs from non-spec");
+        let (made, accepted) = r_bad.drafts();
+        assert!(made > 0 && accepted < made, "expected rejected drafts on mismatch: made={made} accepted={accepted}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cpu_spec_rolls_back_to_kept_prefix_state() {
+        let path = std::env::temp_dir().join(format!("strata-cpu-spec-rb-{}.gguf", std::process::id()));
+        make_tiny_qwen3_tok(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let prompt = [1u32, 2, 3, 4, 5, 6, 1, 2];
+        let mut st_ref = State::new(&m.cfg);
+        let mut l = Vec::new();
+        for &t in &prompt { l = m.step(&mut st_ref, t); }
+        let next = Sampler::greedy().pick(&l).unwrap() as u32;
+        // A draft that disagrees with the model after feeding `next`.
+        let mut st_want = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut st_want, t); }
+        let l0 = m.step(&mut st_want, next);
+        let g1 = Sampler::greedy().pick(&l0).unwrap() as u32;
+        let bad = (0u32..8).find(|&t| t != g1).unwrap();
+        let mut ng = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
+        ng.history = vec![0, next, bad];
+        let mut st = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut st, t); }
+        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0) };
+        let mut smp = Sampler::greedy();
+        let (toks, nx) = c.spec_step(next, &mut smp, 4).unwrap();
+        assert_eq!(toks, vec![next]);
+        assert_eq!(nx, g1);
+        assert_eq!(c.drafts, (1, 0));
+        fn same(a: &[f32], b: &[f32]) -> bool { a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()) }
+        let la = m.step(&mut st_want, 5);
+        let lb = m.step(&mut c.st, 5);
+        assert!(same(&la, &lb), "rolled back CPU spec state diverged from sequential step");
+        assert_eq!(c.st.pos, st_want.pos);
+        assert_eq!(c.st.rope_pos, st_want.rope_pos);
+        let _ = std::fs::remove_file(&path);
+    }
+    #[test]
+    fn cpu_spec_sampled_accepts_via_accept_mut() {
+        let path = std::env::temp_dir().join(format!("strata-cpu-spec-sampled-{}.gguf", std::process::id()));
+        make_tiny_qwen3_tok(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let prompt = [1u32, 2, 3, 4, 5, 6, 1, 2];
+        let mut st0 = State::new(&m.cfg);
+        let mut l = Vec::new();
+        for &t in &prompt { l = m.step(&mut st0, t); }
+        let next = Sampler::greedy().pick(&l).unwrap() as u32;
+        let mut st1 = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut st1, t); }
+        let l1 = m.step(&mut st1, next);
+        let g1 = Sampler::greedy().pick(&l1).unwrap() as u32;
+        let mut ng = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
+        ng.history = vec![0, next, g1];
+        let mut st = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut st, t); }
+        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0) };
+        let mut smp = Sampler::greedy();
+        smp.temp = 1.0;
+        smp.top_k = 1;
+        let (toks, _nx) = c.spec_step(next, &mut smp, 4).unwrap();
+        assert_eq!(toks, vec![next, g1], "sampled CPU spec did not accept its draft");
+        assert_eq!(c.drafts, (1, 1));
+        let mut st_want = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut st_want, t); }
+        for &t in &toks { let _ = m.step(&mut st_want, t); }
+        assert_eq!(c.st.pos, st_want.pos);
+        assert_eq!(c.st.rope_pos, st_want.rope_pos);
+        let la = m.step(&mut st_want, 5);
+        let lb = m.step(&mut c.st, 5);
+        assert_eq!(la.len(), lb.len());
+        assert!(la.iter().zip(&lb).all(|(x, y)| x.to_bits() == y.to_bits()));
+        let _ = std::fs::remove_file(&path);
+    }
+    #[test]
+    #[ignore]
+    fn bench_cpu_spec_repetitive_prompt() {
+        let path = std::env::temp_dir().join(format!("strata-cpu-spec-bench-{}.gguf", std::process::id()));
+        make_qwen3_tok(&path, true);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let prompt = vec![3u32; 8];
+        let n = 48usize;
+        let run = |with_spec: bool| {
+            let mut st = State::new(&m.cfg);
+            let logits = m.prefill(&mut st, &prompt, &mut |_| {});
+            let ng = if with_spec {
+                let cfg = NgramConfig {
+                    types: vec![SpecType::NgramCache],
+                    draft_max: 16,
+                    cache_n_draft: 8,
+                    cache_p_min: 0.5,
+                    n_vocab: 8,
+                    ..Default::default()
+                };
+                let mut ng = NgramDrafter::new(cfg, Some(&tok)).unwrap();
+                ng.begin(&prompt);
+                Some(ng)
+            } else { None };
+            let mut r = Runner::Cpu(CpuRunner { m: &m, st, ng, drafts: (0, 0) });
+            let mut smp = Sampler::greedy();
+            let t0 = std::time::Instant::now();
+            let (out, _) = decode(&mut r, &tok, false, &mut smp, logits, n, None, &mut |_| Ok(false)).unwrap();
+            (out, t0.elapsed().as_secs_f64(), r.drafts())
+        };
+        for _ in 0..3 { let _ = run(false); let _ = run(true); }
+        let reps = 20;
+        let (mut seq_out, mut spec_out) = (Vec::new(), Vec::new());
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps { seq_out = run(false).0; }
+        let seq_ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+        let t0 = std::time::Instant::now();
+        let mut drafts = (0, 0);
+        for _ in 0..reps { let (o, _, d) = run(true); spec_out = o; drafts = d; }
+        let spec_ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+        assert_eq!(spec_out, seq_out, "constant-model speculative output differs");
+        println!("CPU ngram-cache spec on repetitive prompt ({} tokens): no-spec {:.3} ms ({:.0} tok/s), spec {:.3} ms ({:.0} tok/s), {:.2}x; drafts accepted {}/{}",
+            n, seq_ms, n as f64 / (seq_ms / 1e3), spec_ms, n as f64 / (spec_ms / 1e3), seq_ms / spec_ms, drafts.1, drafts.0);
+        let _ = std::fs::remove_file(&path);
     }
 }

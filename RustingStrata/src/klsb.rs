@@ -351,49 +351,138 @@ unsafe fn rank_before_avx2(bmp: *const u8, local: usize) -> usize {
     }
 }
 
-/// Resolve one 256-element record from pre-validated index/record slices.
-/// Returns `(record_ptr, pool_room_bytes)` where `pool_room_bytes` is the number of readable
-/// bytes from `record_ptr + REC_FIXED` to the end of the record stream slice.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt")]
 #[inline]
-unsafe fn resolve_block_avx2(
-    idxp: *const u8,
+unsafe fn validate_record_span_raw(
+    path: &Path,
+    name: &str,
+    block: u64,
+    cur: u64,
+    next: u64,
+    rec_bytes: u64,
     rec_base: *const u8,
     rec_len: usize,
-    rec_bytes: u64,
-    nblocks: u64,
-    blk: u64,
-) -> Option<(*const u8, usize)> {
+) -> Result<(usize, usize), String> {
     unsafe {
-        let cur = (idxp.add((blk as usize) * 8) as *const u64).read_unaligned();
-        let next = if blk + 1 < nblocks {
-            (idxp.add((blk as usize + 1) * 8) as *const u64).read_unaligned()
-        } else {
-            rec_bytes
-        };
         if cur > next || next > rec_bytes {
-            return None;
+            return Err(format!(
+                "KLSB sidecar {}: tensor {}: malformed record index at block {block} (idx {cur}..{next}, rec_bytes {rec_bytes})",
+                path.display(), name
+            ));
         }
-        let next_usize = usize::try_from(next).ok()?;
+        let next_usize = match usize::try_from(next) {
+            Ok(v) => v,
+            Err(_) => return Err(format!(
+                "KLSB sidecar {}: tensor {}: record end {next} overflows usize at block {block}",
+                path.display(), name
+            )),
+        };
         if next_usize > rec_len {
-            return None;
+            return Err(format!(
+                "KLSB sidecar {}: tensor {}: record end {next} past record slice length {rec_len} at block {block} (rec_bytes {rec_bytes})",
+                path.display(), name
+            ));
         }
-        let start = usize::try_from(cur).ok()?;
-        let rlen = next_usize.checked_sub(start)?;
-        if rlen < REC_FIXED {
-            return None;
+        let start = match usize::try_from(cur) {
+            Ok(v) => v,
+            Err(_) => return Err(format!(
+                "KLSB sidecar {}: tensor {}: record offset {cur} overflows usize at block {block}",
+                path.display(), name
+            )),
+        };
+        let Some(rlen) = next_usize.checked_sub(start) else {
+            return Err(format!(
+                "KLSB sidecar {}: tensor {}: malformed record range {cur}..{next} at block {block}",
+                path.display(), name
+            ));
+        };
+        if rlen < REC_FIXED || rlen > REC_FIXED + 512 || rlen % 2 != 0 {
+            return Err(format!(
+                "KLSB sidecar {}: tensor {}: malformed record framing at block {block}: length {rlen} (idx {cur}..{next}, rec_bytes {rec_bytes})",
+                path.display(), name
+            ));
         }
+        // `rlen >= REC_FIXED` and `next <= rec_len` make the 32-byte bitmap read in bounds.
         let rp = rec_base.add(start);
         let mut total = 0usize;
         for j in 0..4 {
             let w = (rp.add(j * 8) as *const u64).read_unaligned();
             total += w.count_ones() as usize;
         }
-        if rlen < REC_FIXED + total * 2 {
-            return None;
+        let expected = REC_FIXED + total * 2;
+        if rlen != expected {
+            return Err(format!(
+                "KLSB sidecar {}: tensor {}: malformed record framing at block {block}: length {rlen}, bitmap escapes {total}, expected {expected} (idx {cur}..{next}, rec_bytes {rec_bytes})",
+                path.display(), name
+            ));
         }
-        Some((rp, rlen - REC_FIXED))
+        Ok((start, next_usize))
+    }
+}
+
+#[inline]
+unsafe fn validate_block_span_raw(
+    path: &Path,
+    name: &str,
+    idxp: *const u8,
+    rec_base: *const u8,
+    rec_len: usize,
+    rec_bytes: u64,
+    nblocks: u64,
+    blk: u64,
+    check_prev: bool,
+) -> Result<(usize, usize), String> {
+    unsafe {
+        if blk >= nblocks {
+            return Err(format!(
+                "KLSB sidecar {}: tensor {}: block {blk} out of range (nblocks {nblocks})",
+                path.display(), name
+            ));
+        }
+        let read_idx = |b: u64| -> u64 {
+            (idxp.add((b as usize) * 8) as *const u64).read_unaligned()
+        };
+        let cur = read_idx(blk);
+        let next = if blk + 1 < nblocks { read_idx(blk + 1) } else { rec_bytes };
+        if check_prev {
+            if blk == 0 {
+                if cur != 0 {
+                    return Err(format!(
+                        "KLSB sidecar {}: tensor {}: malformed record index at block 0 (idx {cur}, expected 0, rec_bytes {rec_bytes})",
+                        path.display(), name
+                    ));
+                }
+            } else {
+                let prev = read_idx(blk - 1);
+                validate_record_span_raw(path, name, blk - 1, prev, cur, rec_bytes, rec_base, rec_len)?;
+            }
+        }
+        validate_record_span_raw(path, name, blk, cur, next, rec_bytes, rec_base, rec_len)
+    }
+}
+
+/// Resolve one 256-element record with exact v2 index/contiguity/framing checks.
+/// Panics with tensor/block/offset context on malformed sidecar data.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn resolve_block_avx2(
+    path: &Path,
+    e: &KlsbEntry,
+    idxp: *const u8,
+    rec_base: *const u8,
+    rec_len: usize,
+    rec_bytes: u64,
+    nblocks: u64,
+    blk: u64,
+    check_prev: bool,
+) -> (*const u8, usize) {
+    unsafe {
+        match validate_block_span_raw(
+            path, &e.name, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, check_prev,
+        ) {
+            Ok((start, end)) => (rec_base.add(start), end - start - REC_FIXED),
+            Err(msg) => panic!("{msg}"),
+        }
     }
 }
 
@@ -954,6 +1043,16 @@ pub struct Klsb {
     slices: std::sync::RwLock<Vec<SliceRange>>,
 }
 
+#[derive(Debug)]
+pub struct KlsbBlockRange<'a> {
+    pub block_start: u64,
+    pub block_count: u64,
+    pub rec_start: u64,
+    pub rec_end: u64,
+    pub rec: &'a [u8],
+    pub idx: Vec<u8>,
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     p: usize,
@@ -982,6 +1081,94 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> anyhow::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into()?))
     }
+}
+
+fn full_validation_requested_by_env() -> bool {
+    std::env::var("KLSB_FULL_VALIDATE")
+        .map(|v| {
+            let v = v.trim();
+            !v.is_empty()
+                && v != "0"
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+        .unwrap_or(false)
+}
+
+/// Complete streaming validation of one entry's `u64` index and record framing.
+///
+/// v2 records are tightly packed from offset 0 to `rec_bytes` (no padding inside the stream),
+/// so `idx[b]` is both the start of record `b` and the end of record `b-1`; the walk below
+/// therefore checks every index entry (`idx == cur`), every bitmap popcount/length pair and
+/// that the last record ends exactly at `rec_bytes`. Bounds/overflow are checked before each read.
+fn validate_entry_deep(
+    path: &Path,
+    e: &KlsbEntry,
+    idx_s: &[u8],
+    rec_s: &[u8],
+) -> anyhow::Result<()> {
+    let nblocks = usize::try_from(e.nblocks).context("KLSB block count overflow")?;
+    ensure!(
+        idx_s.len() == nblocks.checked_mul(8).context("KLSB index size overflow")?,
+        "{}: KLSB tensor {}: index slice length {} != nblocks * 8 ({})",
+        path.display(), e.name, idx_s.len(), nblocks
+    );
+    ensure!(
+        u64::try_from(rec_s.len()).ok() == Some(e.rec_bytes),
+        "{}: KLSB tensor {}: record slice length {} != rec_bytes {}",
+        path.display(), e.name, rec_s.len(), e.rec_bytes
+    );
+    if e.nblocks == 0 {
+        ensure!(
+            e.rec_bytes == 0,
+            "{}: KLSB tensor {}: empty tensor has rec_bytes {} (expected 0)",
+            path.display(), e.name, e.rec_bytes
+        );
+        return Ok(());
+    }
+    ensure!(
+        e.rec_bytes >= REC_FIXED as u64,
+        "{}: KLSB tensor {}: rec_bytes {} is smaller than one record ({REC_FIXED})",
+        path.display(), e.name, e.rec_bytes
+    );
+    let rec_ptr = rec_s.as_ptr();
+    let mut cur: u64 = 0;
+    for (b, raw) in idx_s.chunks_exact(8).enumerate() {
+        let idx = u64::from_le_bytes(raw.try_into().unwrap());
+        ensure!(
+            idx == cur,
+            "{}: KLSB tensor {}: malformed record index at block {b} (idx {idx}, expected {cur}, rec_bytes {})",
+            path.display(), e.name, e.rec_bytes
+        );
+        ensure!(
+            cur <= e.rec_bytes - REC_FIXED as u64,
+            "{}: KLSB tensor {}: record at block {b} truncated at offset {cur} (rec_bytes {})",
+            path.display(), e.name, e.rec_bytes
+        );
+        let start = usize::try_from(cur).context("KLSB record offset overflow")?;
+        // `cur <= rec_bytes - REC_FIXED` and `rec_s.len() == rec_bytes`, so the 32-byte bitmap
+        // read at `start` is in bounds.
+        let p = unsafe { rec_ptr.add(start) };
+        let mut esc = 0usize;
+        for j in 0..4 {
+            let w = unsafe { (p.add(j * 8) as *const u64).read_unaligned() };
+            esc += u64::from_le(w).count_ones() as usize;
+        }
+        let len = REC_FIXED + 2 * esc;
+        let next = cur.checked_add(len as u64).context("KLSB record offset overflow")?;
+        ensure!(
+            next <= e.rec_bytes,
+            "{}: KLSB tensor {}: record framing at block {b} exceeds rec_bytes (offset {cur}, len {len}, escapes {esc}, rec_bytes {})",
+            path.display(), e.name, e.rec_bytes
+        );
+        cur = next;
+    }
+    ensure!(
+        cur == e.rec_bytes,
+        "{}: KLSB tensor {}: record stream ends at {cur}, rec_bytes {} (trailing bytes or missing records)",
+        path.display(), e.name, e.rec_bytes
+    );
+    Ok(())
 }
 
 impl Klsb {
@@ -1061,14 +1248,24 @@ impl Klsb {
         self.entries.iter()
     }
 
+    /// Default load-time validation: O(entries) metadata and structural checks only.
+    ///
+    /// Malformed per-block index/record data is rejected lazily with context when the CPU accesses
+    /// a block or a GPU host upload validates the exact block range it copies. Set
+    /// `KLSB_FULL_VALIDATE=1` to run the eager complete streaming scan at load via
+    /// [`Self::validate_deep_against`].
     pub fn validate_against(&self, g: &Gguf) -> anyhow::Result<()> {
+        if full_validation_requested_by_env() {
+            self.validate_deep_against(g)
+        } else {
+            self.validate_metadata_against(g)
+        }
+    }
+
+    /// Validate metadata only (entry/tensor mapping, dims, bounds) without scanning records or index entries.
+    pub fn validate_metadata_against(&self, g: &Gguf) -> anyhow::Result<()> {
         // Sidecars may be subsets (`klsb_tool build --only`): every listed entry must match a
         // Q4_0 tensor in the GGUF, while unlisted Q4_0 tensors keep their ordinary kernels.
-        // Deep index/record-framing checks are bounded for very large full-model sidecars.
-        const DEEP_VALIDATE_BLOCK_BUDGET: u64 = 4_000_000;
-        let total_blocks = self.entries.iter().try_fold(0u64, |a, e| a.checked_add(e.nblocks))
-            .context("KLSB total block count overflow")?;
-        let deep_check = total_blocks <= DEEP_VALIDATE_BLOCK_BUDGET;
         let mut slices = Vec::with_capacity(self.entries.len());
         for (ei, e) in self.entries.iter().enumerate() {
             let t = g.tensors.get(&e.name)
@@ -1096,41 +1293,6 @@ impl Klsb {
                 .context("KLSB tensor byte size overflow")?;
             ensure!(bytes.len() as u64 == want_bytes,
                 "{}: KLSB tensor {}: GGUF byte length {} != {want_bytes}", self.path.display(), e.name, bytes.len());
-            if deep_check && e.nblocks > 0 && e.rec_bytes > 0 {
-                let idx_s = self.idx_slice(e)
-                    .with_context(|| format!("{}: KLSB tensor {}: missing index slice", self.path.display(), e.name))?;
-                let rec_s = self.rec_slice(e)
-                    .with_context(|| format!("{}: KLSB tensor {}: missing record slice", self.path.display(), e.name))?;
-                let read_idx = |b: u64| -> anyhow::Result<u64> {
-                    let off = usize::try_from(b * 8).context("KLSB index offset overflow")?;
-                    let raw: [u8; 8] = idx_s.get(off..off + 8)
-                        .and_then(|s| s.try_into().ok())
-                        .context("KLSB index entry out of bounds")?;
-                    Ok(u64::from_le_bytes(raw))
-                };
-                let mut cur = read_idx(0)?;
-                for b in 0..e.nblocks {
-                    let next = if b + 1 < e.nblocks { read_idx(b + 1)? } else { e.rec_bytes };
-                    ensure!(cur <= next && next <= e.rec_bytes,
-                        "{}: KLSB tensor {}: malformed record index at block {b} ({cur}..{next}, rec_bytes {})",
-                        self.path.display(), e.name, e.rec_bytes);
-                    let len = next - cur;
-                    ensure!(len >= REC_FIXED as u64,
-                        "{}: KLSB tensor {}: record at block {b} too short ({len} bytes)",
-                        self.path.display(), e.name);
-                    let start = usize::try_from(cur).context("KLSB record offset overflow")?;
-                    let end = usize::try_from(next).context("KLSB record offset overflow")?;
-                    let bmp = rec_s.get(start..start + 32)
-                        .with_context(|| format!("{}: KLSB tensor {}: record header out of bounds", self.path.display(), e.name))?;
-                    let esc: usize = bmp.iter().map(|x| x.count_ones() as usize).sum();
-                    ensure!(len as usize == REC_FIXED + 2 * esc,
-                        "{}: KLSB tensor {}: malformed record framing at block {b} (len {len}, escapes {esc})",
-                        self.path.display(), e.name);
-                    ensure!(end <= rec_s.len(),
-                        "{}: KLSB tensor {}: record at block {b} out of bounds", self.path.display(), e.name);
-                    cur = next;
-                }
-            }
             let row_bytes = (e.dims[0] / Q4_0_ELEMS) * Q4_0_BLOCK_BYTES as u64;
             let start = bytes.as_ptr() as usize;
             let end = start.checked_add(bytes.len()).context("KLSB tensor address overflow")?;
@@ -1139,6 +1301,21 @@ impl Klsb {
         slices.sort_by_key(|s| s.start);
         // The pointer ranges were built from the borrowed Gguf's mmap; they remain valid for its lifetime.
         *self.slices.write().unwrap_or_else(|e| e.into_inner()) = slices;
+        Ok(())
+    }
+
+    /// Complete eager validation: metadata checks plus a streaming scan of every entry's `u64`
+    /// index and record framing (strict contiguous v2 layout). Optional and not run by default;
+    /// `KLSB_FULL_VALIDATE=1` also selects it from [`Self::validate_against`].
+    pub fn validate_deep_against(&self, g: &Gguf) -> anyhow::Result<()> {
+        self.validate_metadata_against(g)?;
+        for e in &self.entries {
+            let idx_s = self.idx_slice(e)
+                .with_context(|| format!("{}: KLSB tensor {}: missing index slice", self.path.display(), e.name))?;
+            let rec_s = self.rec_slice(e)
+                .with_context(|| format!("{}: KLSB tensor {}: missing record slice", self.path.display(), e.name))?;
+            validate_entry_deep(&self.path, e, idx_s, rec_s)?;
+        }
         Ok(())
     }
 
@@ -1184,23 +1361,144 @@ impl Klsb {
         self.mmap.get(start..end)
     }
 
+    fn entry_slices_strict(&self, e: &KlsbEntry) -> (&[u8], &[u8]) {
+        let idx_s = self.idx_slice(e).unwrap_or_else(|| {
+            panic!(
+                "KLSB sidecar {}: tensor {}: index range out of bounds (idx_off {}, nblocks {}, file len {})",
+                self.path.display(), e.name, e.idx_off, e.nblocks, self.mmap.len()
+            )
+        });
+        let rec_s = self.rec_slice(e).unwrap_or_else(|| {
+            panic!(
+                "KLSB sidecar {}: tensor {}: record range out of bounds (rec_off {}, rec_bytes {}, file len {})",
+                self.path.display(), e.name, e.rec_off, e.rec_bytes, self.mmap.len()
+            )
+        });
+        (idx_s, rec_s)
+    }
+
+    /// Validate the exact blocks `block_start .. block_start + block_count` and return the
+    /// record slice plus rebased u64 index that a GPU may upload. Rejects index/framing/range
+    /// corruption with context before any device copy.
+    pub fn validated_block_range(
+        &self,
+        e: &KlsbEntry,
+        block_start: u64,
+        block_count: u64,
+    ) -> anyhow::Result<KlsbBlockRange<'_>> {
+        ensure!(
+            block_count > 0,
+            "{}: KLSB tensor {}: empty block range at block {block_start}",
+            self.path.display(), e.name
+        );
+        let end_block = block_start.checked_add(block_count).with_context(|| format!(
+            "{}: KLSB tensor {}: block range {block_start}+{block_count} overflows",
+            self.path.display(), e.name
+        ))?;
+        ensure!(
+            block_start < e.nblocks && end_block <= e.nblocks,
+            "{}: KLSB tensor {}: block range {block_start}..{end_block} outside entry ({} blocks)",
+            self.path.display(), e.name, e.nblocks
+        );
+        let idx_s = self.idx_slice(e).with_context(|| format!(
+            "{}: KLSB tensor {}: index slice unavailable (idx_off {}, nblocks {}, file len {})",
+            self.path.display(), e.name, e.idx_off, e.nblocks, self.mmap.len()
+        ))?;
+        let rec_s = self.rec_slice(e).with_context(|| format!(
+            "{}: KLSB tensor {}: record slice unavailable (rec_off {}, rec_bytes {}, file len {})",
+            self.path.display(), e.name, e.rec_off, e.rec_bytes, self.mmap.len()
+        ))?;
+        let want_idx = usize::try_from(e.nblocks.checked_mul(8).context("KLSB index size overflow")?)
+            .context("KLSB index size overflow")?;
+        ensure!(
+            idx_s.len() == want_idx,
+            "{}: KLSB tensor {}: index slice length {} != nblocks * 8 ({want_idx})",
+            self.path.display(), e.name, idx_s.len()
+        );
+        ensure!(
+            u64::try_from(rec_s.len()).ok() == Some(e.rec_bytes),
+            "{}: KLSB tensor {}: record slice length {} != rec_bytes {}",
+            self.path.display(), e.name, rec_s.len(), e.rec_bytes
+        );
+        let read_idx = |b: u64| -> anyhow::Result<u64> {
+            let at = usize::try_from(b).ok().and_then(|b| b.checked_mul(8)).with_context(|| {
+                format!("{}: KLSB tensor {}: index offset overflow at block {b}", self.path.display(), e.name)
+            })?;
+            let raw = idx_s.get(at..at.checked_add(8).context("KLSB index offset overflow")?).with_context(|| {
+                format!(
+                    "{}: KLSB tensor {}: index entry for block {b} out of range (index slice {} bytes, nblocks {})",
+                    self.path.display(), e.name, idx_s.len(), e.nblocks
+                )
+            })?;
+            Ok(u64::from_le_bytes(raw.try_into().unwrap()))
+        };
+        let check = |block: u64, cur: u64, next: u64| -> anyhow::Result<(usize, usize)> {
+            unsafe {
+                validate_record_span_raw(
+                    &self.path, &e.name, block, cur, next, e.rec_bytes, rec_s.as_ptr(), rec_s.len(),
+                )
+            }.map_err(|msg| anyhow::anyhow!(msg))
+        };
+        let rec_start = read_idx(block_start)?;
+        if block_start == 0 {
+            ensure!(
+                rec_start == 0,
+                "{}: KLSB tensor {}: malformed record index at block 0 (idx {rec_start}, expected 0, rec_bytes {})",
+                self.path.display(), e.name, e.rec_bytes
+            );
+        } else {
+            let prev_idx = read_idx(block_start - 1)?;
+            check(block_start - 1, prev_idx, rec_start)?;
+        }
+        let rec_end = if end_block < e.nblocks { read_idx(end_block)? } else { e.rec_bytes };
+        let cap = usize::try_from(block_count).ok().and_then(|n| n.checked_mul(8))
+            .context("KLSB index size overflow")?;
+        let mut idx = Vec::with_capacity(cap);
+        for b in block_start..end_block {
+            let cur = read_idx(b)?;
+            let next = if b + 1 < e.nblocks { read_idx(b + 1)? } else { e.rec_bytes };
+            check(b, cur, next)?;
+            let rebased = cur.checked_sub(rec_start).with_context(|| format!(
+                "{}: KLSB tensor {}: index at block {b} below range base {rec_start}",
+                self.path.display(), e.name
+            ))?;
+            idx.extend_from_slice(&rebased.to_le_bytes());
+        }
+        let rs = usize::try_from(rec_start).context("KLSB record offset overflow")?;
+        let re = usize::try_from(rec_end).context("KLSB record end overflow")?;
+        ensure!(
+            rs <= re && re <= rec_s.len(),
+            "{}: KLSB tensor {}: record range {rec_start}..{rec_end} out of bounds (record slice {} bytes)",
+            self.path.display(), e.name, rec_s.len()
+        );
+        let rec = &rec_s[rs..re];
+        Ok(KlsbBlockRange { block_start, block_count, rec_start, rec_end, rec, idx })
+    }
+
+    /// Resolve block `block` with exact v2 index/contiguity/framing checks; panic loudly on malformed
+    /// sidecar data instead of silently returning zeros via a fallback.
+    fn block_offset_checked(&self, e: &KlsbEntry, block: u64) -> &[u8] {
+        self.block_offset_checked_neighbor(e, block, true)
+    }
+
+    fn block_offset_checked_neighbor(&self, e: &KlsbEntry, block: u64, check_prev: bool) -> &[u8] {
+        let (idx_s, rec_s) = self.entry_slices_strict(e);
+        match unsafe {
+            validate_block_span_raw(
+                &self.path, &e.name, idx_s.as_ptr(), rec_s.as_ptr(), rec_s.len(),
+                e.rec_bytes, e.nblocks, block, check_prev,
+            )
+        } {
+            Ok((start, end)) => &rec_s[start..end],
+            Err(msg) => panic!("{msg}"),
+        }
+    }
+
     pub fn block_offset(&self, e: &KlsbEntry, block: u64) -> Option<&[u8]> {
         if block >= e.nblocks {
             return None;
         }
-        let cur = self.idx_at(e, block)?;
-        let next = match block.checked_add(1) {
-            Some(n) if n < e.nblocks => self.idx_at(e, n)?,
-            _ => e.rec_bytes,
-        };
-        if cur > next || next > e.rec_bytes {
-            return None;
-        }
-        let start = e.rec_off.checked_add(cur)?;
-        let end = e.rec_off.checked_add(next)?;
-        let start = usize::try_from(start).ok()?;
-        let end = usize::try_from(end).ok()?;
-        self.mmap.get(start..end)
+        Some(self.block_offset_checked(e, block))
     }
 
     pub fn reconstruct_bf16_bits(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
@@ -1242,10 +1540,17 @@ impl Klsb {
             let elem = elem0 + i as u64;
             let blk = elem / BLOCK_ELEMS;
             if blk != cached_blk {
+                let neighbor_checked = cached_blk != u64::MAX && cached_blk + 1 == blk;
                 cached_blk = blk;
-                rec = self.block_offset(e, blk).unwrap_or(&[]);
+                rec = self.block_offset_checked_neighbor(e, blk, !neighbor_checked);
             }
-            *slot = bf16_bits_to_f32(self.reconstruct_one_rec(e, q4, elem, rec).unwrap_or(0));
+            let bits = self.reconstruct_one_rec(e, q4, elem, rec).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: element {elem} (block {blk}) cannot be decoded: Q4_0 data too short or malformed",
+                    self.path.display(), e.name
+                )
+            });
+            *slot = bf16_bits_to_f32(bits);
         }
     }
 
@@ -1254,32 +1559,44 @@ impl Klsb {
     unsafe fn reconstruct_f32_cached_avx2(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
         unsafe {
             let len = out.len();
-            let (Some(idx_s), Some(rec_s)) = (self.idx_slice(e), self.rec_slice(e)) else {
-                self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
-                return;
-            };
-            let idx_need = match usize::try_from(e.nblocks.checked_mul(8).unwrap_or(u64::MAX)) {
-                Ok(n) => n,
-                Err(_) => { self.reconstruct_f32_cached_scalar(e, q4, elem0, out); return; }
-            };
+            let (idx_s, rec_s) = self.entry_slices_strict(e);
+            let idx_need = usize::try_from(e.nblocks.checked_mul(8).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index size overflows at block count {}",
+                    self.path.display(), e.name, e.nblocks
+                )
+            })).unwrap_or_else(|_| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index size {} bytes overflows usize",
+                    self.path.display(), e.name, e.nblocks
+                )
+            });
             if idx_s.len() < idx_need {
-                self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
-                return;
+                panic!(
+                    "KLSB sidecar {}: tensor {}: index slice is {} bytes but {} bytes are required",
+                    self.path.display(), e.name, idx_s.len(), idx_need
+                );
             }
             let ng_full = len / 32;
-            let qbase = match (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64) {
-                Some(v) => v,
-                None => { self.reconstruct_f32_cached_scalar(e, q4, elem0, out); return; }
-            };
-            let qend = match (ng_full as u64).checked_mul(Q4_0_BLOCK_BYTES as u64)
+            let qbase = (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64).unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 byte offset overflows for element {elem0}",
+                    self.path.display(), e.name
+                )
+            });
+            let qend = (ng_full as u64).checked_mul(Q4_0_BLOCK_BYTES as u64)
                 .and_then(|n| qbase.checked_add(n))
-            {
-                Some(v) => v,
-                None => { self.reconstruct_f32_cached_scalar(e, q4, elem0, out); return; }
-            };
+                .unwrap_or_else(|| {
+                    panic!(
+                        "KLSB sidecar {}: tensor {}: Q4_0 byte range overflows for element {elem0} (len {len})",
+                        self.path.display(), e.name
+                    )
+                });
             if qend > q4.len() as u64 {
-                self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
-                return;
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 data too short for element {elem0}..{} (need {qend} bytes, have {})",
+                    self.path.display(), e.name, elem0 + len as u64, q4.len()
+                );
             }
             let lut = anchor_lut();
             let lut_rows = lut.rows.as_ptr();
@@ -1305,13 +1622,9 @@ impl Klsb {
                 let blk0 = elem0 >> 8;
                 for bi in 0..blocks {
                     let blk = blk0 + bi as u64;
-                    let Some((rp, room)) = resolve_block_avx2(
-                        idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
-                    ) else {
-                        let at = bi * 256;
-                        self.reconstruct_f32_cached_scalar(e, q4, elem0 + at as u64, &mut out[at..]);
-                        return;
-                    };
+                    let (rp, room) = resolve_block_avx2(
+                        &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
+                    );
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -1355,12 +1668,10 @@ impl Klsb {
                     let blk = elem >> 8;
                     let loc = (elem & 255) as usize;
                     if blk != cur_blk {
-                        let Some((rp, room)) = resolve_block_avx2(
-                            idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
-                        ) else {
-                            self.reconstruct_f32_cached_scalar(e, q4, elem0 + i as u64, &mut out[i..]);
-                            return;
-                        };
+                        let neighbor_checked = cur_blk != u64::MAX && cur_blk + 1 == blk;
+                        let (rp, room) = resolve_block_avx2(
+                            &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
+                        );
                         rec_p = rp;
                         pool_room = room;
                         cur_blk = blk;
@@ -1424,7 +1735,8 @@ impl Klsb {
 
     /// Exact KLSB dot of the row at flat element `elem0` with an already BF16-rounded activation
     /// (`x_bf16`), applying `scale` once. Uses the fused sidecar kernel directly with no row buffer;
-    /// falls back to exact reconstruction + reference-order dot on non-x86 or malformed ranges.
+    /// falls back to exact reconstruction + reference-order dot on non-x86 or unsupported shapes;
+    /// malformed sidecar index/framing panics with tensor/block/offset context.
     #[allow(clippy::too_many_arguments)]
     pub fn exact_dot_bf16(
         &self,
@@ -1480,23 +1792,57 @@ impl Klsb {
         if cols == 0 || cols % 32 != 0 || elem0 % 32 != 0 {
             return None;
         }
-        let end = elem0.checked_add(cols as u64)?;
+        let end = elem0.checked_add(cols as u64).unwrap_or_else(|| {
+            panic!(
+                "KLSB sidecar {}: tensor {}: row element range overflows (elem0 {elem0}, cols {cols})",
+                self.path.display(), e.name
+            )
+        });
         if end > e.n_elems {
-            return None;
+            panic!(
+                "KLSB sidecar {}: tensor {}: row range {elem0}..{end} exceeds n_elems {}",
+                self.path.display(), e.name, e.n_elems
+            );
         }
-        let idx_s = self.idx_slice(e)?;
-        let rec_s = self.rec_slice(e)?;
-        let idx_need = usize::try_from(e.nblocks.checked_mul(8)?).ok()?;
+        let (idx_s, rec_s) = self.entry_slices_strict(e);
+        let idx_need = usize::try_from(e.nblocks.checked_mul(8).unwrap_or_else(|| {
+            panic!(
+                "KLSB sidecar {}: tensor {}: index size overflows at block count {}",
+                self.path.display(), e.name, e.nblocks
+            )
+        })).unwrap_or_else(|_| {
+            panic!(
+                "KLSB sidecar {}: tensor {}: index size {} bytes overflows usize",
+                self.path.display(), e.name, e.nblocks
+            )
+        });
         if idx_s.len() < idx_need {
-            return None;
+            panic!(
+                "KLSB sidecar {}: tensor {}: index slice is {} bytes but {} bytes are required",
+                self.path.display(), e.name, idx_s.len(), idx_need
+            );
         }
         let ng = cols / 32;
-        let qbase = (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64)?;
+        let qbase = (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64).unwrap_or_else(|| {
+            panic!(
+                "KLSB sidecar {}: tensor {}: Q4_0 byte offset overflows for element {elem0}",
+                self.path.display(), e.name
+            )
+        });
         let qend = (ng as u64)
-            .checked_mul(Q4_0_BLOCK_BYTES as u64)?
-            .checked_add(qbase)?;
+            .checked_mul(Q4_0_BLOCK_BYTES as u64)
+            .and_then(|n| qbase.checked_add(n))
+            .unwrap_or_else(|| {
+                panic!(
+                    "KLSB sidecar {}: tensor {}: Q4_0 byte range overflows for element {elem0} (cols {cols})",
+                    self.path.display(), e.name
+                )
+            });
         if qend > q4.len() as u64 {
-            return None;
+            panic!(
+                "KLSB sidecar {}: tensor {}: Q4_0 data too short for element {elem0}..{end} (need {qend} bytes, have {})",
+                self.path.display(), e.name, q4.len()
+            );
         }
         Some((idx_s, rec_s, qbase as usize, ng))
     }
@@ -1520,7 +1866,9 @@ impl Klsb {
         unsafe { self.fused_row_args_common(e, q4, elem0, cols) }
     }
 
-    /// Fused decode-and-dot over a sidecar-backed row; returns `None` to trigger the scalar fallback.
+    /// Fused decode-and-dot over a sidecar-backed row; returns `None` only for unsupported shapes
+    /// (unaligned element start / non-multiple-of-32 cols) to trigger scalar reconstruction.
+    /// Malformed sidecar index/framing panics with tensor/block/offset context.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,popcnt")]
     unsafe fn exact_dot_row_sidecar_avx2(
@@ -1561,8 +1909,8 @@ impl Klsb {
                 for bi in 0..blocks {
                     let blk = blk0 + bi as u64;
                     let (rp, room) = resolve_block_avx2(
-                        idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
-                    )?;
+                        &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
+                    );
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -1627,9 +1975,10 @@ impl Klsb {
                     let blk = elem >> 8;
                     let loc = (elem & 255) as usize;
                     if blk != cur_blk {
+                        let neighbor_checked = cur_blk != u64::MAX && cur_blk + 1 == blk;
                         let (rp, room) = resolve_block_avx2(
-                            idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
-                        )?;
+                            &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
+                        );
                         rec_p = rp;
                         pool_room = room;
                         cur_blk = blk;
@@ -1732,8 +2081,8 @@ impl Klsb {
                 for bi in 0..blocks {
                     let blk = blk0 + bi as u64;
                     let (rp, room) = resolve_block_avx2(
-                        idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
-                    )?;
+                        &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
+                    );
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -1798,9 +2147,10 @@ impl Klsb {
                     let blk = elem >> 8;
                     let loc = (elem & 255) as usize;
                     if blk != cur_blk {
+                        let neighbor_checked = cur_blk != u64::MAX && cur_blk + 1 == blk;
                         let (rp, room) = resolve_block_avx2(
-                            idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
-                        )?;
+                            &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
+                        );
                         rec_p = rp;
                         pool_room = room;
                         cur_blk = blk;
@@ -2008,7 +2358,8 @@ impl Klsb {
 
     fn reconstruct_one(&self, e: &KlsbEntry, q4: &[u8], elem: u64) -> Option<u16> {
         let blk = elem / BLOCK_ELEMS;
-        let rec = self.block_offset(e, blk)?;
+        // Malformed index/framing panics here; `None` remains only for a short Q4_0 data slice.
+        let rec = self.block_offset_checked(e, blk);
         self.reconstruct_one_rec(e, q4, elem, rec)
     }
 
@@ -2677,6 +3028,241 @@ mod tests {
         let _ = std::fs::remove_file(&s.gguf_path);
     }
 
+    fn catch_panic_message<R>(f: impl FnOnce() -> R) -> String {
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .err()
+            .expect("expected panic");
+        if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn deep_validation_rejects_late_block_framing_and_index_corruption() {
+        let base = build_varied("deep-late", &[256, 8], 0x5eed);
+        let g = Gguf::head(&base.gguf_path).unwrap();
+        let k = Klsb::open(&base.klsb_path).unwrap();
+        k.validate_against(&g).unwrap();
+        let e = k.get(base.name).unwrap();
+        assert_eq!(e.nblocks, 8);
+        let nblocks = e.nblocks;
+        let (rec_off, idx_off, rec_bytes) = (e.rec_off, e.idx_off, e.rec_bytes);
+        let last_start = k.idx_at(e, nblocks - 1).unwrap();
+        drop(k);
+        let raw = std::fs::read(&base.klsb_path).unwrap();
+
+        for (tag, add_escape) in [("undersized", true), ("oversized", false)] {
+            let mut b = raw.clone();
+            let mut changed = false;
+            for j in 0..32usize {
+                let at = rec_off as usize + last_start as usize + j;
+                let v = b[at];
+                if add_escape && v != 0xff {
+                    let bit = (!v).trailing_zeros();
+                    b[at] = v | (1u8 << bit);
+                    changed = true;
+                    break;
+                }
+                if !add_escape && v != 0 {
+                    let bit = v.trailing_zeros();
+                    b[at] = v & !(1u8 << bit);
+                    changed = true;
+                    break;
+                }
+            }
+            assert!(changed, "last block bitmap must contain both set and clear bits");
+            let path = std::env::temp_dir().join(format!("strata-deep-{}-{tag}.klsb", std::process::id()));
+            std::fs::write(&path, &b).unwrap();
+            let kk = Klsb::open(&path).unwrap();
+            let ee = kk.get(base.name).unwrap();
+            kk.validate_metadata_against(&g).unwrap();
+            if std::env::var_os("KLSB_FULL_VALIDATE").is_none() {
+                kk.validate_against(&g).expect("default validate_against is metadata-only");
+            }
+            let err = kk.validate_deep_against(&g).unwrap_err().to_string();
+            assert!(
+                err.contains("malformed record framing") || err.contains("rec_bytes"),
+                "{tag}: unexpected validation error: {err}"
+            );
+            let last_elem = (ee.nblocks - 1) * BLOCK_ELEMS;
+            let mut out = vec![0f32; 256];
+            let msg = catch_panic_message(|| kk.reconstruct_f32(ee, &base.q4, last_elem, &mut out));
+            assert!(
+                msg.contains("malformed record framing") && msg.contains(base.name),
+                "{tag} reconstruct panic: {msg}"
+            );
+            let mut out_scalar = vec![0f32; 256];
+            let msg = catch_panic_message(|| kk.reconstruct_f32_cached_scalar(ee, &base.q4, last_elem, &mut out_scalar));
+            assert!(
+                msg.contains("malformed record framing") && msg.contains(base.name),
+                "{tag} scalar reconstruct panic: {msg}"
+            );
+            let mut bits = vec![0u16; 256];
+            let msg = catch_panic_message(|| kk.reconstruct_bf16_bits(ee, &base.q4, last_elem, &mut bits));
+            assert!(
+                msg.contains("malformed record framing") && msg.contains(base.name),
+                "{tag} reconstruct_bf16_bits panic: {msg}"
+            );
+            let x = vec![0f32; 256];
+            let msg = catch_panic_message(|| {
+                let _ = kk.exact_dot_bf16(ee, &base.q4, last_elem, 256, &x, 1.0);
+            });
+            assert!(
+                msg.contains("malformed record framing") && msg.contains(base.name),
+                "{tag} fused dot panic: {msg}"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // Index corruption inside rec_bytes: last block's start is shifted to rec_bytes (zero-length range).
+        let mut b = raw.clone();
+        let at = idx_off as usize + (nblocks - 1) as usize * 8;
+        b[at..at + 8].copy_from_slice(&rec_bytes.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("strata-deep-{}-idx.klsb", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let kk = Klsb::open(&path).unwrap();
+        let ee = kk.get(base.name).unwrap();
+        kk.validate_metadata_against(&g).unwrap();
+        if std::env::var_os("KLSB_FULL_VALIDATE").is_none() {
+            kk.validate_against(&g).expect("default validate_against is metadata-only");
+        }
+        let err = kk.validate_deep_against(&g).unwrap_err().to_string();
+        assert!(err.contains("malformed record index"), "unexpected index error: {err}");
+        let mut out = vec![0f32; 256];
+        let msg = catch_panic_message(|| kk.reconstruct_f32(ee, &base.q4, (ee.nblocks - 1) * BLOCK_ELEMS, &mut out));
+        assert!(msg.contains("malformed") && msg.contains(base.name), "index panic: {msg}");
+        let _ = std::fs::remove_file(&path);
+
+        // idx[0] must be zero (records start at offset 0, no leading gap).
+        let mut b = raw.clone();
+        b[idx_off as usize..idx_off as usize + 8].copy_from_slice(&8u64.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("strata-deep-{}-idx0.klsb", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let kk = Klsb::open(&path).unwrap();
+        let ee = kk.get(base.name).unwrap();
+        kk.validate_metadata_against(&g).unwrap();
+        if std::env::var_os("KLSB_FULL_VALIDATE").is_none() {
+            kk.validate_against(&g).expect("default validate_against is metadata-only");
+        }
+        let err = kk.validate_deep_against(&g).unwrap_err().to_string();
+        assert!(err.contains("malformed record index"), "unexpected idx0 error: {err}");
+        let mut out = vec![0f32; 256];
+        let msg = catch_panic_message(|| kk.reconstruct_f32(ee, &base.q4, 0, &mut out));
+        assert!(
+            msg.contains("malformed record index at block 0") && msg.contains(base.name),
+            "idx0 runtime panic: {msg}"
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // Non-contiguous middle index entry.
+        let mut b = raw.clone();
+        let mid = 2u64;
+        let mut off_bytes = [0u8; 8];
+        let mid_at = idx_off as usize + mid as usize * 8;
+        off_bytes.copy_from_slice(&b[mid_at..mid_at + 8]);
+        let shifted = u64::from_le_bytes(off_bytes) + 8;
+        b[mid_at..mid_at + 8].copy_from_slice(&shifted.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("strata-deep-{}-noncontig.klsb", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let kk = Klsb::open(&path).unwrap();
+        let ee = kk.get(base.name).unwrap();
+        kk.validate_metadata_against(&g).unwrap();
+        if std::env::var_os("KLSB_FULL_VALIDATE").is_none() {
+            kk.validate_against(&g).expect("default validate_against is metadata-only");
+        }
+        let err = kk.validate_deep_against(&g).unwrap_err().to_string();
+        assert!(err.contains("malformed record index"), "unexpected non-contiguous error: {err}");
+        let mut out = vec![0f32; 256];
+        let msg = catch_panic_message(|| kk.reconstruct_f32(ee, &base.q4, mid * BLOCK_ELEMS, &mut out));
+        assert!(msg.contains("malformed") && msg.contains(base.name), "non-contiguous runtime panic: {msg}");
+        let _ = std::fs::remove_file(&path);
+
+        // rec_bytes that does not match the framed record stream.
+        let mut b = raw;
+        let rec_bytes_at = HEADER_BYTES + 2 + 1 + 1 + 8 + 2 * 8 + 4 * 8;
+        b[rec_bytes_at..rec_bytes_at + 8].copy_from_slice(&(rec_bytes - 1).to_le_bytes());
+        let path = std::env::temp_dir().join(format!("strata-deep-{}-recbytes.klsb", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let kk = Klsb::open(&path).unwrap();
+        let ee = kk.get(base.name).unwrap();
+        kk.validate_metadata_against(&g).unwrap();
+        if std::env::var_os("KLSB_FULL_VALIDATE").is_none() {
+            kk.validate_against(&g).expect("default validate_against is metadata-only");
+        }
+        let err = kk.validate_deep_against(&g).unwrap_err().to_string();
+        assert!(err.contains("rec_bytes") || err.contains("framing"), "unexpected rec_bytes error: {err}");
+        let mut out = vec![0f32; 256];
+        let msg = catch_panic_message(|| kk.reconstruct_f32(ee, &base.q4, (ee.nblocks - 1) * BLOCK_ELEMS, &mut out));
+        assert!(msg.contains("malformed") && msg.contains(base.name), "rec_bytes runtime panic: {msg}");
+        let _ = std::fs::remove_file(&path);
+
+        let _ = std::fs::remove_file(&base.klsb_path);
+        let _ = std::fs::remove_file(&base.gguf_path);
+    }
+
+    #[test]
+    fn validated_block_range_rebases_valid_ranges_and_rejects_malformed() {
+        let base = build_varied("range", &[256, 8], 0x1234);
+        let g = Gguf::open(&base.gguf_path).unwrap();
+        let k = Klsb::open(&base.klsb_path).unwrap();
+        k.validate_against(&g).unwrap();
+        k.validate_deep_against(&g).unwrap();
+        let e = k.get(base.name).unwrap();
+        let nblocks = e.nblocks;
+        assert_eq!(nblocks, 8);
+
+        let full = k.validated_block_range(e, 0, nblocks).unwrap();
+        assert_eq!((full.block_start, full.block_count), (0, nblocks));
+        assert_eq!((full.rec_start, full.rec_end), (0, e.rec_bytes));
+        assert_eq!(full.rec, k.rec_slice(e).unwrap());
+        assert_eq!(full.idx, k.idx_slice(e).unwrap());
+
+        let (start, count) = (2u64, 3u64);
+        let r = k.validated_block_range(e, start, count).unwrap();
+        let idx_at = |b: u64| k.idx_u64(e, b).unwrap();
+        assert_eq!((r.rec_start, r.rec_end), (idx_at(start), idx_at(start + count)));
+        let rec_all = k.rec_slice(e).unwrap();
+        assert_eq!(r.rec, &rec_all[r.rec_start as usize..r.rec_end as usize]);
+        let mut want_idx = Vec::new();
+        for b in start..start + count {
+            want_idx.extend_from_slice(&(idx_at(b) - r.rec_start).to_le_bytes());
+        }
+        assert_eq!(r.idx, want_idx);
+
+        let bytes = g.bytes(g.tensors.get(base.name).unwrap());
+        let ks = KlsbSlice::resolve(&k, &g, bytes).unwrap();
+        assert_eq!(crate::backend::klsb_slice_geometry(&ks, 8, 256).unwrap(), (0, nblocks));
+        assert!(crate::backend::klsb_slice_geometry(&ks, 1, 30).is_err());
+        assert!(crate::backend::klsb_slice_geometry(&ks, 64, 256).is_err());
+        assert!(k.validated_block_range(e, 0, 0).is_err());
+        assert!(k.validated_block_range(e, nblocks, 1).is_err());
+
+        let raw = std::fs::read(&base.klsb_path).unwrap();
+        let rec_off = e.rec_off as usize;
+        let b3 = idx_at(3) as usize;
+        let mut bad = raw;
+        bad[rec_off + b3] ^= 1;
+        let path = std::env::temp_dir().join(format!("strata-range-{}-bad.klsb", std::process::id()));
+        std::fs::write(&path, &bad).unwrap();
+        let kb = Klsb::open(&path).unwrap();
+        kb.validate_metadata_against(&g).unwrap();
+        let eb = kb.get(base.name).unwrap();
+        let err = kb.validated_block_range(eb, 2, 3).unwrap_err().to_string();
+        assert!(err.contains("malformed record framing") && err.contains(base.name), "{err}");
+        let err = kb.validated_block_range(eb, 4, 2).unwrap_err().to_string();
+        assert!(err.contains("malformed record framing") && err.contains(base.name), "neighbor check: {err}");
+        assert!(kb.validated_block_range(eb, 0, nblocks).is_err());
+        let msg = catch_panic_message(|| { let _ = kb.block_offset(eb, 3); });
+        assert!(msg.contains("malformed record framing") && msg.contains(base.name), "block_offset panic: {msg}");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&base.klsb_path);
+        let _ = std::fs::remove_file(&base.gguf_path);
+    }
+
     #[test]
     fn real_sidecar_decodes_bounded_rows() {
         let Ok(p) = std::env::var("KLSB_PATH") else { return };
@@ -2695,7 +3281,19 @@ mod tests {
             .into_iter().find(|p| p.exists());
         let Some(gguf_path) = gguf_path else { return };
         let g = Gguf::head(&gguf_path).unwrap();
+        let t = std::time::Instant::now();
         k.validate_against(&g).unwrap();
+        let dt = t.elapsed();
+        if std::env::var_os("KLSB_FULL_VALIDATE").is_some() {
+            eprintln!("KLSB_FULL_VALIDATE=1: full validation of {} took {dt:?}", klsb_path.display());
+        } else {
+            assert!(
+                dt < std::time::Duration::from_secs(2),
+                "default metadata validation of {} took {dt:?} (expected milliseconds, no deep scan)",
+                klsb_path.display()
+            );
+            eprintln!("default metadata validation of {} took {dt:?}", klsb_path.display());
+        }
         let t = g.tensors.get(&e.name).unwrap();
         let q4 = g.bytes(t);
 
@@ -3610,7 +4208,12 @@ mod tests {
         let bad_idx_path = dir.join(format!("strata-subset-{}-badidx.klsb", std::process::id()));
         std::fs::write(&bad_idx_path, &bad_idx).unwrap();
         let kb = Klsb::open(&bad_idx_path).unwrap();
-        assert!(kb.validate_against(&g2).is_err());
+        kb.validate_metadata_against(&g2).unwrap();
+        assert!(kb.validate_deep_against(&g2).is_err());
+        let abe = kb.get(s.name).unwrap();
+        let mut rout = vec![0f32; 128];
+        let msg = catch_panic_message(|| kb.reconstruct_f32(abe, &s.q4, 0, &mut rout));
+        assert!(msg.contains("malformed") && msg.contains(s.name), "bad idx runtime panic: {msg}");
         let _ = std::fs::remove_file(&bad_idx_path);
 
         // Malformed record framing (bitmap claims more escapes than the record holds) is rejected.
@@ -3620,7 +4223,12 @@ mod tests {
         let bad_rec_path = dir.join(format!("strata-subset-{}-badrec.klsb", std::process::id()));
         std::fs::write(&bad_rec_path, &bad_rec).unwrap();
         let kr = Klsb::open(&bad_rec_path).unwrap();
-        assert!(kr.validate_against(&g2).is_err());
+        kr.validate_metadata_against(&g2).unwrap();
+        assert!(kr.validate_deep_against(&g2).is_err());
+        let re_ee = kr.get(s.name).unwrap();
+        let mut rout = vec![0f32; 128];
+        let msg = catch_panic_message(|| kr.reconstruct_f32(re_ee, &s.q4, 0, &mut rout));
+        assert!(msg.contains("malformed record framing") && msg.contains(s.name), "bad rec runtime panic: {msg}");
         let _ = std::fs::remove_file(&bad_rec_path);
 
         let _ = std::fs::remove_file(&multi);
@@ -3697,23 +4305,213 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             if !has_klsb_avx512() {
+                assert!(
+                    std::env::var_os("KLSB_REQUIRE_AVX512").is_none(),
+                    "KLSB_REQUIRE_AVX512 is set but has_klsb_avx512() reports false"
+                );
                 return;
             }
-            let cols = 512usize;
-            let rows = 2usize;
-            let s = build_pattern_escapes("avx512", &[cols as u64, rows as u64], 0x7a11);
-            let k = Klsb::open(&s.klsb_path).unwrap();
-            let e = k.get(s.name).unwrap();
-            let x = varied_activations(cols, 1);
-            let xr = bf16_round_vec(&x);
-            for r in 0..rows {
-                let elem0 = (r * cols) as u64;
-                let a2 = unsafe { k.exact_dot_row_sidecar_avx2(e, &s.q4, elem0, cols, &xr) }.unwrap();
-                let a5 = unsafe { k.exact_dot_row_sidecar_avx512(e, &s.q4, elem0, cols, &xr) }.unwrap();
-                assert_result_eq(a5, a2, &format!("avx512 vs avx2 row {r}"));
+            println!("KLSB AVX-512 runtime path active");
+
+            // Direct single-token and two-token kernels: plain and tiny/subnormal-safe flag variants.
+            for &len in &[32usize, 64, 96, 128, 256, 512] {
+                let mut row = vec![0f32; len];
+                for i in 0..len {
+                    row[i] = match i % 16 {
+                        0 => bf16_bits_to_f32(0x0001),
+                        1 => bf16_bits_to_f32(0x8001),
+                        2 => bf16_bits_to_f32(0x3f80),
+                        3 => bf16_bits_to_f32(0xbf80),
+                        4 => bf16_bits_to_f32(0x03ff),
+                        5 => bf16_bits_to_f32(0x0000),
+                        6 => bf16_bits_to_f32(0x8000),
+                        _ => {
+                            let h = mix64((i as u64) ^ 0x5125 ^ len as u64);
+                            bf16_bits_to_f32((((h >> 16) as u16) & 0x1fff) | 0x3c00)
+                        }
+                    };
+                }
+                let mkx = |seed: u64| -> Vec<f32> {
+                    (0..len).map(|i| {
+                        let h = mix64((i as u64) ^ seed ^ len as u64);
+                        bf16_bits_to_f32((((h >> 8) as u16) & 0x3fff) | 0x3800)
+                    }).collect()
+                };
+                let x0 = mkx(0x1111);
+                let x1 = mkx(0x2222);
+                let mut flags = vec![0u8; len / 32];
+                let _any_safe = unsafe { row_group_safe_flags_avx2(&row, &mut flags) };
+                let w0 = exact_dot_row_scalar(&row, &x0);
+                let w1 = exact_dot_row_scalar(&row, &x1);
+                assert_bits_eq(
+                    unsafe { exact_dot_row_avx2(&row, &x0) },
+                    w0, &format!("avx2 row len={len}"),
+                );
+                assert_bits_eq(
+                    unsafe { exact_dot_row_avx2_plain(&row, &x0) },
+                    w0, &format!("avx2 plain row len={len}"),
+                );
+                assert_bits_eq(
+                    unsafe { exact_dot_row_avx512_plain(&row, &x0) },
+                    w0, &format!("avx512 plain row len={len}"),
+                );
+                assert_bits_eq(
+                    unsafe { exact_dot_row_avx512_flags(&row, &x0, &flags) },
+                    w0, &format!("avx512 flags row len={len}"),
+                );
+                let (a2, b2) = unsafe { exact_dot_row_avx2_plain_pair(&row, &x0, &x1) };
+                assert_bits_eq(a2, w0, &format!("avx2 plain pair a len={len}"));
+                assert_bits_eq(b2, w1, &format!("avx2 plain pair b len={len}"));
+                let (a5, b5) = unsafe { exact_dot_row_avx512_plain_pair(&row, &x0, &x1) };
+                assert_bits_eq(a5, w0, &format!("avx512 plain pair a len={len}"));
+                assert_bits_eq(b5, w1, &format!("avx512 plain pair b len={len}"));
+                let (a5, b5) = unsafe { exact_dot_row_avx512_flags_pair(&row, &x0, &x1, &flags) };
+                assert_bits_eq(a5, w0, &format!("avx512 flags pair a len={len}"));
+                assert_bits_eq(b5, w1, &format!("avx512 flags pair b len={len}"));
             }
-            let _ = std::fs::remove_file(&s.klsb_path);
-            let _ = std::fs::remove_file(&s.gguf_path);
+
+            // Fused single-token sidecar kernel, including aligned (cols % 256 == 0) and
+            // partial-block shapes (32..512) plus tiny/zero scales from build_varied.
+            for &cols in &[32usize, 64, 192, 256, 384, 512] {
+                let rows = 2usize;
+                let s = build_varied(
+                    &format!("avx512-side-{cols}"), &[cols as u64, rows as u64],
+                    0x7a11 + cols as u64,
+                );
+                let k = Klsb::open(&s.klsb_path).unwrap();
+                let e = k.get(s.name).unwrap();
+                let xr0 = bf16_round_vec(&varied_activations(cols, 1));
+                let xr1 = bf16_round_vec(&varied_activations(cols, 2));
+                for r in 0..rows {
+                    let elem0 = (r * cols) as u64;
+                    for (ti, xr) in [&xr0, &xr1].into_iter().enumerate() {
+                        let a2 = unsafe {
+                            k.exact_dot_row_sidecar_avx2(e, &s.q4, elem0, cols, xr)
+                        }.unwrap();
+                        let a5 = unsafe {
+                            k.exact_dot_row_sidecar_avx512(e, &s.q4, elem0, cols, xr)
+                        }.unwrap();
+                        let row_want = scalar_row(&k, e, &s.q4, elem0, cols);
+                        let want = exact_dot_row_scalar(&row_want, xr);
+                        assert_result_eq(
+                            a5, a2,
+                            &format!("avx512 vs avx2 sidecar cols={cols} row={r} tok={ti}"),
+                        );
+                        assert_result_eq(
+                            a5, want,
+                            &format!("avx512 vs scalar sidecar cols={cols} row={r} tok={ti}"),
+                        );
+                    }
+                }
+                let _ = std::fs::remove_file(&s.klsb_path);
+                let _ = std::fs::remove_file(&s.gguf_path);
+            }
+
+            // Dense-escape patterns: all-escaped, 8/9 escapes per half, pool-edge, random escapes.
+            {
+                let cols = 512usize;
+                let rows = 2usize;
+                let s = build_pattern_escapes("avx512", &[cols as u64, rows as u64], 0x7a11);
+                let k = Klsb::open(&s.klsb_path).unwrap();
+                let e = k.get(s.name).unwrap();
+                for tok in 1..=3 {
+                    let xr = bf16_round_vec(&varied_activations(cols, tok));
+                    for r in 0..rows {
+                        let elem0 = (r * cols) as u64;
+                        let a2 = unsafe {
+                            k.exact_dot_row_sidecar_avx2(e, &s.q4, elem0, cols, &xr)
+                        }.unwrap();
+                        let a5 = unsafe {
+                            k.exact_dot_row_sidecar_avx512(e, &s.q4, elem0, cols, &xr)
+                        }.unwrap();
+                        assert_result_eq(
+                            a5, a2,
+                            &format!("avx512 vs avx2 patterns row={r} tok={tok}"),
+                        );
+                    }
+                }
+                let _ = std::fs::remove_file(&s.klsb_path);
+                let _ = std::fs::remove_file(&s.gguf_path);
+            }
+
+            // Batched/multi-token/indexed/stride and matvec/matmul dispatch through has_klsb_avx512().
+            {
+                let cols = 512usize;
+                let rows = 2usize;
+                let s = build_varied("avx512-dispatch", &[cols as u64, rows as u64], 0x0d15);
+                let k = Klsb::open(&s.klsb_path).unwrap();
+                let g = Gguf::open(&s.gguf_path).unwrap();
+                k.validate_against(&g).unwrap();
+                let e = k.get(s.name).unwrap();
+                let bytes = g.bytes(g.tensors.get(s.name).unwrap());
+                let ks = KlsbSlice { klsb: &k, entry: e, q4: bytes, elem_base: 0 };
+                let xs: Vec<Vec<f32>> = (0..3)
+                    .map(|t| bf16_round_vec(&varied_activations(cols, t + 1)))
+                    .collect();
+                let xrefs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+                let mut xflat = Vec::with_capacity(3 * cols);
+                for x in &xs { xflat.extend_from_slice(x); }
+                let raw = varied_activations(cols, 0);
+                let raw_r = bf16_round_vec(&raw);
+                let stride = cols + 32;
+                let mut padded = vec![0f32; 3 * stride];
+                for t in 0..3 {
+                    padded[t * stride..t * stride + cols].copy_from_slice(&xs[t]);
+                }
+                let order = [2usize, 0usize, 1usize];
+                let mut y = vec![0f32; rows];
+                ks.exact_matvec(rows, cols, &raw, &mut y, 0.5);
+                let mut y_bf = vec![0f32; rows];
+                ks.exact_matvec_bf16_into(rows, cols, &raw_r, &mut y_bf, 0.5);
+                let mut mm = vec![0f32; 3 * rows];
+                ks.exact_matmul_bf16_into(rows, cols, &xflat, 3, &mut mm, -0.75);
+                for r in 0..rows {
+                    let elem0 = (r * cols) as u64;
+                    let row_want = scalar_row(&k, e, &s.q4, elem0, cols);
+                    for n in [2usize, 3] {
+                        let mut out = vec![0f32; n];
+                        ks.exact_dot_row_multi_bf16(r, cols, &xrefs[..n], &mut out, 1.25);
+                        for t in 0..n {
+                            let want = exact_dot_row_scalar(&row_want, &xs[t]) * 1.25;
+                            assert_result_eq(
+                                out[t], want,
+                                &format!("avx512 multi n={n} r={r} t={t}"),
+                            );
+                        }
+                    }
+                    let mut out_idx = vec![0f32; order.len()];
+                    ks.exact_dot_row_multi_bf16_indexed(
+                        r, cols, &xflat, &order, &mut out_idx, -0.75,
+                    );
+                    let mut out_stride = vec![0f32; order.len()];
+                    ks.exact_dot_row_multi_bf16_indexed_stride(
+                        r, cols, &padded, stride, &order, &mut out_stride, -0.75,
+                    );
+                    for (j, &t) in order.iter().enumerate() {
+                        let want = exact_dot_row_scalar(&row_want, &xs[t]) * -0.75;
+                        assert_result_eq(
+                            out_idx[j], want,
+                            &format!("avx512 indexed r={r} j={j}"),
+                        );
+                        assert_result_eq(
+                            out_stride[j], want,
+                            &format!("avx512 indexed stride r={r} j={j}"),
+                        );
+                    }
+                    let want_mv = exact_dot_row_scalar(&row_want, &raw_r) * 0.5;
+                    assert_result_eq(y[r], want_mv, &format!("avx512 matvec r={r}"));
+                    assert_result_eq(y_bf[r], want_mv, &format!("avx512 matvec bf16 r={r}"));
+                    for t in 0..3 {
+                        let want = exact_dot_row_scalar(&row_want, &xs[t]) * -0.75;
+                        assert_result_eq(
+                            mm[t * rows + r], want,
+                            &format!("avx512 matmul bf16 r={r} t={t}"),
+                        );
+                    }
+                }
+                let _ = std::fs::remove_file(&s.klsb_path);
+                let _ = std::fs::remove_file(&s.gguf_path);
+            }
         }
     }
 

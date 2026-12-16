@@ -321,7 +321,109 @@ impl State {
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
         State { layers, pos: 0, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
     }
+
+    /// Snapshot of the state that cannot be restored by trimming the append-only KV/QSA buffers: the recurrent
+    /// DeltaNet states plus positions and the PLE history/context. Attention layers need no clone: their `k`/`v`/`ik`
+    /// rows are appended in token order and are trimmed by [`State::truncate_attention`].
+    pub fn snapshot_recurrent(&self) -> StateSnapshot {
+        let layers = self.layers.iter().map(|ls| match ls {
+            LayerState::Recurrent { conv, s } => Some((conv.clone(), s.clone())),
+            LayerState::Attn { .. } => None,
+        }).collect();
+        StateSnapshot { layers, pos: self.pos, rope_pos: self.rope_pos, ple_hist: self.ple_hist.clone(), ple_prev: self.ple_prev }
+    }
+
+    /// Alias for [`State::snapshot_recurrent`].
+    pub fn snapshot(&self) -> StateSnapshot { self.snapshot_recurrent() }
+
+    /// Restore the snapshot's recurrent layers, positions and PLE state. Attention/QSA buffers are left untouched;
+    /// call [`State::truncate_attention`] at the snapshot position after this when rolling back a verify.
+    pub fn restore_recurrent(&mut self, snap: &StateSnapshot) {
+        assert_eq!(self.layers.len(), snap.layers.len(), "state snapshot layer count");
+        for (ls, snap_layer) in self.layers.iter_mut().zip(&snap.layers) {
+            if let (LayerState::Recurrent { conv, s }, Some((sc, ss))) = (ls, snap_layer) {
+                assert_eq!((conv.len(), s.len()), (sc.len(), ss.len()), "state snapshot recurrent shape");
+                conv.copy_from_slice(sc);
+                s.copy_from_slice(ss);
+            }
+        }
+        self.pos = snap.pos;
+        self.rope_pos = snap.rope_pos;
+        self.ple_hist.clone_from(&snap.ple_hist);
+        self.ple_prev = snap.ple_prev;
+    }
+
+    /// Trim the append-only attention caches of every layer to `end_pos` tokens: `k`/`v` rows are
+    /// `n_head_kv * head_dim` floats per token and QSA raw indexer keys `idx_head_dim` floats per token.
+    /// BOS and positional accounting are in `pos`: token positions `0..pos` occupy the first `pos` rows.
+    pub fn truncate_attention(&mut self, cfg: &ModelConfig, end_pos: usize) {
+        let kv_stride = cfg.n_head_kv * cfg.head_dim;
+        let ik_stride = cfg.idx_head_dim;
+        for ls in &mut self.layers {
+            if let LayerState::Attn { k, v, ik } = ls {
+                k.truncate((end_pos * kv_stride).min(k.len()));
+                v.truncate((end_pos * kv_stride).min(v.len()));
+                if ik_stride > 0 { ik.truncate((end_pos * ik_stride).min(ik.len())); } else { ik.clear(); }
+            }
+        }
+    }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadMode { None, Last, All }
+
+/// Recurrent/PLE portion of a [`State`] for rolling back a multi-token verify; see [`State::snapshot_recurrent`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateSnapshot {
+    /// Per layer: `Some((conv, s))` for a DeltaNet layer, `None` for an attention layer.
+    pub layers: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+    pub pos: usize,
+    pub rope_pos: [i32; 4],
+    pub ple_hist: Vec<f32>,
+    pub ple_prev: [i64; 2],
+}
+
+/// Test-visible CPU batched-forward instrumentation (`STRATA_KLSB_PROF` style counters, plus a small public API).
+pub mod cpu_batch {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Stats {
+        /// Forward chunks of two or more tokens run through the batched path.
+        pub chunk_forwards: u64,
+        /// Tokens in those chunks.
+        pub batched_tokens: u64,
+        /// Multi-row `mm` calls that took a batched implementation (weight rows read once for several tokens).
+        pub batched_mm_calls: u64,
+        /// Layer steps run in the token-major middle span of multi-PLE models (shared PLE ring order preserved).
+        pub token_major_layers: u64,
+    }
+    static CHUNK_FORWARDS: AtomicU64 = AtomicU64::new(0);
+    static BATCHED_TOKENS: AtomicU64 = AtomicU64::new(0);
+    static BATCHED_MM_CALLS: AtomicU64 = AtomicU64::new(0);
+    static TOKEN_MAJOR_LAYERS: AtomicU64 = AtomicU64::new(0);
+    #[inline] pub(crate) fn record_chunk(n: usize) {
+        CHUNK_FORWARDS.fetch_add(1, Relaxed);
+        BATCHED_TOKENS.fetch_add(n as u64, Relaxed);
+    }
+    #[inline] pub(crate) fn record_mm() { BATCHED_MM_CALLS.fetch_add(1, Relaxed); }
+    #[inline] pub(crate) fn record_token_major_layer() { TOKEN_MAJOR_LAYERS.fetch_add(1, Relaxed); }
+    pub fn stats() -> Stats {
+        Stats {
+            chunk_forwards: CHUNK_FORWARDS.load(Relaxed),
+            batched_tokens: BATCHED_TOKENS.load(Relaxed),
+            batched_mm_calls: BATCHED_MM_CALLS.load(Relaxed),
+            token_major_layers: TOKEN_MAJOR_LAYERS.load(Relaxed),
+        }
+    }
+    pub fn reset() {
+        CHUNK_FORWARDS.store(0, Relaxed);
+        BATCHED_TOKENS.store(0, Relaxed);
+        BATCHED_MM_CALLS.store(0, Relaxed);
+        TOKEN_MAJOR_LAYERS.store(0, Relaxed);
+    }
+}
+pub fn cpu_batch_stats() -> cpu_batch::Stats { cpu_batch::stats() }
+pub fn cpu_batch_reset() { cpu_batch::reset(); }
 
 /// MTP draft state: the KV cache of the nextn block.
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
@@ -384,6 +486,7 @@ impl<'a> Model<'a> {
                 ks.exact_matvec(t.rows, t.cols, &xs[0], &mut y, t.scale);
                 vec![y]
             } else {
+                cpu_batch::record_mm();
                 let mut ys: Vec<Vec<f32>> = (0..xs.len()).map(|_| vec![0.0; t.rows]).collect();
                 klsb_matmul_vecs(&ks, t.rows, t.cols, xs.len(), t.scale, &mut ys, |xr| {
                     for (i, x) in xs.iter().enumerate() {
@@ -399,6 +502,7 @@ impl<'a> Model<'a> {
         if !self.fast_matvec || xs.len() <= 1 {
             return xs.iter().map(|x| self.mv(t, x)).collect();
         }
+        cpu_batch::record_mm();
         let mut ys = if let Some(dot) = self.integer_kernel(t) {
             cpu_moe::matmul_q8k(t, xq.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
         } else {
@@ -412,33 +516,250 @@ impl<'a> Model<'a> {
         ys
     }
 
-    /// Multiple PLE layers update one history ring in token order. Keep those models and mHC on the step path.
-    fn batched_prefill(&self) -> bool {
-        self.cfg.mhc_streams == 0 && (self.ple.is_none() ||
-            (0..self.cfg.n_layer).filter(|&il| self.w.layer(il, "ple_key.weight").is_ok()).nth(1).is_none())
+    fn cpu_chunk_size() -> usize {
+        std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32)
     }
 
+    /// Batched CPU prefill is now exact for every model this forward supports, including multiple PLE layers and mHC.
+    fn batched_prefill(&self) -> bool { true }
+
     /// Feed `tokens` as `step` would one at a time and return the logits after the last one, with the same bits and
-    /// the same state. Where `batched_prefill` holds, each layer runs a chunk of tokens at once: every matrix reads
-    /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
-    /// `done(n)` after every n tokens fed.
+    /// the same state. Chunks run every matrix once for the chunk (the `STRATA_CPU_PREFILL_CHUNK` size, default 32);
+    /// the recurrence, attention over the cache, QSA and PLE history ring advance in token order. `done(n)` after
+    /// every n tokens fed.
     pub fn prefill(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize)) -> Vec<f32> {
         if tokens.len() < 2 || !self.batched_prefill() {
             return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
-        let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32);
-        if self.cfg.hc_n > 0 { return self.prefill_hc(st, tokens, chunk, done); }
-        let mut last = Vec::new();
-        for ts in tokens.chunks(chunk) {
-            let mut xs: Vec<Vec<f32>> = self.embed_batch(ts);
-            let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
-            for il in 0..self.cfg.n_layer { self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope); }
-            st.pos += ts.len();
-            st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
-            last = xs.pop().unwrap();
-            done(ts.len());
+        let chunk = Self::cpu_chunk_size();
+        let (mut last, total) = (Vec::new(), tokens.len());
+        let mut off = 0;
+        while off < total {
+            let len = chunk.min(total - off);
+            let ts = &tokens[off..off + len];
+            let mode = if off + len == total { HeadMode::Last } else { HeadMode::None };
+            let (mut ls, _) = self.forward_chunk(st, ts, mode);
+            if mode == HeadMode::Last { last = ls.pop().unwrap_or_default(); }
+            done(len);
+            off += len;
         }
-        self.head(&last, &self.w.get("output_norm.weight").unwrap().to_f32())
+        last
+    }
+
+    /// Verify `tokens` from the current state: returns the logits of every fed token (row `i` predicts the token
+    /// after `tokens[i]`) and advances the state exactly as sequential `step` calls would.
+    pub fn verify_tokens(&self, st: &mut State, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        if tokens.is_empty() { return Ok(out); }
+        if tokens.len() == 1 {
+            out.push(self.step(st, tokens[0]));
+            return Ok(out);
+        }
+        let chunk = Self::cpu_chunk_size();
+        for ts in tokens.chunks(chunk) {
+            let (mut ls, _) = self.forward_chunk(st, ts, HeadMode::All);
+            out.append(&mut ls);
+        }
+        Ok(out)
+    }
+
+    /// Trim attention/QSA caches to `end_pos` tokens with this model's strides; see [`State::truncate_attention`].
+    pub fn truncate_attention(&self, st: &mut State, end_pos: usize) { st.truncate_attention(&self.cfg, end_pos); }
+
+    /// Roll back a verify started at `start_pos` from `snap` to the state after `tokens[..keep]` was fed: restore the
+    /// recurrent/PLE snapshot, trim attention/QSA to `start_pos`, then replay the kept tokens with `step` so every
+    /// recurrent state, PLE ring entry and cached row matches sequential processing bit for bit.
+    pub fn rollback_after_verify(&self, st: &mut State, snap: &StateSnapshot, start_pos: usize, keep: usize, tokens: &[u32]) {
+        debug_assert_eq!(snap.pos, start_pos, "snapshot position must match the verify start");
+        let keep = keep.min(tokens.len());
+        st.restore_recurrent(snap);
+        st.pos = start_pos;
+        st.truncate_attention(&self.cfg, start_pos);
+        for &t in &tokens[..keep] { let _ = self.step(st, t); }
+    }
+
+    /// One batched forward chunk of `ts` (RoPE positions `rope`), returning logits according to `mode`.
+    fn forward_chunk(&self, st: &mut State, ts: &[u32], mode: HeadMode) -> (Vec<Vec<f32>>, usize) {
+        let n = ts.len();
+        if n == 0 { return (Vec::new(), 0); }
+        if n == 1 {
+            let l = self.step(st, ts[0]);
+            return (if mode == HeadMode::None { Vec::new() } else { vec![l] }, 1);
+        }
+        cpu_batch::record_chunk(n);
+        let rope: Vec<[i32; 4]> = (0..n as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
+        let pos = st.pos;
+        let logits = if self.cfg.hc_n > 0 {
+            self.forward_hc_chunk(st, ts, &rope, mode)
+        } else if self.cfg.mhc_streams > 0 {
+            self.forward_mhc_chunk(st, ts, &rope, mode)
+        } else {
+            self.forward_plain_chunk(st, ts, &rope, mode)
+        };
+        st.pos = pos + n;
+        st.rope_pos = [rope[n - 1][0] + 1; 4];
+        (logits, n)
+    }
+
+    fn forward_plain_chunk(&self, st: &mut State, ts: &[u32], rope: &[[i32; 4]], mode: HeadMode) -> Vec<Vec<f32>> {
+        let pos = st.pos;
+        let mut xs = self.embed_batch(ts);
+        for il in 0..self.cfg.n_layer { self.block_batch(il, &mut xs, &mut st.layers[il], pos, rope); }
+        self.head_rows(&xs, mode)
+    }
+
+    fn head_rows(&self, xs: &[Vec<f32>], mode: HeadMode) -> Vec<Vec<f32>> {
+        let norm = self.w.get("output_norm.weight").unwrap().to_f32();
+        match mode {
+            HeadMode::None => Vec::new(),
+            HeadMode::Last => xs.last().map(|x| vec![self.head(x, &norm)]).unwrap_or_default(),
+            HeadMode::All => {
+                let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
+                let hs: Vec<Vec<f32>> = xs.iter().map(|x| {
+                    let mut h = vec![0f32; self.cfg.n_embd];
+                    ops::rms_norm(x, &norm, self.cfg.eps, &mut h);
+                    match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(&h), None => h }
+                }).collect();
+                self.mm(&head, &hs, &OnceCell::new())
+            }
+        }
+    }
+
+    fn hc_head_rows(&self, rs: &[Vec<f32>], mode: HeadMode) -> Vec<Vec<f32>> {
+        let head = self.w.get("output.weight").unwrap();
+        match mode {
+            HeadMode::None => Vec::new(),
+            HeadMode::Last => rs.last().map(|r| { let (h, _) = self.hc_read(r, "output_hc_"); vec![self.mv(&head, &h)] }).unwrap_or_default(),
+            HeadMode::All => { let (hs, _) = self.hc_read_batch(rs, "output_hc_"); self.mm(&head, &hs, &OnceCell::new()) }
+        }
+    }
+
+    fn hc_layer_one(&self, il: usize, r: &mut [f32], ls: &mut LayerState, pos: usize, rope_pos: [i32; 4]) {
+        let (h, inj) = self.hc_read(r, &format!("blk.{il}.hc_attn_"));
+        let mix = match ls {
+            LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
+            LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
+        };
+        Self::hc_write(r, &mix, &inj);
+        let (h, inj) = self.hc_read(r, &format!("blk.{il}.hc_ffn_"));
+        let ffn = if self.cfg.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+        Self::hc_write(r, &ffn, &inj);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_layer_batch(&self, il: usize, rs: &mut [Vec<f32>], ls: &mut LayerState, ple_hist: &mut [f32],
+                      ple_kv: Option<(&[Vec<f32>], &[Vec<f32>])>, pos: usize, rope: &[[i32; 4]]) {
+        if let Some((keys, values)) = ple_kv {
+            for ((r, k), v) in rs.iter_mut().zip(keys).zip(values) { self.ple_mix(il, r, k, v, ple_hist); }
+        }
+        let (h, inj) = self.hc_read_batch(rs, &format!("blk.{il}.hc_attn_"));
+        let mix = self.mixer_batch(il, &h, ls, pos, rope);
+        for ((r, m), j) in rs.iter_mut().zip(&mix).zip(&inj) { Self::hc_write(r, m, j); }
+        let (h, inj) = self.hc_read_batch(rs, &format!("blk.{il}.hc_ffn_"));
+        let ffn = self.ffn_layer_batch(il, &h);
+        for ((r, f), j) in rs.iter_mut().zip(&ffn).zip(&inj) { Self::hc_write(r, f, j); }
+    }
+
+    /// qwen4exp `prefill`/verify chunk. Zero or one PLE layer runs layer-major across the chunk (the single shared
+    /// PLE ring advances token by token within that layer, matching `step`). With several PLE layers the shared ring
+    /// interleaves layers inside every token, so the span from the first to the last PLE layer runs token-major in
+    /// exact sequential order while the PLE key/value projections are batched across the chunk; layers before the
+    /// first and after the last PLE layer stay fully batched because they never touch the ring.
+    fn forward_hc_chunk(&self, st: &mut State, ts: &[u32], rope: &[[i32; 4]], mode: HeadMode) -> Vec<Vec<f32>> {
+        let c = &self.cfg;
+        let (pos, n) = (st.pos, ts.len());
+        let mut rs: Vec<Vec<f32>> = self.embed_batch(ts).into_iter().map(|x| x.repeat(c.hc_n)).collect();
+        let embs: Vec<Vec<f32>> = if self.ple.is_none() {
+            vec![Vec::new(); n]
+        } else {
+            self.ple_batch(&mut st.ple_prev, ts).chunks_exact(c.n_embd).map(<[f32]>::to_vec).collect()
+        };
+        let ple_layers: Vec<usize> = (0..c.n_layer).filter(|&il| self.w.layer(il, "ple_key.weight").is_ok()).collect();
+        if ple_layers.len() <= 1 {
+            for il in 0..c.n_layer {
+                let (keys, values);
+                let kv = if ple_layers.contains(&il) {
+                    let q = OnceCell::new();
+                    keys = self.mm(&self.t(il, "ple_key.weight"), &embs, &q);
+                    values = self.mm(&self.t(il, "ple_value.weight"), &embs, &q);
+                    Some((&keys[..], &values[..]))
+                } else { None };
+                self.hc_layer_batch(il, &mut rs, &mut st.layers[il], &mut st.ple_hist, kv, pos, rope);
+            }
+        } else {
+            let first = ple_layers[0];
+            let last = *ple_layers.last().unwrap();
+            let mut ple_kv: HashMap<usize, (Vec<Vec<f32>>, Vec<Vec<f32>>)> = HashMap::new();
+            for &il in &ple_layers {
+                let q = OnceCell::new();
+                let keys = self.mm(&self.t(il, "ple_key.weight"), &embs, &q);
+                let values = self.mm(&self.t(il, "ple_value.weight"), &embs, &q);
+                ple_kv.insert(il, (keys, values));
+            }
+            for il in 0..first {
+                self.hc_layer_batch(il, &mut rs, &mut st.layers[il], &mut st.ple_hist, None, pos, rope);
+            }
+            for t in 0..n {
+                for il in first..=last {
+                    if let Some((keys, values)) = ple_kv.get(&il) {
+                        self.ple_mix(il, &mut rs[t], &keys[t], &values[t], &mut st.ple_hist);
+                    }
+                    self.hc_layer_one(il, &mut rs[t], &mut st.layers[il], pos + t, rope[t]);
+                }
+                cpu_batch::record_token_major_layer();
+            }
+            for il in last + 1..c.n_layer {
+                self.hc_layer_batch(il, &mut rs, &mut st.layers[il], &mut st.ple_hist, None, pos, rope);
+            }
+        }
+        self.hc_head_rows(&rs, mode)
+    }
+
+    /// SenseNova-Loop mHC chunk: the stream router projections run batched over the chunk (one weight read per
+    /// projection), while the linear-normalization, Sinkhorn mixing, merge and mixer/FFN steps keep exact per-token
+    /// order and bits.
+    fn forward_mhc_chunk(&self, st: &mut State, ts: &[u32], rope: &[[i32; 4]], mode: HeadMode) -> Vec<Vec<f32>> {
+        let c = &self.cfg;
+        let (pos, n, s) = (st.pos, ts.len(), c.mhc_streams);
+        let mut xs = self.embed_batch(ts);
+        let mut rs: Vec<Vec<f32>> = vec![Vec::new(); n];
+        for il in 0..c.n_layer {
+            let mk = c.mhc_layer_kinds.get(il).copied().unwrap_or(0);
+            if mk == 0 {
+                self.block_batch(il, &mut xs, &mut st.layers[il], pos, rope);
+                continue;
+            }
+            if mk & 1 != 0 { for t in 0..n { rs[t] = xs[t].repeat(s); } }
+            let (branches, posts, mixes) = self.mhc_route_batch(il, "mhc_attn", &rs, s);
+            let an = self.f(il, "attn_norm.weight");
+            let hs: Vec<Vec<f32>> = branches.iter().map(|b| {
+                let mut h = vec![0f32; c.n_embd];
+                ops::rms_norm(b, &an, c.eps, &mut h);
+                h
+            }).collect();
+            let attn_out = self.mixer_batch(il, &hs, &mut st.layers[il], pos, rope);
+            for t in 0..n { Self::mhc_merge(&mut rs[t], &attn_out[t], &posts[t], &mixes[t], s); }
+            let (branches_f, posts_f, mixes_f) = self.mhc_route_batch(il, "mhc_ffn", &rs, s);
+            let pn = self.f(il, "post_attention_norm.weight");
+            let hs_f: Vec<Vec<f32>> = branches_f.iter().map(|b| {
+                let mut h = vec![0f32; c.n_embd];
+                ops::rms_norm(b, &pn, c.eps, &mut h);
+                h
+            }).collect();
+            let ffn_out = self.ffn_layer_batch(il, &hs_f);
+            for t in 0..n { Self::mhc_merge(&mut rs[t], &ffn_out[t], &posts_f[t], &mixes_f[t], s); }
+            if mk & 2 != 0 {
+                let inv_s = 1.0 / s as f32;
+                for t in 0..n {
+                    for i in 0..c.n_embd {
+                        let mut sum = 0.0f32;
+                        for sc in 0..s { sum += rs[t][sc * c.n_embd + i]; }
+                        xs[t][i] = sum * inv_s;
+                    }
+                }
+            }
+        }
+        self.head_rows(&xs, mode)
     }
 
     /// `block` of the tokens `xs` at positions `pos`, `pos + 1`, ... (RoPE positions `rope`).
@@ -586,42 +907,6 @@ impl<'a> Model<'a> {
             for ((y, s), o) in ys.iter_mut().zip(s).zip(o) { for (a, b) in y.iter_mut().zip(o) { *a += s * b; } }
         }
         ys
-    }
-
-    /// qwen4exp `prefill`: `step_embed_hc` a chunk of tokens at a time. The PLE n-gram rows, the hyper-connection
-    /// reads and writes, the recurrence and the attention go token by token; every matrix reads its rows once a chunk.
-    fn prefill_hc(&self, st: &mut State, tokens: &[u32], chunk: usize, done: &mut dyn FnMut(usize)) -> Vec<f32> {
-        let c = &self.cfg;
-        let mut last = Vec::new();
-        for ts in tokens.chunks(chunk) {
-            let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
-            let mut rs: Vec<Vec<f32>> = self.embed_batch(ts).into_iter().map(|x| x.repeat(c.hc_n)).collect();
-            let embs: Vec<Vec<f32>> = if self.ple.is_none() {
-                vec![Vec::new(); ts.len()]
-            } else {
-                self.ple_batch(&mut st.ple_prev, ts).chunks_exact(c.n_embd).map(<[f32]>::to_vec).collect()
-            };
-            for il in 0..c.n_layer {
-                if self.w.layer(il, "ple_key.weight").is_ok() {
-                    let q = OnceCell::new();
-                    let keys = self.mm(&self.t(il, "ple_key.weight"), &embs, &q);
-                    let values = self.mm(&self.t(il, "ple_value.weight"), &embs, &q);
-                    for ((r, k), v) in rs.iter_mut().zip(&keys).zip(&values) { self.ple_mix(il, r, k, v, &mut st.ple_hist); }
-                }
-                let (h, inj) = self.hc_read_batch(&rs, &format!("blk.{il}.hc_attn_"));
-                let mix = self.mixer_batch(il, &h, &mut st.layers[il], st.pos, &rope);
-                for ((r, m), j) in rs.iter_mut().zip(&mix).zip(&inj) { Self::hc_write(r, m, j); }
-                let (h, inj) = self.hc_read_batch(&rs, &format!("blk.{il}.hc_ffn_"));
-                let ffn = self.ffn_layer_batch(il, &h);
-                for ((r, f), j) in rs.iter_mut().zip(&ffn).zip(&inj) { Self::hc_write(r, f, j); }
-            }
-            st.pos += ts.len();
-            st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
-            last = rs.pop().unwrap();
-            done(ts.len());
-        }
-        let (h, _) = self.hc_read(&last, "output_hc_");
-        self.mv(&self.w.get("output.weight").unwrap(), &h)
     }
 
     pub fn load(g: &'a Gguf) -> anyhow::Result<Model<'a>> { Self::load_with_lora(g, &[]) }
@@ -1076,15 +1361,7 @@ impl<'a> Model<'a> {
         (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
     }
 
-    fn mhc_route(&self, il: usize, prefix: &str, r: &[f32], streams: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let n = self.cfg.n_embd;
-        let sq_mean = r.iter().map(|&v| v * v).sum::<f32>() / (r.len().max(1) as f32);
-        let scale = 1.0 / (sq_mean + 1e-6).sqrt();
-        let norm: Vec<f32> = r.iter().map(|&v| v * scale).collect();
-        let w = self.t(il, &format!("{prefix}.weight"));
-        let b = self.f(il, &format!("{prefix}.bias"));
-        let mut logits = self.mv(&w, &norm);
-        for (l, &bi) in logits.iter_mut().zip(b.iter()) { *l += bi; }
+    fn mhc_route_parts(logits: &[f32], streams: usize, r: &[f32], n: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let pre: Vec<f32> = logits[..streams].iter().map(|&v| ops::sigmoid(v)).collect();
         let post: Vec<f32> = logits[streams..2 * streams].iter().map(|&v| 2.0 * ops::sigmoid(v)).collect();
         let mix = if logits.len() <= 2 * streams {
@@ -1118,6 +1395,37 @@ impl<'a> Model<'a> {
             }
         }
         (branch, post, mix)
+    }
+
+    fn mhc_route(&self, il: usize, prefix: &str, r: &[f32], streams: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let n = self.cfg.n_embd;
+        let sq_mean = r.iter().map(|&v| v * v).sum::<f32>() / (r.len().max(1) as f32);
+        let scale = 1.0 / (sq_mean + 1e-6).sqrt();
+        let norm: Vec<f32> = r.iter().map(|&v| v * scale).collect();
+        let w = self.t(il, &format!("{prefix}.weight"));
+        let b = self.f(il, &format!("{prefix}.bias"));
+        let mut logits = self.mv(&w, &norm);
+        for (l, &bi) in logits.iter_mut().zip(b.iter()) { *l += bi; }
+        Self::mhc_route_parts(&logits, streams, r, n)
+    }
+
+    fn mhc_route_batch(&self, il: usize, prefix: &str, rs: &[Vec<f32>], streams: usize) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let n = self.cfg.n_embd;
+        let norms: Vec<Vec<f32>> = rs.iter().map(|r| {
+            let sq_mean = r.iter().map(|&v| v * v).sum::<f32>() / (r.len().max(1) as f32);
+            let scale = 1.0 / (sq_mean + 1e-6).sqrt();
+            r.iter().map(|&v| v * scale).collect()
+        }).collect();
+        let w = self.t(il, &format!("{prefix}.weight"));
+        let b = self.f(il, &format!("{prefix}.bias"));
+        let logits = self.mm(&w, &norms, &OnceCell::new());
+        let (mut branches, mut posts, mut mixes) = (Vec::with_capacity(rs.len()), Vec::with_capacity(rs.len()), Vec::with_capacity(rs.len()));
+        for (r, mut l) in rs.iter().zip(logits) {
+            for (x, &bi) in l.iter_mut().zip(b.iter()) { *x += bi; }
+            let (branch, post, mix) = Self::mhc_route_parts(&l, streams, r, n);
+            branches.push(branch); posts.push(post); mixes.push(mix);
+        }
+        (branches, posts, mixes)
     }
 
     fn mhc_merge(r: &mut [f32], branch: &[f32], post: &[f32], mix: &[f32], streams: usize) {
@@ -2973,6 +3281,365 @@ mod tests {
         if klsb_prof::enabled() { klsb_prof::print(); }
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    struct Fx {
+        kvs: Vec<u8>,
+        n_kv: u64,
+        hdr: Vec<u8>,
+        body: Vec<u8>,
+        n_tensors: u64,
+        seed: usize,
+    }
+
+    impl Fx {
+        fn new(arch: &str) -> Fx {
+            let mut f = Fx { kvs: Vec::new(), n_kv: 0, hdr: Vec::new(), body: Vec::new(), n_tensors: 0, seed: 1 };
+            f.s("general.architecture", arch);
+            f
+        }
+        fn kv(&mut self, k: &str, ty: u32, p: &[u8]) {
+            w_str(&mut self.kvs, k);
+            self.kvs.extend(ty.to_le_bytes());
+            self.kvs.extend_from_slice(p);
+            self.n_kv += 1;
+        }
+        fn s(&mut self, k: &str, v: &str) {
+            let mut p = Vec::new();
+            w_str(&mut p, v);
+            self.kv(k, 8, &p);
+        }
+        fn u32(&mut self, k: &str, v: u32) { self.kv(k, 4, &v.to_le_bytes()); }
+        fn f32(&mut self, k: &str, v: f32) { self.kv(k, 6, &v.to_le_bytes()); }
+        fn arr_u64(&mut self, k: &str, vs: &[u64]) {
+            let mut p = Vec::new();
+            p.extend(10u32.to_le_bytes());
+            p.extend((vs.len() as u64).to_le_bytes());
+            for &v in vs { p.extend(v.to_le_bytes()); }
+            self.kv(k, 9, &p);
+        }
+        fn arr_bool(&mut self, k: &str, vs: &[bool]) {
+            let mut p = Vec::new();
+            p.extend(7u32.to_le_bytes());
+            p.extend((vs.len() as u64).to_le_bytes());
+            p.extend(vs.iter().map(|&v| u8::from(v)));
+            self.kv(k, 9, &p);
+        }
+        fn t(&mut self, name: &str, dims: &[u64], scale: f32) {
+            w_str(&mut self.hdr, name);
+            self.hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { self.hdr.extend(d.to_le_bytes()); }
+            self.hdr.extend(0u32.to_le_bytes());
+            self.hdr.extend((self.body.len() as u64).to_le_bytes());
+            let n: usize = dims.iter().product::<u64>() as usize;
+            for i in 0..n {
+                let v = if scale == 0.0 { 1.0f32 } else { (((self.seed * 37 + i * 19 + 5) % 101) as f32 - 51.0) * scale };
+                self.body.extend_from_slice(&v.to_le_bytes());
+            }
+            self.seed += 1;
+            self.n_tensors += 1;
+            while self.body.len() % 32 != 0 { self.body.push(0); }
+        }
+        fn write(self, path: &Path) {
+            let mut gg = Vec::new();
+            gg.extend(b"GGUF");
+            gg.extend(3u32.to_le_bytes());
+            gg.extend(self.n_tensors.to_le_bytes());
+            gg.extend(self.n_kv.to_le_bytes());
+            gg.extend(self.kvs);
+            gg.extend(self.hdr);
+            while gg.len() % 32 != 0 { gg.push(0); }
+            gg.extend(self.body);
+            std::fs::write(path, &gg).unwrap();
+        }
+    }
+
+    /// Tiny qwen4exp: 4 layers (Delta, Attn, Delta, Attn), 2 PLE layers (1 and 2, one Attn and one Delta),
+    /// hyper-connections hc_n=2, a QSA indexer on the attention layers, and mhc_streams metadata > 0.
+    fn make_qwen4exp_fixture(path: &Path) {
+        let mut f = Fx::new("qwen4exp");
+        f.u32("qwen4exp.block_count", 4);
+        f.u32("qwen4exp.embedding_length", 64);
+        f.u32("qwen4exp.feed_forward_length", 64);
+        f.u32("qwen4exp.attention.head_count", 1);
+        f.u32("qwen4exp.attention.head_count_kv", 1);
+        f.u32("qwen4exp.attention.key_length", 64);
+        f.f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+        f.arr_bool("qwen4exp.attention.recurrent_layers", &[true, false, true, false]);
+        f.u32("qwen4exp.ssm.inner_size", 8);
+        f.u32("qwen4exp.ssm.state_size", 4);
+        f.u32("qwen4exp.ssm.group_count", 1);
+        f.u32("qwen4exp.ssm.time_step_rank", 2);
+        f.u32("qwen4exp.ssm.conv_kernel", 3);
+        f.u32("qwen4exp.hyper_connection.count", 2);
+        f.u32("qwen4exp.hyper_connection.low_rank", 8);
+        f.u32("qwen4exp.mhc.streams", 2);
+        f.u32("qwen4exp.embedding_length_per_layer_input", 32);
+        f.arr_u64("qwen4exp.ple.layer_multipliers", &[3, 5, 7]);
+        f.arr_u64("qwen4exp.ple.head_offsets", &[0, 8]);
+        f.arr_u64("qwen4exp.ple.head_vocab_sizes", &[8, 8]);
+        f.u32("qwen4exp.ple.eos_token_id", 0);
+        f.u32("qwen4exp.ple.heads_per_ngram", 1);
+        f.u32("qwen4exp.ple.ngram_size", 3);
+        f.u32("qwen4exp.ple.conv_kernel", 4);
+        f.u32("qwen4exp.attention.indexer.head_count", 2);
+        f.u32("qwen4exp.attention.indexer.key_length", 64);
+        f.u32("qwen4exp.attention.indexer.top_k", 8);
+        f.t("token_embd.weight", &[64, 8], 0.02);
+        f.t("output_norm.weight", &[64], 0.0);
+        f.t("output.weight", &[64, 8], 0.02);
+        f.t("per_layer_token_embd.weight", &[32, 16], 0.02);
+        f.t("output_hc_norm.weight", &[128], 0.0);
+        f.t("output_hc_down.weight", &[128, 8], 0.01);
+        f.t("output_hc_up.weight", &[8, 128], 0.01);
+        for il in 0..4 {
+            for half in ["attn", "ffn"] {
+                f.t(&format!("blk.{il}.hc_{half}_norm.weight"), &[128], 0.0);
+                f.t(&format!("blk.{il}.hc_{half}_down.weight"), &[128, 8], 0.01);
+                f.t(&format!("blk.{il}.hc_{half}_up.weight"), &[8, 128], 0.01);
+                f.t(&format!("blk.{il}.hc_{half}_inject.weight"), &[128, 2], 0.01);
+            }
+            if il == 1 || il == 2 {
+                f.t(&format!("blk.{il}.ple_key.weight"), &[64, 128], 0.01);
+                f.t(&format!("blk.{il}.ple_value.weight"), &[64, 64], 0.01);
+                f.t(&format!("blk.{il}.ple_norm_key.weight"), &[128], 0.0);
+                f.t(&format!("blk.{il}.ple_norm_query.weight"), &[128], 0.0);
+                f.t(&format!("blk.{il}.ple_norm_conv.weight"), &[128], 0.0);
+                f.t(&format!("blk.{il}.ple_conv1d.weight"), &[4, 128], 0.01);
+            }
+            if il == 0 || il == 2 {
+                f.t(&format!("blk.{il}.attn_qkv.weight"), &[64, 16], 0.01);
+                f.t(&format!("blk.{il}.attn_gate.weight"), &[64, 8], 0.01);
+                f.t(&format!("blk.{il}.ssm_beta.weight"), &[64, 2], 0.01);
+                f.t(&format!("blk.{il}.ssm_alpha.weight"), &[64, 2], 0.01);
+                f.t(&format!("blk.{il}.ssm_dt.bias"), &[2], 0.01);
+                f.t(&format!("blk.{il}.ssm_a"), &[2], 0.01);
+                f.t(&format!("blk.{il}.ssm_conv1d.weight"), &[3, 16], 0.01);
+                f.t(&format!("blk.{il}.ssm_norm.weight"), &[4], 0.0);
+                f.t(&format!("blk.{il}.ssm_out.weight"), &[8, 64], 0.01);
+            } else {
+                f.t(&format!("blk.{il}.attn_q_norm.weight"), &[64], 0.0);
+                f.t(&format!("blk.{il}.attn_k_norm.weight"), &[64], 0.0);
+                f.t(&format!("blk.{il}.attn_q.weight"), &[64, 128], 0.01);
+                f.t(&format!("blk.{il}.attn_k.weight"), &[64, 64], 0.01);
+                f.t(&format!("blk.{il}.attn_v.weight"), &[64, 64], 0.01);
+                f.t(&format!("blk.{il}.attn_output.weight"), &[64, 64], 0.01);
+                f.t(&format!("blk.{il}.indexer.k_proj.weight"), &[64, 64], 0.01);
+                f.t(&format!("blk.{il}.indexer.q_proj.weight"), &[64, 128], 0.01);
+                f.t(&format!("blk.{il}.indexer.k_norm.weight"), &[64], 0.0);
+                f.t(&format!("blk.{il}.indexer.q_norm.weight"), &[64], 0.0);
+            }
+            f.t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64], 0.01);
+            f.t(&format!("blk.{il}.ffn_up.weight"), &[64, 64], 0.01);
+            f.t(&format!("blk.{il}.ffn_down.weight"), &[64, 64], 0.01);
+        }
+        f.write(path);
+    }
+
+    /// Tiny SenseNova-Loop with mHC stream routing on every layer (enter, carry, leave).
+    fn make_mhc_fixture(path: &Path) {
+        let mut f = Fx::new("sensenova_loop");
+        f.u32("sensenova_loop.block_count", 3);
+        f.u32("sensenova_loop.embedding_length", 64);
+        f.u32("sensenova_loop.feed_forward_length", 64);
+        f.u32("sensenova_loop.attention.head_count", 1);
+        f.u32("sensenova_loop.attention.head_count_kv", 1);
+        f.u32("sensenova_loop.attention.key_length", 64);
+        f.f32("sensenova_loop.attention.layer_norm_rms_epsilon", 1e-6);
+        f.u32("sensenova_loop.mhc.streams", 2);
+        f.arr_bool("sensenova_loop.attention.recurrent_layers", &[false, false, false]);
+        f.arr_u64("sensenova_loop.mhc.layer_kinds", &[1, 4, 2]);
+        f.t("token_embd.weight", &[64, 8], 0.02);
+        f.t("output_norm.weight", &[64], 0.0);
+        f.t("output.weight", &[64, 8], 0.02);
+        for il in 0..3 {
+            f.t(&format!("blk.{il}.attn_norm.weight"), &[64], 0.0);
+            f.t(&format!("blk.{il}.post_attention_norm.weight"), &[64], 0.0);
+            f.t(&format!("blk.{il}.attn_q_norm.weight"), &[64], 0.0);
+            f.t(&format!("blk.{il}.attn_k_norm.weight"), &[64], 0.0);
+            f.t(&format!("blk.{il}.attn_q.weight"), &[64, 128], 0.01);
+            f.t(&format!("blk.{il}.attn_k.weight"), &[64, 64], 0.01);
+            f.t(&format!("blk.{il}.attn_v.weight"), &[64, 64], 0.01);
+            f.t(&format!("blk.{il}.attn_output.weight"), &[64, 64], 0.01);
+            f.t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64], 0.01);
+            f.t(&format!("blk.{il}.ffn_up.weight"), &[64, 64], 0.01);
+            f.t(&format!("blk.{il}.ffn_down.weight"), &[64, 64], 0.01);
+            f.t(&format!("blk.{il}.mhc_attn.weight"), &[128, 8], 0.01);
+            f.t(&format!("blk.{il}.mhc_attn.bias"), &[8], 0.01);
+            f.t(&format!("blk.{il}.mhc_ffn.weight"), &[128, 8], 0.01);
+            f.t(&format!("blk.{il}.mhc_ffn.bias"), &[8], 0.01);
+        }
+        f.write(path);
+    }
+
+    fn same_f32_bits(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    fn same_state_bits(a: &State, b: &State) -> bool {
+        if a.pos != b.pos || a.rope_pos != b.rope_pos || a.ple_prev != b.ple_prev || !same_f32_bits(&a.ple_hist, &b.ple_hist) || a.layers.len() != b.layers.len() { return false; }
+        a.layers.iter().zip(&b.layers).all(|(x, y)| match (x, y) {
+            (LayerState::Recurrent { conv, s }, LayerState::Recurrent { conv: c2, s: s2 }) => same_f32_bits(conv, c2) && same_f32_bits(s, s2),
+            (LayerState::Attn { k, v, ik }, LayerState::Attn { k: k2, v: v2, ik: ik2 }) => same_f32_bits(k, k2) && same_f32_bits(v, v2) && same_f32_bits(ik, ik2),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn verify_tokens_matches_step_bits_and_rollback() {
+        let dir = std::env::temp_dir().join(format!("strata-batch-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let qpath = dir.join("q4.gguf");
+        let mpath = dir.join("mhc.gguf");
+        let kpath = dir.join("q3.gguf");
+        make_qwen4exp_fixture(&qpath);
+        make_mhc_fixture(&mpath);
+        make_qwen3(&kpath, 0);
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5];
+        for (path, want_multi_ple) in [(&qpath, true), (&mpath, false), (&kpath, false)] {
+            let g = Gguf::open(path).unwrap();
+            let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+            if want_multi_ple { assert!(m.cfg.mhc_streams > 0 && m.cfg.n_embd_ple > 0); }
+            // verify_tokens: every row's logits and the final state are bit-identical to step().
+            let mut st_step = State::new(&m.cfg);
+            let want: Vec<Vec<f32>> = tokens.iter().map(|&t| m.step(&mut st_step, t)).collect();
+            let mut st_ver = State::new(&m.cfg);
+            cpu_batch_reset();
+            let got = m.verify_tokens(&mut st_ver, &tokens).unwrap();
+            let stats = cpu_batch_stats();
+            assert!(stats.chunk_forwards >= 1 && stats.batched_tokens >= tokens.len() as u64, "batched verify path not taken: {stats:?}");
+            assert!(stats.batched_mm_calls > 0, "batched multi-row mm not taken: {stats:?}");
+            if want_multi_ple { assert!(stats.token_major_layers > 0, "multi-PLE token-major span not taken: {stats:?}"); }
+            assert_eq!(got.len(), tokens.len());
+            for i in 0..tokens.len() {
+                assert!(same_f32_bits(&got[i], &want[i]), "{}: verify row {i} differs from step", path.display());
+            }
+            assert!(same_state_bits(&st_step, &st_ver), "{}: verify final state differs", path.display());
+            // The next step after verify matches too.
+            let mut a = State::new(&m.cfg);
+            let mut b = State::new(&m.cfg);
+            for &t in &tokens { let _ = m.step(&mut a, t); }
+            for &t in &tokens[..5] { let _ = m.step(&mut b, t); }
+            let _ = m.verify_tokens(&mut b, &tokens[5..]).unwrap();
+            assert!(same_state_bits(&a, &b), "{}: split verify state differs", path.display());
+            let la = m.step(&mut a, 6);
+            let lb = m.step(&mut b, 6);
+            assert!(same_f32_bits(&la, &lb), "{}: step after verify differs", path.display());
+            // prefill (last logits only) and its state match step as well.
+            let mut st_pf = State::new(&m.cfg);
+            let got_pf = m.prefill(&mut st_pf, &tokens, &mut |_| {});
+            assert!(same_f32_bits(&got_pf, want.last().unwrap()), "{}: prefill logits differ", path.display());
+            assert!(same_state_bits(&st_step, &st_pf), "{}: prefill state differs", path.display());
+
+            // Rollback from a verify to every accepted prefix length (partial and full acceptance).
+            for keep in [1usize, 4, 7, tokens.len()] {
+                let mut st_v = State::new(&m.cfg);
+                for &t in &tokens[..3] { let _ = m.step(&mut st_v, t); }
+                let snap = st_v.snapshot_recurrent();
+                let start = st_v.pos;
+                let _ = m.verify_tokens(&mut st_v, &tokens[3..]).unwrap();
+                let keep_from_verify = keep.min(tokens.len() - 3);
+                if keep_from_verify == 0 { continue; }
+                m.rollback_after_verify(&mut st_v, &snap, start, keep_from_verify, &tokens[3..]);
+                let mut st_want = State::new(&m.cfg);
+                for &t in &tokens[..3 + keep_from_verify] { let _ = m.step(&mut st_want, t); }
+                assert!(same_state_bits(&st_want, &st_v), "{}: rollback keep={keep_from_verify} state differs", path.display());
+                assert!(same_f32_bits(&m.step(&mut st_want, 7), &m.step(&mut st_v, 7)), "{}: rollback keep={keep_from_verify} next logits differ", path.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn multi_ple_mhc_batched_prefill_matches_step_bits() {
+        let dir = std::env::temp_dir().join(format!("strata-multi-ple-prefill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (qpath, mpath) = (dir.join("q4.gguf"), dir.join("mhc.gguf"));
+        make_qwen4exp_fixture(&qpath);
+        make_mhc_fixture(&mpath);
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5];
+        for path in [&qpath, &mpath] {
+            let g = Gguf::open(path).unwrap();
+            let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+            let mut st_step = State::new(&m.cfg);
+            let want = tokens.iter().map(|&t| m.step(&mut st_step, t)).last().unwrap();
+            let mut st_batch = State::new(&m.cfg);
+            cpu_batch_reset();
+            let got = m.prefill(&mut st_batch, &tokens, &mut |_| {});
+            let stats = cpu_batch_stats();
+            assert!(stats.chunk_forwards >= 1 && stats.batched_mm_calls > 0, "{}: batch path not taken: {stats:?}", path.display());
+            assert!(same_f32_bits(&want, &got), "{}: batched prefill logits differ", path.display());
+            assert!(same_state_bits(&st_step, &st_batch), "{}: batched prefill state differs", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_rollback_restores_recurrent_and_kv_state() {
+        let dir = std::env::temp_dir().join(format!("strata-verify-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (qpath, mpath) = (dir.join("q4.gguf"), dir.join("mhc.gguf"));
+        make_qwen4exp_fixture(&qpath);
+        make_mhc_fixture(&mpath);
+        let prefix = [1u32, 2, 3];
+        let verified = [4u32, 5, 6, 7, 1, 2, 3];
+        for path in [&qpath, &mpath] {
+            let g = Gguf::open(path).unwrap();
+            let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+            for keep in [1usize, 3, verified.len()] {
+                let mut st_v = State::new(&m.cfg);
+                for &t in &prefix { let _ = m.step(&mut st_v, t); }
+                let snap = st_v.snapshot_recurrent();
+                let start = st_v.pos;
+                let _ = m.verify_tokens(&mut st_v, &verified).unwrap();
+                m.rollback_after_verify(&mut st_v, &snap, start, keep, &verified);
+                let mut st_want = State::new(&m.cfg);
+                for &t in &prefix { let _ = m.step(&mut st_want, t); }
+                for &t in &verified[..keep] { let _ = m.step(&mut st_want, t); }
+                assert!(same_state_bits(&st_want, &st_v), "{}: rollback keep={keep} state differs", path.display());
+                assert_eq!(st_v.pos, prefix.len() + keep);
+                if let LayerState::Attn { k, v, ik } = &st_v.layers[1] {
+                    assert_eq!((k.len(), v.len()), (st_v.pos * 64, st_v.pos * 64));
+                    let ik_stride = if m.cfg.idx_top_k > 0 { m.cfg.idx_head_dim } else { 0 };
+                    assert_eq!(ik.len(), st_v.pos * ik_stride);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    #[ignore]
+    fn bench_multi_ple_mhc_verify_weight_reuse() {
+        let dir = std::env::temp_dir().join(format!("strata-bench-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (qpath, mpath) = (dir.join("q4.gguf"), dir.join("mhc.gguf"));
+        make_qwen4exp_fixture(&qpath);
+        make_mhc_fixture(&mpath);
+        let tokens: Vec<u32> = (0..32).map(|i| (i % 7 + 1) as u32).collect();
+        for (name, path) in [("multi-PLE qwen4exp", &qpath), ("mHC sensenova_loop", &mpath)] {
+            let g = Gguf::open(path).unwrap();
+            let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+            let reps = 30;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                let mut st = State::new(&m.cfg);
+                for &t in &tokens { std::hint::black_box(m.step(&mut st, t)); }
+            }
+            let seq = t0.elapsed().as_secs_f64() / reps as f64;
+            cpu_batch_reset();
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                let mut st = State::new(&m.cfg);
+                std::hint::black_box(m.verify_tokens(&mut st, &tokens).unwrap());
+            }
+            let ver = t0.elapsed().as_secs_f64() / reps as f64;
+            let stats = cpu_batch_stats();
+            println!("{name}: sequential {:.3} ms, verify {:.3} ms, {:.2}x faster; stats={stats:?}",
+                seq * 1e3, ver * 1e3, seq / ver);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

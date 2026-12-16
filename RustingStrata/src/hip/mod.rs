@@ -1220,37 +1220,14 @@ struct KlsbHostSide {
 }
 
 fn klsb_host_side(ks: &crate::klsb::KlsbSlice<'_>, rows: usize, cols: usize) -> anyhow::Result<KlsbHostSide> {
-    let elems = (rows as u64).checked_mul(cols as u64).context("KLSB tensor element count overflow")?;
-    anyhow::ensure!(elems % 32 == 0, "klsb: tensor slice has {elems} elements, not a multiple of 32");
-    anyhow::ensure!(elems > 0, "klsb: tensor slice is empty");
-    let e = ks.entry;
-    let elem_base = ks.elem_base;
-    anyhow::ensure!(elem_base % 32 == 0, "klsb: sidecar slice base {elem_base} is not a multiple of 32");
-    let last_elem = elem_base.checked_add(elems - 1).context("klsb: sidecar slice range overflow")?;
-    let last_block = last_elem / 256;
-    let block_base = elem_base / 256;
-    anyhow::ensure!(last_block < e.nblocks, "klsb: tensor slice blocks {block_base}..={last_block} outside entry {} ({} blocks)", e.name, e.nblocks);
-    let nblocks = last_block - block_base + 1;
-    let idx_all = ks.klsb.idx_slice(e).context("klsb: entry index slice unavailable")?;
-    let idx_at = |b: u64| -> anyhow::Result<u64> {
-        let at = usize::try_from(b).ok().and_then(|b| b.checked_mul(8)).context("klsb: index offset overflow")?;
-        let bytes = idx_all.get(at..at.checked_add(8).context("klsb: index offset overflow")?).context("klsb: index block out of range")?;
-        Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
-    };
-    let rec_start = idx_at(block_base)?;
-    let rec_end = if last_block + 1 < e.nblocks { idx_at(last_block + 1)? } else { e.rec_bytes };
-    anyhow::ensure!(rec_start <= rec_end && rec_end <= e.rec_bytes,
-        "klsb: entry {} record range {rec_start}..{rec_end} outside rec_bytes {}", e.name, e.rec_bytes);
-    let rec_all = ks.klsb.rec_slice(e).context("klsb: entry record slice unavailable")?;
-    let rs = usize::try_from(rec_start).context("klsb: record offset overflow")?;
-    let re = usize::try_from(rec_end).context("klsb: record end overflow")?;
-    let rec = rec_all.get(rs..re).context("klsb: record slice out of range")?.to_vec();
-    let mut idx = Vec::with_capacity(nblocks as usize * 8);
-    for b in 0..nblocks {
-        let v = idx_at(block_base + b)?.checked_sub(rec_start).context("klsb: index below record base")?;
-        idx.extend_from_slice(&v.to_le_bytes());
-    }
-    Ok(KlsbHostSide { rec, idx, elem_base, block_base })
+    let (block_base, nblocks) = crate::backend::klsb_slice_geometry(ks, rows, cols)?;
+    let range = ks.klsb.validated_block_range(ks.entry, block_base, nblocks)?;
+    Ok(KlsbHostSide {
+        rec: range.rec.to_vec(),
+        idx: range.idx,
+        elem_base: ks.elem_base,
+        block_base,
+    })
 }
 
 impl Gpu {
@@ -3778,6 +3755,34 @@ mod tests {
         // Geometry errors mirror the CUDA attach checks.
         assert!(klsb_host_side(&ks, 1, 30).is_err(), "element count not a multiple of 32");
         assert!(klsb_host_side(&ks, rows * 4, cols).is_err(), "sidecar block range past the entry");
+
+        // Malformed record framing inside the uploaded block range fails host validation before any device copy.
+        let raw = std::fs::read(dir.join("model.klsb")).unwrap();
+        let rec_at = vs.entry.rec_off as usize + idx_at(block_base) as usize;
+        let mut bad = raw.clone();
+        bad[rec_at] ^= 1;
+        let bad_path = dir.join("bad-framing.klsb");
+        std::fs::write(&bad_path, &bad).unwrap();
+        let bad_k = crate::klsb::Klsb::open(&bad_path).unwrap();
+        let bad_e = bad_k.get(name).unwrap();
+        let bad_slice = crate::klsb::KlsbSlice {
+            klsb: &bad_k, entry: bad_e, q4: g.bytes(g.tensors.get(name).unwrap()), elem_base: vs.elem_base,
+        };
+        let err = klsb_host_side(&bad_slice, view_rows, cols).unwrap_err().to_string();
+        assert!(err.contains("malformed record framing") && err.contains(name), "{err}");
+
+        // Non-contiguous index inside the block range is rejected too.
+        let mut bad = raw;
+        let idx1 = vs.entry.idx_off as usize + (block_base + 1) as usize * 8;
+        bad[idx1..idx1 + 8].copy_from_slice(&idx_at(block_base).to_le_bytes());
+        let bad_path = dir.join("bad-idx.klsb");
+        std::fs::write(&bad_path, &bad).unwrap();
+        let bad_k = crate::klsb::Klsb::open(&bad_path).unwrap();
+        let bad_e = bad_k.get(name).unwrap();
+        let bad_slice = crate::klsb::KlsbSlice {
+            klsb: &bad_k, entry: bad_e, q4: g.bytes(g.tensors.get(name).unwrap()), elem_base: vs.elem_base,
+        };
+        assert!(klsb_host_side(&bad_slice, view_rows, cols).is_err());
 
         drop(g);
         let _ = std::fs::remove_dir_all(&dir);
