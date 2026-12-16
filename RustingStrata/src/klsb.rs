@@ -5,6 +5,9 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+use std::sync::OnceLock;
 
 use crate::gguf::Gguf;
 
@@ -15,6 +18,483 @@ const BLOCK_ELEMS: u64 = 256;
 const REC_FIXED: usize = 32 + 256;
 const Q4_0_BLOCK_BYTES: usize = 18;
 const Q4_0_ELEMS: u64 = 32;
+
+#[cfg(target_arch = "x86_64")]
+#[repr(align(32))]
+#[derive(Clone, Copy)]
+struct LutRow([u8; 32]);
+
+#[cfg(target_arch = "x86_64")]
+#[repr(align(64))]
+struct AnchorLut {
+    /// One 32-byte row per f16 scale: 16 low anchor bytes then 16 high anchor bytes,
+    /// 32-byte aligned so each scale touches a single cache line with one load.
+    rows: Box<[LutRow]>,
+    onehot: Box<[u8]>,
+    /// Per-bitmap-byte escape gather plan: 16 bytes = 8 lanes x (lo byte index, hi byte index)
+    /// into a broadcast 16-byte pool load. Non-escaped lanes carry 0x80 so `pshufb` zeroes them
+    /// and `cmpgt(idx, -1)` yields their escape mask.
+    shuf: Box<[[u8; 16]]>,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn anchor_lut() -> &'static AnchorLut {
+    static LUT: OnceLock<AnchorLut> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut rows = vec![LutRow([0u8; 32]); 65536].into_boxed_slice();
+        for db in 0..65536usize {
+            let d = half::f16::from_bits(db as u16).to_f32();
+            for qq in 0..16usize {
+                let lo_f = ((qq as f32 - 8.0) - 0.5) * d;
+                let ab = bf16_ceil_bits(lo_f);
+                rows[db].0[qq] = ab as u8;
+                rows[db].0[16 + qq] = (ab >> 8) as u8;
+            }
+        }
+        let mut onehot = vec![0u8; 16 * 32].into_boxed_slice();
+        for lane in 0..16usize {
+            onehot[lane * 32 + 2 * lane] = 0xFF;
+            onehot[lane * 32 + 2 * lane + 1] = 0xFF;
+        }
+        let mut shuf = vec![[0x80u8; 16]; 256].into_boxed_slice();
+        for b in 0..256usize {
+            let mut rank = 0u8;
+            for lane in 0..8usize {
+                if (b >> (7 - lane)) & 1 != 0 {
+                    shuf[b][2 * lane] = rank * 2;
+                    shuf[b][2 * lane + 1] = rank * 2 + 1;
+                    rank += 1;
+                }
+            }
+        }
+        AnchorLut { rows, onehot, shuf }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_klsb_avx2() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_klsb_avx512() -> bool {
+    has_klsb_avx2()
+        && is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512vl")
+}
+
+
+/// Patch escaped 16-bit lanes of one 16-element half from the record's escape pool.
+///
+/// `rank` is the running escape rank within the block and is advanced by the escape count of
+/// this half. A branchless `pshufb` plan handles up to 8 escapes per half; the rare dense case
+/// or a pool too close to the end of the record stream falls back to the per-bit blend loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn patch_escapes_avx2(
+    bits: __m256i,
+    recp: *const u8,
+    local_half: usize,
+    rank: &mut usize,
+    pool_room: usize,
+    lut_shuf: *const [u8; 16],
+    onehot: *const u8,
+) -> __m256i {
+    unsafe {
+        let bbyte = local_half >> 3;
+        let mm0 = *recp.add(bbyte) as u32;
+        let mm1 = *recp.add(bbyte + 1) as u32;
+        let pop0 = mm0.count_ones();
+        let pop1 = mm1.count_ones();
+        let c = (pop0 + pop1) as usize;
+        let poolp = recp.add(REC_FIXED);
+        if c <= 8 && 2 * *rank + 16 <= pool_room {
+            let poolv128 = _mm_loadu_si128(poolp.add(2 * *rank) as *const __m128i);
+            let idx0 = _mm_loadu_si128(lut_shuf.add(mm0 as usize) as *const __m128i);
+            let idx1 = _mm_add_epi8(
+                _mm_loadu_si128(lut_shuf.add(mm1 as usize) as *const __m128i),
+                _mm_set1_epi8((2 * pop0) as i8),
+            );
+            let idx256 = _mm256_inserti128_si256(_mm256_castsi128_si256(idx0), idx1, 1);
+            let poolv = _mm256_broadcastsi128_si256(poolv128);
+            let vals = _mm256_shuffle_epi8(poolv, idx256);
+            let mask = _mm256_cmpgt_epi8(idx256, _mm256_set1_epi8(-1));
+            *rank += c;
+            return _mm256_blendv_epi8(bits, vals, mask);
+        }
+        let mut bits = bits;
+        let mut mm0 = mm0;
+        let mut mm1 = mm1;
+        while mm0 != 0 {
+            let lz = (mm0 as u8).leading_zeros() as usize;
+            let off = 2 * *rank;
+            let val = u16::from_le_bytes([*poolp.add(off), *poolp.add(off + 1)]);
+            *rank += 1;
+            let mask = _mm256_loadu_si256(onehot.add(lz * 32) as *const __m256i);
+            bits = _mm256_blendv_epi8(bits, _mm256_set1_epi16(val as i16), mask);
+            mm0 &= !(1u32 << (7 - lz));
+        }
+        while mm1 != 0 {
+            let lz = (mm1 as u8).leading_zeros() as usize;
+            let off = 2 * *rank;
+            let val = u16::from_le_bytes([*poolp.add(off), *poolp.add(off + 1)]);
+            *rank += 1;
+            let mask = _mm256_loadu_si256(onehot.add((8 + lz) * 32) as *const __m256i);
+            bits = _mm256_blendv_epi8(bits, _mm256_set1_epi16(val as i16), mask);
+            mm1 &= !(1u32 << (7 - lz));
+        }
+        bits
+    }
+}
+
+/// Reconstruct 16 exact BF16 bit patterns for one 16-element half of a 32-group.
+///
+/// `idx_bytes` holds the 16 Q4 nibble indices (0..15) as bytes, `tlo`/`thi` are the scale's
+/// 16-entry anchor LUT rows, `local_half` is the 16-aligned position in the 256-element block,
+/// and `rank` is the running escape rank within that block.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn decode_half_avx2(
+    recp: *const u8,
+    idx_bytes: __m128i,
+    tlo: __m128i,
+    thi: __m128i,
+    local_half: usize,
+    rank: &mut usize,
+    pool_room: usize,
+    lut_shuf: *const [u8; 16],
+    onehot: *const u8,
+) -> __m256i {
+    unsafe {
+        let lo_b = _mm_shuffle_epi8(tlo, idx_bytes);
+        let hi_b = _mm_shuffle_epi8(thi, idx_bytes);
+        let anchor = _mm256_or_si256(
+            _mm256_cvtepu8_epi16(lo_b),
+            _mm256_slli_epi16(_mm256_cvtepu8_epi16(hi_b), 8),
+        );
+        let off16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
+            recp.add(32 + local_half) as *const __m128i
+        ));
+        // bits = anchor + (delta if anchor >= 0 else -delta); `| 1` keeps the sign of a +0 anchor
+        // positive so vpsignw does not zero delta (vpsignw maps a zero sign operand to zero).
+        let sign_op = _mm256_or_si256(anchor, _mm256_set1_epi16(1));
+        let bits = _mm256_add_epi16(anchor, _mm256_sign_epi16(off16, sign_op));
+        patch_escapes_avx2(bits, recp, local_half, rank, pool_room, lut_shuf, onehot)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn widen_bits16(bits: __m256i) -> (__m256, __m256) {
+    let lo = _mm256_castsi256_si128(bits);
+    let hi = _mm256_extracti128_si256(bits, 1);
+    let v0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(lo), 16));
+    let v1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(hi), 16));
+    (v0, v1)
+}
+
+/// Accumulate one 8-lane product `acc + w * x` without paying the x86 subnormal
+/// multiply/add assist when a lane's product is provably too small to change a normal
+/// accumulator (or the accumulator is already Inf/NaN).
+///
+/// A subnormal result or operand makes `vmulps`/`vaddps` take a microcoded slow path on
+/// Intel (tens of cycles per instruction). When the exact bound `|w*x| < ulp(acc)/2`
+/// holds, IEEE round-to-nearest leaves `acc` unchanged, so the lane is masked to zero
+/// before the multiply. `black_box` keeps LLVM from hoisting the multiply above the mask
+/// (`and(w,m)*and(x,m)` would otherwise be rewritten to `and(w*x,m)`, executing the slow
+/// multiply on the subnormal operands anyway). Masked lanes with a zero product are
+/// skipped only when the sign/NaN payload of `acc` is provably preserved.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[allow(unused_unsafe)]
+#[inline]
+unsafe fn accum8_safe_avx2(acc: __m256, w: __m256, x: __m256) -> __m256 {
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let absmask = _mm256_set1_epi32(0x7fff_ffffu32 as i32);
+        let effmask = _mm256_set1_epi32(0xff);
+        let c255 = _mm256_set1_epi32(255);
+        let wabs = _mm256_and_si256(_mm256_castps_si256(w), absmask);
+        let xabs = _mm256_and_si256(_mm256_castps_si256(x), absmask);
+        let aabs = _mm256_and_si256(_mm256_castps_si256(acc), absmask);
+        let wzero = _mm256_cmpeq_epi32(wabs, zero);
+        let xzero = _mm256_cmpeq_epi32(xabs, zero);
+        let wexp = _mm256_and_si256(_mm256_srli_epi32(wabs, 23), effmask);
+        let xexp = _mm256_and_si256(_mm256_srli_epi32(xabs, 23), effmask);
+        let aexp = _mm256_and_si256(_mm256_srli_epi32(aabs, 23), effmask);
+        let wfin = _mm256_cmpgt_epi32(c255, wexp);
+        let xfin = _mm256_cmpgt_epi32(c255, xexp);
+        let anorm = _mm256_and_si256(
+            _mm256_cmpgt_epi32(aexp, zero),
+            _mm256_cmpgt_epi32(c255, aexp),
+        );
+        let expsum = _mm256_add_epi32(wexp, xexp);
+        // |w| < 2^(wexp-126), |x| < 2^(xexp-126); half ulp(acc) >= 2^(aexp-151).
+        // Strictly below half ulp iff wexp + xexp - 252 < aexp - 151, i.e. aexp > expsum - 101.
+        let cond = _mm256_cmpgt_epi32(aexp, _mm256_sub_epi32(expsum, _mm256_set1_epi32(101)));
+        let skip_zero = _mm256_or_si256(
+            _mm256_and_si256(wzero, xfin),
+            _mm256_and_si256(xzero, wfin),
+        );
+        // NaN accumulator: finite product leaves the quiet NaN payload unchanged.
+        // Inf accumulator: any finite product below overflow leaves +/-Inf unchanged.
+        let acc_ext = _mm256_cmpeq_epi32(aexp, c255);
+        let acc_inf = _mm256_and_si256(
+            acc_ext,
+            _mm256_cmpeq_epi32(aabs, _mm256_set1_epi32(0x7f80_0000u32 as i32)),
+        );
+        let acc_nan = _mm256_andnot_si256(acc_inf, acc_ext);
+        let no_ovf = _mm256_cmpgt_epi32(_mm256_set1_epi32(380), expsum);
+        let acc_extreme = _mm256_or_si256(acc_nan, _mm256_and_si256(acc_inf, no_ovf));
+        let skip_tiny = _mm256_and_si256(
+            wfin,
+            _mm256_and_si256(
+                xfin,
+                _mm256_or_si256(_mm256_and_si256(anorm, cond), acc_extreme),
+            ),
+        );
+        let skip = _mm256_or_si256(skip_zero, skip_tiny);
+        if _mm256_testz_si256(skip, skip) != 0 {
+            return _mm256_add_ps(acc, _mm256_mul_ps(w, x));
+        }
+        let keep = _mm256_castsi256_ps(_mm256_andnot_si256(skip, _mm256_set1_epi32(-1)));
+        let w_safe = std::hint::black_box(_mm256_and_ps(w, keep));
+        let x_safe = std::hint::black_box(_mm256_and_ps(x, keep));
+        _mm256_add_ps(acc, _mm256_mul_ps(w_safe, x_safe))
+    }
+}
+
+/// AVX-512 helper for zero-scale groups: delegate each 16-lane half to the AVX2
+/// subnormal-safe accumulator so the lane order and skip rules are identical.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,avx512f")]
+#[inline]
+unsafe fn accum16_safe_avx512(acc: __m512, bits: __m256i, xp: *const f32) -> __m512 {
+    unsafe {
+        let mut a = [0f32; 16];
+        _mm512_storeu_ps(a.as_mut_ptr(), acc);
+        let (w0, w1) = widen_bits16(bits);
+        let r0 = accum8_safe_avx2(_mm256_loadu_ps(a.as_ptr()), w0, _mm256_loadu_ps(xp));
+        let r1 = accum8_safe_avx2(
+            _mm256_loadu_ps(a.as_ptr().add(8)),
+            w1,
+            _mm256_loadu_ps(xp.add(8)),
+        );
+        _mm256_storeu_ps(a.as_mut_ptr(), r0);
+        _mm256_storeu_ps(a.as_mut_ptr().add(8), r1);
+        _mm512_loadu_ps(a.as_ptr())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn rank_before_avx2(bmp: *const u8, local: usize) -> usize {
+    unsafe {
+        let full = local / 8;
+        let mut rank = 0usize;
+        for j in 0..full {
+            rank += (*bmp.add(j)).count_ones() as usize;
+        }
+        let rem = local % 8;
+        if rem > 0 {
+            let b = *bmp.add(full);
+            rank += (b & (0xffu8 << (8 - rem))).count_ones() as usize;
+        }
+        rank
+    }
+}
+
+/// Resolve one 256-element record from pre-validated index/record slices.
+/// Returns `(record_ptr, pool_room_bytes)` where `pool_room_bytes` is the number of readable
+/// bytes from `record_ptr + REC_FIXED` to the end of the record stream slice.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn resolve_block_avx2(
+    idxp: *const u8,
+    rec_base: *const u8,
+    rec_len: usize,
+    rec_bytes: u64,
+    nblocks: u64,
+    blk: u64,
+) -> Option<(*const u8, usize)> {
+    unsafe {
+        let cur = (idxp.add((blk as usize) * 8) as *const u64).read_unaligned();
+        let next = if blk + 1 < nblocks {
+            (idxp.add((blk as usize + 1) * 8) as *const u64).read_unaligned()
+        } else {
+            rec_bytes
+        };
+        if cur > next || next > rec_bytes {
+            return None;
+        }
+        let next_usize = usize::try_from(next).ok()?;
+        if next_usize > rec_len {
+            return None;
+        }
+        let start = usize::try_from(cur).ok()?;
+        let rlen = next_usize.checked_sub(start)?;
+        if rlen < REC_FIXED {
+            return None;
+        }
+        let rp = rec_base.add(start);
+        let mut total = 0usize;
+        for j in 0..4 {
+            let w = (rp.add(j * 8) as *const u64).read_unaligned();
+            total += w.count_ones() as usize;
+        }
+        if rlen < REC_FIXED + total * 2 {
+            return None;
+        }
+        Some((rp, rlen - REC_FIXED))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn prefetch_klsb_avx2(
+    idxp: *const u8,
+    rec_base: *const u8,
+    rec_len: usize,
+    rec_bytes: u64,
+    nblocks: u64,
+    pb: u64,
+    q4p: *const u8,
+    q4_len: usize,
+    q4_ahead: usize,
+) {
+    unsafe {
+        if pb < nblocks {
+            let ib = (pb as usize) * 8;
+            _mm_prefetch(idxp.add(ib) as *const i8, _MM_HINT_T0);
+            let off = (idxp.add(ib) as *const u64).read_unaligned();
+            if off < rec_bytes {
+                let start = off as usize;
+                if start < rec_len {
+                    let rp = rec_base.add(start);
+                    for k in [0usize, 64, 128, 192, 256, 288] {
+                        if start.saturating_add(k) < rec_len {
+                            _mm_prefetch(rp.add(k) as *const i8, _MM_HINT_T0);
+                        }
+                    }
+                }
+            }
+        }
+        if q4_ahead.saturating_add(Q4_0_BLOCK_BYTES) <= q4_len {
+            _mm_prefetch(q4p.add(q4_ahead) as *const i8, _MM_HINT_T0);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bf16_round_vec_avx2(x: &[f32], out: &mut [f32]) {
+    unsafe {
+        let n = x.len();
+        let xp = x.as_ptr();
+        let op = out.as_mut_ptr();
+        let vmag = _mm256_set1_epi32(0x7fff_ffffu32 as i32);
+        let vinf = _mm256_set1_epi32(0x7f80_0000u32 as i32);
+        let v7fff = _mm256_set1_epi32(0x7fff);
+        let vone = _mm256_set1_epi32(1);
+        let v64 = _mm256_set1_epi32(64);
+        let vmask = _mm256_set1_epi32(0xffff_0000u32 as i32);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let u = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            let mag = _mm256_and_si256(u, vmag);
+            let is_nan = _mm256_cmpgt_epi32(mag, vinf);
+            let lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), vone);
+            let rounded = _mm256_and_si256(
+                _mm256_add_epi32(u, _mm256_add_epi32(v7fff, lsb)),
+                vmask,
+            );
+            let qnan = _mm256_slli_epi32(
+                _mm256_or_si256(_mm256_srli_epi32(u, 16), v64),
+                16,
+            );
+            let res = _mm256_blendv_epi8(rounded, qnan, is_nan);
+            _mm256_storeu_si256(op.add(i) as *mut __m256i, res);
+            i += 8;
+        }
+        while i < n {
+            *op.add(i) = bf16_round_f32(*xp.add(i));
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn exact_dot_row_avx2(row: &[f32], x: &[f32]) -> f32 {
+    unsafe {
+        let n = row.len();
+        let rp = row.as_ptr();
+        let xp = x.as_ptr();
+        let mut c1 = _mm256_setzero_ps();
+        let mut c2 = _mm256_setzero_ps();
+        let mut c3 = _mm256_setzero_ps();
+        let mut c4 = _mm256_setzero_ps();
+        let absmask = _mm256_set1_epi32(0x7fff_ffffu32 as i32);
+        let tiny_thresh = _mm256_set1_epi32(0x0100_0000u32 as i32);
+        let mut g = 0usize;
+        while g < n {
+            let r = rp.add(g);
+            let xr = xp.add(g);
+            let w0 = _mm256_loadu_ps(r);
+            let w1 = _mm256_loadu_ps(r.add(8));
+            let w2 = _mm256_loadu_ps(r.add(16));
+            let w3 = _mm256_loadu_ps(r.add(24));
+            let m0 = _mm256_and_si256(_mm256_castps_si256(w0), absmask);
+            let m1 = _mm256_and_si256(_mm256_castps_si256(w1), absmask);
+            let m2 = _mm256_and_si256(_mm256_castps_si256(w2), absmask);
+            let m3 = _mm256_and_si256(_mm256_castps_si256(w3), absmask);
+            let m01 = _mm256_min_epu32(m0, m1);
+            let m23 = _mm256_min_epu32(m2, m3);
+            let minmag = _mm256_min_epu32(m01, m23);
+            let tiny = _mm256_cmpgt_epi32(tiny_thresh, minmag);
+            if _mm256_testz_si256(tiny, tiny) != 0 {
+                c1 = _mm256_add_ps(c1, _mm256_mul_ps(w0, _mm256_loadu_ps(xr)));
+                c2 = _mm256_add_ps(c2, _mm256_mul_ps(w1, _mm256_loadu_ps(xr.add(8))));
+                c3 = _mm256_add_ps(c3, _mm256_mul_ps(w2, _mm256_loadu_ps(xr.add(16))));
+                c4 = _mm256_add_ps(c4, _mm256_mul_ps(w3, _mm256_loadu_ps(xr.add(24))));
+            } else {
+                c1 = accum8_safe_avx2(c1, w0, _mm256_loadu_ps(xr));
+                c2 = accum8_safe_avx2(c2, w1, _mm256_loadu_ps(xr.add(8)));
+                c3 = accum8_safe_avx2(c3, w2, _mm256_loadu_ps(xr.add(16)));
+                c4 = accum8_safe_avx2(c4, w3, _mm256_loadu_ps(xr.add(24)));
+            }
+            g += 32;
+        }
+        let mut acc = [0f32; 32];
+        _mm256_storeu_ps(acc.as_mut_ptr(), c1);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(8), c2);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(16), c3);
+        _mm256_storeu_ps(acc.as_mut_ptr().add(24), c4);
+        exact_tree(&acc)
+    }
+}
+
+#[inline(never)]
+fn exact_tree(acc: &[f32; 32]) -> f32 {
+    let mut c = [0f32; 8];
+    for k in 0..8 {
+        c[k] = (acc[k] + acc[16 + k]) + (acc[8 + k] + acc[24 + k]);
+    }
+    let g0 = c[0] + c[4];
+    let g1 = c[1] + c[5];
+    let g2 = c[2] + c[6];
+    let g3 = c[3] + c[7];
+    (g0 + g2) + (g1 + g3)
+}
 
 #[derive(Clone, Debug)]
 pub struct KlsbEntry {
@@ -267,15 +747,7 @@ impl Klsb {
     }
 
     pub fn reconstruct_f32(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
-        let len = match u64::try_from(out.len()) { Ok(n) => n, Err(_) => { out.fill(0.0); return; } };
-        let Some(end) = elem0.checked_add(len) else { out.fill(0.0); return; };
-        if end > e.n_elems {
-            out.fill(0.0);
-            return;
-        }
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = bf16_bits_to_f32(self.reconstruct_one(e, q4, elem0 + i as u64).unwrap_or(0));
-        }
+        self.reconstruct_f32_cached(e, q4, elem0, out);
     }
 
     /// `reconstruct_f32` with the 256-element sidecar record resolved once per block instead of once per element.
@@ -286,6 +758,15 @@ impl Klsb {
             out.fill(0.0);
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        if elem0 % 32 == 0 && out.len() >= 32 && has_klsb_avx2() {
+            unsafe { self.reconstruct_f32_cached_avx2(e, q4, elem0, out); }
+            return;
+        }
+        self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
+    }
+
+    fn reconstruct_f32_cached_scalar(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
         let mut cached_blk = u64::MAX;
         let mut rec: &[u8] = &[];
         for (i, slot) in out.iter_mut().enumerate() {
@@ -296,6 +777,161 @@ impl Klsb {
                 rec = self.block_offset(e, blk).unwrap_or(&[]);
             }
             *slot = bf16_bits_to_f32(self.reconstruct_one_rec(e, q4, elem, rec).unwrap_or(0));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn reconstruct_f32_cached_avx2(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
+        unsafe {
+            let len = out.len();
+            let (Some(idx_s), Some(rec_s)) = (self.idx_slice(e), self.rec_slice(e)) else {
+                self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
+                return;
+            };
+            let idx_need = match usize::try_from(e.nblocks.checked_mul(8).unwrap_or(u64::MAX)) {
+                Ok(n) => n,
+                Err(_) => { self.reconstruct_f32_cached_scalar(e, q4, elem0, out); return; }
+            };
+            if idx_s.len() < idx_need {
+                self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
+                return;
+            }
+            let ng_full = len / 32;
+            let qbase = match (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64) {
+                Some(v) => v,
+                None => { self.reconstruct_f32_cached_scalar(e, q4, elem0, out); return; }
+            };
+            let qend = match (ng_full as u64).checked_mul(Q4_0_BLOCK_BYTES as u64)
+                .and_then(|n| qbase.checked_add(n))
+            {
+                Some(v) => v,
+                None => { self.reconstruct_f32_cached_scalar(e, q4, elem0, out); return; }
+            };
+            if qend > q4.len() as u64 {
+                self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
+                return;
+            }
+            let lut = anchor_lut();
+            let lut_rows = lut.rows.as_ptr();
+            let lut_shuf = lut.shuf.as_ptr();
+            let onehot = lut.onehot.as_ptr();
+            let outp = out.as_mut_ptr();
+            let q4p = q4.as_ptr();
+            let idxp = idx_s.as_ptr();
+            let rec_base = rec_s.as_ptr();
+            let rec_len = rec_s.len();
+            let rec_bytes = e.rec_bytes;
+            let nblocks = e.nblocks;
+            let qbase = qbase as usize;
+            let mut i = 0usize;
+            let mut cur_blk = u64::MAX;
+            let mut rec_p: *const u8 = core::ptr::null();
+            let mut pool_room = 0usize;
+            let mut rank = 0usize;
+            let msk = _mm_set1_epi8(0x0f);
+            let aligned = elem0 % 256 == 0 && len % 256 == 0;
+            if aligned {
+                let blocks = len / 256;
+                let blk0 = elem0 >> 8;
+                for bi in 0..blocks {
+                    let blk = blk0 + bi as u64;
+                    let Some((rp, room)) = resolve_block_avx2(
+                        idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
+                    ) else {
+                        let at = bi * 256;
+                        self.reconstruct_f32_cached_scalar(e, q4, elem0 + at as u64, &mut out[at..]);
+                        return;
+                    };
+                    if let Some(pb) = blk.checked_add(32) {
+                        let qahead = qbase.saturating_add(
+                            (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                        );
+                        prefetch_klsb_avx2(
+                            idxp, rec_base, rec_len, rec_bytes, nblocks, pb,
+                            q4p, q4.len(), qahead,
+                        );
+                    }
+                    let mut rank = 0usize;
+                    let mut qb = q4p.add(qbase + bi * 8 * Q4_0_BLOCK_BYTES);
+                    let xoff = bi * 256;
+                    for gi in 0..8usize {
+                        let loc = gi * 32;
+                        let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                        let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                        let tlo = _mm256_castsi256_si128(lrow);
+                        let thi = _mm256_extracti128_si256(lrow, 1);
+                        let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                        let idx0 = _mm_and_si128(qbytes, msk);
+                        let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                        let bits0 = decode_half_avx2(
+                            rp, idx0, tlo, thi, loc, &mut rank, room, lut_shuf, onehot,
+                        );
+                        let (v0, v1) = widen_bits16(bits0);
+                        _mm256_storeu_ps(outp.add(xoff + gi * 32), v0);
+                        _mm256_storeu_ps(outp.add(xoff + gi * 32 + 8), v1);
+                        let bits1 = decode_half_avx2(
+                            rp, idx1, tlo, thi, loc + 16, &mut rank, room, lut_shuf, onehot,
+                        );
+                        let (v2, v3) = widen_bits16(bits1);
+                        _mm256_storeu_ps(outp.add(xoff + gi * 32 + 16), v2);
+                        _mm256_storeu_ps(outp.add(xoff + gi * 32 + 24), v3);
+                        qb = qb.add(Q4_0_BLOCK_BYTES);
+                    }
+                }
+                i = blocks * 256;
+            } else {
+                while i < ng_full * 32 {
+                    let elem = elem0 + i as u64;
+                    let blk = elem >> 8;
+                    let loc = (elem & 255) as usize;
+                    if blk != cur_blk {
+                        let Some((rp, room)) = resolve_block_avx2(
+                            idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
+                        ) else {
+                            self.reconstruct_f32_cached_scalar(e, q4, elem0 + i as u64, &mut out[i..]);
+                            return;
+                        };
+                        rec_p = rp;
+                        pool_room = room;
+                        cur_blk = blk;
+                        rank = if loc == 0 { 0 } else { rank_before_avx2(rp, loc) };
+                        if let Some(pb) = blk.checked_add(32) {
+                            let qahead = qbase.saturating_add(
+                                ((i / 32) + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                            );
+                            prefetch_klsb_avx2(
+                                idxp, rec_base, rec_len, rec_bytes, nblocks, pb,
+                                q4p, q4.len(), qahead,
+                            );
+                        }
+                    }
+                    let qb = q4p.add(qbase + (i / 32) * Q4_0_BLOCK_BYTES);
+                    let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                    let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                    let tlo = _mm256_castsi256_si128(lrow);
+                    let thi = _mm256_extracti128_si256(lrow, 1);
+                    let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                    let idx0 = _mm_and_si128(qbytes, msk);
+                    let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                    let bits0 = decode_half_avx2(
+                        rec_p, idx0, tlo, thi, loc, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    let (v0, v1) = widen_bits16(bits0);
+                    _mm256_storeu_ps(outp.add(i), v0);
+                    _mm256_storeu_ps(outp.add(i + 8), v1);
+                    let bits1 = decode_half_avx2(
+                        rec_p, idx1, tlo, thi, loc + 16, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    let (v2, v3) = widen_bits16(bits1);
+                    _mm256_storeu_ps(outp.add(i + 16), v2);
+                    _mm256_storeu_ps(outp.add(i + 24), v3);
+                    i += 32;
+                }
+            }
+            if i < len {
+                self.reconstruct_f32_cached_scalar(e, q4, elem0 + i as u64, &mut out[i..]);
+            }
         }
     }
 
@@ -312,10 +948,388 @@ impl Klsb {
         scale: f32,
     ) -> f32 {
         assert_eq!(x.len(), cols);
+        let xr = bf16_round_vec(x);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_klsb_avx512() {
+                if let Some(dot) = unsafe {
+                    self.exact_dot_row_sidecar_avx512(entry, q4_tensor, elem0, cols, &xr)
+                } {
+                    return dot * scale;
+                }
+            } else if has_klsb_avx2() {
+                if let Some(dot) = unsafe {
+                    self.exact_dot_row_sidecar_avx2(entry, q4_tensor, elem0, cols, &xr)
+                } {
+                    return dot * scale;
+                }
+            }
+        }
         let mut row = vec![0f32; cols];
         self.reconstruct_f32_cached(entry, q4_tensor, elem0, &mut row);
-        let xr = bf16_round_vec(x);
         exact_dot_row(&row, &xr) * scale
+    }
+
+    /// Shared validation for the fused sidecar kernels: returns
+    /// `(idx_s, rec_s, qbase, ng)` after bounds checks.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    #[inline]
+    unsafe fn fused_row_args(
+        &self,
+        e: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        x: &[f32],
+    ) -> Option<(&[u8], &[u8], usize, usize)> {
+        if x.len() != cols || cols % 32 != 0 || elem0 % 32 != 0 {
+            return None;
+        }
+        if cols == 0 {
+            return None;
+        }
+        let end = elem0.checked_add(cols as u64)?;
+        if end > e.n_elems {
+            return None;
+        }
+        let idx_s = self.idx_slice(e)?;
+        let rec_s = self.rec_slice(e)?;
+        let idx_need = usize::try_from(e.nblocks.checked_mul(8)?).ok()?;
+        if idx_s.len() < idx_need {
+            return None;
+        }
+        let ng = cols / 32;
+        let qbase = (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64)?;
+        let qend = (ng as u64)
+            .checked_mul(Q4_0_BLOCK_BYTES as u64)?
+            .checked_add(qbase)?;
+        if qend > q4.len() as u64 {
+            return None;
+        }
+        Some((idx_s, rec_s, qbase as usize, ng))
+    }
+
+    /// Fused decode-and-dot over a sidecar-backed row; returns `None` to trigger the scalar fallback.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn exact_dot_row_sidecar_avx2(
+        &self,
+        e: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        x: &[f32],
+    ) -> Option<f32> {
+        unsafe {
+            if cols == 0 {
+                if x.is_empty() {
+                    return Some(0.0);
+                }
+                return None;
+            }
+            let (idx_s, rec_s, qbase, ng) = self.fused_row_args(e, q4, elem0, cols, x)?;
+            let lut = anchor_lut();
+            let lut_rows = lut.rows.as_ptr();
+            let lut_shuf = lut.shuf.as_ptr();
+            let onehot = lut.onehot.as_ptr();
+            let q4p = q4.as_ptr();
+            let xp = x.as_ptr();
+            let idxp = idx_s.as_ptr();
+            let rec_base = rec_s.as_ptr();
+            let rec_len = rec_s.len();
+            let rec_bytes = e.rec_bytes;
+            let nblocks = e.nblocks;
+            let msk = _mm_set1_epi8(0x0f);
+            let mut c1 = _mm256_setzero_ps();
+            let mut c2 = _mm256_setzero_ps();
+            let mut c3 = _mm256_setzero_ps();
+            let mut c4 = _mm256_setzero_ps();
+            if elem0 % 256 == 0 && cols % 256 == 0 {
+                let blocks = cols / 256;
+                let blk0 = elem0 >> 8;
+                for bi in 0..blocks {
+                    let blk = blk0 + bi as u64;
+                    let (rp, room) = resolve_block_avx2(
+                        idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
+                    )?;
+                    if let Some(pb) = blk.checked_add(32) {
+                        let qahead = qbase.saturating_add(
+                            (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                        );
+                        prefetch_klsb_avx2(
+                            idxp, rec_base, rec_len, rec_bytes, nblocks, pb,
+                            q4p, q4.len(), qahead,
+                        );
+                    }
+                    let mut rank = 0usize;
+                    let mut qb = q4p.add(qbase + bi * 8 * Q4_0_BLOCK_BYTES);
+                    let xg = xp.add(bi * 256);
+                    for gi in 0..8usize {
+                        let loc = gi * 32;
+                        let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                        let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                        let tlo = _mm256_castsi256_si128(lrow);
+                        let thi = _mm256_extracti128_si256(lrow, 1);
+                        let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                        let idx0 = _mm_and_si128(qbytes, msk);
+                        let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                        let x0 = xg.add(gi * 32);
+                        let special = (d4 & 0x7fff) == 0;
+                        let bits0 = decode_half_avx2(
+                            rp, idx0, tlo, thi, loc, &mut rank, room, lut_shuf, onehot,
+                        );
+                        let (w0, w1) = widen_bits16(bits0);
+                        if special {
+                            c1 = accum8_safe_avx2(c1, w0, _mm256_loadu_ps(x0));
+                            c2 = accum8_safe_avx2(c2, w1, _mm256_loadu_ps(x0.add(8)));
+                        } else {
+                            c1 = _mm256_add_ps(c1, _mm256_mul_ps(w0, _mm256_loadu_ps(x0)));
+                            c2 = _mm256_add_ps(c2, _mm256_mul_ps(w1, _mm256_loadu_ps(x0.add(8))));
+                        }
+                        let bits1 = decode_half_avx2(
+                            rp, idx1, tlo, thi, loc + 16, &mut rank, room, lut_shuf, onehot,
+                        );
+                        let (w2, w3) = widen_bits16(bits1);
+                        if special {
+                            c3 = accum8_safe_avx2(c3, w2, _mm256_loadu_ps(x0.add(16)));
+                            c4 = accum8_safe_avx2(c4, w3, _mm256_loadu_ps(x0.add(24)));
+                        } else {
+                            c3 = _mm256_add_ps(c3, _mm256_mul_ps(w2, _mm256_loadu_ps(x0.add(16))));
+                            c4 = _mm256_add_ps(c4, _mm256_mul_ps(w3, _mm256_loadu_ps(x0.add(24))));
+                        }
+                        qb = qb.add(Q4_0_BLOCK_BYTES);
+                    }
+                }
+            } else {
+                let mut cur_blk = u64::MAX;
+                let mut rec_p: *const u8 = core::ptr::null();
+                let mut pool_room = 0usize;
+                let mut rank = 0usize;
+                let mut g = 0usize;
+                while g < ng {
+                    let elem = elem0 + (g as u64) * 32;
+                    let blk = elem >> 8;
+                    let loc = (elem & 255) as usize;
+                    if blk != cur_blk {
+                        let (rp, room) = resolve_block_avx2(
+                            idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
+                        )?;
+                        rec_p = rp;
+                        pool_room = room;
+                        cur_blk = blk;
+                        rank = if loc == 0 { 0 } else { rank_before_avx2(rp, loc) };
+                        if let Some(pb) = blk.checked_add(32) {
+                            let qahead = qbase.saturating_add(
+                                (g + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                            );
+                            prefetch_klsb_avx2(
+                                idxp, rec_base, rec_len, rec_bytes, nblocks, pb,
+                                q4p, q4.len(), qahead,
+                            );
+                        }
+                    }
+                    let qb = q4p.add(qbase + g * Q4_0_BLOCK_BYTES);
+                    let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                    let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                    let tlo = _mm256_castsi256_si128(lrow);
+                    let thi = _mm256_extracti128_si256(lrow, 1);
+                    let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                    let idx0 = _mm_and_si128(qbytes, msk);
+                    let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                    let x0 = xp.add(g * 32);
+                    let special = (d4 & 0x7fff) == 0;
+                    let bits0 = decode_half_avx2(
+                        rec_p, idx0, tlo, thi, loc, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    let (w0, w1) = widen_bits16(bits0);
+                    if special {
+                        c1 = accum8_safe_avx2(c1, w0, _mm256_loadu_ps(x0));
+                        c2 = accum8_safe_avx2(c2, w1, _mm256_loadu_ps(x0.add(8)));
+                    } else {
+                        c1 = _mm256_add_ps(c1, _mm256_mul_ps(w0, _mm256_loadu_ps(x0)));
+                        c2 = _mm256_add_ps(c2, _mm256_mul_ps(w1, _mm256_loadu_ps(x0.add(8))));
+                    }
+                    let bits1 = decode_half_avx2(
+                        rec_p, idx1, tlo, thi, loc + 16, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    let (w2, w3) = widen_bits16(bits1);
+                    if special {
+                        c3 = accum8_safe_avx2(c3, w2, _mm256_loadu_ps(x0.add(16)));
+                        c4 = accum8_safe_avx2(c4, w3, _mm256_loadu_ps(x0.add(24)));
+                    } else {
+                        c3 = _mm256_add_ps(c3, _mm256_mul_ps(w2, _mm256_loadu_ps(x0.add(16))));
+                        c4 = _mm256_add_ps(c4, _mm256_mul_ps(w3, _mm256_loadu_ps(x0.add(24))));
+                    }
+                    g += 1;
+                }
+            }
+            let mut acc = [0f32; 32];
+            _mm256_storeu_ps(acc.as_mut_ptr(), c1);
+            _mm256_storeu_ps(acc.as_mut_ptr().add(8), c2);
+            _mm256_storeu_ps(acc.as_mut_ptr().add(16), c3);
+            _mm256_storeu_ps(acc.as_mut_ptr().add(24), c4);
+            Some(exact_tree(&acc))
+        }
+    }
+
+    /// AVX-512 variant: same reconstruction and per-lane accumulation order, widened to 16 lanes.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
+    unsafe fn exact_dot_row_sidecar_avx512(
+        &self,
+        e: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        x: &[f32],
+    ) -> Option<f32> {
+        unsafe {
+            if cols == 0 {
+                if x.is_empty() {
+                    return Some(0.0);
+                }
+                return None;
+            }
+            let (idx_s, rec_s, qbase, ng) = self.fused_row_args(e, q4, elem0, cols, x)?;
+            let lut = anchor_lut();
+            let lut_rows = lut.rows.as_ptr();
+            let lut_shuf = lut.shuf.as_ptr();
+            let onehot = lut.onehot.as_ptr();
+            let q4p = q4.as_ptr();
+            let xp = x.as_ptr();
+            let idxp = idx_s.as_ptr();
+            let rec_base = rec_s.as_ptr();
+            let rec_len = rec_s.len();
+            let rec_bytes = e.rec_bytes;
+            let nblocks = e.nblocks;
+            let msk = _mm_set1_epi8(0x0f);
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            if elem0 % 256 == 0 && cols % 256 == 0 {
+                let blocks = cols / 256;
+                let blk0 = elem0 >> 8;
+                for bi in 0..blocks {
+                    let blk = blk0 + bi as u64;
+                    let (rp, room) = resolve_block_avx2(
+                        idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
+                    )?;
+                    if let Some(pb) = blk.checked_add(32) {
+                        let qahead = qbase.saturating_add(
+                            (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                        );
+                        prefetch_klsb_avx2(
+                            idxp, rec_base, rec_len, rec_bytes, nblocks, pb,
+                            q4p, q4.len(), qahead,
+                        );
+                    }
+                    let mut rank = 0usize;
+                    let mut qb = q4p.add(qbase + bi * 8 * Q4_0_BLOCK_BYTES);
+                    let xg = xp.add(bi * 256);
+                    for gi in 0..8usize {
+                        let loc = gi * 32;
+                        let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                        let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                        let tlo = _mm256_castsi256_si128(lrow);
+                        let thi = _mm256_extracti128_si256(lrow, 1);
+                        let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                        let idx0 = _mm_and_si128(qbytes, msk);
+                        let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                        let x0 = xg.add(gi * 32);
+                        let special = (d4 & 0x7fff) == 0;
+                        let bits0 = decode_half_avx2(
+                            rp, idx0, tlo, thi, loc, &mut rank, room, lut_shuf, onehot,
+                        );
+                        if special {
+                            a0 = accum16_safe_avx512(a0, bits0, x0);
+                        } else {
+                            let w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                                _mm512_cvtepu16_epi32(bits0), 16,
+                            ));
+                            a0 = _mm512_add_ps(a0, _mm512_mul_ps(w0, _mm512_loadu_ps(x0)));
+                        }
+                        let bits1 = decode_half_avx2(
+                            rp, idx1, tlo, thi, loc + 16, &mut rank, room, lut_shuf, onehot,
+                        );
+                        if special {
+                            a1 = accum16_safe_avx512(a1, bits1, x0.add(16));
+                        } else {
+                            let w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                                _mm512_cvtepu16_epi32(bits1), 16,
+                            ));
+                            a1 = _mm512_add_ps(a1, _mm512_mul_ps(w1, _mm512_loadu_ps(x0.add(16))));
+                        }
+                        qb = qb.add(Q4_0_BLOCK_BYTES);
+                    }
+                }
+            } else {
+                let mut cur_blk = u64::MAX;
+                let mut rec_p: *const u8 = core::ptr::null();
+                let mut pool_room = 0usize;
+                let mut rank = 0usize;
+                let mut g = 0usize;
+                while g < ng {
+                    let elem = elem0 + (g as u64) * 32;
+                    let blk = elem >> 8;
+                    let loc = (elem & 255) as usize;
+                    if blk != cur_blk {
+                        let (rp, room) = resolve_block_avx2(
+                            idxp, rec_base, rec_len, rec_bytes, nblocks, blk,
+                        )?;
+                        rec_p = rp;
+                        pool_room = room;
+                        cur_blk = blk;
+                        rank = if loc == 0 { 0 } else { rank_before_avx2(rp, loc) };
+                        if let Some(pb) = blk.checked_add(32) {
+                            let qahead = qbase.saturating_add(
+                                (g + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                            );
+                            prefetch_klsb_avx2(
+                                idxp, rec_base, rec_len, rec_bytes, nblocks, pb,
+                                q4p, q4.len(), qahead,
+                            );
+                        }
+                    }
+                    let qb = q4p.add(qbase + g * Q4_0_BLOCK_BYTES);
+                    let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                    let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                    let tlo = _mm256_castsi256_si128(lrow);
+                    let thi = _mm256_extracti128_si256(lrow, 1);
+                    let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                    let idx0 = _mm_and_si128(qbytes, msk);
+                    let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                    let x0 = xp.add(g * 32);
+                    let special = (d4 & 0x7fff) == 0;
+                    let bits0 = decode_half_avx2(
+                        rec_p, idx0, tlo, thi, loc, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    if special {
+                        a0 = accum16_safe_avx512(a0, bits0, x0);
+                    } else {
+                        let w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                            _mm512_cvtepu16_epi32(bits0), 16,
+                        ));
+                        a0 = _mm512_add_ps(a0, _mm512_mul_ps(w0, _mm512_loadu_ps(x0)));
+                    }
+                    let bits1 = decode_half_avx2(
+                        rec_p, idx1, tlo, thi, loc + 16, &mut rank, pool_room, lut_shuf, onehot,
+                    );
+                    if special {
+                        a1 = accum16_safe_avx512(a1, bits1, x0.add(16));
+                    } else {
+                        let w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                            _mm512_cvtepu16_epi32(bits1), 16,
+                        ));
+                        a1 = _mm512_add_ps(a1, _mm512_mul_ps(w1, _mm512_loadu_ps(x0.add(16))));
+                    }
+                    g += 1;
+                }
+            }
+            let mut acc = [0f32; 32];
+            _mm512_storeu_ps(acc.as_mut_ptr(), a0);
+            _mm512_storeu_ps(acc.as_mut_ptr().add(16), a1);
+            Some(exact_tree(&acc))
+        }
     }
 
     fn idx_at(&self, e: &KlsbEntry, block: u64) -> Option<u64> {
@@ -401,7 +1415,16 @@ pub fn bf16_round_f32(x: f32) -> f32 {
 
 /// Round every activation to BF16 (RNE) and widen back to f32.
 pub fn bf16_round_vec(x: &[f32]) -> Vec<f32> {
-    x.iter().map(|&v| bf16_round_f32(v)).collect()
+    let mut out = vec![0f32; x.len()];
+    #[cfg(target_arch = "x86_64")]
+    if x.len() >= 8 && is_x86_feature_detected!("avx2") {
+        unsafe { bf16_round_vec_avx2(x, &mut out); }
+        return out;
+    }
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = bf16_round_f32(v);
+    }
+    out
 }
 
 /// Exact KLSB dot of one reconstructed BF16 weight row (f32-widened) with an already BF16-rounded activation.
@@ -409,6 +1432,14 @@ pub fn bf16_round_vec(x: &[f32]) -> Vec<f32> {
 pub fn exact_dot_row(row: &[f32], x_bf16: &[f32]) -> f32 {
     assert_eq!(row.len(), x_bf16.len());
     assert_eq!(row.len() % 32, 0, "KLSB rows are a multiple of 32 elements");
+    #[cfg(target_arch = "x86_64")]
+    if has_klsb_avx2() {
+        return unsafe { exact_dot_row_avx2(row, x_bf16) };
+    }
+    exact_dot_row_scalar(row, x_bf16)
+}
+
+fn exact_dot_row_scalar(row: &[f32], x_bf16: &[f32]) -> f32 {
     let mut acc = [0f32; 32];
     for (wg, xg) in row.chunks_exact(32).zip(x_bf16.chunks_exact(32)) {
         for p in 0..32 {
@@ -416,15 +1447,7 @@ pub fn exact_dot_row(row: &[f32], x_bf16: &[f32]) -> f32 {
             acc[p] = acc[p] + m;
         }
     }
-    let mut c = [0f32; 8];
-    for k in 0..8 {
-        c[k] = (acc[k] + acc[16 + k]) + (acc[8 + k] + acc[24 + k]);
-    }
-    let g0 = c[0] + c[4];
-    let g1 = c[1] + c[5];
-    let g2 = c[2] + c[6];
-    let g3 = c[3] + c[7];
-    (g0 + g2) + (g1 + g3)
+    exact_tree(&acc)
 }
 
 /// A row-aligned tensor slice backed by a KLSB sidecar entry, plus the whole-tensor Q4 bytes and flat element base.
@@ -460,9 +1483,26 @@ impl<'a> KlsbSlice<'a> {
     pub fn exact_matvec(&self, rows: usize, cols: usize, x: &[f32], y: &mut [f32], scale: f32) {
         assert_eq!((x.len(), y.len()), (cols, rows));
         let xr = bf16_round_vec(x);
+        #[cfg(target_arch = "x86_64")]
+        let (use_avx512, use_avx2) = (has_klsb_avx512(), has_klsb_avx2());
         y.par_chunks_mut(16).enumerate().for_each_init(|| vec![0f32; cols], |buf, (ci, ys)| {
             for (k, yv) in ys.iter_mut().enumerate() {
                 let r = ci * 16 + k;
+                #[cfg(target_arch = "x86_64")]
+                if use_avx512 || use_avx2 {
+                    let elem0 = self.elem_base + (r as u64) * (cols as u64);
+                    let dot = unsafe {
+                        if use_avx512 {
+                            self.klsb.exact_dot_row_sidecar_avx512(self.entry, self.q4, elem0, cols, &xr)
+                        } else {
+                            self.klsb.exact_dot_row_sidecar_avx2(self.entry, self.q4, elem0, cols, &xr)
+                        }
+                    };
+                    if let Some(dot) = dot {
+                        *yv = dot * scale;
+                        continue;
+                    }
+                }
                 self.reconstruct_row_f32(r, cols, buf);
                 *yv = exact_dot_row(buf, &xr) * scale;
             }
@@ -936,5 +1976,732 @@ mod tests {
 
         let _ = std::fs::remove_file(&s.klsb_path);
         let _ = std::fs::remove_file(&s.gguf_path);
+    }
+
+    fn mix64(mut z: u64) -> u64 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    struct Varied {
+        klsb_path: PathBuf,
+        gguf_path: PathBuf,
+        name: &'static str,
+        q4: Vec<u8>,
+        targets: Vec<u16>,
+    }
+
+    fn build_varied(tag: &str, dims: &[u64], seed: u64) -> Varied {
+        let name = "blk.0.test.weight";
+        let n_elems = dims.iter().product::<u64>() as usize;
+        assert_eq!(n_elems % 32, 0);
+        let nq4 = n_elems / 32;
+        let scales: [u16; 16] = [
+            0x3c00, 0xbc00, 0x3e00, 0xbe00, 0x0000, 0x8000, 0x0001, 0x8001,
+            0x03ff, 0x0400, 0x8400, 0x7bff, 0xfbff, 0x3800, 0xb800, 0x3c01,
+        ];
+        let mut q4 = vec![0u8; nq4 * 18];
+        let mut rng = seed.wrapping_mul(0x9e37_79b9) | 1;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for b in 0..nq4 {
+            let s = scales[(b * 7 + seed as usize) % scales.len()];
+            q4[b * 18..b * 18 + 2].copy_from_slice(&s.to_le_bytes());
+            for j in 0..16 {
+                q4[b * 18 + 2 + j] = (next() & 0xff) as u8;
+            }
+        }
+        let nblocks = n_elems.div_ceil(256);
+        let specials: [u16; 12] = [
+            0x0000, 0x8000, 0x0001, 0x807f, 0x7f80, 0xff80,
+            0x7fc0, 0xffc1, 0x7f81, 0x3f80, 0xbf80, 0x03ff,
+        ];
+        let mut targets = vec![0u16; n_elems];
+        let mut recs = Vec::with_capacity(nblocks);
+        for blk in 0..nblocks {
+            let blk_start = blk * 256;
+            let blk_len = (n_elems - blk_start).min(256);
+            let mut bmp = [0u8; 32];
+            let mut lo = [0u8; 256];
+            let mut pool = Vec::new();
+            for local in 0..blk_len {
+                let global = blk_start + local;
+                let qblk = global / 32;
+                let p = global % 32;
+                let qb = &q4[qblk * 18..qblk * 18 + 18];
+                let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+                let qn = if p < 16 { qb[2 + p] & 0x0f } else { qb[2 + p - 16] >> 4 };
+                let anchor = bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);
+                let h = mix64((global as u64) ^ seed ^ 0x1234_5678_9abc_def0);
+                let forced = local == 0 || local == blk_len - 1 || (local % 16 == 0 && local != 0);
+                let escaped = forced || (h % 100) < 12;
+                if escaped {
+                    bmp[local >> 3] |= 1 << (7 - (local & 7));
+                    let target = if global % 29 == 0 {
+                        specials[(global / 29) % specials.len()]
+                    } else {
+                        let r = (h >> 32) as u16;
+                        if (h >> 16) & 1 != 0 { r | 0x8000 } else { r & 0x7fff }
+                    };
+                    pool.extend_from_slice(&target.to_le_bytes());
+                    targets[global] = target;
+                } else {
+                    let delta = ((h >> 8) % 220) as u8;
+                    lo[local] = delta;
+                    let mask: i32 = if anchor >> 15 != 0 { -1 } else { 0 };
+                    let bits = (anchor as i32 + ((delta as i32 ^ mask) - mask)) as u16;
+                    targets[global] = bits;
+                }
+            }
+            let mut rec = Vec::with_capacity(REC_FIXED + pool.len());
+            rec.extend_from_slice(&bmp);
+            rec.extend_from_slice(&lo);
+            rec.extend_from_slice(&pool);
+            recs.push(rec);
+        }
+        write_varied_files(tag, name, dims, q4, targets, &recs)
+    }
+
+    fn write_varied_files(
+        tag: &str,
+        name: &'static str,
+        dims: &[u64],
+        q4: Vec<u8>,
+        targets: Vec<u16>,
+        recs: &[Vec<u8>],
+    ) -> Varied {
+        let n_elems = dims.iter().product::<u64>() as usize;
+        let nblocks = recs.len();
+        let mut rec_stream = Vec::new();
+        let mut idx = Vec::with_capacity(nblocks);
+        for rec in recs {
+            idx.push(rec_stream.len() as u64);
+            rec_stream.extend_from_slice(rec);
+        }
+        let rec_bytes = rec_stream.len() as u64;
+        let entry_len = 4 + 8 + 8 * dims.len() + 48 + name.len();
+        let data_off = align_up(HEADER_BYTES + entry_len, 256);
+        let rec_off = align_up(data_off, 8);
+        let idx_off = align_up(rec_off + rec_stream.len(), 8);
+        let total = idx_off + nblocks * 8;
+        let mut file = vec![0u8; total];
+        {
+            let mut w = &mut file[..];
+            w.write_all(MAGIC).unwrap();
+            w.write_all(&VERSION.to_le_bytes()).unwrap();
+            w.write_all(&1u32.to_le_bytes()).unwrap();
+            w.write_all(&(data_off as u64).to_le_bytes()).unwrap();
+            w.write_all(&(name.len() as u16).to_le_bytes()).unwrap();
+            w.write_all(&[dims.len() as u8, 0]).unwrap();
+            w.write_all(&(n_elems as u64).to_le_bytes()).unwrap();
+            for &d in dims {
+                w.write_all(&d.to_le_bytes()).unwrap();
+            }
+            w.write_all(&(rec_off as u64).to_le_bytes()).unwrap();
+            w.write_all(&(idx_off as u64).to_le_bytes()).unwrap();
+            w.write_all(&0u64.to_le_bytes()).unwrap();
+            w.write_all(&0u64.to_le_bytes()).unwrap();
+            w.write_all(&rec_bytes.to_le_bytes()).unwrap();
+            w.write_all(&0u64.to_le_bytes()).unwrap();
+            w.write_all(name.as_bytes()).unwrap();
+        }
+        file[rec_off..rec_off + rec_stream.len()].copy_from_slice(&rec_stream);
+        for (b, off) in idx.iter().enumerate() {
+            file[idx_off + b * 8..idx_off + b * 8 + 8].copy_from_slice(&off.to_le_bytes());
+        }
+        let dir = std::env::temp_dir();
+        let klsb_path = dir.join(format!("strata-varied-{}-{tag}.klsb", std::process::id()));
+        let gguf_path = dir.join(format!("strata-varied-{}-{tag}.gguf", std::process::id()));
+        std::fs::write(&klsb_path, &file).unwrap();
+        write_test_gguf(&gguf_path, name, dims, &q4);
+        Varied { klsb_path, gguf_path, name, q4, targets }
+    }
+
+    /// Sidecar whose first blocks force every dense-escape regime of the AVX2 escape path:
+    /// all 256 escaped, exactly 8 escapes per half, one escape at the very end of the pool,
+    /// 9 escapes per half (fallback loop), then random 15% escapes.
+    fn build_pattern_escapes(tag: &str, dims: &[u64], seed: u64) -> Varied {
+        let name = "blk.0.test.weight";
+        let n_elems = dims.iter().product::<u64>() as usize;
+        assert_eq!(n_elems % 32, 0);
+        let nq4 = n_elems / 32;
+        let scales: [u16; 16] = [
+            0x3c00, 0xbc00, 0x3e00, 0xbe00, 0x0000, 0x8000, 0x0001, 0x8001,
+            0x03ff, 0x0400, 0x8400, 0x7bff, 0xfbff, 0x3800, 0xb800, 0x3c01,
+        ];
+        let mut q4 = vec![0u8; nq4 * 18];
+        let mut rng = seed.wrapping_mul(0x9e37_79b9) | 1;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for b in 0..nq4 {
+            let s = scales[(b * 7 + seed as usize) % scales.len()];
+            q4[b * 18..b * 18 + 2].copy_from_slice(&s.to_le_bytes());
+            for j in 0..16 {
+                q4[b * 18 + 2 + j] = (next() & 0xff) as u8;
+            }
+        }
+        let specials: [u16; 14] = [
+            0x0000, 0x8000, 0x0001, 0x807f, 0x7f80, 0xff80,
+            0x7fc0, 0xffc1, 0x7f81, 0x3f80, 0xbf80, 0x03ff, 0x007f, 0xffff,
+        ];
+        let nblocks = n_elems.div_ceil(256);
+        let mut targets = vec![0u16; n_elems];
+        let mut recs = Vec::with_capacity(nblocks);
+        for blk in 0..nblocks {
+            let blk_start = blk * 256;
+            let blk_len = (n_elems - blk_start).min(256);
+            let mut bmp = [0u8; 32];
+            let mut lo = [0u8; 256];
+            let mut pool = Vec::new();
+            for local in 0..blk_len {
+                let global = blk_start + local;
+                let qblk = global / 32;
+                let p = global % 32;
+                let qb = &q4[qblk * 18..qblk * 18 + 18];
+                let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+                let qn = if p < 16 { qb[2 + p] & 0x0f } else { qb[2 + p - 16] >> 4 };
+                let anchor = bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);
+                let h = mix64((global as u64) ^ seed ^ 0x1234_5678_9abc_def0);
+                let escaped = match blk {
+                    0 => true,
+                    1 => local % 16 < 8,
+                    2 => local == blk_len - 1,
+                    3 => local % 16 < 9,
+                    _ => (h % 100) < 15,
+                };
+                if escaped {
+                    bmp[local >> 3] |= 1 << (7 - (local & 7));
+                    let target = if global % 7 == 0 {
+                        specials[(global / 7) % specials.len()]
+                    } else {
+                        (h >> 32) as u16
+                    };
+                    pool.extend_from_slice(&target.to_le_bytes());
+                    targets[global] = target;
+                } else {
+                    let delta = ((h >> 8) % 220) as u8;
+                    lo[local] = delta;
+                    let mask: i32 = if anchor >> 15 != 0 { -1 } else { 0 };
+                    targets[global] = (anchor as i32 + ((delta as i32 ^ mask) - mask)) as u16;
+                }
+            }
+            let mut rec = Vec::with_capacity(REC_FIXED + pool.len());
+            rec.extend_from_slice(&bmp);
+            rec.extend_from_slice(&lo);
+            rec.extend_from_slice(&pool);
+            recs.push(rec);
+        }
+        write_varied_files(tag, name, dims, q4, targets, &recs)
+    }
+
+    fn varied_activations(cols: usize, kind: usize) -> Vec<f32> {
+        let edge_bits: [u32; 18] = [
+            0x0000_0001, 0x8000_0001, 0x007f_ffff, 0x0000_0000, 0x8000_0000,
+            0x7f80_0000, 0xff80_0000, 0x7f80_0001, 0xffc0_0001, 0x7fff_ffff,
+            0xff80_0002, 0x3f80_8000, 0xbf80_8000, 0x3f81_8000, 0x7f7f_ffff,
+            0xff7f_ffff, 0x0040_0000, 0x8040_0000,
+        ];
+        (0..cols).map(|i| {
+            if kind == 0 {
+                ((i * 37 % 211) as f32 - 105.0) * 0.0137
+            } else if i % 3 == 0 {
+                f32::from_bits(edge_bits[(i / 3) % edge_bits.len()])
+            } else {
+                let h = mix64((i as u64) ^ ((kind as u64) << 32) ^ 0xdead_beef);
+                let bits = (h as u32) & 0xffff_ffff;
+                f32::from_bits(bits)
+            }
+        }).collect()
+    }
+
+    fn assert_bits_eq(a: f32, b: f32, ctx: &str) {
+        assert_eq!(
+            a.to_bits(), b.to_bits(),
+            "{ctx}: got {:#010x} ({a:e}) want {:#010x} ({b:e})", a.to_bits(), b.to_bits()
+        );
+    }
+
+    /// u32 bit equality, except that when both sides are NaN any NaN payload matches
+    /// (IEEE leaves the payload choice of commutative mul/add with two NaN operands unspecified).
+    fn assert_result_eq(a: f32, b: f32, ctx: &str) {
+        if a.to_bits() != b.to_bits() {
+            assert!(
+                a.is_nan() && b.is_nan(),
+                "{ctx}: got {:#010x} ({a:e}) want {:#010x} ({b:e})", a.to_bits(), b.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn avx2_fast_paths_match_scalar_for_all_shapes() {
+        for &cols in &[32usize, 64, 128, 256, 512, 2048] {
+            let rows = 3usize;
+            let dims = [cols as u64, rows as u64];
+            let tag = format!("shape-{cols}");
+            let s = build_varied(&tag, &dims, 0x51ed + cols as u64);
+            let k = Klsb::open(&s.klsb_path).unwrap();
+            let g = Gguf::open(&s.gguf_path).unwrap();
+            k.validate_against(&g).unwrap();
+            let e = k.get(s.name).unwrap();
+            let bytes = g.bytes(g.tensors.get(s.name).unwrap());
+            let n = s.targets.len();
+
+            // Full-range vector reconstruction must match scalar bit-for-bit.
+            let mut got = vec![0f32; n];
+            let mut want = vec![0f32; n];
+            k.reconstruct_f32_cached(e, &s.q4, 0, &mut got);
+            k.reconstruct_f32_cached_scalar(e, &s.q4, 0, &mut want);
+            for i in 0..n {
+                assert_bits_eq(got[i], want[i], &format!("cols={cols} reconstruct[{i}]"));
+                assert_bits_eq(
+                    got[i], bf16_bits_to_f32(s.targets[i]),
+                    &format!("cols={cols} target[{i}]"),
+                );
+            }
+
+            for kind in 0..3 {
+                let x = varied_activations(cols, kind);
+                let xr = bf16_round_vec(&x);
+                let xr_scalar: Vec<f32> = x.iter().map(|&v| bf16_round_f32(v)).collect();
+                for i in 0..cols {
+                    assert_bits_eq(
+                        xr[i], xr_scalar[i],
+                        &format!("cols={cols} kind={kind} bf16_round[{i}]"),
+                    );
+                }
+                for r in 0..rows {
+                    let elem0 = (r * cols) as u64;
+                    let mut row_got = vec![0f32; cols];
+                    let mut row_want = vec![0f32; cols];
+                    k.reconstruct_f32_cached(e, &s.q4, elem0, &mut row_got);
+                    k.reconstruct_f32_cached_scalar(e, &s.q4, elem0, &mut row_want);
+                    for i in 0..cols {
+                        assert_bits_eq(
+                            row_got[i], row_want[i],
+                            &format!("cols={cols} r={r} reconstruct[{i}]"),
+                        );
+                    }
+                    let scale = match r { 0 => 0.75, 1 => -1.25, _ => 1.0 / 3.0 };
+                    let want_row = exact_dot_row_scalar(&row_want, &xr_scalar);
+                    let got_row = exact_dot_row(&row_got, &xr);
+                    assert_result_eq(
+                        got_row, want_row,
+                        &format!("cols={cols} r={r} kind={kind} exact_dot_row"),
+                    );
+                    let want_dot = want_row * scale;
+                    let got_dot = k.exact_dot_f32(e, &s.q4, elem0, cols, &x, scale);
+                    assert_result_eq(
+                        got_dot, want_dot,
+                        &format!("cols={cols} r={r} kind={kind} exact_dot_f32"),
+                    );
+                }
+            }
+
+            // Row-aligned sub-view with nonzero, often non-256-aligned, elem_base.
+            let row_bytes = cols / 32 * 18;
+            let skip_rows = 1usize;
+            let view_bytes = &bytes[skip_rows * row_bytes..];
+            let ks = KlsbSlice::resolve(&k, &g, view_bytes).expect("row-aligned view");
+            assert_eq!(ks.elem_base, (skip_rows * cols) as u64);
+            let vrows = rows - skip_rows;
+            let x = varied_activations(cols, 1);
+            let xr = bf16_round_vec(&x);
+            let xr_scalar: Vec<f32> = x.iter().map(|&v| bf16_round_f32(v)).collect();
+            let scale = 1.25f32;
+            let mut y = vec![0f32; vrows];
+            ks.exact_matvec(vrows, cols, &x, &mut y, scale);
+            let mut wbuf = vec![0f32; cols];
+            for r in 0..vrows {
+                let elem0 = ks.elem_base + (r as u64) * (cols as u64);
+                let mut row_want = vec![0f32; cols];
+                k.reconstruct_f32_cached_scalar(e, &s.q4, elem0, &mut row_want);
+                let want = exact_dot_row_scalar(&row_want, &xr_scalar) * scale;
+                assert_result_eq(y[r], want, &format!("cols={cols} view matvec r={r}"));
+                let got_db = ks.exact_dot_row_bf16(r, cols, &xr, scale, &mut wbuf);
+                assert_result_eq(got_db, want, &format!("cols={cols} view dot_row_bf16 r={r}"));
+                for i in 0..cols {
+                    assert_bits_eq(
+                        wbuf[i], row_want[i],
+                        &format!("cols={cols} view wbuf r={r} i={i}"),
+                    );
+                }
+            }
+            let xs: Vec<Vec<f32>> = (0..3).map(|t| varied_activations(cols, t)).collect();
+            let xrefs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let ys = ks.exact_matmul(vrows, cols, &xrefs, scale);
+            for (t, x) in xs.iter().enumerate() {
+                let xrs: Vec<f32> = x.iter().map(|&v| bf16_round_f32(v)).collect();
+                for r in 0..vrows {
+                    let elem0 = ks.elem_base + (r as u64) * (cols as u64);
+                    let mut row_want = vec![0f32; cols];
+                    k.reconstruct_f32_cached_scalar(e, &s.q4, elem0, &mut row_want);
+                    let want = exact_dot_row_scalar(&row_want, &xrs) * scale;
+                    assert_result_eq(
+                        ys[t][r], want,
+                        &format!("cols={cols} view matmul t={t} r={r}"),
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(&s.klsb_path);
+            let _ = std::fs::remove_file(&s.gguf_path);
+        }
+    }
+
+    #[test]
+    fn avx2_escape_fallback_patterns_are_bit_exact() {
+        let cols = 2048usize;
+        let rows = 2usize;
+        let s = build_pattern_escapes("dense-pattern", &[cols as u64, rows as u64], 0x51ed);
+        let k = Klsb::open(&s.klsb_path).unwrap();
+        let g = Gguf::open(&s.gguf_path).unwrap();
+        k.validate_against(&g).unwrap();
+        let e = k.get(s.name).unwrap();
+        let bytes = g.bytes(g.tensors.get(s.name).unwrap());
+
+        let mut got = vec![0f32; cols * rows];
+        let mut want = vec![0f32; cols * rows];
+        k.reconstruct_f32_cached(e, &s.q4, 0, &mut got);
+        k.reconstruct_f32_cached_scalar(e, &s.q4, 0, &mut want);
+        for i in 0..got.len() {
+            assert_bits_eq(got[i], want[i], &format!("pattern reconstruct[{i}]"));
+        }
+        let mut got_mid = vec![0f32; 256];
+        let mut want_mid = vec![0f32; 256];
+        k.reconstruct_f32_cached(e, &s.q4, 32, &mut got_mid);
+        k.reconstruct_f32_cached_scalar(e, &s.q4, 32, &mut want_mid);
+        for i in 0..got_mid.len() {
+            assert_bits_eq(got_mid[i], want_mid[i], &format!("pattern reconstruct mid[{i}]"));
+        }
+
+        let scale = 0.75f32;
+        let x0 = varied_activations(cols, 0);
+        let x1 = varied_activations(cols, 1);
+        for (ti, x) in [&x0, &x1].into_iter().enumerate() {
+            let xr: Vec<f32> = x.iter().map(|&v| bf16_round_f32(v)).collect();
+            let mut y = vec![0f32; rows];
+            let ks = KlsbSlice { klsb: &k, entry: e, q4: bytes, elem_base: 0 };
+            ks.exact_matvec(rows, cols, x, &mut y, scale);
+            for r in 0..rows {
+                let elem0 = (r * cols) as u64;
+                let mut row_want = vec![0f32; cols];
+                k.reconstruct_f32_cached_scalar(e, &s.q4, elem0, &mut row_want);
+                let want_dot = exact_dot_row_scalar(&row_want, &xr) * scale;
+                assert_result_eq(y[r], want_dot, &format!("pattern matvec t={ti} r={r}"));
+                let got_dot = k.exact_dot_f32(e, &s.q4, elem0, cols, x, scale);
+                assert_result_eq(got_dot, want_dot, &format!("pattern exact_dot_f32 t={ti} r={r}"));
+            }
+        }
+        let xrefs: Vec<&[f32]> = vec![&x0, &x1];
+        let ys = KlsbSlice { klsb: &k, entry: e, q4: bytes, elem_base: 0 }
+            .exact_matmul(rows, cols, &xrefs, scale);
+        for (ti, x) in [&x0, &x1].into_iter().enumerate() {
+            let xr: Vec<f32> = x.iter().map(|&v| bf16_round_f32(v)).collect();
+            for r in 0..rows {
+                let elem0 = (r * cols) as u64;
+                let mut row_want = vec![0f32; cols];
+                k.reconstruct_f32_cached_scalar(e, &s.q4, elem0, &mut row_want);
+                let want_dot = exact_dot_row_scalar(&row_want, &xr) * scale;
+                assert_result_eq(ys[ti][r], want_dot, &format!("pattern matmul t={ti} r={r}"));
+            }
+        }
+        let _ = std::fs::remove_file(&s.klsb_path);
+        let _ = std::fs::remove_file(&s.gguf_path);
+    }
+
+    #[test]
+    fn avx2_dot_row_subnormal_skip_and_extreme_edges_are_exact() {
+        // Normal accumulator + subnormal/tiny products: skipped products must leave acc unchanged.
+        let mut row = vec![0f32; 96];
+        let mut x = vec![0f32; 96];
+        for i in 0..32 {
+            row[i] = 1.0;
+            x[i] = 0.5;
+        }
+        for i in 32..64 {
+            row[i] = f32::from_bits(0x0001_0000); // subnormal
+            x[i] = 0.75;
+        }
+        for i in 64..96 {
+            row[i] = f32::from_bits(0x007f_ffff); // tiny normal, product subnormal
+            x[i] = 0.75;
+        }
+        assert_bits_eq(
+            exact_dot_row(&row, &x),
+            exact_dot_row_scalar(&row, &x),
+            "subnormal skip normal acc",
+        );
+
+        // Zero accumulator + subnormal products must not be skipped away.
+        let mut row0 = vec![0f32; 96];
+        let mut x0 = vec![1.0f32; 96];
+        row0[5] = f32::from_bits(0x0001_0000);
+        row0[70] = -f32::from_bits(0x007f_ffff);
+        assert_bits_eq(
+            exact_dot_row(&row0, &x0),
+            exact_dot_row_scalar(&row0, &x0),
+            "subnormal zero acc",
+        );
+        x0[5] = 0.0;
+        x0[70] = f32::INFINITY; // 0 * Inf must stay NaN
+        assert_result_eq(
+            exact_dot_row(&row0, &x0),
+            exact_dot_row_scalar(&row0, &x0),
+            "zero times inf",
+        );
+
+        // +Inf accumulator followed by a finite product that overflows to -Inf must yield NaN.
+        let mut row_inf = vec![0f32; 96];
+        let mut x_inf = vec![1.0f32; 96];
+        row_inf[0] = f32::MAX;
+        x_inf[0] = 2.0;
+        row_inf[32] = -f32::MAX;
+        x_inf[32] = 2.0;
+        row_inf[64] = f32::from_bits(0x0001_0000);
+        x_inf[64] = 0.5;
+        assert_result_eq(
+            exact_dot_row(&row_inf, &x_inf),
+            exact_dot_row_scalar(&row_inf, &x_inf),
+            "inf plus overflow",
+        );
+        // Same-sign overflow keeps Inf; NaN payload matches via result comparison.
+        x_inf[32] = -2.0;
+        assert_result_eq(
+            exact_dot_row(&row_inf, &x_inf),
+            exact_dot_row_scalar(&row_inf, &x_inf),
+            "inf plus inf",
+        );
+    }
+
+    #[test]
+    fn avx512_matches_avx2_when_available() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !has_klsb_avx512() {
+                return;
+            }
+            let cols = 512usize;
+            let rows = 2usize;
+            let s = build_pattern_escapes("avx512", &[cols as u64, rows as u64], 0x7a11);
+            let k = Klsb::open(&s.klsb_path).unwrap();
+            let e = k.get(s.name).unwrap();
+            let x = varied_activations(cols, 1);
+            let xr = bf16_round_vec(&x);
+            for r in 0..rows {
+                let elem0 = (r * cols) as u64;
+                let a2 = unsafe { k.exact_dot_row_sidecar_avx2(e, &s.q4, elem0, cols, &xr) }.unwrap();
+                let a5 = unsafe { k.exact_dot_row_sidecar_avx512(e, &s.q4, elem0, cols, &xr) }.unwrap();
+                assert_result_eq(a5, a2, &format!("avx512 vs avx2 row {r}"));
+            }
+            let _ = std::fs::remove_file(&s.klsb_path);
+            let _ = std::fs::remove_file(&s.gguf_path);
+        }
+    }
+
+    #[test]
+    fn avx2_dot_row_matches_scalar_for_arbitrary_nan_bits() {
+        let edge_bits: [u32; 14] = [
+            0x0000_0001, 0x8000_0001, 0x7f80_0000, 0xff80_0000,
+            0x7f80_0001, 0xffc0_0001, 0x7fff_ffff, 0xffff_ffff,
+            0x7fc0_0001, 0xffc1_2345, 0x0000_0000, 0x8000_0000,
+            0x3f80_0000, 0xbf80_0000,
+        ];
+        for &len in &[32usize, 64, 96, 256] {
+            let mut row = vec![0f32; len];
+            let mut x = vec![0f32; len];
+            for i in 0..len {
+                let h = mix64((i as u64) ^ 0xabcd_ef01);
+                row[i] = if i % 2 == 0 {
+                    bf16_bits_to_f32(edge_bits[(i / 2 + (h as usize)) % edge_bits.len()] as u16)
+                } else {
+                    f32::from_bits(edge_bits[(i / 2 + (h as usize)) % edge_bits.len()])
+                };
+                x[i] = if i % 3 == 0 {
+                    f32::from_bits(edge_bits[(i + 3 + (h >> 32) as usize) % edge_bits.len()])
+                } else {
+                    let v = f32::from_bits((h >> 8) as u32);
+                    if v.is_finite() { v } else { f32::from_bits(edge_bits[i % edge_bits.len()]) }
+                };
+            }
+            let want = exact_dot_row_scalar(&row, &x);
+            let got = exact_dot_row(&row, &x);
+            assert_result_eq(got, want, &format!("arbitrary dot len={len}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run explicitly with --ignored --nocapture"]
+    fn bench_klsb_dot_scalar_vs_avx2() {
+        const COLS: usize = 2048;
+        const ROWS: usize = 128;
+        const ITERS: usize = 64;
+        let dims = [COLS as u64, ROWS as u64];
+        let s = build_varied("bench", &dims, 0x00c0_ffee);
+        let k = Klsb::open(&s.klsb_path).unwrap();
+        let g = Gguf::open(&s.gguf_path).unwrap();
+        k.validate_against(&g).unwrap();
+        let e = k.get(s.name).unwrap();
+        let x = varied_activations(COLS, 0);
+        let xr = bf16_round_vec(&x);
+        let scale = 0.75f32;
+        let elems_iter = (COLS * ROWS) as f64;
+        let total_elems = elems_iter * ITERS as f64;
+        let bytes_iter = (e.rec_bytes + e.nblocks * 8 + s.q4.len() as u64) as f64;
+        let mut buf = vec![0f32; COLS];
+
+        // Warm up the AVX2 LUT and caches.
+        for r in 0..4usize {
+            let mut b = vec![0f32; COLS];
+            k.reconstruct_f32_cached_scalar(e, &s.q4, (r * COLS) as u64, &mut b);
+            let _ = unsafe { k.exact_dot_row_sidecar_avx2(e, &s.q4, (r * COLS) as u64, COLS, &xr) };
+            k.reconstruct_f32_cached(e, &s.q4, (r * COLS) as u64, &mut b);
+        }
+
+        let mut sink = 0f32;
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            for r in 0..ROWS {
+                let elem0 = (r * COLS) as u64;
+                k.reconstruct_f32_cached_scalar(e, &s.q4, elem0, &mut buf);
+                sink += exact_dot_row_scalar(&buf, &xr) * scale;
+            }
+        }
+        let dt_scalar = t.elapsed().as_secs_f64();
+        std::hint::black_box(sink);
+
+        let mut sink = 0f32;
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            for r in 0..ROWS {
+                let elem0 = (r * COLS) as u64;
+                k.reconstruct_f32_cached(e, &s.q4, elem0, &mut buf);
+                sink += exact_dot_row(&buf, &xr) * scale;
+            }
+        }
+        let dt_vec = t.elapsed().as_secs_f64();
+        std::hint::black_box(sink);
+
+        let mut sink = 0f32;
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            for r in 0..ROWS {
+                let elem0 = (r * COLS) as u64;
+                let dot = unsafe {
+                    k.exact_dot_row_sidecar_avx2(e, &s.q4, elem0, COLS, &xr).unwrap()
+                };
+                sink += dot * scale;
+            }
+        }
+        let dt_fused = t.elapsed().as_secs_f64();
+        std::hint::black_box(sink);
+
+        #[cfg(target_arch = "x86_64")]
+        let dt_avx512 = if has_klsb_avx512() {
+            for r in 0..4usize {
+                let _ = unsafe {
+                    k.exact_dot_row_sidecar_avx512(e, &s.q4, (r * COLS) as u64, COLS, &xr)
+                };
+            }
+            let mut sink = 0f32;
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                for r in 0..ROWS {
+                    let elem0 = (r * COLS) as u64;
+                    let dot = unsafe {
+                        k.exact_dot_row_sidecar_avx512(e, &s.q4, elem0, COLS, &xr).unwrap()
+                    };
+                    sink += dot * scale;
+                }
+            }
+            let dt = t.elapsed().as_secs_f64();
+            std::hint::black_box(sink);
+            Some(dt)
+        } else {
+            None
+        };
+
+        let report = |name: &str, dt: f64| {
+            let gelem = total_elems / dt / 1e9;
+            let gbs = bytes_iter * ITERS as f64 / dt / 1e9;
+            println!("{name:>22}: {dt:.4}s  {gelem:.3} Gelem/s  {gbs:.2} GB/s");
+        };
+        println!("benchmark: {ROWS} rows x {COLS} cols x {ITERS} iters = {total_elems:.0} elems");
+        report("scalar decode+dot", dt_scalar);
+        report("avx2 decode+dot", dt_vec);
+        report("avx2 fused dot", dt_fused);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(dt) = dt_avx512 {
+            report("avx512 fused dot", dt);
+        }
+        println!(
+            "speedup: reconstruct+dot {:.2}x, fused {:.2}x",
+            dt_scalar / dt_vec, dt_scalar / dt_fused
+        );
+        let _ = std::fs::remove_file(&s.klsb_path);
+        let _ = std::fs::remove_file(&s.gguf_path);
+    }
+
+    #[test]
+    fn avx2_dot_single_nan_payload_and_non_nan_edges_are_bit_exact() {
+        // Finite weight rows, plus one NaN source at most per lane: payload propagation must be exact.
+        let w_bits: [u16; 12] = [
+            0x0000, 0x8000, 0x0001, 0x807f, 0x7f80, 0xff80,
+            0x3f80, 0xbf80, 0x7f7f, 0xff7f, 0x0002, 0x8002,
+        ];
+        let x_bits: [u32; 12] = [
+            0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001,
+            0x7f80_0000, 0xff80_0000, 0x3f80_0000, 0xbf80_0000,
+            0x7f7f_ffff, 0xff7f_ffff, 0x007f_ffff, 0x807f_ffff,
+        ];
+        for &len in &[32usize, 64, 512] {
+            // Case A: one signaling/quiet NaN weight in the first group only.
+            let mut row_f = vec![0f32; len];
+            let mut x_f = vec![0f32; len];
+            for i in 0..len {
+                row_f[i] = bf16_bits_to_f32(w_bits[(i * 7 + 3) % w_bits.len()]);
+                x_f[i] = f32::from_bits(x_bits[(i * 5 + 1) % x_bits.len()]);
+            }
+            row_f[0] = bf16_bits_to_f32(0x7fc1);
+            row_f[9] = bf16_bits_to_f32(0x7f81);
+            row_f[31] = bf16_bits_to_f32(0xffc3);
+            let xr: Vec<f32> = (0..len).map(|i| bf16_bits_to_f32(
+                if i % 4 == 0 { 0x3f80 } else if i % 4 == 1 { 0xbf80 } else if i % 4 == 2 { 0x0001 } else { 0x7f80 }
+            )).collect();
+            assert_bits_eq(
+                exact_dot_row(&row_f, &xr),
+                exact_dot_row_scalar(&row_f, &xr),
+                &format!("one-NaN-weight len={len}"),
+            );
+
+            // Case B: finite weights, one NaN activation in the first group only.
+            let row_f2: Vec<f32> = (0..len).map(|i| bf16_bits_to_f32(w_bits[(i * 3 + 5) % w_bits.len()])).collect();
+            let mut xr2 = xr.clone();
+            for v in xr2.iter_mut() { *v = bf16_round_f32(*v); }
+            xr2[2] = bf16_round_f32(f32::from_bits(0x7f80_0001));
+            xr2[17] = bf16_round_f32(f32::from_bits(0xffc0_0001));
+            assert_bits_eq(
+                exact_dot_row(&row_f2, &xr2),
+                exact_dot_row_scalar(&row_f2, &xr2),
+                &format!("one-NaN-x len={len}"),
+            );
+
+            // Case C: no NaN operands at all (includes Inf, subnormals, signed zeros, 0*Inf NaN).
+            let row_f3: Vec<f32> = (0..len).map(|i| bf16_bits_to_f32(w_bits[(i * 11 + 2) % w_bits.len()])).collect();
+            let xr3: Vec<f32> = (0..len).map(|i| f32::from_bits(x_bits[(i * 13 + 4) % x_bits.len()])).collect();
+            assert_bits_eq(
+                exact_dot_row(&row_f3, &xr3),
+                exact_dot_row_scalar(&row_f3, &xr3),
+                &format!("non-NaN-operands len={len}"),
+            );
+        }
     }
 }

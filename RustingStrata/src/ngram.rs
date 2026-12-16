@@ -80,6 +80,10 @@ pub struct NgramConfig {
     pub min_hits: u16,
     pub mod_n_match: usize,
     pub mod_n_min: usize,
+    pub mod_n_max: usize,
+    pub cache_n_draft: usize,
+    pub cache_p_min: f32,
+    pub cache_ngram_min: usize,
     pub lookup_cache_static: Option<PathBuf>,
     pub lookup_cache_dynamic: Option<PathBuf>,
     /// Target model vocabulary size (0 = unchecked). Tokens >= `n_vocab` are filtered from caches and drafts.
@@ -95,7 +99,11 @@ impl Default for NgramConfig {
             size_m: 48,
             min_hits: 1,
             mod_n_match: 24,
-            mod_n_min: 4,
+            mod_n_min: 48,
+            mod_n_max: 64,
+            cache_n_draft: 16,
+            cache_p_min: 0.5,
+            cache_ngram_min: LLAMA_NGRAM_MIN,
             lookup_cache_static: None,
             lookup_cache_dynamic: None,
             n_vocab: 0,
@@ -669,7 +677,7 @@ fn get_seq_token(inp: &[u32], draft: &[u32], i: usize) -> u32 {
     }
 }
 
-fn try_draft_static(nc_static: &NgramCacheMap, ngram_static: NgramKey) -> Option<u32> {
+fn try_draft_static(nc_static: &NgramCacheMap, ngram_static: NgramKey) -> Option<(u32, f32)> {
     let part = nc_static.get(&ngram_static)?;
     let mut max_count = 0i32;
     let mut sum_count = 0i32;
@@ -687,7 +695,7 @@ fn try_draft_static(nc_static: &NgramCacheMap, ngram_static: NgramKey) -> Option
     if 100 * max_count < DRAFT_MIN_PERCENT_LAX[LLAMA_NGRAM_STATIC - 1] * sum_count {
         return None;
     }
-    max_token
+    max_token.map(|tok| (tok, max_count as f32 / sum_count as f32))
 }
 
 fn try_draft_primary(
@@ -696,7 +704,7 @@ fn try_draft_primary(
     part_static: Option<&NgramCachePart>,
     min_sample_size: &[i32; LLAMA_NGRAM_MAX],
     min_percent: &[i32; LLAMA_NGRAM_MAX],
-) -> Option<u32> {
+) -> Option<(u32, f32)> {
     for &ngram in ngrams_primary.iter().rev() {
         let Some(part_primary) = nc_primary.get(&ngram) else {
             continue;
@@ -731,8 +739,8 @@ fn try_draft_primary(
         if 100 * (max_count_primary as i32) < min_percent[idx] * sum_count_primary {
             continue;
         }
-        if max_token.is_some() {
-            return max_token;
+        if let Some(tok) = max_token {
+            return Some((tok, max_count_primary as f32 / sum_count_primary as f32));
         }
     }
     None
@@ -747,6 +755,30 @@ pub fn ngram_cache_draft(
     nc_context: &NgramCacheMap,
     nc_dynamic: &NgramCacheMap,
     nc_static: &NgramCacheMap,
+) -> Vec<u32> {
+    ngram_cache_draft_p_min(
+        inp,
+        sampled,
+        n_draft,
+        ngram_min,
+        ngram_max,
+        nc_context,
+        nc_dynamic,
+        nc_static,
+        0.0,
+    )
+}
+
+pub fn ngram_cache_draft_p_min(
+    inp: &[u32],
+    sampled: u32,
+    n_draft: usize,
+    ngram_min: usize,
+    ngram_max: usize,
+    nc_context: &NgramCacheMap,
+    nc_dynamic: &NgramCacheMap,
+    nc_static: &NgramCacheMap,
+    p_min: f32,
 ) -> Vec<u32> {
     if inp.len() + 1 < LLAMA_NGRAM_STATIC || n_draft == 0 {
         return Vec::new();
@@ -805,10 +837,13 @@ pub fn ngram_cache_draft(
         })
         .or_else(|| ngram_static.and_then(|k| try_draft_static(nc_static, k)));
 
-        match drafted {
-            Some(tok) => draft.push(tok),
-            None => break,
+        let Some((tok, conf)) = drafted else {
+            break;
+        };
+        if p_min > 0.0 && conf < p_min {
+            break;
         }
+        draft.push(tok);
     }
     draft.into_iter().skip(1).collect()
 }
@@ -932,6 +967,8 @@ pub struct NgramDrafter {
     last_draft_len: usize,
     last_matched_n: usize,
     short_cooldown: usize,
+    cache_cap_cur: usize,
+    cache_last_drafted: usize,
 }
 
 impl NgramDrafter {
@@ -964,7 +1001,7 @@ impl NgramDrafter {
         let mod_state = cfg
             .types
             .contains(&SpecType::NgramMod)
-            .then(|| NgramMod::new(cfg.mod_n_match, cfg.mod_n_min, cfg.draft_max));
+            .then(|| NgramMod::new(cfg.mod_n_match, cfg.mod_n_min, cfg.mod_n_max));
 
         Ok(Self {
             cfg,
@@ -981,6 +1018,8 @@ impl NgramDrafter {
             last_draft_len: 0,
             last_matched_n: 0,
             short_cooldown: 0,
+            cache_cap_cur: 0,
+            cache_last_drafted: 0,
         })
     }
 
@@ -1006,6 +1045,8 @@ impl NgramDrafter {
         self.last_draft_len = 0;
         self.last_matched_n = 0;
         self.short_cooldown = 0;
+        self.cache_cap_cur = 0;
+        self.cache_last_drafted = 0;
         if let Some(m) = &mut self.map_k {
             m.begin(&[]);
         }
@@ -1027,6 +1068,8 @@ impl NgramDrafter {
         self.last_draft_len = 0;
         self.last_matched_n = 0;
         self.short_cooldown = 0;
+        self.cache_cap_cur = 0;
+        self.cache_last_drafted = 0;
         if let Some(m) = &mut self.map_k {
             m.begin(&self.history);
         }
@@ -1051,7 +1094,8 @@ impl NgramDrafter {
         self.last_used = None;
         self.last_draft_len = 0;
         self.last_matched_n = 0;
-        if cap == 0 {
+        self.cache_last_drafted = 0;
+        if max_draft == 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -1078,8 +1122,14 @@ impl NgramDrafter {
                 }
                 SpecType::NgramMapK => (self.map_k.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)), 0),
                 SpecType::NgramMapK4v => (self.map_k4v.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)), 0),
-                SpecType::NgramMod => (self.mod_state.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)), 0),
+                SpecType::NgramMod => {
+                    let mod_cap = max_draft.min(self.cfg.mod_n_max);
+                    (self.mod_state.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, mod_cap)), 0)
+                }
                 SpecType::NgramCache => {
+                    let cache_max = self.cfg.cache_n_draft.max(1);
+                    if self.cache_cap_cur == 0 { self.cache_cap_cur = 4.min(cache_max); }
+                    let cache_cap = max_draft.min(cache_max).min(self.cache_cap_cur);
                     let mut inp = self.history.clone();
                     inp.push(sampled);
                     if self.cache_size < inp.len() {
@@ -1087,31 +1137,26 @@ impl NgramDrafter {
                         ngram_cache_update(&mut self.nc_context, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, &inp, nnew);
                         self.cache_size = inp.len();
                     }
-                    let exact = if self.short_cooldown == 0 {
-                        ngram_simple_draft_eos(&self.history, sampled, 6, self.cfg.size_m, cap, &self.eos)
-                    } else {
-                        Vec::new()
-                    };
+                    let exact = ngram_simple_draft_eos(&self.history, sampled, 6, self.cfg.size_m, cache_cap, &self.eos);
                     if !exact.is_empty() {
                         (exact, 6)
-                    } else if self.short_cooldown == 0 || !self.nc_static.is_empty() || !self.nc_dynamic.is_empty() {
-                        let cache_cap = if self.nc_static.is_empty() && self.nc_dynamic.is_empty() {
-                            cap.min(6)
+                    } else {
+                        let eff_cap = if self.nc_static.is_empty() && self.nc_dynamic.is_empty() {
+                            cache_cap.min(6)
                         } else {
-                            cap
+                            cache_cap
                         };
-                        (ngram_cache_draft(
+                        (ngram_cache_draft_p_min(
                             &self.history,
                             sampled,
-                            cache_cap,
-                            2,
+                            eff_cap,
+                            self.cfg.cache_ngram_min,
                             LLAMA_NGRAM_MAX,
                             &self.nc_context,
                             &self.nc_dynamic,
                             &self.nc_static,
+                            self.cfg.cache_p_min,
                         ), 0)
-                    } else {
-                        (Vec::new(), 0)
                     }
                 }
             };
@@ -1126,7 +1171,7 @@ impl NgramDrafter {
             && !self.cfg.types.contains(&SpecType::NgramCache)
             && (!self.nc_static.is_empty() || !self.nc_dynamic.is_empty())
         {
-            let res = ngram_cache_draft(
+            let res = ngram_cache_draft_p_min(
                 &self.history,
                 sampled,
                 cap,
@@ -1135,6 +1180,7 @@ impl NgramDrafter {
                 &NgramCacheMap::new(),
                 &self.nc_dynamic,
                 &self.nc_static,
+                self.cfg.cache_p_min,
             );
             if !res.is_empty() {
                 self.last_used = Some(SpecType::NgramCache);
@@ -1150,6 +1196,9 @@ impl NgramDrafter {
             }
         }
         self.last_draft_len = out.len();
+        if self.last_used == Some(SpecType::NgramCache) {
+            self.cache_last_drafted = out.len();
+        }
         out
     }
 
@@ -1159,7 +1208,7 @@ impl NgramDrafter {
         if self.short_cooldown > 0 {
             self.short_cooldown -= 1;
         }
-        if self.last_draft_len > 0 && n_accepted_drafts == 0 {
+        if self.last_draft_len > 0 && n_accepted_drafts == 0 && self.last_used != Some(SpecType::NgramCache) {
             self.short_cooldown = 8;
         }
         match self.last_used {
@@ -1177,6 +1226,17 @@ impl NgramDrafter {
                 if let Some(m) = &mut self.mod_state {
                     m.accept(n_accepted_drafts);
                 }
+            }
+            Some(SpecType::NgramCache) => {
+                let cap_max = self.cfg.cache_n_draft.max(1);
+                let mut cap = if self.cache_cap_cur == 0 { 4.min(cap_max) } else { self.cache_cap_cur };
+                let drafted = self.cache_last_drafted.max(1);
+                if n_accepted_drafts * 2 >= drafted {
+                    cap = (cap + 2).min(cap_max);
+                } else if n_accepted_drafts == 0 {
+                    cap = (cap / 2).max(2);
+                }
+                self.cache_cap_cur = cap;
             }
             _ => {}
         }
@@ -1298,5 +1358,97 @@ mod tests {
         ngram_cache_update(&mut cache, 2, 4, &seq, seq.len());
         let draft = ngram_cache_draft(&[10, 20], 30, 2, 2, 4, &cache, &NgramCacheMap::new(), &NgramCacheMap::new());
         assert_eq!(draft, vec![40]);
+    }
+
+    fn insert_cache_part(cache: &mut NgramCacheMap, key: &[u32], part: &[(u32, i32)]) {
+        cache.insert(NgramKey::from_slice(key), part.iter().copied().collect());
+    }
+
+    #[test]
+    fn ngram_cache_confidence_truncates_low_confidence_branch() {
+        let mut context = NgramCacheMap::new();
+        insert_cache_part(&mut context, &[2, 3, 4, 5], &[(6, 3), (7, 1)]);
+        insert_cache_part(&mut context, &[3, 4, 5, 6], &[(8, 2), (9, 1), (10, 1)]);
+        insert_cache_part(&mut context, &[4, 5, 6, 8], &[(10, 10)]);
+        let empty = NgramCacheMap::new();
+        let p_min = 0.6;
+        let truncated = ngram_cache_draft_p_min(&[1, 2, 3, 4], 5, 8, 1, 4, &context, &empty, &empty, p_min);
+        assert_eq!(truncated, vec![6], "conf 0.75 passes, conf 0.5 stops before token 8");
+        let continued = ngram_cache_draft_p_min(&[1, 2, 3, 4], 5, 8, 1, 4, &context, &empty, &empty, 0.5);
+        assert_eq!(continued, vec![6, 8, 10], "conf 0.5 is not below p_min 0.5");
+        let unlimited = ngram_cache_draft_p_min(&[1, 2, 3, 4], 5, 8, 1, 4, &context, &empty, &empty, 0.0);
+        assert_eq!(unlimited, vec![6, 8, 10]);
+    }
+
+    #[test]
+    fn ngram_cache_context_unigram_matches_when_ngram_min_is_one() {
+        let mut context = NgramCacheMap::new();
+        insert_cache_part(&mut context, &[20], &[(30, 3), (31, 1)]);
+        let empty = NgramCacheMap::new();
+        let draft = ngram_cache_draft_p_min(&[10], 20, 4, 1, 4, &context, &empty, &empty, 0.5);
+        assert_eq!(draft, vec![30]);
+        let draft_min2 = ngram_cache_draft_p_min(&[10], 20, 4, 2, 4, &context, &empty, &empty, 0.0);
+        assert!(draft_min2.is_empty());
+    }
+
+    #[test]
+    fn ngram_mod_uses_independent_n_max_not_draft_max() {
+        let prompt: Vec<u32> = (100..200).collect();
+        let cfg = NgramConfig {
+            types: vec![SpecType::NgramMod],
+            draft_max: 4,
+            mod_n_match: 8,
+            mod_n_min: 2,
+            mod_n_max: 12,
+            ..Default::default()
+        };
+        let mut drafter = NgramDrafter::new(cfg, None).unwrap();
+        drafter.begin(&prompt);
+        let mut ctx = prompt.clone();
+        ctx.extend_from_slice(&prompt[10..17]);
+        drafter.history = ctx;
+        let draft = drafter.draft(prompt[17], 12);
+        assert_eq!(draft, prompt[18..30].to_vec());
+    }
+
+    #[test]
+    fn ngram_cache_aimd_grows_caps_and_halves_on_zero_accept() {
+        let mut context = NgramCacheMap::new();
+        for t in 4u32..40 {
+            let key = [t - 3, t - 2, t - 1, t];
+            insert_cache_part(&mut context, &key, &[(t + 1, 1)]);
+        }
+        let cfg = NgramConfig {
+            types: vec![SpecType::NgramCache],
+            draft_max: 16,
+            cache_n_draft: 16,
+            cache_p_min: 0.0,
+            cache_ngram_min: 1,
+            ..Default::default()
+        };
+        let mut drafter = NgramDrafter::new(cfg, None).unwrap();
+        drafter.nc_context = context;
+        drafter.cache_size = 4;
+        drafter.begin(&[1, 2, 3]);
+        let first = drafter.draft(4, 16);
+        assert_eq!(first, vec![5, 6, 7, 8]);
+        assert_eq!(drafter.cache_cap_cur, 4);
+        assert_eq!(drafter.cache_last_drafted, 4);
+        assert_eq!(drafter.last_used, Some(SpecType::NgramCache));
+        drafter.accept(&[4, 5, 6, 7, 8]);
+        assert_eq!(drafter.cache_cap_cur, 6);
+        assert_eq!(drafter.short_cooldown, 0, "ngram-cache uses AIMD, not the cooldown");
+        let second = drafter.draft(9, 16);
+        assert_eq!(second, vec![10, 11, 12, 13, 14, 15]);
+        assert_eq!(drafter.cache_last_drafted, 6);
+        drafter.accept(&[9]);
+        assert_eq!(drafter.cache_cap_cur, 3, "zero accepts halve the chain cap");
+        assert_eq!(drafter.short_cooldown, 0, "zero accepts on ngram-cache do not set cooldown");
+        drafter.cache_last_drafted = 4;
+        drafter.accept(&[9]);
+        assert_eq!(drafter.cache_cap_cur, 2, "halving floors at 2");
+        drafter.cache_last_drafted = 4;
+        drafter.accept(&[9]);
+        assert_eq!(drafter.cache_cap_cur, 2);
     }
 }

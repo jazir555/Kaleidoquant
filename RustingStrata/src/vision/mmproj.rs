@@ -182,7 +182,7 @@ pub struct ClipModel {
 }
 
 impl ClipModel {
-    pub fn open(path: &Path) -> anyhow::Result<ClipModel> { Self::of(Gguf::open(path)?, path) }
+    pub fn open(path: &Path) -> anyhow::Result<ClipModel> { Self::of(Gguf::open_plain(path)?, path) }
 
     /// `open` of an opened file; `find_sibling` gives it `Gguf::head`, which asks what the file is without reading it.
     fn of(g: Gguf, path: &Path) -> anyhow::Result<ClipModel> {

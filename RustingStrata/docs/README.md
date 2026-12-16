@@ -14,6 +14,8 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 - [AMD.md](AMD.md): known AMD issues and what to send in a report.
 - [HIP.md](HIP.md): the HIP (ROCm) backend for AMD cards.
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
+- [KLSB.md](KLSB.md): the Kaleidoscope KLSB lossless Q4 sidecar, `klsb_tool` and parity checking.
+- [KLSB_FORMAT.md](KLSB_FORMAT.md): KLSB v2 sidecar format, reconstruction math, exact dot order and design history.
 
 ## Benchmark history
 

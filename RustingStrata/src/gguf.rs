@@ -10,6 +10,9 @@ use crate::quant::GgmlType;
 /// The n-gram table tensor, shared by the split-shard fallback and `add_ple`.
 const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 
+#[cfg(test)]
+static KLSB_TEST_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug)]
 pub enum Value {
     U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32), U64(u64), I64(i64),
@@ -172,12 +175,29 @@ impl Gguf {
         Self::open_with_moe_options(path, MoeOptions::default())
     }
 
+    /// Open an auxiliary GGUF (MTP/draft head, mmproj projector, DSpark drafter) without attaching the
+    /// `KALEIDOSCOPE_KLSB` sidecar or reading `STRATA_PLE`: those belong to the target model, not a companion file.
+    pub fn open_plain(path: &Path) -> anyhow::Result<Gguf> {
+        Self::open_with_ple(path, MoeOptions::default(), None)
+    }
+
     pub fn open_with_moe_options(path: &Path, moe: MoeOptions) -> anyhow::Result<Gguf> {
+        #[cfg(test)]
+        let _klsb_env = KLSB_TEST_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::open_with_moe_options_inner(path, moe)
+    }
+
+    fn open_with_moe_options_inner(path: &Path, moe: MoeOptions) -> anyhow::Result<Gguf> {
         let mut g = Self::open_with_ple(path, moe, std::env::var_os("STRATA_PLE").map(PathBuf::from))?;
         if let Some(p) = std::env::var_os("KALEIDOSCOPE_KLSB").filter(|p| !p.is_empty()) {
             g.attach_klsb(Path::new(&p))?;
         }
         Ok(g)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_klsb_env_locked(path: &Path) -> anyhow::Result<Gguf> {
+        Self::open_with_moe_options_inner(path, MoeOptions::default())
     }
 
     /// Open and validate a Kaleidoscope KLSB sidecar against this model, then keep it attached.
@@ -1638,6 +1658,95 @@ mod tests {
             MoeOptions { defer_preload: true, ..MoeOptions::default() },
         ).unwrap();
         drop(g2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn write_q4_gguf(path: &Path, tensor: &str) {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        push_gguf_str(&mut b, tensor);
+        b.extend(2u32.to_le_bytes());
+        b.extend(32u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(GGML_TYPE_Q4_0.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+        b.resize(b.len() + 18, 0);
+        std::fs::write(path, &b).unwrap();
+    }
+
+    fn write_synthetic_klsb(path: &Path, tensor: &str) {
+        let name = tensor.as_bytes();
+        let dims = [32u64, 1];
+        let mut b = Vec::new();
+        b.extend(b"KLSB");
+        b.extend(2u32.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let entry_len = 2 + 1 + 1 + 8 + 2 * 8 + 5 * 8 + 8 + name.len();
+        let data_off = 20 + entry_len;
+        b.extend((name.len() as u16).to_le_bytes());
+        b.push(2);
+        b.push(0);
+        b.extend(32u64.to_le_bytes());
+        for d in dims { b.extend(d.to_le_bytes()); }
+        b.extend((data_off as u64).to_le_bytes());
+        b.extend((data_off as u64).to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(name);
+        assert_eq!(b.len(), data_off);
+        b.extend([0u8; 8]);
+        std::fs::write(path, &b).unwrap();
+    }
+
+    struct KlsbEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl KlsbEnvGuard {
+        fn set(path: &Path) -> Self {
+            let lock = KLSB_TEST_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("KALEIDOSCOPE_KLSB");
+            unsafe { std::env::set_var("KALEIDOSCOPE_KLSB", path) };
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for KlsbEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => unsafe { std::env::set_var("KALEIDOSCOPE_KLSB", v) },
+                None => unsafe { std::env::remove_var("KALEIDOSCOPE_KLSB") },
+            }
+        }
+    }
+
+    #[test]
+    fn aux_gguf_open_does_not_attach_main_klsb_sidecar() {
+        let d = std::env::temp_dir().join(format!("strata-{}-klsb-aux", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let main = d.join("main.gguf");
+        let aux = d.join("aux.gguf");
+        let sidecar = d.join("main.klsb");
+        write_q4_gguf(&main, "blk.0.attn_q.weight");
+        write_q4_gguf(&aux, "blk.0.nextn.eh_proj.weight");
+        write_synthetic_klsb(&sidecar, "blk.0.attn_q.weight");
+
+        let env = KlsbEnvGuard::set(&sidecar);
+        let main_g = Gguf::open_with_klsb_env_locked(&main).unwrap();
+        assert!(main_g.klsb().is_some());
+        let aux_g = Gguf::open_plain(&aux).unwrap();
+        assert!(aux_g.klsb().is_none());
+        assert!(Gguf::open_with_klsb_env_locked(&aux).is_err());
+        drop((main_g, aux_g, env));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

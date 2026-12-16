@@ -339,9 +339,14 @@ flags work with the Qwen-family models only.
 | `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
 | `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
 | `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |
-| `--spec-draft-n-max N` | 16 | `--spec-type`: most draft tokens checked per step. |
-| `--spec-ngram-size-n N`, `--spec-ngram-size-m N`, `--spec-ngram-min-hits N` | 12, 48, 1 | `--spec-type`: key length, draft window, hits before drafting. |
-| `--lookup-cache-static FILE`, `--lookup-cache-dynamic FILE` | none | `--spec-type`: lookup cache files. |
+| `--spec-default` | off | Parent-compatible ngram-mod defaults: enables `ngram-mod` when `--spec-type` is `none` and uses n_match 24, n_min 48, n_max 64. |
+| `--spec-draft-n-max N` | 16 | `--spec-type`: most draft tokens checked per step. Applies to suffix/ngram-simple/map drafters; ngram-mod and ngram-cache use their own caps below. |
+| `--spec-ngram-size-n N`, `--spec-ngram-size-m N`, `--spec-ngram-min-hits N` | 12, 48, 1 | `--spec-type`: key length, draft window, hits before drafting (ngram-simple, ngram-map-k/k4v). |
+| `--spec-ngram-mod-n-min N`, `--spec-ngram-mod-n-max N`, `--spec-ngram-mod-n-match N` | 48, 64, 24 | ngram-mod minimum chain to propose, maximum chain and lookup length. Not tied to `--spec-ngram-size-n` or `--spec-draft-n-max`; the verifier still caps a step at 16 tokens. |
+| `--spec-ngram-cache-n-draft N` | 16 | ngram-cache: maximum tokens per draft chain (AIMD grows from 4 by 2, halves on zero accepts, never below 2). |
+| `--spec-ngram-cache-p-min F` | 0.5 | ngram-cache: stop chaining when the dominant token's empirical share is below F (0 disables). |
+| `--lookup-cache-static FILE`, `--lookup-cache-dynamic FILE` (aliases `-lcs`, `-lcd`) | none | `--spec-type`: lookup cache files. |
+| `--spec-draft-p-min F` (alias `--draft-p-min`) | `STRATA_DFLASH_PMIN`, else 0 | DFlash/DSpark greedy draft confidence gate; 0 disables. |
 | `--prefill-cpu`, `--cpu-frac F` | off, adapts | Prompt chunks run a share of the experts outside VRAM on the CPU. `--cpu-frac` fixes the share, 0 to 1. Output can differ slightly. |
 | `--pin` | off | Pins the CPU expert threads to physical cores. Measured on one machine only. |
 | `--host-share N` | 0 (off) | Needs `--arena`, CUDA. It was slower in every measurement. |
@@ -376,7 +381,16 @@ flags work with the Qwen-family models only.
 - `PATH` is a `.gguf` file, a Hugging Face `.safetensors` file with its `config.json` next to it, or a directory holding
   either. A safetensors DFlash checkpoint is converted once, to `model-dflash-q4_0.gguf` next to the source.
 - `--spec-type` takes a comma-separated list of `suffix`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`
-  and `ngram-cache`. It pays on output that repeats the prompt: code edits, quoting, structured data.
+  and `ngram-cache`. It pays on output that repeats the prompt: code edits, quoting, structured data. `ngram-cache`
+  uses unigram context matches and stops a chain when the top candidate's empirical share falls below
+  `--spec-ngram-cache-p-min`.
+- `--spec-default` follows the parent llama.cpp measurement on repetitive text: no-spec 0.9 t/s to 1.8 t/s with
+  `--spec-default --spec-ngram-mod-n-min 8 --spec-ngram-mod-n-max 24 --spec-ngram-mod-n-match 8`. `n_min 4` regressed
+  to 0.7 t/s there, so tune per workload. Explicit `--spec-type` wins over `--spec-default`'s automatic `ngram-mod`
+  when another type is named; explicit `--spec-ngram-mod-*` flags override the defaults.
+- The CPU runner does not speculate: `--spec-*` drafts need `--gpu` (Inkling 2 also shares the GPU-only rule).
+- Auxiliary GGUFs (`--mtp-model`, `--draft-model`, mmproj) open without attaching `--klsb`/`KALEIDOSCOPE_KLSB`; the
+  sidecar belongs to the target model only.
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
   `--mtp-model` with a warning.
 

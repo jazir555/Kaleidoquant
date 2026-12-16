@@ -115,10 +115,14 @@ struct Engine {
     /// ngram-map-k4v, ngram-mod, ngram-cache (combines with --mtp/--mtp-model/--draft-model in hybrid cascade).
     #[arg(long, default_value = "none")]
     spec_type: String,
+    /// Enable parent llama.cpp `--spec-default`: ngram-mod when --spec-type is none, with n_match=24, n_min=48,
+    /// n_max=64.
+    #[arg(long)]
+    spec_default: bool,
     /// Maximum number of speculative draft tokens verified per step (1..=16).
     #[arg(long, default_value_t = 16)]
     spec_draft_n_max: usize,
-    /// N-gram lookup key length in tokens (for ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod).
+    /// N-gram lookup key length in tokens (for ngram-simple, ngram-map-k, ngram-map-k4v).
     #[arg(long, default_value_t = 12)]
     spec_ngram_size_n: usize,
     /// N-gram draft window length in tokens (for ngram-simple, ngram-map-k, ngram-map-k4v).
@@ -127,11 +131,29 @@ struct Engine {
     /// Minimum hit count before drafting (for ngram-map-k, ngram-map-k4v).
     #[arg(long, default_value_t = 1)]
     spec_ngram_min_hits: u16,
-    /// Static lookup cache file (llama.cpp binary ngram cache or UTF-8 text scaffold corpus).
-    #[arg(long)]
+    /// Minimum ngram-mod draft tokens before it proposes (0..=1024).
+    #[arg(long, default_value_t = 48)]
+    spec_ngram_mod_n_min: usize,
+    /// Maximum ngram-mod draft tokens (0..=1024; the per-step verifier still caps at 16).
+    #[arg(long, default_value_t = 64)]
+    spec_ngram_mod_n_max: usize,
+    /// ngram-mod lookup length in tokens (1..=1024).
+    #[arg(long, default_value_t = 24)]
+    spec_ngram_mod_n_match: usize,
+    /// Maximum tokens drafted per ngram-cache chain (1..=1024).
+    #[arg(long, default_value_t = 16)]
+    spec_ngram_cache_n_draft: usize,
+    /// Stop an ngram-cache chain when the dominant token's empirical share falls below this (0 disables).
+    #[arg(long, default_value_t = 0.5, value_parser = range(0.0, 1.0, false))]
+    spec_ngram_cache_p_min: f32,
+    /// Minimum DFlash/DSpark greedy draft confidence (0 = off; also STRATA_DFLASH_PMIN).
+    #[arg(long, value_parser = range(0.0, 1.0, false), visible_alias = "draft-p-min")]
+    spec_draft_p_min: Option<f32>,
+    /// Static lookup cache file (llama.cpp binary ngram cache or UTF-8 text scaffold corpus). Alias `-lcs`.
+    #[arg(long, visible_alias = "lcs")]
     lookup_cache_static: Option<PathBuf>,
-    /// Dynamic lookup cache file loaded at startup and updated/saved across requests.
-    #[arg(long)]
+    /// Dynamic lookup cache file loaded at startup and updated/saved across requests. Alias `-lcd`.
+    #[arg(long, visible_alias = "lcd")]
     lookup_cache_dynamic: Option<PathBuf>,
     /// Persistent disk cache file or directory for KV and recurrent prefix states (Warm Start across requests,
     /// model switches and restarts). A directory stores one `<model>-<hash>.stratapc` file per model; a non-existent
@@ -915,6 +937,7 @@ impl Engine {
             }
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
+        if let Some(p) = self.spec_draft_p_min { unsafe { std::env::set_var("STRATA_DFLASH_PMIN", p.to_string()) } }
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
@@ -1143,17 +1166,34 @@ impl Engine {
     }
 
     fn ngram_config(&self) -> anyhow::Result<rusting_strata::ngram::NgramConfig> {
-        let types = rusting_strata::ngram::SpecType::parse_list(&self.spec_type)?;
+        let mut types = rusting_strata::ngram::SpecType::parse_list(&self.spec_type)?;
+        if self.spec_default && types.is_empty() {
+            types = vec![rusting_strata::ngram::SpecType::NgramMod];
+        }
         anyhow::ensure!((1..=rusting_strata::cpu_worker::TMAX - 1).contains(&self.spec_draft_n_max),
             "--spec-draft-n-max {}: must be between 1 and {}", self.spec_draft_n_max, rusting_strata::cpu_worker::TMAX - 1);
+        anyhow::ensure!(self.spec_ngram_mod_n_min <= 1024,
+            "--spec-ngram-mod-n-min {}: must be between 0 and 1024", self.spec_ngram_mod_n_min);
+        anyhow::ensure!(self.spec_ngram_mod_n_max <= 1024,
+            "--spec-ngram-mod-n-max {}: must be between 0 and 1024", self.spec_ngram_mod_n_max);
+        anyhow::ensure!((1..=1024).contains(&self.spec_ngram_mod_n_match),
+            "--spec-ngram-mod-n-match {}: must be between 1 and 1024", self.spec_ngram_mod_n_match);
+        anyhow::ensure!((1..=1024).contains(&self.spec_ngram_cache_n_draft),
+            "--spec-ngram-cache-n-draft {}: must be between 1 and 1024", self.spec_ngram_cache_n_draft);
+        anyhow::ensure!(self.spec_ngram_cache_p_min.is_finite() && (0.0..=1.0).contains(&self.spec_ngram_cache_p_min),
+            "--spec-ngram-cache-p-min {}: must be in [0, 1]", self.spec_ngram_cache_p_min);
         Ok(rusting_strata::ngram::NgramConfig {
             types,
             draft_max: self.spec_draft_n_max,
             size_n: self.spec_ngram_size_n.max(1),
             size_m: self.spec_ngram_size_m.max(1),
             min_hits: self.spec_ngram_min_hits.max(1),
-            mod_n_match: self.spec_ngram_size_n.max(1),
-            mod_n_min: 2,
+            mod_n_match: self.spec_ngram_mod_n_match,
+            mod_n_min: self.spec_ngram_mod_n_min,
+            mod_n_max: self.spec_ngram_mod_n_max,
+            cache_n_draft: self.spec_ngram_cache_n_draft,
+            cache_p_min: self.spec_ngram_cache_p_min,
+            cache_ngram_min: rusting_strata::ngram::LLAMA_NGRAM_MIN,
             lookup_cache_static: self.lookup_cache_static.clone(),
             lookup_cache_dynamic: self.lookup_cache_dynamic.clone(),
             n_vocab: 0,
@@ -1223,13 +1263,19 @@ impl Engine {
     fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        if g.klsb().is_some() {
+            static KLSB_OWN_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !KLSB_OWN_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                say!("warning: '{arch}' models use their own forward without a KLSB exact path; the attached KLSB sidecar is ignored");
+            }
+        }
         if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
         if arch == rusting_strata::gigachat4::ARCH {
             rusting_strata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
             if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
-            if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
+            if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" || self.spec_default {
                 say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
             }
             return;
@@ -1237,7 +1283,7 @@ impl Engine {
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
         if rusting_strata::inkling2::is_arch(arch) {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
-        } else if mtp || self.draft_model.is_some() || self.spec_type != "none" {
+        } else if mtp || self.draft_model.is_some() || self.spec_type != "none" || self.spec_default {
             say!("warning: '{arch}' models decode without drafts: --mtp, --mtp-model, --draft-model and --spec-type are ignored");
         }
     }
@@ -2663,8 +2709,21 @@ fn cli_command() -> clap::Command {
         .help("Read flags from FILE (`name = value` lines, see docs/USAGE.md); flags given here win")))
 }
 
+/// Rewrite llama.cpp's single-dash `-lcs`/`-lcd` aliases to the long flags clap accepts.
+fn normalize_spec_aliases(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    args.into_iter().map(|a| {
+        if let Some(s) = a.to_str() {
+            if s == "-lcs" { return "--lookup-cache-static".into(); }
+            if s == "-lcd" { return "--lookup-cache-dynamic".into(); }
+            if let Some(v) = s.strip_prefix("-lcs=") { return format!("--lookup-cache-static={v}").into(); }
+            if let Some(v) = s.strip_prefix("-lcd=") { return format!("--lookup-cache-dynamic={v}").into(); }
+        }
+        a
+    }).collect()
+}
+
 fn start() -> anyhow::Result<()> {
-    let (args, router) = expand_router(std::env::args_os().collect())?;
+    let (args, router) = expand_router(normalize_spec_aliases(std::env::args_os().collect()))?;
     if let Some(r) = router { let _ = ROUTER.set(r); }
     let m = cli_command().get_matches_from(expand_preset(args)?);
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
@@ -3798,6 +3857,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let ple0 = std::env::var_os("STRATA_PLE");
             // The `--klsb` flag (or an inherited KALEIDOSCOPE_KLSB), restored around each model load.
             let klsb0 = std::env::var_os("KALEIDOSCOPE_KLSB");
+            let pmin0 = std::env::var_os("STRATA_DFLASH_PMIN");
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
             let threads0 = engine.threads;
             // `--router`: `--ctx` as given on the command line or above the first section.
@@ -3862,6 +3922,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     match engine.klsb.as_ref().map(|p| p.as_os_str()).or(klsb0.as_deref()) {
                         Some(v) => unsafe { std::env::set_var("KALEIDOSCOPE_KLSB", v) },
                         None => unsafe { std::env::remove_var("KALEIDOSCOPE_KLSB") },
+                    }
+                    let pmin = engine.spec_draft_p_min.map(|p| std::ffi::OsString::from(p.to_string()));
+                    match pmin.as_ref().or(pmin0.as_ref()) {
+                        Some(v) => unsafe { std::env::set_var("STRATA_DFLASH_PMIN", v) },
+                        None => unsafe { std::env::remove_var("STRATA_DFLASH_PMIN") },
                     }
                 }
                 // The page's calibrate button: measure with no model loaded, then load with the measured chunk and MTP
@@ -6063,7 +6128,7 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
         "{}: not found (for PyTorch .bin EAGLE3 checkpoints, convert first via tools/convert_eagle3_to_gguf.py)",
         gguf.display()
     );
-    Ok(Some(Gguf::open(&gguf)?))
+    Ok(Some(Gguf::open_plain(&gguf)?))
 }
 
 /// Loads `model`, answers `w` (the /api/load request that asked for it) and serves until another model is asked
@@ -8533,6 +8598,73 @@ mod calibrate_cli_tests {
         let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
         assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
         assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
+    }
+}
+
+#[cfg(test)]
+mod spec_cli_tests {
+    use super::*;
+    use clap::Parser;
+    use rusting_strata::ngram::SpecType;
+
+    fn parse_engine(args: &[&str]) -> Engine {
+        let mut argv: Vec<std::ffi::OsString> = ["rustingstrata", "chat", "--model", "m.gguf"].iter().map(Into::into).collect();
+        argv.extend(args.iter().map(Into::into));
+        let argv = normalize_spec_aliases(argv);
+        let Some(Cmd::Chat { engine, .. }) = Cli::try_parse_from(argv).unwrap().cmd else { panic!("expected chat") };
+        engine
+    }
+
+    #[test]
+    fn spec_default_enables_ngram_mod_with_parent_defaults() {
+        let e = parse_engine(&["--spec-default"]);
+        let cfg = e.ngram_config().unwrap();
+        assert_eq!(cfg.types, vec![SpecType::NgramMod]);
+        assert_eq!((cfg.mod_n_min, cfg.mod_n_max, cfg.mod_n_match), (48, 64, 24));
+
+        let cfg = parse_engine(&[
+            "--spec-default", "--spec-ngram-mod-n-min", "8", "--spec-ngram-mod-n-max", "24", "--spec-ngram-mod-n-match", "8",
+        ]).ngram_config().unwrap();
+        assert_eq!(cfg.types, vec![SpecType::NgramMod]);
+        assert_eq!((cfg.mod_n_min, cfg.mod_n_max, cfg.mod_n_match), (8, 24, 8));
+
+        let cfg = parse_engine(&["--spec-default", "--spec-type", "ngram-cache"]).ngram_config().unwrap();
+        assert_eq!(cfg.types, vec![SpecType::NgramCache]);
+    }
+
+    #[test]
+    fn cache_flags_and_lookup_aliases_reach_config() {
+        let e = parse_engine(&[
+            "--spec-type", "ngram-cache", "--spec-ngram-cache-n-draft", "12", "--spec-ngram-cache-p-min", "0.7",
+            "-lcs", "/tmp/static.bin", "-lcd", "/tmp/dynamic.bin",
+        ]);
+        let cfg = e.ngram_config().unwrap();
+        assert_eq!(cfg.types, vec![SpecType::NgramCache]);
+        assert_eq!(cfg.cache_n_draft, 12);
+        assert!((cfg.cache_p_min - 0.7).abs() < 1e-6);
+        assert_eq!(cfg.cache_ngram_min, 1);
+        assert_eq!(cfg.lookup_cache_static.as_deref(), Some(Path::new("/tmp/static.bin")));
+        assert_eq!(cfg.lookup_cache_dynamic.as_deref(), Some(Path::new("/tmp/dynamic.bin")));
+
+        let cfg = parse_engine(&["--lcs", "/tmp/s2.bin", "--lcd=/tmp/d2.bin"]).ngram_config().unwrap();
+        assert_eq!(cfg.lookup_cache_static.as_deref(), Some(Path::new("/tmp/s2.bin")));
+        assert_eq!(cfg.lookup_cache_dynamic.as_deref(), Some(Path::new("/tmp/d2.bin")));
+        assert!(Cli::try_parse_from(["rustingstrata", "chat", "--model", "m.gguf", "--spec-ngram-cache-p-min", "1.5"]).is_err());
+    }
+
+    #[test]
+    fn existing_generic_spec_flags_and_draft_p_min_still_parse() {
+        let e = parse_engine(&[
+            "--spec-type", "ngram-simple", "--spec-ngram-size-n", "6", "--spec-ngram-size-m", "20",
+            "--spec-ngram-min-hits", "2", "--spec-draft-n-max", "8", "--spec-draft-p-min", "0.3",
+        ]);
+        let cfg = e.ngram_config().unwrap();
+        assert_eq!(cfg.types, vec![SpecType::NgramSimple]);
+        assert_eq!((cfg.size_n, cfg.size_m, cfg.min_hits, cfg.draft_max), (6, 20, 2, 8));
+        assert_eq!((cfg.mod_n_min, cfg.mod_n_max, cfg.mod_n_match), (48, 64, 24));
+        assert_eq!(e.spec_draft_p_min, Some(0.3));
+        assert!(parse_engine(&["--spec-ngram-mod-n-match", "0"]).ngram_config().is_err());
+        assert!(parse_engine(&["--spec-ngram-cache-n-draft", "0"]).ngram_config().is_err());
     }
 }
 

@@ -8,12 +8,223 @@ use crate::cpu_moe::{self, Q8K};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod delta_avx2;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
 use anyhow::Context;
 use std::collections::HashMap;
 use std::path::Path;
+
+/// Lightweight exact-KLSB CPU profiling (`STRATA_KLSB_PROF=1`), off the hot path when disabled.
+pub mod klsb_prof {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Duration;
+
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_KLSB_PROF").as_deref() == Ok("1"));
+    #[inline]
+    pub fn enabled() -> bool { *ENABLED }
+
+    pub static DENSE_MV_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static DENSE_MV_ROWS: AtomicU64 = AtomicU64::new(0);
+    pub static DENSE_MV_ELEMS: AtomicU64 = AtomicU64::new(0);
+    pub static DENSE_MV_NS: AtomicU64 = AtomicU64::new(0);
+    pub static DENSE_MM_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static DENSE_MM_TOKENS: AtomicU64 = AtomicU64::new(0);
+    pub static DENSE_MM_ROWS: AtomicU64 = AtomicU64::new(0);
+    pub static DENSE_MM_ELEMS: AtomicU64 = AtomicU64::new(0);
+    pub static DENSE_MM_NS: AtomicU64 = AtomicU64::new(0);
+    pub static RECONSTRUCT_ROWS: AtomicU64 = AtomicU64::new(0);
+    pub static RECONSTRUCT_ELEMS: AtomicU64 = AtomicU64::new(0);
+    pub static RECONSTRUCT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_GROUPS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_PAIRS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_TOKENS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_ROWS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_ELEMS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_NS: AtomicU64 = AtomicU64::new(0);
+    pub static RECONSTRUCT_ROWS_MOE: AtomicU64 = AtomicU64::new(0);
+    pub static RECONSTRUCT_ELEMS_MOE: AtomicU64 = AtomicU64::new(0);
+    pub static RECONSTRUCT_NS_MOE: AtomicU64 = AtomicU64::new(0);
+    pub static THREADS_MAX: AtomicU64 = AtomicU64::new(0);
+
+    #[inline] pub fn record_threads() { THREADS_MAX.fetch_max(rayon::current_num_threads().max(1) as u64, Relaxed); }
+    #[inline] pub fn add_dense_mv(rows: usize, cols: usize, d: Duration) {
+        DENSE_MV_CALLS.fetch_add(1, Relaxed);
+        DENSE_MV_ROWS.fetch_add(rows as u64, Relaxed);
+        DENSE_MV_ELEMS.fetch_add((rows * cols) as u64, Relaxed);
+        DENSE_MV_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+        RECONSTRUCT_ROWS.fetch_add(rows as u64, Relaxed);
+        RECONSTRUCT_ELEMS.fetch_add((rows * cols) as u64, Relaxed);
+    }
+    #[inline] pub fn add_dense_mm(rows: usize, cols: usize, tokens: usize, d: Duration) {
+        DENSE_MM_CALLS.fetch_add(1, Relaxed);
+        DENSE_MM_TOKENS.fetch_add(tokens as u64, Relaxed);
+        DENSE_MM_ROWS.fetch_add(rows as u64, Relaxed);
+        DENSE_MM_ELEMS.fetch_add((rows * cols * tokens) as u64, Relaxed);
+        DENSE_MM_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    #[inline] pub fn add_reconstruct(rows: usize, elems: usize, d: Duration) {
+        RECONSTRUCT_ROWS.fetch_add(rows as u64, Relaxed);
+        RECONSTRUCT_ELEMS.fetch_add(elems as u64, Relaxed);
+        RECONSTRUCT_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    #[inline] pub fn add_reconstruct_moe(rows: usize, elems: usize, d: Duration) {
+        RECONSTRUCT_ROWS_MOE.fetch_add(rows as u64, Relaxed);
+        RECONSTRUCT_ELEMS_MOE.fetch_add(elems as u64, Relaxed);
+        RECONSTRUCT_NS_MOE.fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    #[inline] pub fn add_moe_call(groups: usize, pairs: usize, elems: u64, d: Duration) {
+        MOE_CALLS.fetch_add(1, Relaxed);
+        MOE_GROUPS.fetch_add(groups as u64, Relaxed);
+        MOE_PAIRS.fetch_add(pairs as u64, Relaxed);
+        MOE_TOKENS.fetch_add(pairs as u64, Relaxed);
+        MOE_ELEMS.fetch_add(elems, Relaxed);
+        MOE_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    #[inline] pub fn add_moe_rows(rows: usize) { MOE_ROWS.fetch_add(rows as u64, Relaxed); }
+
+    pub fn dump() -> String {
+        let ms = |ns: u64| ns as f64 / 1e6;
+        format!(
+            "klsb_prof enabled={} threads_max={}\n\
+             dense_mv calls={} rows={} elems={} time_ms={:.3}\n\
+             dense_mm calls={} tokens={} rows={} elems={} time_ms={:.3}\n\
+             moe calls={} groups={} pairs={} rows={} elems={} time_ms={:.3}\n\
+             reconstruct all_rows={} all_elems={} all_time_ms={:.3} | moe_rows={} moe_elems={} moe_time_ms={:.3}",
+            *ENABLED, THREADS_MAX.load(Relaxed),
+            DENSE_MV_CALLS.load(Relaxed), DENSE_MV_ROWS.load(Relaxed), DENSE_MV_ELEMS.load(Relaxed), ms(DENSE_MV_NS.load(Relaxed)),
+            DENSE_MM_CALLS.load(Relaxed), DENSE_MM_TOKENS.load(Relaxed), DENSE_MM_ROWS.load(Relaxed), DENSE_MM_ELEMS.load(Relaxed), ms(DENSE_MM_NS.load(Relaxed)),
+            MOE_CALLS.load(Relaxed), MOE_GROUPS.load(Relaxed), MOE_PAIRS.load(Relaxed), MOE_ROWS.load(Relaxed), MOE_ELEMS.load(Relaxed), ms(MOE_NS.load(Relaxed)),
+            RECONSTRUCT_ROWS.load(Relaxed), RECONSTRUCT_ELEMS.load(Relaxed), ms(RECONSTRUCT_NS.load(Relaxed)),
+            RECONSTRUCT_ROWS_MOE.load(Relaxed), RECONSTRUCT_ELEMS_MOE.load(Relaxed), ms(RECONSTRUCT_NS_MOE.load(Relaxed)),
+        )
+    }
+    pub fn print() { eprintln!("{}", dump()); }
+    pub fn reset() {
+        for c in [&DENSE_MV_CALLS, &DENSE_MV_ROWS, &DENSE_MV_ELEMS, &DENSE_MV_NS, &DENSE_MM_CALLS, &DENSE_MM_TOKENS,
+                  &DENSE_MM_ROWS, &DENSE_MM_ELEMS, &DENSE_MM_NS, &RECONSTRUCT_ROWS, &RECONSTRUCT_ELEMS, &RECONSTRUCT_NS,
+                  &MOE_CALLS, &MOE_GROUPS, &MOE_PAIRS, &MOE_TOKENS, &MOE_ROWS, &MOE_ELEMS, &MOE_NS,
+                  &RECONSTRUCT_ROWS_MOE, &RECONSTRUCT_ELEMS_MOE, &RECONSTRUCT_NS_MOE, &THREADS_MAX] {
+            c.store(0, Relaxed);
+        }
+    }
+}
+
+pub fn klsb_prof_dump() -> String { klsb_prof::dump() }
+pub fn klsb_prof_print() { klsb_prof::print(); }
+pub fn klsb_prof_reset() { klsb_prof::reset(); }
+
+#[inline]
+fn bf16_round_into(src: &[f32], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    for (d, &v) in dst.iter_mut().zip(src) { *d = crate::klsb::bf16_round_f32(v); }
+}
+
+struct SendPtr<T>(*mut T);
+impl<T> Copy for SendPtr<T> {}
+impl<T> Clone for SendPtr<T> { fn clone(&self) -> Self { *self } }
+unsafe impl<T: Send> Send for SendPtr<T> {}
+unsafe impl<T: Send> Sync for SendPtr<T> {}
+impl<T> SendPtr<T> {
+    #[inline]
+    unsafe fn write_at(&self, i: usize, v: T) { unsafe { *self.0.add(i) = v; } }
+}
+
+struct OutPtrs(Vec<*mut f32>);
+unsafe impl Send for OutPtrs {}
+unsafe impl Sync for OutPtrs {}
+impl OutPtrs {
+    #[inline]
+    unsafe fn write_at(&self, t: usize, r: usize, v: f32) { unsafe { *self.0[t].add(r) = v; } }
+}
+
+thread_local! {
+    static KLSB_MM_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Exact KLSB matmul, each weight row reconstructed once and dotted against every token activation.
+/// `fill_xr` fills n * cols BF16-rounded token activations; `write(t, r, v)` stores the result.
+fn klsb_matmul_core<F: FnOnce(&mut [f32]), W: Fn(usize, usize, f32) + Sync>(
+    ks: &crate::klsb::KlsbSlice, rows: usize, cols: usize, n: usize, scale: f32, fill_xr: F, write: W,
+) {
+    if n == 0 || rows == 0 || cols == 0 { return; }
+    assert!(n >= 2, "single-token exact matmul uses exact_matvec");
+    let prof = klsb_prof::enabled();
+    if prof { klsb_prof::record_threads(); }
+    KLSB_MM_SCRATCH.with(|cell| {
+        let mut xr_guard = cell.borrow_mut();
+        xr_guard.resize(n * cols, 0.0);
+        fill_xr(&mut xr_guard[..]);
+        let xr: &[f32] = &xr_guard[..];
+        let block = if n >= 8 { 16usize } else { 32usize };
+        let nblocks = rows.div_ceil(block);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = rayon::current_num_threads().max(1);
+        let write = &write;
+        (0..threads).into_par_iter().for_each(|_| {
+            let mut rowbuf = vec![0f32; cols];
+            loop {
+                let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if b >= nblocks { break; }
+                let r0 = b * block;
+                let r1 = (r0 + block).min(rows);
+                if prof {
+                    for r in r0..r1 {
+                        let tr = std::time::Instant::now();
+                        ks.reconstruct_row_f32(r, cols, &mut rowbuf);
+                        klsb_prof::add_reconstruct(1, cols, tr.elapsed());
+                        for t in 0..n {
+                            let xb = &xr[t * cols..(t + 1) * cols];
+                            write(t, r, crate::klsb::exact_dot_row(&rowbuf, xb) * scale);
+                        }
+                    }
+                } else {
+                    for r in r0..r1 {
+                        ks.reconstruct_row_f32(r, cols, &mut rowbuf);
+                        for t in 0..n {
+                            let xb = &xr[t * cols..(t + 1) * cols];
+                            write(t, r, crate::klsb::exact_dot_row(&rowbuf, xb) * scale);
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Exact KLSB matmul into a flat token-major buffer `out[t * rows + r]`.
+fn klsb_matmul_with<F: FnOnce(&mut [f32])>(
+    ks: &crate::klsb::KlsbSlice, rows: usize, cols: usize, n: usize, scale: f32, out: &mut [f32], fill_xr: F,
+) {
+    assert_eq!(out.len(), n * rows);
+    let op = SendPtr(out.as_mut_ptr());
+    klsb_matmul_core(ks, rows, cols, n, scale, fill_xr, move |t, r, v| unsafe { op.write_at(t * rows + r, v) });
+}
+
+/// Exact KLSB matmul directly into token-major `Vec<Vec<f32>>` rows, without a flat temporary or transpose.
+fn klsb_matmul_vecs<F: FnOnce(&mut [f32])>(
+    ks: &crate::klsb::KlsbSlice, rows: usize, cols: usize, n: usize, scale: f32, out: &mut [Vec<f32>], fill_xr: F,
+) {
+    assert_eq!(out.len(), n);
+    for o in out.iter() { assert_eq!(o.len(), rows); }
+    let op = OutPtrs(out.iter_mut().map(|v| v.as_mut_ptr()).collect());
+    klsb_matmul_core(ks, rows, cols, n, scale, fill_xr, move |t, r, v| unsafe { op.write_at(t, r, v) });
+}
+
+fn klsb_matmul_flat(ks: &crate::klsb::KlsbSlice, rows: usize, cols: usize, xflat: &[f32], n: usize, scale: f32, out: &mut [f32]) {
+    assert_eq!(xflat.len(), n * cols);
+    assert_eq!(out.len(), n * rows);
+    if n == 0 || rows == 0 || cols == 0 { return; }
+    if n == 1 {
+        ks.exact_matvec(rows, cols, xflat, out, scale);
+        return;
+    }
+    klsb_matmul_with(ks, rows, cols, n, scale, out, |xr| {
+        for t in 0..n { bf16_round_into(&xflat[t * cols..(t + 1) * cols], &mut xr[t * cols..(t + 1) * cols]); }
+    });
+}
 
 #[derive(Clone)]
 pub struct LoraEntry {
@@ -154,7 +365,10 @@ impl<'a> Model<'a> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
         if let Some(ks) = self.klsb_slice(t) {
+            let prof = klsb_prof::enabled();
+            let t0 = prof.then(std::time::Instant::now);
             ks.exact_matvec(t.rows, t.cols, x, &mut y, t.scale);
+            if let Some(t0) = t0 { klsb_prof::record_threads(); klsb_prof::add_dense_mv(t.rows, t.cols, t0.elapsed()); }
         } else if let Some(dot) = self.integer_kernel(t) {
             cpu_moe::matvec_q8k(t, activation.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
         } else if self.fast_matvec {
@@ -169,14 +383,22 @@ impl<'a> Model<'a> {
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Vec<f32>> {
         if let Some(ks) = self.klsb_slice(t) {
+            let prof = klsb_prof::enabled();
+            let t0 = prof.then(std::time::Instant::now);
             let mut ys = if xs.len() == 1 {
                 let mut y = vec![0.0; t.rows];
                 ks.exact_matvec(t.rows, t.cols, &xs[0], &mut y, t.scale);
                 vec![y]
             } else {
-                let xrefs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
-                ks.exact_matmul(t.rows, t.cols, &xrefs, t.scale)
+                let mut ys: Vec<Vec<f32>> = (0..xs.len()).map(|_| vec![0.0; t.rows]).collect();
+                klsb_matmul_vecs(&ks, t.rows, t.cols, xs.len(), t.scale, &mut ys, |xr| {
+                    for (i, x) in xs.iter().enumerate() {
+                        bf16_round_into(x, &mut xr[i * t.cols..(i + 1) * t.cols]);
+                    }
+                });
+                ys
             };
+            if let Some(t0) = t0 { klsb_prof::record_threads(); klsb_prof::add_dense_mm(t.rows, t.cols, xs.len(), t0.elapsed()); }
             for (x, y) in xs.iter().zip(&mut ys) { self.lora_add(t, x, y); }
             return ys;
         }
@@ -214,7 +436,7 @@ impl<'a> Model<'a> {
         if self.cfg.hc_n > 0 { return self.prefill_hc(st, tokens, chunk, done); }
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
-            let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
+            let mut xs: Vec<Vec<f32>> = self.embed_batch(ts);
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
             for il in 0..self.cfg.n_layer { self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope); }
             st.pos += ts.len();
@@ -310,6 +532,33 @@ impl<'a> Model<'a> {
         let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
             .map(|p| self.route_layer_logits(il, p)).collect();
         let n = c.n_expert;
+        let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
+        // Exact KLSB routed experts: one grouped dispatch decodes every weight row once per expert batch.
+        if (self.cfg.hadamard.is_none() || self.rot(il).is_some())
+            && self.klsb_slice(&gate).is_some() && self.klsb_slice(&up).is_some() && self.klsb_slice(&down).is_some() {
+            let pairs: Vec<(usize, usize, f32)> = routes.iter().enumerate()
+                .flat_map(|(t, route)| route.iter().map(move |&(e, w)| (t, e, w))).collect();
+            let o = cpu_moe::expert_rows(self, il, hs, &pairs);
+            let ne = c.n_embd;
+            let mut ys: Vec<Vec<f32>> = (0..hs.len()).map(|_| vec![0f32; ne]).collect();
+            let mut p = 0usize;
+            for (t, route) in routes.iter().enumerate() {
+                for &(_, weight) in route {
+                    let src = &o[p * ne..(p + 1) * ne];
+                    for (a, b) in ys[t].iter_mut().zip(src) { *a += weight * b; }
+                    p += 1;
+                }
+            }
+            if self.w.layer(il, "ffn_up_shexp.weight").is_ok() {
+                let s: Vec<f32> = match self.w.layer(il, "ffn_gate_inp_shexp.weight") {
+                    Ok(sg) => self.mm(&sg, hs, &OnceCell::new()).into_iter().map(|v| ops::sigmoid(v[0])).collect(),
+                    Err(_) => vec![1.0; hs.len()],
+                };
+                let o = self.ffn_batch(il, &self.t(il, "ffn_gate_shexp.weight"), &self.t(il, "ffn_up_shexp.weight"), &self.t(il, "ffn_down_shexp.weight"), "ffn_down_shexp.weight", Some(0), hs);
+                for ((y, s), o) in ys.iter_mut().zip(s).zip(o) { for (a, b) in y.iter_mut().zip(&o) { *a += s * b; } }
+            }
+            return ys;
+        }
         let mut by_expert = vec![Vec::new(); n];
         // Record each token's row in its experts' batches, in the order used by the scalar reduction.
         let routes: Vec<Vec<_>> = routes.into_iter().enumerate().map(|(t, route)| {
@@ -319,7 +568,6 @@ impl<'a> Model<'a> {
                 (e, row, weight)
             }).collect()
         }).collect();
-        let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
         let routed = || by_expert.par_iter().enumerate().map(|(e, ts)| {
             if ts.is_empty() { return Vec::new(); }
             let xs: Vec<Vec<f32>> = ts.iter().map(|&t| hs[t].clone()).collect();
@@ -353,8 +601,12 @@ impl<'a> Model<'a> {
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
-            let mut rs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t).repeat(c.hc_n)).collect();
-            let embs: Vec<Vec<f32>> = ts.iter().map(|&t| self.ple_embed(&mut st.ple_prev, t)).collect();
+            let mut rs: Vec<Vec<f32>> = self.embed_batch(ts).into_iter().map(|x| x.repeat(c.hc_n)).collect();
+            let embs: Vec<Vec<f32>> = if self.ple.is_none() {
+                vec![Vec::new(); ts.len()]
+            } else {
+                self.ple_batch(&mut st.ple_prev, ts).chunks_exact(c.n_embd).map(<[f32]>::to_vec).collect()
+            };
             for il in 0..c.n_layer {
                 if self.w.layer(il, "ple_key.weight").is_ok() {
                     let q = OnceCell::new();
@@ -695,13 +947,21 @@ impl<'a> Model<'a> {
         let t = self.t(il, suffix);
         if let Some(values) = t.as_f32() { return values.into(); }
         if let Some(ks) = self.klsb_slice(&t) {
+            let prof = klsb_prof::enabled();
+            let t0 = prof.then(std::time::Instant::now);
             let mut v = vec![0f32; t.rows * t.cols];
-            for (r, out) in v.chunks_exact_mut(t.cols).enumerate() {
-                ks.reconstruct_row_f32(r, t.cols, out);
-                if t.scale != 1.0 {
-                    for x in out.iter_mut() { *x *= t.scale; }
+            if t.rows > 16 && rayon::current_num_threads() > 1 {
+                v.par_chunks_exact_mut(t.cols).enumerate().for_each(|(r, out)| {
+                    ks.reconstruct_row_f32(r, t.cols, out);
+                    if t.scale != 1.0 { for x in out.iter_mut() { *x *= t.scale; } }
+                });
+            } else {
+                for (r, out) in v.chunks_exact_mut(t.cols).enumerate() {
+                    ks.reconstruct_row_f32(r, t.cols, out);
+                    if t.scale != 1.0 { for x in out.iter_mut() { *x *= t.scale; } }
                 }
             }
+            if let Some(t0) = t0 { klsb_prof::record_threads(); klsb_prof::add_reconstruct(t.rows, t.rows * t.cols, t0.elapsed()); }
             return v.into();
         }
         t.to_f32().into()
@@ -719,6 +979,39 @@ impl<'a> Model<'a> {
         let t = self.w.get("token_embd.weight").unwrap();
         if !self.reconstruct_klsb_row(&t, idx, out) { t.row(idx, out); }
         if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(out); }
+    }
+
+    /// `embed` for a batch: resolves the table's KLSB entry once and reconstructs rows in parallel.
+    fn embed_batch(&self, tokens: &[u32]) -> Vec<Vec<f32>> {
+        if tokens.len() <= 1 { return tokens.iter().map(|&t| self.embed(t)).collect(); }
+        let t = self.w.get("token_embd.weight").unwrap();
+        let ks = self.klsb_slice(&t);
+        let (n, nv) = (self.cfg.n_embd, self.cfg.n_vocab);
+        let had = self.cfg.hadamard.as_ref().filter(|r| r.dense);
+        let one = |token: u32| -> Vec<f32> {
+            let idx = (token as usize).min(nv.saturating_sub(1));
+            let mut x = vec![0f32; n];
+            if let Some(ks) = &ks {
+                ks.reconstruct_row_f32(idx, t.cols, &mut x);
+                if t.scale != 1.0 { for v in x.iter_mut() { *v *= t.scale; } }
+            } else {
+                t.row(idx, &mut x);
+            }
+            if let Some(r) = had { r.unrotate(&mut x); }
+            x
+        };
+        let prof = klsb_prof::enabled();
+        let t0 = prof.then(std::time::Instant::now);
+        let out: Vec<Vec<f32>> = if ks.is_some() && rayon::current_num_threads() > 1 {
+            tokens.par_iter().map(|&tk| one(tk)).collect()
+        } else {
+            tokens.iter().map(|&tk| one(tk)).collect()
+        };
+        if let Some(t0) = t0 {
+            klsb_prof::record_threads();
+            if ks.is_some() { klsb_prof::add_reconstruct(tokens.len(), tokens.len() * n, t0.elapsed()); }
+        }
+        out
     }
 
     /// Run one token; returns logits over the vocabulary.
@@ -999,30 +1292,48 @@ impl<'a> Model<'a> {
         let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
         let d = self.cfg.n_embd_ple;
         let mut pe = vec![0f32; rows.len() * d];
+        let table = self.w.get("per_layer_token_embd.weight").unwrap();
+        let klsb = self.klsb_slice(&table);
         let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
-        pe.par_chunks_mut(group * d).zip(rows.par_chunks(group)).for_each(|(o, rs)| self.ple_read(rs, o));
+        pe.par_chunks_mut(group * d).zip(rows.par_chunks(group)).for_each(|(o, rs)| self.ple_read_inner(&table, klsb.as_ref(), rs, o, false));
         pe
     }
 
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
-        let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
-        debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
+        let table = self.w.get("per_layer_token_embd.weight").unwrap();
         let klsb = self.klsb_slice(&table);
+        self.ple_read_inner(&table, klsb.as_ref(), rows, out, true);
+    }
+
+    fn ple_read_inner(&self, table: &Tensor, klsb: Option<&crate::klsb::KlsbSlice>, rows: &[u64], out: &mut [f32], allow_parallel: bool) {
+        let d = self.cfg.n_embd_ple;
+        debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
+        if let Some(ks) = klsb {
+            let scale = table.scale;
+            let prof = klsb_prof::enabled();
+            let t0 = prof.then(std::time::Instant::now);
+            if allow_parallel && rows.len() >= 32 && rayon::current_num_threads() > 1 {
+                out.par_chunks_exact_mut(d).zip(rows.par_iter()).for_each(|(e, &r)| {
+                    ks.reconstruct_row_f32(r as usize, d, e);
+                    if scale != 1.0 { for v in e.iter_mut() { *v *= scale; } }
+                });
+            } else {
+                for (&r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
+                    ks.reconstruct_row_f32(r as usize, d, e);
+                    if scale != 1.0 { for v in e.iter_mut() { *v *= scale; } }
+                }
+            }
+            if let Some(t0) = t0 { klsb_prof::record_threads(); klsb_prof::add_reconstruct(rows.len(), rows.len() * d, t0.elapsed()); }
+            return;
+        }
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
         // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
         let mut buf = Vec::new();
-        for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
-            if let Some(ks) = &klsb {
-                ks.reconstruct_row_f32(*r as usize, d, e);
-                if table.scale != 1.0 {
-                    for v in e.iter_mut() { *v *= table.scale; }
-                }
-                continue;
-            }
-            match direct.map(|f| f.read(*r as usize, &mut buf)) {
+        for (&r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
+            match direct.map(|f| f.read(r as usize, &mut buf)) {
                 Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(*r as usize, e) }
-                None => table.row(*r as usize, e),
+                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
+                None => table.row(r as usize, e),
             }
         }
     }
@@ -1124,16 +1435,18 @@ impl<'a> Model<'a> {
         assert_eq!(proj.cols, 2 * n);
         if let Some(ks) = self.klsb_slice(proj) {
             if hn.is_empty() { return Vec::new(); }
-            let tails: Vec<Vec<f32>> = hn.chunks_exact(n).map(|h| {
-                let mut t = Vec::with_capacity(proj.cols);
-                t.extend_from_slice(e);
-                t.extend_from_slice(h);
-                t
-            }).collect();
-            let xrefs: Vec<&[f32]> = tails.iter().map(Vec::as_slice).collect();
-            let ys = ks.exact_matmul(proj.rows, proj.cols, &xrefs, proj.scale);
-            let mut out = Vec::with_capacity(ys.len() * proj.rows);
-            for y in ys { out.extend_from_slice(&y); }
+            let ns = hn.len() / n;
+            let mut tails = vec![0f32; ns * proj.cols];
+            for (i, h) in hn.chunks_exact(n).enumerate() {
+                let t = &mut tails[i * proj.cols..(i + 1) * proj.cols];
+                t[..n].copy_from_slice(e);
+                t[n..].copy_from_slice(h);
+            }
+            let mut out = vec![0f32; ns * proj.rows];
+            let prof = klsb_prof::enabled();
+            let t0 = prof.then(std::time::Instant::now);
+            klsb_matmul_flat(&ks, proj.rows, proj.cols, &tails, ns, proj.scale, &mut out);
+            if let Some(t0) = t0 { klsb_prof::record_threads(); klsb_prof::add_dense_mm(proj.rows, proj.cols, ns, t0.elapsed()); }
             return out;
         }
         let mut out = vec![0.0; hn.len() / n * proj.rows];
@@ -1577,8 +1890,13 @@ impl<'a> Model<'a> {
     pub fn routed_experts(&self, il: usize, h: &[f32]) -> Vec<f32> {
         let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
         let n = self.cfg.n_expert;
-        let mut y = vec![0f32; self.cfg.n_embd];
         let route = self.route(il, h);
+        if (self.cfg.hadamard.is_none() || self.rot(il).is_some())
+            && self.klsb_slice(&gate).is_some() && self.klsb_slice(&up).is_some() && self.klsb_slice(&down).is_some()
+        {
+            return cpu_moe::experts(self, il, h, &route);
+        }
+        let mut y = vec![0f32; self.cfg.n_embd];
         let expert = |&(e, _): &(usize, f32)| self.ffn(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), h);
         // One expert's matvecs are too small to keep every core busy (512 rows on Qwen4), so the experts run side by
         // side. Each output is the same either way and the sum keeps the route's order: same bits.
@@ -2538,5 +2856,129 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn klsb_dense_mm_matches_exact_matvec_bits() {
+        use crate::cpu_moe::klsb_test_util;
+        use crate::quant::GgmlType;
+        let dir = std::env::temp_dir().join(format!("strata-klsb-dense-exact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dense.gguf");
+        let kpath = dir.join("dense.klsb");
+        klsb_test_util::make_moe_gguf(&path, 256, 128, 2, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = Gguf::open(&path).unwrap();
+        klsb_test_util::write_klsb_for_q4(&kpath, &g, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"]);
+        g.attach_klsb(&kpath).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
+        let xs: Vec<Vec<f32>> = (0..5).map(|tk| (0..t.cols).map(|i| ((i * 17 + tk * 31 + 5) % 89) as f32 / 44.0 - 1.0).collect()).collect();
+        let cell: OnceCell<Vec<Vec<Q8K>>> = OnceCell::new();
+        let got = m.mm(&t, &xs, &cell);
+        let ks = m.klsb_slice(&t).unwrap();
+        for (tk, x) in xs.iter().enumerate() {
+            let mut y = vec![0f32; t.rows];
+            ks.exact_matvec(t.rows, t.cols, x, &mut y, t.scale);
+            for r in 0..t.rows {
+                assert_eq!(got[tk][r].to_bits(), y[r].to_bits(), "mm token {tk} row {r}");
+            }
+            let mv = m.mv_cached(&t, x, &OnceCell::new());
+            assert_eq!(mv, y, "mv_cached token {tk}");
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn klsb_moe_batch_prefill_matches_step_bits() {
+        use crate::cpu_moe::klsb_test_util;
+        use crate::quant::GgmlType;
+        let dir = std::env::temp_dir().join(format!("strata-klsb-moe-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("moe.gguf");
+        let kpath = dir.join("moe.klsb");
+        klsb_test_util::make_moe_gguf(&path, 256, 128, 4, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = Gguf::open(&path).unwrap();
+        klsb_test_util::write_klsb_for_q4(&kpath, &g, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"]);
+        g.attach_klsb(&kpath).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let hs: Vec<Vec<f32>> = (0..7).map(|t| (0..256).map(|i| ((i * 13 + t * 29 + 1) % 83) as f32 / 41.0 - 1.0).collect()).collect();
+        let batch = m.moe_batch(0, &hs);
+        let step: Vec<Vec<f32>> = hs.iter().map(|h| m.moe(0, h)).collect();
+        assert_eq!(batch.len(), step.len());
+        for t in 0..hs.len() {
+            for i in 0..256 {
+                assert_eq!(batch[t][i].to_bits(), step[t][i].to_bits(), "moe_batch token {t} dim {i}");
+            }
+        }
+        let (gate, up, down) = (m.w.layer(0, "ffn_gate_exps.weight").unwrap(), m.w.layer(0, "ffn_up_exps.weight").unwrap(), m.w.layer(0, "ffn_down_exps.weight").unwrap());
+        for h in &hs {
+            let got = m.routed_experts(0, h);
+            let route = m.route(0, h);
+            let mut want = vec![0f32; 256];
+            for &(e, w) in &route {
+                let o = m.ffn(0, &gate.expert(e, 4), &up.expert(e, 4), &down.expert(e, 4), "ffn_down_exps.weight", Some(e), h);
+                for (a, b) in want.iter_mut().zip(&o) { *a += w * b; }
+            }
+            assert_eq!(got, want, "routed_experts exact path bits");
+        }
+        let toks = [1u32, 2, 3, 4, 5];
+        let mut sb = State::new(&m.cfg);
+        let logits_b = m.prefill(&mut sb, &toks, &mut |_| {});
+        let mut ss = State::new(&m.cfg);
+        let mut logits_s = Vec::new();
+        for &tk in &toks { logits_s = m.step(&mut ss, tk); }
+        assert_eq!(sb.pos, ss.pos);
+        for i in 0..logits_b.len() {
+            assert_eq!(logits_b[i].to_bits(), logits_s[i].to_bits(), "prefill logits[{i}]");
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_klsb_dense_exact() {
+        use crate::cpu_moe::klsb_test_util;
+        use crate::quant::GgmlType;
+        let dir = std::env::temp_dir().join(format!("strata-klsb-dense-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (n_embd, n_ff, n_expert) = (2048usize, 1024usize, 8usize);
+        let path = dir.join("dense.gguf");
+        let kpath = dir.join("dense.klsb");
+        klsb_test_util::make_moe_gguf(&path, n_embd, n_ff, n_expert, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = Gguf::open(&path).unwrap();
+        klsb_test_util::write_klsb_for_q4(&kpath, &g, &["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"]);
+        g.attach_klsb(&kpath).unwrap();
+        let m = Model::load(&g).unwrap();
+        let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
+        assert_eq!((t.rows, t.cols), (n_ff * n_expert, n_embd));
+        let threads = rayon::current_num_threads();
+        let x: Vec<f32> = (0..n_embd).map(|i| ((i * 19 + 7) % 101) as f32 / 50.0 - 1.0).collect();
+        let xs: Vec<Vec<f32>> = (0..13).map(|tk| (0..n_embd).map(|i| ((i * 19 + tk * 43 + 7) % 101) as f32 / 50.0 - 1.0).collect()).collect();
+        let cell: OnceCell<Vec<Q8K>> = OnceCell::new();
+        let mm_cell: OnceCell<Vec<Vec<Q8K>>> = OnceCell::new();
+        let _ = m.mv_cached(&t, &x, &cell);
+        let _ = m.mm(&t, &xs, &mm_cell);
+        let reps: usize = std::env::var("KLSB_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps { std::hint::black_box(m.mv_cached(&t, &x, &OnceCell::new())); }
+        let dt = t0.elapsed();
+        let elems = reps as f64 * t.rows as f64 * t.cols as f64;
+        println!("bench dense mv(8192x2048): threads={threads} reps={reps} per-call={:.3} ms elems/s={:.3}G",
+            dt.as_secs_f64() * 1e3 / reps as f64, elems / dt.as_secs_f64() / 1e9);
+        let reps_mm: usize = std::env::var("KLSB_BENCH_MM_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps_mm { std::hint::black_box(m.mm(&t, &xs, &OnceCell::new())); }
+        let dt = t0.elapsed();
+        let elems = reps_mm as f64 * xs.len() as f64 * t.rows as f64 * t.cols as f64;
+        println!("bench dense mm(13x8192x2048): threads={threads} reps={reps_mm} per-call={:.3} ms elems/s={:.3}G per-token={:.3} ms",
+            dt.as_secs_f64() * 1e3 / reps_mm as f64, elems / dt.as_secs_f64() / 1e9, dt.as_secs_f64() * 1e3 / reps_mm as f64 / xs.len() as f64);
+        if klsb_prof::enabled() { klsb_prof::print(); }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

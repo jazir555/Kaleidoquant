@@ -20,14 +20,14 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 102] = [
+pub(crate) const KERNELS: [&str; 103] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
-    "klsb_matvec", "klsb_moe_gemv", "klsb_dequant",
+    "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -2107,7 +2107,7 @@ impl Backend for Gpu {
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
-        if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        if nt != 1 || !Self::float_ty(a.ty) || a.klsb.is_some() || b.klsb.is_some() || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
@@ -2178,10 +2178,21 @@ impl Backend for Gpu {
 
     /// `y[t * n_rows + i] = W[ids[i]] x[t]`: gemvn's launch over the rows named by `ids` (i32), four inputs a launch.
     fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
-        if w.klsb.is_some() { bail!("gemv_rows: KLSB exact indexed-row GEMV is not implemented (disable the shortlist for sidecar-backed outputs)"); }
         if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
+        if let Some(side) = &w.klsb {
+            anyhow::ensure!(w.ty == GgmlType::Q4_0, "klsb exact gemv_rows: weight type {} is not Q4_0", w.ty.name());
+            anyhow::ensure!(w.cols % 32 == 0, "klsb exact gemv_rows: {} columns is not a multiple of 32", w.cols);
+            const WPB: usize = 8;
+            const NTW: usize = 8;
+            let grid = (n_rows.div_ceil(WPB) as u32, nt.div_ceil(NTW) as u32);
+            // Exact path: reads f32 x (BF16-rounded in the kernel), not the lossy pre-quantized xq.
+            launch!(self, "klsb_gemv_rows", cfg(grid, (32 * WPB) as u32, 0),
+                w.ptr, side.rec.addr(), side.idx.addr(), side.elem_base, side.block_base,
+                ids, x, x_stride as i32, nt as i32, y, n_rows as i32, w.cols as i32, w.scale);
+            return Ok(());
+        }
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
         let per = c.shared_mem_bytes;
@@ -3088,6 +3099,7 @@ mod tests {
         let f_matvec = module.load_function("klsb_matvec").unwrap();
         let f_dequant = module.load_function("klsb_dequant").unwrap();
         let f_moe = module.load_function("klsb_moe_gemv").unwrap();
+        let f_gemv_rows = module.load_function("klsb_gemv_rows").unwrap();
         let stream = ctx.new_stream().unwrap();
         let up_bytes = |data: &[u8]| -> CudaSlice<u8> {
             let s = stream.alloc_zeros::<u8>(data.len().max(1)).unwrap();
@@ -3119,6 +3131,21 @@ mod tests {
             let _ = b.arg(&q).arg(&r).arg(&i).arg(&elem_base).arg(&block_base).arg(&p)
                 .arg(&xs).arg(&nt32).arg(&o).arg(&ys).arg(&r32).arg(&c32).arg(&scale).arg(&act);
             unsafe { b.launch(super::cfg((rows.div_ceil(8) as u32, nt.div_ceil(8) as u32), 256, 0)) }.unwrap();
+            stream.synchronize().unwrap();
+        };
+        let up_ids = |ids: &[i32]| -> CudaSlice<u8> {
+            up_bytes(unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, ids.len() * 4) })
+        };
+        let run_gemv_rows = |q4: &CudaSlice<u8>, rec: &CudaSlice<u8>, idx: &CudaSlice<u8>, ids: &CudaSlice<u8>,
+                             x: &CudaSlice<f32>, y: &CudaSlice<f32>, elem_base: u64, block_base: u64,
+                             x_stride: usize, nt: usize, n_rows: usize, cols: usize, scale: f32| {
+            let (q, r, i, d, p, o) = (q4.device_ptr(&stream).0, rec.device_ptr(&stream).0, idx.device_ptr(&stream).0,
+                                      ids.device_ptr(&stream).0, x.device_ptr(&stream).0, y.device_ptr(&stream).0);
+            let (xs, nt32, nr32, c32) = (x_stride as i32, nt as i32, n_rows as i32, cols as i32);
+            let mut b = stream.launch_builder(&f_gemv_rows);
+            let _ = b.arg(&q).arg(&r).arg(&i).arg(&elem_base).arg(&block_base).arg(&d)
+                .arg(&p).arg(&xs).arg(&nt32).arg(&o).arg(&nr32).arg(&c32).arg(&scale);
+            unsafe { b.launch(super::cfg((n_rows.div_ceil(8) as u32, nt.div_ceil(8) as u32), 256, 0)) }.unwrap();
             stream.synchronize().unwrap();
         };
         let cpu_exact = |weights: &[f32], elem0: usize, cols: usize, x: &[f32]| -> f32 {
@@ -3178,6 +3205,62 @@ mod tests {
                 let elem0 = elem_base as usize + r * sub_cols;
                 let want = cpu_exact(&weights, elem0, sub_cols, &sx[t * sub_xs..t * sub_xs + sub_cols]) * sub_scale;
                 assert_eq!(sy[t * sub_ys + r].to_bits(), want.to_bits(), "dense subview t={t} r={r}");
+            }
+        }
+
+        // Exact indexed-row GEMV: full tensor, multi-token, a row list with duplicates and padded x stride.
+        let row_ids: Vec<i32> = vec![3, 1, 0, 3];
+        let row_ids_d = up_ids(&row_ids);
+        let nr = row_ids.len();
+        let y_r_d = stream.alloc_zeros::<f32>(nt * nr).unwrap();
+        run_gemv_rows(&q4_d, &rec_d, &idx_d, &row_ids_d, &x_d, &y_r_d, 0, 0, xs, nt, nr, 512, scale);
+        let y_r = down_f32(&y_r_d, nt * nr);
+        for t in 0..nt {
+            for i in 0..nr {
+                let row = row_ids[i] as usize;
+                let want = cpu_exact(&weights, row * 512, 512, &x[t * xs..t * xs + 512]) * scale;
+                assert_eq!(y_r[t * nr + i].to_bits(), want.to_bits(), "gemv_rows full t={t} i={i}");
+            }
+        }
+        // The same over the non-256-wide split view (elem_base=128, cols=128, rows=3): the output stride is the
+        // shortlist length, not the view's row count.
+        let sub_ids: Vec<i32> = vec![2, 0, 2, 1];
+        let sub_ids_d = up_ids(&sub_ids);
+        let nr_sub = sub_ids.len();
+        let syr_d = stream.alloc_zeros::<f32>(sub_nt * nr_sub).unwrap();
+        run_gemv_rows(&q4_sub_d, &rec_d, &idx_d, &sub_ids_d, &sx_d, &syr_d, elem_base, 0, sub_xs, sub_nt, nr_sub, sub_cols, sub_scale);
+        let syr = down_f32(&syr_d, sub_nt * nr_sub);
+        for t in 0..sub_nt {
+            for i in 0..nr_sub {
+                let elem0 = elem_base as usize + sub_ids[i] as usize * sub_cols;
+                let want = cpu_exact(&weights, elem0, sub_cols, &sx[t * sub_xs..t * sub_xs + sub_cols]) * sub_scale;
+                assert_eq!(syr[t * nr_sub + i].to_bits(), want.to_bits(), "gemv_rows subview t={t} i={i}");
+            }
+        }
+        // Split view crossing sidecar blocks (elem_base=256, block_base=1): rebased record slice and index.
+        let (eb2, r2, c2) = (256u64, 3usize, 256usize);
+        let bb2 = eb2 / 256;
+        let last_block = (eb2 + (r2 * c2) as u64 - 1) / 256;
+        let idx_at = |b: u64| -> usize { u64::from_le_bytes(idx[b as usize * 8..b as usize * 8 + 8].try_into().unwrap()) as usize };
+        let rec_start = idx_at(bb2);
+        let rec_sub2 = &rec[rec_start..idx_at(last_block + 1)];
+        let mut idx_sub2 = Vec::new();
+        for b in bb2..=last_block { idx_sub2.extend_from_slice(&((idx_at(b) - rec_start) as u64).to_le_bytes()); }
+        let q4_sub2 = &q4[(eb2 as usize / 32) * 18..((eb2 as usize + r2 * c2) / 32) * 18];
+        let (q4_sub2_d, rec_sub2_d, idx_sub2_d) = (up_bytes(q4_sub2), up_bytes(rec_sub2), up_bytes(&idx_sub2));
+        let ids2: Vec<i32> = vec![2, 0, 1];
+        let ids2_d = up_ids(&ids2);
+        let nr2 = ids2.len();
+        let x2: Vec<f32> = (0..sub_nt * c2).map(|i| ((i * 41 % 107) as f32 - 52.0) * 0.019).collect();
+        let x2_d = up_f32(&x2);
+        let y2_d = stream.alloc_zeros::<f32>(sub_nt * nr2).unwrap();
+        run_gemv_rows(&q4_sub2_d, &rec_sub2_d, &idx_sub2_d, &ids2_d, &x2_d, &y2_d, eb2, bb2, c2, sub_nt, nr2, c2, sub_scale);
+        let y2 = down_f32(&y2_d, sub_nt * nr2);
+        for t in 0..sub_nt {
+            for i in 0..nr2 {
+                let elem0 = eb2 as usize + ids2[i] as usize * c2;
+                let want = cpu_exact(&weights, elem0, c2, &x2[t * c2..(t + 1) * c2]) * sub_scale;
+                assert_eq!(y2[t * nr2 + i].to_bits(), want.to_bits(), "gemv_rows rebased t={t} i={i}");
             }
         }
 
@@ -3253,7 +3336,94 @@ mod tests {
                 assert_eq!(y[t * ys + r].to_bits(), want.to_bits(), "backend dense t={t} r={r}");
             }
         }
-        // MoE exact path through the trait and per-slot sidecar addresses.
+
+        // Sidecar-backed a/b: gemvq2_silu must decline (no fused float path on Q4_0/sidecar), and the fallback
+        // gemvq2 pair is the exact per-row path bit-equal to exact_dot_row; hc_silu then gives silu(y * sc).
+        let (q4_s, rec_s, idx_s, weights_s) = synthetic_klsb(4, 512, 0xDEAD_BEEF);
+        let q4_s_buf = b.alloc(q4_s.len()).unwrap(); b.htod(&q4_s, &q4_s_buf, 0).unwrap();
+        let rec_s_buf = b.alloc(rec_s.len()).unwrap(); b.htod(&rec_s, &rec_s_buf, 0).unwrap();
+        let idx_s_buf = b.alloc(idx_s.len()).unwrap(); b.htod(&idx_s, &idx_s_buf, 0).unwrap();
+        let mut sa = GpuTensor::new(GgmlType::Q4_0, 4, 512, q4_s_buf.clone()).with_scale(1.0);
+        sa.klsb = Some(KlsbSide { rec: rec_s_buf.clone(), idx: idx_s_buf.clone(), elem_base: 0, block_base: 0 });
+        let mut sb = GpuTensor::new(GgmlType::Q4_0, 4, 512, q4_s_buf).with_scale(0.6);
+        sb.klsb = Some(KlsbSide { rec: rec_s_buf, idx: idx_s_buf, elem_base: 0, block_base: 0 });
+        let (ya_s, yb_s) = (b.zeros::<f32>(4).unwrap(), b.zeros::<f32>(4).unwrap());
+        let sc = 0.5f32;
+        assert!(!b.gemvq2_silu(&sa, &sb, x_buf.addr(), 0, ya_s.addr(), yb_s.addr(), sc, 1).unwrap(),
+            "gemvq2_silu must return false for sidecar-backed tensors");
+        assert!(b.get::<f32>(&ya_s, 0, 4).unwrap().iter().all(|&v| v == 0.0), "gemvq2_silu wrote on fallback");
+        assert!(b.get::<f32>(&yb_s, 0, 4).unwrap().iter().all(|&v| v == 0.0), "gemvq2_silu wrote on fallback");
+        b.gemvq2(&sa, &sb, x_buf.addr(), 512, 0, ya_s.addr(), yb_s.addr(), 1).unwrap();
+        let (ya_pair, yb_pair) = (b.get::<f32>(&ya_s, 0, 4).unwrap(), b.get::<f32>(&yb_s, 0, 4).unwrap());
+        for r in 0..4 {
+            let xr = crate::klsb::bf16_round_vec(&x[..512]);
+            let dot = crate::klsb::exact_dot_row(&weights_s[r * 512..(r + 1) * 512], &xr);
+            assert_eq!(ya_pair[r].to_bits(), (dot * 1.0f32).to_bits(), "fallback pair a r={r}");
+            assert_eq!(yb_pair[r].to_bits(), (dot * 0.6f32).to_bits(), "fallback pair b r={r}");
+        }
+        b.hc_silu(ya_s.addr(), sc, 4).unwrap();
+        let ya_silu = b.get::<f32>(&ya_s, 0, 4).unwrap();
+        for r in 0..4 {
+            let z = ya_pair[r] * sc;
+            let want = z / (1.0 + (-z).exp());
+            assert!((ya_silu[r] - want).abs() <= 1e-5 * want.abs().max(1.0), "fallback silu r={r}: {} vs {want}", ya_silu[r]);
+        }
+
+        // Exact indexed-row GEMV through the backend dispatch, multi-token and ignoring the lossy pre-quantized xq.
+        let rid_ids: Vec<i32> = vec![3, 0, 2, 3, 1];
+        let rid_buf = b.zeros::<i32>(rid_ids.len()).unwrap();
+        b.put(&rid_ids, &rid_buf, 0).unwrap();
+        let nr = rid_ids.len();
+        let junk_xq = b.zeros::<u8>(nt * (512 + 64)).unwrap();
+        let ry_buf = b.zeros::<f32>(nt * nr).unwrap();
+        b.gemv_rows_n(&w, x_buf.addr(), xs, junk_xq.addr(), rid_buf.addr(), nr, ry_buf.addr(), nt).unwrap();
+        let ry: Vec<f32> = b.get(&ry_buf, 0, nt * nr).unwrap();
+        for t in 0..nt {
+            let xr = crate::klsb::bf16_round_vec(&x[t * xs..t * xs + 512]);
+            for i in 0..nr {
+                let r = rid_ids[i] as usize;
+                let want = crate::klsb::exact_dot_row(&weights[r * 512..(r + 1) * 512], &xr) * 0.75;
+                assert_eq!(ry[t * nr + i].to_bits(), want.to_bits(), "backend gemv_rows t={t} i={i}");
+            }
+        }
+        let sy_buf = b.zeros::<f32>(nr).unwrap();
+        b.gemv_rows(&w, x_buf.addr(), rid_buf.addr(), nr, sy_buf.addr()).unwrap();
+        let sy: Vec<f32> = b.get(&sy_buf, 0, nr).unwrap();
+        for i in 0..nr { assert_eq!(sy[i].to_bits(), ry[i].to_bits(), "backend gemv_rows nt=1 i={i}"); }
+
+        // Split-view sidecar through the backend dispatch: elem_base=256, block_base=1, 3x256 view with rebased
+        // records/index.
+        let (eb, vr, vc) = (256u64, 3usize, 256usize);
+        let vbb = eb / 256;
+        let vlast = (eb + (vr * vc) as u64 - 1) / 256;
+        let vidx_at = |bl: u64| -> usize { u64::from_le_bytes(idx[bl as usize * 8..bl as usize * 8 + 8].try_into().unwrap()) as usize };
+        let vrec_start = vidx_at(vbb);
+        let vrec = rec[vrec_start..vidx_at(vlast + 1)].to_vec();
+        let mut vidx = Vec::new();
+        for bl in vbb..=vlast { vidx.extend_from_slice(&((vidx_at(bl) - vrec_start) as u64).to_le_bytes()); }
+        let vq4 = q4[(eb as usize / 32) * 18..((eb as usize + vr * vc) / 32) * 18].to_vec();
+        let vq4_buf = b.alloc(vq4.len()).unwrap(); b.htod(&vq4, &vq4_buf, 0).unwrap();
+        let vrec_buf = b.alloc(vrec.len()).unwrap(); b.htod(&vrec, &vrec_buf, 0).unwrap();
+        let vidx_buf = b.alloc(vidx.len()).unwrap(); b.htod(&vidx, &vidx_buf, 0).unwrap();
+        let mut wv = GpuTensor::new(GgmlType::Q4_0, vr, vc, vq4_buf).with_scale(0.75);
+        wv.klsb = Some(KlsbSide { rec: vrec_buf, idx: vidx_buf, elem_base: eb, block_base: vbb });
+        let vids: Vec<i32> = vec![2, 0, 1, 2];
+        let vids_buf = b.zeros::<i32>(vids.len()).unwrap();
+        b.put(&vids, &vids_buf, 0).unwrap();
+        let vx: Vec<f32> = (0..nt * vc).map(|i| ((i * 43 % 103) as f32 - 51.0) * 0.016).collect();
+        let vx_buf = b.zeros::<f32>(nt * vc).unwrap(); b.put(&vx, &vx_buf, 0).unwrap();
+        let vy_buf = b.zeros::<f32>(nt * vids.len()).unwrap();
+        b.gemv_rows_n(&wv, vx_buf.addr(), vc, 0, vids_buf.addr(), vids.len(), vy_buf.addr(), nt).unwrap();
+        let vy: Vec<f32> = b.get(&vy_buf, 0, nt * vids.len()).unwrap();
+        for t in 0..nt {
+            let xr = crate::klsb::bf16_round_vec(&vx[t * vc..(t + 1) * vc]);
+            for i in 0..vids.len() {
+                let elem0 = eb as usize + vids[i] as usize * vc;
+                let want = crate::klsb::exact_dot_row(&weights[elem0..elem0 + vc], &xr) * 0.75;
+                assert_eq!(vy[t * vids.len() + i].to_bits(), want.to_bits(), "backend gemv_rows split t={t} i={i}");
+            }
+        }
+
         let (e0_q4, e0_rec, e0_idx, e0_w) = synthetic_klsb(2, 256, 0x1111_2222);
         let (e1_q4, e1_rec, e1_idx, e1_w) = synthetic_klsb(2, 256, 0x3333_4444);
         let stride = 8192usize;
@@ -3577,8 +3747,8 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 597);
-        assert_eq!(sm70.len(), 525);
+        assert_eq!(sm80.len(), 601);
+        assert_eq!(sm70.len(), 529);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -3592,7 +3762,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 573);
+        assert_eq!(tu11x.len(), 577);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

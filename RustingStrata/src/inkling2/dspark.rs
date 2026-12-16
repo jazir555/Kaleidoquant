@@ -95,7 +95,7 @@ fn f32s(g: &Gguf, name: &str) -> Result<Vec<f32>> {
 
 impl DsparkDrafter {
     pub fn open(path: &Path) -> Result<Self> {
-        let g = Box::new(Gguf::open(path)?);
+        let g = Box::new(Gguf::open_plain(path)?);
         // SAFETY: `g` is boxed and stored as `_gguf` (the last field of `DsparkDrafter`), so its mmap lives as long
         // as the struct and is dropped after all `Mat<'static>` slices that point into it.
         let g_ref: &'static Gguf = unsafe { &*(&*g as *const Gguf) };
