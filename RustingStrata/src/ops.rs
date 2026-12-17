@@ -15,6 +15,52 @@ pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
 pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
 
+/// SoloSpec draft-lane LoRA delta `y += scale * B(A x)` in the shared reference order.
+///
+/// Precision/order contract (mirrored bit-for-bit by the CUDA `solospec_lora_a`/`solospec_lora_b` kernels):
+/// inputs/weights are rounded to BF16 (round-to-nearest-even) before each multiply; the hidden dot
+/// `h[r] = sum_i bf16(x[i]) * bf16(A[r,i])` accumulates in FP32 in ascending `i`; the output dot
+/// `d[o] = sum_r h[r] * bf16(B[o,r])` accumulates in FP32 in ascending `r`; the delta is rounded to BF16 once
+/// (`bf16(scale * d[o])`) and added to the FP32 residual `y[o]`. Shapes: `a` is `rank x in_dim`, `b` is
+/// `out_dim x rank`, `x` is `in_dim`, `y` is `out_dim`.
+pub fn lora_delta_apply(
+    a: &[f32],
+    b: &[f32],
+    x: &[f32],
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    scale: f32,
+    y: &mut [f32],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(rank > 0 && in_dim > 0 && out_dim > 0, "lora delta: rank/in_dim/out_dim must be positive");
+    anyhow::ensure!(a.len() == rank * in_dim, "lora delta: A has {} values, expected {}x{}", a.len(), rank, in_dim);
+    anyhow::ensure!(b.len() == out_dim * rank, "lora delta: B has {} values, expected {}x{}", b.len(), out_dim, rank);
+    anyhow::ensure!(x.len() == in_dim, "lora delta: x has {} values, expected {in_dim}", x.len());
+    anyhow::ensure!(y.len() == out_dim, "lora delta: y has {} values, expected {out_dim}", y.len());
+    anyhow::ensure!(scale.is_finite(), "lora delta: scale must be finite");
+    if scale == 0.0 { return Ok(()); }
+    let round = |v: f32| half::bf16::from_f32(v).to_f32();
+    let mut h = vec![0f32; rank];
+    for r in 0..rank {
+        let row = &a[r * in_dim..(r + 1) * in_dim];
+        let mut s = 0.0f32;
+        for i in 0..in_dim {
+            s += round(x[i]) * round(row[i]);
+        }
+        h[r] = s;
+    }
+    for o in 0..out_dim {
+        let row = &b[o * rank..(o + 1) * rank];
+        let mut s = 0.0f32;
+        for r in 0..rank {
+            s += h[r] * round(row[r]);
+        }
+        y[o] += round(scale * s);
+    }
+    Ok(())
+}
+
 pub fn softmax(x: &mut [f32]) {
     let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut s = 0.0;
@@ -471,6 +517,28 @@ impl Sampler {
             c.retain(|x| x.1 >= w);
         }
         c
+    }
+
+    /// Effective target distribution for tree verification under this sampler's temperature and
+    /// top-k/top-p/min-p truncation: normalized `(token, probability)` pairs. Greedy samplers
+    /// (`temp == 0`) return the one-hot argmax distribution. Request-level penalties and
+    /// constraints must be validated with [`tree_sampling_eligible`] before calling this.
+    pub fn tree_target_distribution(&self, logits: &[f32]) -> anyhow::Result<Vec<(u32, f32)>> {
+        anyhow::ensure!(!logits.is_empty(), NON_FINITE);
+        if self.temp <= 0.0 {
+            let i = logits.iter().position(|v| v.is_finite()).ok_or_else(|| anyhow::anyhow!(NON_FINITE))?;
+            let mut best = (i, logits[i]);
+            for (j, &v) in logits.iter().enumerate().skip(i + 1) {
+                if v.is_finite() && (v > best.1 || (v == best.1 && j < best.0)) { best = (j, v); }
+            }
+            return Ok(vec![(best.0 as u32, 1.0)]);
+        }
+        anyhow::ensure!(self.temp.is_finite(), NON_FINITE);
+        let c = self.cands(logits);
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let total: f32 = c.iter().map(|x| x.1).sum();
+        anyhow::ensure!(total.is_finite() && total > 0.0, NON_FINITE);
+        Ok(c.into_iter().map(|(i, w)| (i as u32, w / total)).collect())
     }
 
     /// A token drawn from `c` in proportion to the weights.

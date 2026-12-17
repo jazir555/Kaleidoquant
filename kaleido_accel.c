@@ -1405,10 +1405,52 @@ EXPORT int klsb_encode_chunk(const uint16_t *u16, const uint16_t *d4bits, const 
  * Precondition: m % 256 == 0, m_real % 32 == 0, m_real <= m.
  * Writes packed records to rec_out (rec_cap bytes), rec_sizes[nb].
  */
-EXPORT int klsb_encode_chunk_v4(const uint16_t *u16, const uint16_t *d4bits, const int32_t *q4flat,
-                                int64_t m, int64_t m_real, uint8_t *rec_out, int64_t rec_cap,
-                                int64_t *rec_sizes, int64_t *out_rec_bytes,
-                                int64_t *out_oow, int64_t *out_exc) {
+static int klsb_compact_pool_write(const uint16_t *vals, int n, uint8_t *out) {
+    if (n == 0) return 0;
+    int base = 127, maxhi = 0;
+    for (int i = 0; i < n; i++) {
+        int hi = (vals[i] >> 8) & 0x7f;
+        if (hi < base) base = hi;
+        if (hi > maxhi) maxhi = hi;
+    }
+    int width = 0;
+    if (maxhi > base) {
+        int r = maxhi - base;
+        while ((1 << width) <= r) width++;
+    }
+    uint32_t h = ((uint32_t) n & 0x1ffu) | (((uint32_t) width & 7u) << 9)
+               | (((uint32_t) base & 0x7fu) << 12);
+    out[0] = (uint8_t) (h & 0xff);
+    out[1] = (uint8_t) ((h >> 8) & 0xff);
+    out[2] = (uint8_t) ((h >> 16) & 0xff);
+    int sign_len = (n + 7) >> 3;
+    int hi_len = (n * width + 7) >> 3;
+    uint8_t *sign = out + 3;
+    uint8_t *hi_b = sign + sign_len;
+    uint8_t *low = hi_b + hi_len;
+    memset(sign, 0, (size_t) sign_len);
+    memset(hi_b, 0, (size_t) hi_len);
+    for (int i = 0; i < n; i++) {
+        uint16_t v = vals[i];
+        if ((v >> 15) & 1) sign[i >> 3] |= (uint8_t) (1u << (i & 7));
+        uint32_t d = (uint32_t) (((v >> 8) & 0x7f) - base);
+        int bit = i * width;
+        int b = bit >> 3;
+        uint32_t sh = d << (bit & 7);
+        while (sh) {
+            hi_b[b] |= (uint8_t) (sh & 0xff);
+            sh >>= 8;
+            b++;
+        }
+        low[i] = (uint8_t) (v & 0xff);
+    }
+    return 3 + sign_len + hi_len + n;
+}
+
+static int klsb_encode_chunk_v4_impl(const uint16_t *u16, const uint16_t *d4bits, const int32_t *q4flat,
+                                     int64_t m, int64_t m_real, uint8_t *rec_out, int64_t rec_cap,
+                                     int64_t *rec_sizes, int64_t *out_rec_bytes,
+                                     int64_t *out_oow, int64_t *out_exc, int compact_pool) {
     int64_t nb = m >> 8;
     int64_t rec_pos = 0, oow_total = 0, exc_total = 0;
     for (int64_t blk = 0; blk < nb; blk++) {
@@ -1458,17 +1500,37 @@ EXPORT int klsb_encode_chunk_v4(const uint16_t *u16, const uint16_t *d4bits, con
                 }
             }
         }
-        int64_t rec_len = (int64_t) nexc + nlo + 2 * (int64_t) npool;
         if (npool != nexc + (256 - nexc - nlo)) return -3;
+        int64_t pool_bytes = 2 * (int64_t) npool;
+        if (compact_pool && npool > 0) {
+            int base = 127, maxhi = 0;
+            for (int i = 0; i < npool; i++) {
+                int hi = (pool[i] >> 8) & 0x7f;
+                if (hi < base) base = hi;
+                if (hi > maxhi) maxhi = hi;
+            }
+            int width = 0;
+            if (maxhi > base) {
+                int r = maxhi - base;
+                while ((1 << width) <= r) width++;
+            }
+            pool_bytes = 3 + (npool + 7) / 8 + (npool * width + 7) / 8 + npool;
+        }
+        int64_t rec_len = (int64_t) nexc + nlo + pool_bytes;
         if (rec_pos + rec_len > rec_cap) return -2;
         uint8_t *p = rec_out + rec_pos;
         memcpy(p, exc, (size_t) nexc); p += nexc;
         memcpy(p, lo, (size_t) nlo); p += nlo;
-        for (int i = 0; i < npool; i++) {
-            uint16_t v = pool[i];
-            *p++ = (uint8_t)(v & 0xFF);
-            *p++ = (uint8_t)(v >> 8);
+        if (compact_pool) {
+            p += klsb_compact_pool_write(pool, npool, p);
+        } else {
+            for (int i = 0; i < npool; i++) {
+                uint16_t v = pool[i];
+                *p++ = (uint8_t)(v & 0xFF);
+                *p++ = (uint8_t)(v >> 8);
+            }
         }
+        if (p != rec_out + rec_pos + rec_len) return -3;
         rec_sizes[blk] = rec_len;
         rec_pos += rec_len;
         exc_total += nexc;
@@ -1477,5 +1539,21 @@ EXPORT int klsb_encode_chunk_v4(const uint16_t *u16, const uint16_t *d4bits, con
     *out_oow = oow_total;
     *out_exc = exc_total;
     return 0;
+}
+
+EXPORT int klsb_encode_chunk_v4(const uint16_t *u16, const uint16_t *d4bits, const int32_t *q4flat,
+                                int64_t m, int64_t m_real, uint8_t *rec_out, int64_t rec_cap,
+                                int64_t *rec_sizes, int64_t *out_rec_bytes,
+                                int64_t *out_oow, int64_t *out_exc) {
+    return klsb_encode_chunk_v4_impl(u16, d4bits, q4flat, m, m_real, rec_out, rec_cap,
+                                     rec_sizes, out_rec_bytes, out_oow, out_exc, 0);
+}
+
+EXPORT int klsb_encode_chunk_v4_pool(const uint16_t *u16, const uint16_t *d4bits, const int32_t *q4flat,
+                                     int64_t m, int64_t m_real, uint8_t *rec_out, int64_t rec_cap,
+                                     int64_t *rec_sizes, int64_t *out_rec_bytes,
+                                     int64_t *out_oow, int64_t *out_exc) {
+    return klsb_encode_chunk_v4_impl(u16, d4bits, q4flat, m, m_real, rec_out, rec_cap,
+                                     rec_sizes, out_rec_bytes, out_oow, out_exc, 1);
 }
 

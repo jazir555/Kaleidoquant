@@ -1261,16 +1261,28 @@ struct KlsbHostSide {
     idx: Vec<u8>,
     elem_base: u64,
     block_base: u64,
+    version: u32,
+    idx_width: u8,
+    v4_bitmap_mode: bool,
+    v4_compact_pool: bool,
+    n_elems: u64,
+    q4_blocks: Option<Vec<u8>>,
 }
 
 fn klsb_host_side(ks: &crate::klsb::KlsbSlice<'_>, rows: usize, cols: usize) -> anyhow::Result<KlsbHostSide> {
-    let (block_base, nblocks) = crate::backend::klsb_slice_geometry(ks, rows, cols)?;
-    let range = ks.klsb.validated_block_range(ks.entry, block_base, nblocks)?;
+    let up = crate::expert_cache::klsb_dense_range(ks, rows, cols)?;
+    let rec_s = ks.klsb.rec_slice(ks.entry).context("klsb: record slice unavailable after validation")?;
     Ok(KlsbHostSide {
-        rec: range.rec.to_vec(),
-        idx: range.idx,
-        elem_base: ks.elem_base,
-        block_base,
+        rec: rec_s[up.rec_start..up.rec_end].to_vec(),
+        idx: up.idx.to_vec(),
+        elem_base: up.elem_base,
+        block_base: up.block_base,
+        version: up.version,
+        idx_width: up.idx_width,
+        v4_bitmap_mode: up.v4_bitmap_mode,
+        v4_compact_pool: up.v4_compact_pool,
+        n_elems: up.n_elems,
+        q4_blocks: up.q4_blocks,
     })
 }
 
@@ -1298,10 +1310,11 @@ impl Vk {
         const NTW: usize = 8;
         const WPB: usize = 8;
         let grid = [w.rows.div_ceil(WPB), nt.div_ceil(NTW), 1];
+        let q4b = side.q4_block_addr(w.ptr);
         self.run("klsb_matvec", &[], grid, &[
             &w.ptr, &side.rec.addr(), &side.idx.addr(), &side.elem_base, &side.block_base,
             &x, &(x_stride as u32), &(nt as u32), &y, &(y_stride as u32), &(w.rows as u32),
-            &(w.cols as u32), &w.scale, &(act & 3),
+            &(w.cols as u32), &w.scale, &(act & 3), &q4b, &side.kernel_flags(), &side.n_elems,
         ])?;
         crate::backend::klsb_gpu_prof::add_exact_kernel((w.rows as u64) * (w.cols as u64) * nt as u64);
         Ok(())
@@ -1584,6 +1597,19 @@ impl Backend for Vk {
 
     fn moe_mailbox_optional(&self) -> bool { true }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
+    // Tree verification kernels are not implemented for Vulkan: report 0 capacity/false support and reject explicitly
+    // so tree rows can never silently use causal decode attention.
+    fn tree_verify_rows(&self) -> usize { 0 }
+    fn supports_tree_verification(&self) -> bool { false }
+    fn supports_tree_attention(&self) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    fn attn_tree(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _part: u64, _step: u64,
+                 _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _xq: u64,
+                 _sink: u64, _win: usize, _prefix_rows: usize, _tree_base: usize,
+                 _prefix_logical_start: usize, _base_logical: usize,
+                 _depths: u64, _masks: u64, _words: usize, _splits: usize) -> anyhow::Result<()> {
+        anyhow::bail!("vulkan: tree attention is not implemented; tree verification is unsupported")
+    }
 
     /// Device memory mapped through the BAR (`BAR`, or `BAR_AMD`).
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
@@ -1619,7 +1645,20 @@ impl Backend for Vk {
         self.htod(&side.rec, &rec_buf, 0)?;
         let idx_buf = self.klsb_alloc(side.idx.len()).context("klsb: dense sidecar index buffer")?;
         self.htod(&side.idx, &idx_buf, 0)?;
-        gt.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base: side.elem_base, block_base: side.block_base });
+        let q4_blocks = match &side.q4_blocks {
+            Some(v) => {
+                let b = self.klsb_alloc(v.len()).context("klsb: dense aligned Q4_0 buffer")?;
+                self.htod(v, &b, 0)?;
+                Some(b)
+            }
+            None => None,
+        };
+        gt.klsb = Some(KlsbSide {
+            rec: rec_buf, idx: idx_buf, elem_base: side.elem_base, block_base: side.block_base,
+            version: side.version, idx_width: side.idx_width,
+            v4_bitmap_mode: side.v4_bitmap_mode, v4_compact_pool: side.v4_compact_pool,
+            n_elems: side.n_elems, q4_blocks,
+        });
         Ok(())
     }
 
@@ -1685,9 +1724,11 @@ impl Backend for Vk {
             const WPB: usize = 8;
             const NTW: usize = 8;
             let grid = [n_rows.div_ceil(WPB), nt.div_ceil(NTW), 1];
+            let q4b = side.q4_block_addr(w.ptr);
             self.run("klsb_gemv_rows", &[], grid, &[
                 &w.ptr, &side.rec.addr(), &side.idx.addr(), &side.elem_base, &side.block_base,
                 &ids, &x, &(x_stride as u32), &(nt as u32), &y, &(n_rows as u32), &(w.cols as u32), &w.scale,
+                &q4b, &side.kernel_flags(), &side.n_elems,
             ])?;
             return Ok(());
         }
@@ -1704,9 +1745,9 @@ impl Backend for Vk {
         self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
     }
     #[allow(clippy::too_many_arguments)]
-    fn moe_gemv_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
-                     rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
-                     y: u64, scale: f32) -> anyhow::Result<()> {
+    fn moe_gemv_klsb_mode(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
+                          rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
+                          y: u64, scale: f32, mode: u32) -> anyhow::Result<()> {
         anyhow::ensure!(ty == GgmlType::Q4_0, "klsb exact moe_gemv: weight type {} is not Q4_0", ty.name());
         if k == 0 || rows == 0 { return Ok(()); }
         anyhow::ensure!(cols % 32 == 0, "klsb exact moe_gemv: {cols} columns is not a multiple of 32");
@@ -1715,15 +1756,15 @@ impl Backend for Vk {
         let grid = [rows.div_ceil(WPB), k, 1];
         self.run("klsb_moe_gemv", &[], grid, &[
             &w, &(stride as u64), &rec0, &idx0, &ids, &x, &(x_stride as u32), &(xg as u32),
-            &y, &(rows as u32), &(cols as u32), &scale,
+            &y, &(rows as u32), &(cols as u32), &scale, &mode,
         ])?;
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * k as u64);
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
-    fn klsb_gemm_grouped(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
-                         x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
-                         scale: f32, act: i32) -> anyhow::Result<()> {
+    fn klsb_gemm_grouped_mode(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+                              x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
+                              scale: f32, act: i32, mode: u32) -> anyhow::Result<()> {
         anyhow::ensure!(cols % 32 == 0, "klsb exact grouped gemm: {cols} columns is not a multiple of 32");
         anyhow::ensure!(tiles_host.len() % 4 == 0, "klsb exact grouped gemm: tile list of {} words is not a multiple of 4", tiles_host.len());
         let n_tiles = tiles_host.len() / 4;
@@ -1737,7 +1778,7 @@ impl Backend for Vk {
         let grid = [rows.div_ceil(WPB), chunks, n_tiles];
         self.run("klsb_gemm_grouped", &[], grid, &[
             &tiles, &x, &(x_stride as u32), &xrow, &y, &(y_stride as u32),
-            &(rows as u32), &(cols as u32), &scale, &(act & 3),
+            &(rows as u32), &(cols as u32), &scale, &(act & 3), &mode,
         ])?;
         let positions: u64 = tiles_host.chunks_exact(4).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
@@ -1747,9 +1788,11 @@ impl Backend for Vk {
         if let Some(side) = &w.klsb {
             anyhow::ensure!(w.ty == GgmlType::Q4_0, "klsb exact dequant: weight type {}", w.ty.name());
             if rows == 0 { return Ok(()); }
+            let q4b = side.q4_block_addr(w.ptr);
             self.run("klsb_dequant", &[], [rows.div_ceil(8), 1, 1], &[
                 &w.ptr, &side.rec.addr(), &side.idx.addr(), &side.elem_base, &side.block_base,
                 &out, &(rows as u32), &(w.cols as u32), &w.scale,
+                &q4b, &side.kernel_flags(), &side.n_elems,
             ])?;
             return Ok(());
         }

@@ -1219,8 +1219,6 @@ def _klsb_decode_chunk_v4_compact(d4bits, q4flat, m_real, recbytes, starts_rel,
     if q0mode:
         if np.any(nesc < q0c):
             raise k.CodecError("KLSB v4 compact pool: escape count below q0 count")
-        if np.any(nesc != esc_count):
-            raise k.CodecError("KLSB v4 compact pool: q0 escape count mismatch")
     else:
         if np.any(nesc != esc_count):
             raise k.CodecError("KLSB v4 compact pool: bitmap escape count mismatch")
@@ -1235,6 +1233,7 @@ def _klsb_decode_chunk_v4_compact(d4bits, q4flat, m_real, recbytes, starts_rel,
         nexc = nesc - q0c
         if np.any(q0c + nexc > 256):
             raise k.CodecError("KLSB v4 compact pool: escape count > 256")
+        esc_count = nesc.copy()
         esc2 = q0m.copy()
         total_exc = int(nexc.sum())
         if total_exc:

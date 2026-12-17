@@ -1210,23 +1210,35 @@ fn wmma_arch(arch: &str) -> bool {
 }
 
 /// Host-side half of `attach_klsb`: checks the slice geometry against the sidecar entry and builds the record bytes
-/// plus the rebased u64 index that the exact kernels read. Mirrors `cuda::Gpu::attach_klsb`.
+/// plus the rebased index that the exact kernels read. Mirrors `cuda::Gpu::attach_klsb`.
 #[derive(Debug, PartialEq, Eq)]
 struct KlsbHostSide {
     rec: Vec<u8>,
     idx: Vec<u8>,
     elem_base: u64,
     block_base: u64,
+    version: u32,
+    idx_width: u8,
+    v4_bitmap_mode: bool,
+    v4_compact_pool: bool,
+    n_elems: u64,
+    q4_blocks: Option<Vec<u8>>,
 }
 
 fn klsb_host_side(ks: &crate::klsb::KlsbSlice<'_>, rows: usize, cols: usize) -> anyhow::Result<KlsbHostSide> {
-    let (block_base, nblocks) = crate::backend::klsb_slice_geometry(ks, rows, cols)?;
-    let range = ks.klsb.validated_block_range(ks.entry, block_base, nblocks)?;
+    let up = crate::expert_cache::klsb_dense_range(ks, rows, cols)?;
+    let rec_s = ks.klsb.rec_slice(ks.entry).context("klsb: record slice unavailable after validation")?;
     Ok(KlsbHostSide {
-        rec: range.rec.to_vec(),
-        idx: range.idx,
-        elem_base: ks.elem_base,
-        block_base,
+        rec: rec_s[up.rec_start..up.rec_end].to_vec(),
+        idx: up.idx.to_vec(),
+        elem_base: up.elem_base,
+        block_base: up.block_base,
+        version: up.version,
+        idx_width: up.idx_width,
+        v4_bitmap_mode: up.v4_bitmap_mode,
+        v4_compact_pool: up.v4_compact_pool,
+        n_elems: up.n_elems,
+        q4_blocks: up.q4_blocks,
     })
 }
 
@@ -1253,10 +1265,11 @@ impl Gpu {
         const NTW: usize = 8;
         const WPB: usize = 8;
         let grid = (w.rows.div_ceil(WPB) as u32, nt.div_ceil(NTW) as u32);
+        let q4b = side.q4_block_addr(w.ptr);
         launch!(self, "klsb_matvec", cfg(grid, (32 * WPB) as u32, 0),
             w.ptr, side.rec.addr(), side.idx.addr(), side.elem_base, side.block_base,
             x, x_stride as i32, nt as i32, y, y_stride as i32, w.rows as i32, w.cols as i32,
-            w.scale, act & 3);
+            w.scale, act & 3, q4b, side.kernel_flags(), side.n_elems);
         Ok(())
     }
 
@@ -1601,7 +1614,20 @@ impl Backend for Gpu {
         self.htod(&side.rec, &rec_buf, 0)?;
         let idx_buf = self.klsb_alloc(side.idx.len()).context("klsb: dense sidecar index buffer")?;
         self.htod(&side.idx, &idx_buf, 0)?;
-        gt.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base: side.elem_base, block_base: side.block_base });
+        let q4_blocks = match &side.q4_blocks {
+            Some(v) => {
+                let b = self.klsb_alloc(v.len()).context("klsb: dense aligned Q4_0 buffer")?;
+                self.htod(v, &b, 0)?;
+                Some(b)
+            }
+            None => None,
+        };
+        gt.klsb = Some(KlsbSide {
+            rec: rec_buf, idx: idx_buf, elem_base: side.elem_base, block_base: side.block_base,
+            version: side.version, idx_width: side.idx_width,
+            v4_bitmap_mode: side.v4_bitmap_mode, v4_compact_pool: side.v4_compact_pool,
+            n_elems: side.n_elems, q4_blocks,
+        });
         Ok(())
     }
 
@@ -1667,9 +1693,11 @@ impl Backend for Gpu {
             const NTW: usize = 8;
             let grid = (n_rows.div_ceil(WPB) as u32, nt.div_ceil(NTW) as u32);
             // Exact path: reads f32 x (BF16-rounded in the kernel), not the lossy pre-quantized xq.
+            let q4b = side.q4_block_addr(w.ptr);
             launch!(self, "klsb_gemv_rows", cfg(grid, (32 * WPB) as u32, 0),
                 w.ptr, side.rec.addr(), side.idx.addr(), side.elem_base, side.block_base,
-                ids, x, x_stride as i32, nt as i32, y, n_rows as i32, w.cols as i32, w.scale);
+                ids, x, x_stride as i32, nt as i32, y, n_rows as i32, w.cols as i32, w.scale,
+                q4b, side.kernel_flags(), side.n_elems);
             return Ok(());
         }
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
@@ -1703,9 +1731,9 @@ impl Backend for Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn moe_gemv_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
-                     rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
-                     y: u64, scale: f32) -> anyhow::Result<()> {
+    fn moe_gemv_klsb_mode(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
+                          rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
+                          y: u64, scale: f32, mode: u32) -> anyhow::Result<()> {
         anyhow::ensure!(ty == GgmlType::Q4_0, "klsb exact moe_gemv: weight type {} is not Q4_0", ty.name());
         if k == 0 || rows == 0 { return Ok(()); }
         anyhow::ensure!(cols % 32 == 0, "klsb exact moe_gemv: {cols} columns is not a multiple of 32");
@@ -1714,14 +1742,14 @@ impl Backend for Gpu {
         let grid = (rows.div_ceil(WPB) as u32, k as u32);
         launch!(self, "klsb_moe_gemv", cfg(grid, (32 * WPB) as u32, 0),
             w, stride as i64, rec0, idx0, ids, x, x_stride as i32, xg as i32,
-            y, rows as i32, cols as i32, scale);
+            y, rows as i32, cols as i32, scale, mode);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn klsb_gemm_grouped(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
-                         x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
-                         scale: f32, act: i32) -> anyhow::Result<()> {
+    fn klsb_gemm_grouped_mode(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+                              x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
+                              scale: f32, act: i32, mode: u32) -> anyhow::Result<()> {
         anyhow::ensure!(cols % 32 == 0, "klsb exact grouped gemm: {cols} columns is not a multiple of 32");
         anyhow::ensure!(tiles_host.len() % 4 == 0, "klsb exact grouped gemm: tile list of {} words is not a multiple of 4", tiles_host.len());
         let n_tiles = tiles_host.len() / 4;
@@ -1736,7 +1764,7 @@ impl Backend for Gpu {
         c.grid_dim.2 = n_tiles as u32;
         launch!(self, "klsb_gemm_grouped", c,
             tiles, x, x_stride as i32, xrow, y, y_stride as i32,
-            rows as i32, cols as i32, scale, act & 3);
+            rows as i32, cols as i32, scale, act & 3, mode);
         let positions: u64 = tiles_host.chunks_exact(4).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
@@ -1746,9 +1774,10 @@ impl Backend for Gpu {
         if let Some(side) = &w.klsb {
             anyhow::ensure!(w.ty == GgmlType::Q4_0, "klsb exact dequant: weight type {}", w.ty.name());
             if rows == 0 { return Ok(()); }
+            let q4b = side.q4_block_addr(w.ptr);
             launch!(self, "klsb_dequant", cfg((rows as u32, 1), 32, 0),
                 w.ptr, side.rec.addr(), side.idx.addr(), side.elem_base, side.block_base,
-                out, rows as i32, w.cols as i32, w.scale);
+                out, rows as i32, w.cols as i32, w.scale, q4b, side.kernel_flags(), side.n_elems);
             return Ok(());
         }
         launch!(self, &kname("dequant", w.ty), cfg((rows as u32, 1), 256, 0), w.ptr, out, Self::gemv_cols("dequant", w.ty, w.cols)?.0, w.scale);
@@ -2337,6 +2366,20 @@ impl Backend for Gpu {
         let xq = if crate::cuda::llama_numerics() { 0 } else { xq };
         self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1)?;
         Ok(xq)
+    }
+
+    // Tree verification kernels are not implemented for HIP: report 0 capacity/false support and reject explicitly
+    // so tree rows can never silently use causal decode attention.
+    fn tree_verify_rows(&self) -> usize { 0 }
+    fn supports_tree_verification(&self) -> bool { false }
+    fn supports_tree_attention(&self) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    fn attn_tree(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _part: u64, _step: u64,
+                 _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _xq: u64,
+                 _sink: u64, _win: usize, _prefix_rows: usize, _tree_base: usize,
+                 _prefix_logical_start: usize, _base_logical: usize,
+                 _depths: u64, _masks: u64, _words: usize, _splits: usize) -> anyhow::Result<()> {
+        anyhow::bail!("hip: tree attention is not implemented; tree verification is unsupported")
     }
 
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {

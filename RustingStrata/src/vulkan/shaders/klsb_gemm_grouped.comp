@@ -13,6 +13,7 @@ layout(push_constant) uniform P {
     uint64_t xrow_addr;
     F32 y; uint y_stride; uint rows; uint cols;
     float scale; int act;
+    uint flags;
 } p;
 
 shared float ksh[8u * 8u * 32u];
@@ -39,14 +40,16 @@ void main() {
         uint64_t row_off = uint64_t(row) * uint64_t(ng) * 18u;
         U8 rec = U8(reca);
         U64 idx = U64(idxa);
+        U8 q4b = U8(q4a);
         // The load source is always a valid buffer (x when there is no gather); selecting after the load avoids
         // branching on a null PhysicalStorageBuffer pointer, which lavapipe crashes on.
         bool gather = p.xrow_addr != 0u;
         I32 xrow = I32(gather ? p.xrow_addr : uint64_t(p.x));
+        KlsbV4Cache kc; kc.key = ~uint64_t(0);
         for (uint g = 0u; g < ng; g++) {
             U8 qb = U8(q4a + row_off + uint64_t(g) * 18u);
             uint64_t sflat = uint64_t(row) * uint64_t(p.cols) + uint64_t(g) * 32u;
-            float wv = klsb_w_lane(qb, rec, idx, sflat, 0u, 0u, lane);
+            float wv = klsb_w_lane_ext(kc, qb, rec, idx, sflat, 0u, 0u, q4b, p.flags, 0u, lane);
             uint xo = g * 32u + lane;
             [[unroll]] for (uint c = 0u; c < 8u; c++) {
                 if (c < num) {

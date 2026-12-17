@@ -23,13 +23,17 @@ specification.
   `lo` bytes for q==0 escapes are removed. A sparse exception table carries
   the rare non-q==0 out-of-window/cross-sign escapes. Records are packed as
   `exc_pos[u8] | lo_compact[i8] | pool[u16]` (or the explicit-bitmap compact
-  mode for sidecar-only conversions). `klsb_tool build` and the parent Python
+  mode for sidecar-only conversions). Entry flag bit1 selects an optional
+  deterministic compact escape-pool payload (`--compact-pool` in the Rust tool
+  and parent Python encoder; default v4 remains raw `u16` and all readers
+  auto-detect the flag). `klsb_tool build` and the parent Python
   encoder default to v4; v4 indexes choose per-tensor `u32` offsets when the
   record stream fits in 4 GiB and fall back to `u64` for tensors such as
   `per_layer_token_embd.weight`. `klsb_tool verify`/`info`, `Klsb::open`, and
-  all CPU hot paths read both v2 and v4. GPU kernels still consume v2 record
-  layouts; v4 GPU upload is rejected with context until the device kernels are
-  updated as a follow-up.
+  all CPU hot paths read both v2 and v4 (including compact-pool/bitmap
+  variants). GPU kernels still consume v2 record layouts; the host-side v4
+  upload helpers and expected GPU layout are documented in §8 as a
+  kernel-side follow-up.
 - **Experimental v3 note:** the historical v3 magnitude/bits-space prototype
   in `kaleido_accel.c` was replaced by the v2-compatible lex-delta encoder and
   the v4 q==0-aware encoder (`klsb_encode_chunk_v4`). Do not use stale v3
@@ -160,9 +164,41 @@ for local i in 0..real_in_block:
 
 The decoder hot path expands compact `lo` per 16-lane half with a 256-entry
 `pshufb` plan indexed by the two escape-mask bytes and patches escape values
-from the pool in one branchless `pshufb` (dense fallback) while skipping the
-patch entirely when a half/block has zero escapes. No per-block bitmap is
-stored in q0 mode.
+with the q12h reference one-hot `vpblendvb` loop (each set bitmap bit
+broadcasts its absolute `u16` pool entry against a one-hot 256-bit mask; no
+shuffle-plan density branch or scalar fallback); a zero-mask half skips the
+patch. No per-block bitmap is stored in q0 mode.
+
+### Compact escape-pool payload (entry flag bit1)
+
+When `field3 & 2` is set, each non-empty pool is replaced by a deterministic
+lossless split sign/high-7/low payload:
+
+```
+hdr[u24 le] = n_esc (9 bits, 1..256)
+            | width (3 bits, 0..7) << 9
+            | base_hi7 (7 bits, 0..127) << 12
+            | reserved (5 bits, 0)
+sign_bits[ceil(n_esc/8)]          // bit i = (pool[i] >> 15) & 1, LSB-first
+hi7_delta_bits[ceil(n_esc*width/8)] // delta_i = hi7_i - base_hi7, width bits LSB-first
+low_bytes[n_esc]                  // pool[i] & 0xff verbatim
+```
+
+`hi7_i = (pool[i] >> 8) & 0x7f`, `base_hi7 = min(hi7)`, and
+`width = bit_length(max(hi7) - base_hi7)` (0 when all equal); decode
+`pool[i] = (sign_i << 15) | ((base_hi7 + delta_i) << 8) | low_i`. A zero-escape
+pool emits zero payload bytes (no header). In q0 mode the pool begins at the
+fixed prefix offset `256 - n_q0`, so `n_esc` in the header recovers
+`n_exc = n_esc - n_q0`; record length is
+`(256 - n_q0) + compact_pool_len(n_esc)`. In bitmap mode `n_esc` must equal
+the bitmap popcount; pool starts at `288 - esc` and record length is
+`(288 - esc) + compact_pool_len(esc)` (0 payload bytes when `esc == 0`).
+`compact_pool_len(n, w) = 0 if n == 0 else 3 + ceil(n/8) + ceil(n*w/8) + n`.
+Validation rejects reserved bits, `n_esc` outside `1..=256`, mismatches with
+q0/bitmap counts, non-canonical/truncated payload lengths, `base_hi7 + delta >
+127`, and non-empty payloads for zero escapes. All Rust, parent Python, and C
+encoders/decoders share this exact layout; default v4 (bit1 clear) is
+unchanged and files are auto-detected from entry flags.
 
 ### Decode (v4 explicit-bitmap compact mode)
 
@@ -243,7 +279,9 @@ field0 = rec_off
 field1 = idx_off
 field2 = idx_width          (4 or 8; u32 when rec_bytes <= 0xFFFF_FFFF, else u64)
 field3 = flags              (bit0: 0 = q0-derived compact records,
-                                    1 = explicit-bitmap compact records)
+                                    1 = explicit-bitmap compact records;
+                              bit1: 0 = raw u16 escape pool,
+                                    1 = compact escape-pool payload)
 field4 = rec_bytes
 field5 = crc32 (low 32 bits)
 idx[b] = u32 or u64 byte offset of record[b] relative to rec_off
@@ -252,14 +290,20 @@ idx[b] = u32 or u64 byte offset of record[b] relative to rec_off
 Record modes (both tightly packed, descending/ascending rules as above):
 
 ```
-q0 mode:      exc_pos[n_exc] | lo[256 - n_q0 - n_exc] | pool[2*(n_q0+n_exc)]
-              record_len = 256 + n_q0 + 2*n_exc
-bitmap mode:  bmp[32] | lo[256 - esc] | pool[2*esc]
-              record_len = 288 + esc
+q0 mode:      exc_pos[n_exc] | lo[256 - n_q0 - n_exc] | pool
+              raw pool:      u16[n_q0+n_exc];  record_len = 256 + n_q0 + 2*n_exc
+              compact pool:  compact_pool(n_q0+n_exc); record_len = (256 - n_q0) + plen
+bitmap mode:  bmp[32] | lo[256 - esc] | pool
+              raw pool:      u16[esc];         record_len = 288 + esc
+              compact pool:  compact_pool(esc); record_len = (288 - esc) + plen
 ```
 
-`n_q0` is derived from Q4 q nibbles == 0 over real elements; `n_exc` is
-recovered from the record length and `n_q0`. The record stream must be
+`plen` is the compact payload length from the decode section above (0 for
+empty pools). `n_q0` is derived from Q4 q nibbles == 0 over real elements;
+raw-pool `n_exc` is recovered from the record length and `n_q0`, while
+compact-pool `n_exc = n_esc - n_q0` comes from the 3-byte pool header. Compact
+and raw records share the same prefix before the pool (`256 - n_q0` in q0
+mode, `288 - esc` in bitmap mode). The record stream must be
 contiguous (`idx[0] == 0`, `idx[b+1] == idx[b] + record_len(b)`, final end ==
 `rec_bytes`). For typical weights `n_q0 ≈ 8.67%` of elements, `n_exc` is
 negligible (~tens of elements model-wide), giving about **278 B/block** vs
@@ -268,8 +312,9 @@ the index drops from 8 to 4 B/block (-11% slot), while tensors whose stream
 exceeds 4 GiB (`per_layer_token_embd.weight`) stay on `u64` per-tensor.
 `klsb_tool build`/parent encoder write q0 mode; `klsb_tool convert` writes
 bitmap mode (it has only the old sidecar, not Q4) and keeps `--v2` for the
-historical v1->v2 rewrite. Alignment/order rules use `idx_off + idx_width *
-n_blocks` for the next tensor cursor.
+historical v1->v2 rewrite. `--compact-pool` opts into flag bit1 for q0 build
+or bitmap convert. Alignment/order rules use `idx_off + idx_width * n_blocks`
+for the next tensor cursor.
 
 ### v2 data layout (legacy, fully readable)
 
@@ -309,8 +354,15 @@ block as validated in an atomic per-entry bitset so repeated decode/dot calls
 skip repeated popcount/bounds work; v4 records are validated against the Q4
 q==0 derivation (or bitmap framing in bitmap mode) and panics with
 tensor/block/offset context on malformed data instead of falling back to zero
-reconstruction. GPU host uploads still validate v2 blocks for the exact range
-they slice; v4 GPU upload returns an explicit unsupported error for now.
+reconstruction. Host upload helpers (`Klsb::validated_block_range`,
+`validated_block_range_with`, `validated_block_range_q4`,
+`validated_block_spans`, `validated_block_record`, `KlsbSlice::block_geometry`
+/ `Klsb::slice_geometry`) validate v2 and v4 q0/bitmap/compact-pool records
+and can rebuild the rebased per-block index at u32 or u64 width (u32 only for
+v4 and only when every rebased offset fits); v2 and v4 q0-mode record
+validation require the paired Q4_0 slice for q0 records. The existing GPU
+backends are not yet wired to the v4 helpers and still upload v2 layouts (see
+§8).
 `Klsb::validate_deep_against` / `KLSB_FULL_VALIDATE=1` (about 106 s cold on the
 73.8 GB v2 sidecar; optional) streams every index/record framing, and
 `klsb_tool verify` streams full verification for both v2 and v4 (including
@@ -441,6 +493,17 @@ kept as the format's design baseline.
   `per_layer_token_embd.weight` falls back to `u64`) gives ~**-11 % slot** on
   ordinary tensors. Byte-estimate on the reference model: ~60–62 GB records +
   ~0.6–0.9 GB mixed index vs 73.8 GB v2, before alignment.
+- Compact escape pool (v4 flag bit1, `--compact-pool`), measured on real slice
+  `blk.0.ssm_beta_alpha.weight` (131,072 elems, 512 blocks, 23,817 escapes,
+  raw pool 47,634 B): compact pool **36,190 B (-24.0 % pool)**, q0 record
+  stream 154,907 → **143,463 B (-7.4 %)**, sidecar 157,216 → **145,768 B
+  (-7.3 %)** vs raw v4 and 181,832 B v2 (**-19.8 %**). Rust-tool and parent
+  Python compact outputs were byte-identical (SHA-256 match) on this slice and
+  each verified the other's file exact; C vs numpy compact encoder outputs are
+  byte-identical. Recommendation: keep default v4 raw for maximum decode
+  simplicity, opt into bit1 when record bytes matter; compact decode costs a
+  per-block pool split (~n*10 integer ops) and decodes into a u16 scratch
+  before the same branchless escape patch.
 - v2 sidecar as converted: **73,785,183,640 B** (1.33 B/elem including `u64`
   index and alignment padding). Header totals from the RustingStrata tooling
   validation: rec 72,050,896,014 B + idx 1,734,227,968 B.
@@ -497,13 +560,22 @@ and v4.
   present. x86_64 has AVX2 fast paths (split-byte anchor LUT, cached record
   reconstruction, fused decode-and-dot, BF16 activation rounding) with scalar
   fallbacks; other targets use the scalar path. v4 has AVX2 reconstruction and
-  fused-dot paths using a 256-entry compact-`lo` shuffle plan plus the same
-  escape patch LUT, and a direct `Klsb::reconstruct_bf16_into` API that writes
-  BF16 `u16` bits without an intermediate f32 row. v2 per-block validation is
-  cached in an atomic bitset after first exact validation so repeated token
-  decode/dot calls skip redundant bounds/popcount framing work; escape
-  patching is skipped for zero-popcount halves. Mixed layers work: tensors
-  without a sidecar entry keep the ordinary kernels.
+  fused-dot paths using a 256-entry compact-`lo` shuffle plan plus the q12h
+  reference one-hot `vpblendvb` escape patch, and a direct
+  `Klsb::reconstruct_bf16_into` API that writes BF16 `u16` bits without an
+  intermediate f32 row. Records, Q4 groups, and index entries are prefetched
+  32 blocks ahead (`_mm_prefetch`). Aligned fused-dot kernels detect a
+  provably-safe plain path per block (all Q4 scales normal finite ≥ `0x0400`,
+  escape pool values zero or normal finite ≥ `0x0100`, activations zero or
+  normal finite ≥ `2^-109` so products cannot be subnormal/NaN) and run plain
+  `mul_ps`/`add_ps`; zero/subnormal/Inf/NaN scales, escapes, or activations
+  fall back to the existing exact `accum8_safe_avx2`/`accum16_safe_avx512`
+  path, preserving bit-exact subnormal/sign/NaN behavior (tested fast vs safe
+  vs scalar for v2/v4 normal, subnormal-escape, and zero-scale blocks). v2
+  per-block validation is cached in an atomic bitset after first exact
+  validation so repeated token decode/dot calls skip redundant
+  bounds/popcount framing work. Mixed layers work: tensors without a sidecar
+  entry keep the ordinary kernels.
 - **Sidecar mmap policy:** `Klsb::open` maps the sidecar read-only, advises
   Linux mappings with `madvise` huge-page/random/dont-dump hints (no-op on
   other platforms), and registers the mapping bytes with
@@ -515,9 +587,28 @@ and v4.
   slice boundaries must align to Q4_0 rows.
 - **CUDA/HIP/Vulkan** (`src/cuda/kernels.cu`, `cuda/mod.rs`, `hip/mod.rs`,
   `vulkan/mod.rs`, `vulkan/shaders/klsb*.comp`, `expert_cache.rs`,
-  `gpu_model.rs`, `gpu_model/prefill.rs`): current kernels consume v2 record
-  layouts; `validated_block_range` returns a clear unsupported error for v4
-  entries until the GPU v4 kernels land as a follow-up. v2: `klsb_matvec` for
+  `gpu_model.rs`, `gpu_model/prefill.rs`): current kernels still consume v2
+  record layouts, and the GPU backends are not yet wired to the new v4 host
+  helpers. The host-side helpers now accept v4 so the kernel-side follow-up
+  can consume q0/bitmap/compact-pool records and mixed u32/u64 indexes:
+  `Klsb::validated_block_range_with` / `validated_block_range_q4` validate a
+  block range (passing the paired Q4_0 slice for q0 mode), return the record
+  slice/bounds (`rec_start`, `rec_end`, `rec`), original `idx_width`,
+  `out_idx_width`, version/mode flags, and a rebased index rebuilt at u32 or
+  u64 width; `validated_block_spans` / `validated_block_record` expose
+  per-block record offsets and borrowed slices; `Klsb::slice_geometry` /
+  `KlsbSlice::block_geometry` compute dense slice `(block_base, block_count)`
+  for both versions. **Expected v4 device layout:** each device row's blocks
+  are located by the uploaded rebased index of width `out_idx_width` (u32 or
+  u64) into the uploaded record stream; q0 mode derives the base escape mask
+  from Q4 nibbles `qn==8` and reads `exc_pos[n_exc] | lo[256-n_q0-n_exc] |
+  pool`, bitmap mode reads `bmp[32] | lo[256-esc] | pool`, and compact-pool
+  (flag bit1) decodes the 3-byte header plus sign/hi7/low planes into u16 pool
+  words before applying the same bits-space `anchor + ((delta^mask)-mask)` and
+  escape patch as CPU. Record bounds/spans are per-block variable-length, not
+  fixed 288-byte frames; device kernels must use the uploaded index (and
+  `KlsbBlockRange.version/idx_width/v4_*` metadata) to distinguish layouts.
+  v2: `klsb_matvec` for
   dense GEMV/GEMM (`act` 0/1/2), `klsb_gemv_rows` for indexed/shortlist rows,
   `klsb_moe_gemv`
   for expert decode (slot-addressed with per-slot sidecar index and record

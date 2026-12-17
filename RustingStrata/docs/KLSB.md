@@ -76,25 +76,37 @@ on the development machine; it is not run by default.
   (expert decode, slot-addressed with per-slot sidecar index and record
   sections in the expert pools), `klsb_gemm_grouped` (exact grouped MoE
   prefill), `klsb_dequant`. Dense sidecar buffers are uploaded per tensor
-  (mapped host fallback if VRAM/margin refuses them). Sidecar-backed dense
+  (mapped host fallback if VRAM/margin refuses them); unaligned v4 q0 dense
+  uploads carry a block-aligned Q4_0 auxiliary buffer. Sidecar-backed dense
   SwiGLU writes f32 activations instead of quantized ones. `STRATA_MAP_EXPERTS`
   is disabled for KLSB (the Q4/record/index mapping needs a sidecar mapping
   registration API); `--host-share` has a KLSB exact pinned-staging path
-  (`STRATA_KLSB_HOST_SHARE` / `STRATA_KLSB_HOST_SHARE_MB`). GPU kernels still
-  consume v2 record layouts; v4 GPU parity remains pending. CUDA/HIP compile
-  the KLSB kernels from `kernels.cu` (`STRATA_HIP` guards); Vulkan uses dedicated
-  GLSL compute shaders with `NoContraction` and committed SPIR-V. HIP runtime
-  is not exercised on NVIDIA-only machines. Vulkan exact kernels are validated
-  bit-exactly on NVIDIA Vulkan and, as a second implementation, on Mesa
-  lavapipe (llvmpipe CPU, Mesa 26.3.2) with `STRATA_VK_ALLOW_CPU=1` and
-  `LP_NATIVE_VECTOR_WIDTH=1024` (subgroup size 32; the default 256-bit
-  llvmpipe config reports subgroup size 8 and is rejected like any other
-  non-32/64 device; SwiftShader reports subgroup size 4). lavapipe validation
-  exposed two driver-sensitive shader issues now fixed: `klsb_gemm_grouped`
-  avoids a null `PhysicalStorageBuffer` pointer path when `xrow` is absent,
-  and `klsb_dequant` processes 8 rows per 256-thread workgroup instead of a
-  32/64-thread workgroup, which intermittently crashed llvmpipe. AMD/Intel
-  hardware driver behavior remains untested.
+  (`STRATA_KLSB_HOST_SHARE` / `STRATA_KLSB_HOST_SHARE_MB`).
+- **GPU v4 support (completed)**: CUDA/HIP kernels consume v4 records across
+  q0-aware compact records, explicit-bitmap records, raw and compact escape
+  pools, and per-tensor `u32`/`u64` index widths in `klsb_unpack`,
+  `klsb_matvec`, `klsb_moe_gemv`, `klsb_gemv_rows`, `klsb_dequant`,
+  `klsb_gemm_grouped` and the host-share kernel. Vulkan GLSL shaders, shared
+  `klsb.glsl`, push constants and committed SPIR-V were updated for the same
+  v4 modes and regenerated with the pinned `glslc`. Host-side upload validation
+  uses `validated_block_range_with(Some(q4))`, including the q0 sentinel and
+  the native index width, before any device copy. CUDA/HIP compile the KLSB
+  kernels from `kernels.cu` (`STRATA_HIP` guards); Vulkan uses dedicated GLSL
+  compute shaders with `NoContraction` and committed SPIR-V. Vulkan exact
+  kernels were validated bit-exactly on NVIDIA Vulkan and, as a second
+  implementation, on Mesa lavapipe (llvmpipe CPU, Mesa 26.3.2) with
+  `STRATA_VK_ALLOW_CPU=1` and `LP_NATIVE_VECTOR_WIDTH=1024` (subgroup size 32;
+  the default 256-bit llvmpipe config reports subgroup size 8 and is rejected
+  like any other non-32/64 device; SwiftShader reports subgroup size 4).
+  lavapipe validation exposed two driver-sensitive shader issues now fixed:
+  `klsb_gemm_grouped` avoids a null `PhysicalStorageBuffer` pointer path when
+  `xrow` is absent, and `klsb_dequant` processes 8 rows per 256-thread
+  workgroup instead of a 32/64-thread workgroup, which intermittently crashed
+  llvmpipe. Current limitations: HIP runtime is unvalidated (no ROCm device on
+  the development machine), KLSB host-share is unavailable on Vulkan, and the
+  lavapipe ICD is not present on the current machine, so lavapipe was not
+  re-run in this validation pass. AMD/Intel hardware driver behavior remains
+  untested.
 - Non-CUDA/HIP/Vulkan backends fall back to the ordinary Q4_0 kernels and warn
   once when a KLSB sidecar is attached.
 
@@ -296,6 +308,26 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
   with inline SwiGLU, multi-token row reuse, direct cached `u16` reconstruct,
   and deferred/bypass admission are wired; `--no-fused` forces the two-pass
   path.
+- **Wave 2c q12h CPU hot-loop parity**: v4 decode patches escapes with a
+  branchless one-hot `vpblendvb` against broadcast absolute pool entries
+  (16-bit lanes), prefetches 32 blocks ahead across Q4/record/index streams,
+  uses a row/block-level plain `mul_ps`/`add_ps` fast path when values are
+  ordinary (subnormal/tiny/zero-scale/NaN cases keep the exact safe
+  accumulator), and adds a runtime-gated AVX-512 v4 dot (same per-lane order
+  as AVX2; AVX-512 NaN-payload caveat applies). Reported `klsb` tests:
+  **60 pass / 3 ignored**.
+- **GPU-ready v4 host helpers**: `validated_block_range*`
+  (`validated_block_range_q4` for q0-mode records), span/record geometry
+  helpers, and rebased `u32`/`u64` index emission prepare v2/v4 ranges for
+  upload with context-rich validation before any device copy. GPU uploads use
+  `validated_block_range_with(Some(q4))` with the q0 sentinel and native index
+  width; CUDA/HIP/Vulkan kernels now consume these v4 paths (see below).
+- **Optional exact compact pool (`--compact-pool`, v4 flag bit1)**: compresses
+  the v4 escape pool losslessly; default v4 stays raw. On the measured real
+  slice: pool **-24.0%** (47,634 -> 36,190 B), q0 record stream **-7.4%**
+  (154,907 -> 143,463 B), sidecar **145,768 B** vs raw v4 **157,216 B** vs v2
+  **181,832 B** (-7.3% vs raw v4, -19.8% vs v2); tool/Python/C byte parity and
+  `verify` reported 0 mismatches.
 
 ### GPU exact path (Wave 2b follow-up, CUDA/HIP/Vulkan)
 
@@ -342,7 +374,8 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
   512 MiB), registers it with the device, and runs the exact
   `klsb_moe_gemv_host` kernel over Q4 + pinned sidecar streams in place over
   PCIe. Layers whose sidecar is not staged or whose budget is exhausted stay
-  on the CPU exact worker. Currently v2 8-byte index only.
+  on the CPU exact worker. Supports v2 and v4 (q0/bitmap/raw+compact pool with
+  `u32`/`u64` index) on CUDA/HIP; unavailable on Vulkan.
 - **Adaptive cache thresholds / prefetch**: swap promotion uses
   `swap_wins(hot, cold, ratio, bias)` with `STRATA_ADAPT_RATIO` (default 1.2)
   and `STRATA_ADAPT_BIAS` (default 1.0); `STRATA_ADAPT_PREFETCH=0` disables
@@ -361,9 +394,15 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
   needs a sidecar-mapping registration API; until then KLSB logs that
   `STRATA_MAP_EXPERTS` is ignored and uses device pools (or host-share
   staging).
-- **Known remaining GPU gap**: GPU kernels still consume v2 record layouts;
-  v4 q0/compact-pool GPU upload and kernels (CUDA/HIP/Vulkan grouped prefill)
-  remain pending. HIP runtime is not exercised on NVIDIA-only machines.
+- **GPU v4 (completed)**: CUDA/HIP/Vulkan kernels now consume v4 q0/bitmap
+  records, raw and compact pools, and mixed `u32`/`u64` index widths across
+  unpack/matvec/MoE/gemv_rows/dequant/grouped prefill/host-share; Vulkan GLSL,
+  push constants and committed SPIR-V were regenerated with the pinned
+  `glslc`. Upload validation uses `validated_block_range_with(Some(q4))` with
+  sentinel index/native index widths, and dense unaligned Q4 tensors carry a
+  block-aligned aux buffer. Limitations: HIP runtime is unvalidated (no ROCm
+  device), Vulkan host-share is unavailable, and the lavapipe ICD is not
+  present on the current machine.
 
 ### KLSB v4 summary
 
@@ -380,11 +419,17 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
   keeps v1->v2); `verify`/`info` accept v2 and v4 (including bitmap mode and
   compact pool).
 - **Measured real slice**: v4 record size is 12.7% smaller and GPU slot size
-  13.5% smaller on the measured slice than v2. CPU hot paths read v2 and v4
-  bit-identically; GPU v4 support is still pending (see above).
-- **Status**: v4 core is implemented; resumed follow-up work (q12h CPU hot-loop
-  parity, host-helper, compact-pool refinements) is still in progress. Format
-  details: [KLSB_FORMAT.md](KLSB_FORMAT.md).
+  13.5% smaller on the measured slice than v2. Optional exact `--compact-pool`
+  cuts the pool 24.0% and q0 records 7.4%, giving a 145,768 B sidecar vs
+  157,216 B raw v4 and 181,832 B v2. CPU hot paths read v2 and v4
+  bit-identically; GPU v4 support is completed across CUDA/HIP/Vulkan (see
+  above).
+- **Status**: v4 core, the Wave 2c CPU follow-up (q12h hot-loop parity,
+  GPU-ready host helpers, exact compact pool) and Wave 2c-GPU-v4
+  (CUDA/HIP/Vulkan v4 kernels, Vulkan SPIR-V regenerated) are implemented.
+  Real-model post-change benchmarks remain pending final integration (see
+  [BENCHMARKS.md](BENCHMARKS.md)). Format details:
+  [KLSB_FORMAT.md](KLSB_FORMAT.md).
 
 ### Comparing with Unsloth
 
@@ -459,8 +504,12 @@ cargo test --test backend
 Reported Wave 2b/CPU implementation results (RTX 4070 SUPER, isolated copy;
 **not re-run in this documentation sync**): `klsb` 46 passed / 3 ignored,
 `expert_cache` 13, `prefill` 13, `backend` 17 passed / 1 ignored,
-`gpu_model` 23, `host_share` 3. A transient CUDA WIP state can make
-CUDA-filtered KLSB tests fail; re-verify after CUDA edits settle.
+`gpu_model` 23, `host_share` 3. Wave 2c follow-up reported `klsb` 60 passed /
+3 ignored; tool/Python/C byte parity and `verify` reported 0 mismatches for
+v4/compact-pool. Reported Wave 2c-GPU-v4 results: `backend` **20 passed / 1
+ignored** (CUDA + Vulkan, including `spirv_is_fresh`), `klsb` **54 passed / 3
+ignored**, `expert_cache` **14**, `prefill` **14**. A transient CUDA WIP state
+can make CUDA-filtered KLSB tests fail; re-verify after CUDA edits settle.
 
 Vulkan exact-path checks:
 
@@ -485,9 +534,12 @@ cargo test --test backend vulkan_klsb -- --nocapture --test-threads=1
 (`STRATA_VK_ALLOW_CPU=1` also bypasses CUDA UUID device pairing so device 0 is
 the software device, and treats the CPU device's unified memory like an iGPU
 heap. C:/msys64/ucrt64/bin must be on PATH for lavapipe's DLLs; keep the pinned
-`glslc` first on PATH when also running `spirv_is_fresh`.) All three Vulkan
-KLSB tests pass bit-identically on NVIDIA and lavapipe, including repeated runs
-(10/10 each).
+`glslc` first on PATH when also running `spirv_is_fresh`.) In the earlier
+lavapipe validation all three Vulkan KLSB tests passed bit-identically on
+NVIDIA and lavapipe, including repeated runs (10/10 each); the lavapipe ICD is
+not present on the current machine, so the Wave 2c-GPU-v4 pass validated
+Vulkan on NVIDIA only. `spirv_is_fresh` is included in the reported `backend`
+20 passed / 1 ignored result.
 
 Avoid unfiltered `cargo test --lib`: pre-existing CUDA/NVRTC/GPU tests are slow
 (a full NVRTC source compile test can take minutes).
@@ -523,13 +575,14 @@ if feature detection is false.)
   8 B per 256 elements of index, so fewer experts fit in VRAM.
 - Expert matrices need a positive multiple of 256 elements.
 - Exact CPU path: on x86_64 it uses AVX2 fast paths (split anchor LUT,
-  branchless escape gather, fused decode-and-dot, batched multi-token fused
-  helpers, subnormal-safe accumulation, BF16 activation rounding, 32-block
-  prefetch) with scalar fallbacks, and a runtime-gated AVX-512 path
+  branchless one-hot `vpblendvb` escape patch, fused decode-and-dot, batched
+  multi-token fused helpers, plain fast path with subnormal-safe fallback,
+  BF16 activation rounding, 32-block prefetch over Q4/record/index) with scalar
+  fallbacks, and a runtime-gated AVX-512 path including the v4 dot
   (AVX2/AVX-512 bit-parity exercised under Intel SDE on this non-AVX-512
-  host). Other targets use scalar. No RustingStrata speed numbers are claimed
-  here; parent C/llama.cpp measurements are attributed in
-  [KLSB_FORMAT.md](KLSB_FORMAT.md) §6.
+  host; existing NaN-payload caveat applies). Other targets use scalar. No
+  RustingStrata speed numbers are claimed here; parent C/llama.cpp
+  measurements are attributed in [KLSB_FORMAT.md](KLSB_FORMAT.md) §6.
 - KLSB routed-expert prefill runs on GPU with the exact grouped kernel when
   `supports_klsb_grouped()` holds (CUDA/HIP/Vulkan); mixed sidecar layers,
   grouped backends not supporting it, or low-VRAM cases fall back to the CPU
@@ -559,7 +612,9 @@ if feature detection is false.)
   for the legacy v2 layout. The parent `kaleido_accel.c` currently contains
   experimental v3 magnitude/bits-space delta code; its artifacts are not
   accepted by RustingStrata. Convert v1 sidecars with `klsb_tool convert`.
-  GPU kernels still consume v2 layouts; v4 GPU parity is pending.
+  GPU kernels support v2 and v4 layouts on CUDA/HIP/Vulkan; HIP runtime is
+  unvalidated (no ROCm device on the development machine), Vulkan host-share
+  is unavailable, and the lavapipe ICD is not present on the current machine.
 - Alternate forward engines that upload `GpuTensor` outside `GpuModel`
   (DeepSeek/Inkling/Vision helpers) do not attach dense sidecars.
 

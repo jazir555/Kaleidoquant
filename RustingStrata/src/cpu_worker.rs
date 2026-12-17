@@ -82,14 +82,20 @@ pub fn tail_skip_report() -> Option<String> {
     (picks > 0).then(|| format!("tail skip: {dropped} of {picks} CPU expert picks dropped ({:.1}%)", 100.0 * dropped as f64 / picks as f64))
 }
 
-/// Per layer: ids, weights and slots for up to TMAX tokens of `k` entries (token t at t * k; the three arrays are
-/// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`.
-pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize }
+/// Per layer: ids, weights and slots for up to `ntok` tokens of `k` entries (token t at t * k; the three arrays are
+/// each NTOK * k long), then `ntok` activations of `n` floats at `h` and `ntok` results at `y`.
+pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize, pub ntok: usize }
 
 impl Mailbox {
     pub fn new(k: usize, n: usize) -> Mailbox {
-        let h = (IDS + 3 * TMAX * k).next_multiple_of(16);
-        Mailbox { k, n, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
+        Self::with_capacity(k, n, TMAX)
+    }
+
+    /// Mailbox sized for a request of up to `ntok` tokens (tree verification can request more rows than `TMAX`).
+    pub fn with_capacity(k: usize, n: usize, ntok: usize) -> Mailbox {
+        let ntok = ntok.max(1);
+        let h = (IDS + 3 * ntok * k).next_multiple_of(16);
+        Mailbox { k, n, h, y: h + ntok * n, stride: (h + 2 * ntok * n).next_multiple_of(16), ntok }
     }
 }
 
@@ -110,8 +116,15 @@ pub struct CpuWorker {
 impl CpuWorker {
     /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
     pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
+        Self::new_with_capacity(m, gpu, moe_layers, TMAX)
+    }
+
+    /// `new` with mailbox and CPU scratch capacity for up to `ntok_max` tokens per request (chain verify
+    /// keeps `TMAX`; CUDA tree verification sizes this to its configured tree row capacity).
+    pub fn new_with_capacity(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>, ntok_max: usize) -> anyhow::Result<CpuWorker> {
+        let ntok_max = ntok_max.max(1);
         let c = &m.cfg;
-        let layout = Mailbox::new(c.n_expert_used, c.n_embd);
+        let layout = Mailbox::with_capacity(c.n_expert_used, c.n_embd, ntok_max);
         let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
@@ -120,7 +133,7 @@ impl CpuWorker {
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn) = (stop.clone(), busy_ns.clone());
         let mp = m as *const Model as usize;
-        let lay = Mailbox::new(c.n_expert_used, c.n_embd);
+        let lay = Mailbox::with_capacity(c.n_expert_used, c.n_embd, ntok_max);
         let layers = moe_layers.clone();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
@@ -153,9 +166,9 @@ impl CpuWorker {
             let mut selected = Vec::new();
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
-            let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(TMAX);
-            let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(TMAX);
-            let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);
+            let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(ntok_max);
+            let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(ntok_max);
+            let mut multi_rows: Vec<usize> = Vec::with_capacity(ntok_max);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
@@ -178,7 +191,7 @@ impl CpuWorker {
                     fence(Ordering::SeqCst);
                     let t0 = Instant::now();
                     let rd = |o: usize| unsafe { at(o).read_volatile() };
-                    let nt = (rd(NTOK) as usize).clamp(1, TMAX);
+                    let nt = (rd(NTOK) as usize).clamp(1, lay.ntok);
                     let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
                     // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
                     // uncached read (~130 us for one activation).
@@ -294,7 +307,7 @@ impl CpuWorker {
     pub fn routing(&self, il: usize) -> Vec<(i32, f32, i32)> {
         let b = il * self.layout.stride;
         let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
-        let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
+        let k = self.layout.k * (rd(NTOK) as usize).clamp(1, self.layout.ntok);
         // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
         let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
         unsafe { read_wc((self.host as *const u32).add(b + IDS), &mut v) };

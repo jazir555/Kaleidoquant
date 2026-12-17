@@ -984,6 +984,183 @@ impl PeftAdapter {
     }
 }
 
+impl PeftAdapterTensor {
+    /// Decode this float factor tensor to row-major f32 under the safetensors dtype contract. Non-float
+    /// dtypes and byte lengths that do not match `shape` fail closed.
+    pub fn to_f32_vec(&self) -> SoloSpecResult<Vec<f32>> {
+        let n = self.shape.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or_else(|| {
+            SoloSpecError::InvalidAdapter(format!("{}: shape overflow", self.source_key))
+        })?;
+        let need = n.checked_mul(self.dtype.element_size()).ok_or_else(|| {
+            SoloSpecError::InvalidAdapter(format!("{}: byte size overflow", self.source_key))
+        })?;
+        if self.data.len() != need {
+            return Err(SoloSpecError::InvalidAdapter(format!(
+                "{}: {} data bytes do not match shape {:?} x {} ({need} bytes)",
+                self.source_key, self.data.len(), self.shape, self.dtype.name()
+            )));
+        }
+        let mut out = Vec::with_capacity(n);
+        match self.dtype {
+            SafeDtype::F16 => {
+                for c in self.data.chunks_exact(2) {
+                    out.push(half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32());
+                }
+            }
+            SafeDtype::BF16 => {
+                for c in self.data.chunks_exact(2) {
+                    out.push(bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32());
+                }
+            }
+            SafeDtype::F32 => {
+                for c in self.data.chunks_exact(4) {
+                    out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+            }
+            SafeDtype::F64 => {
+                for c in self.data.chunks_exact(8) {
+                    let bits = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                    out.push(f64::from_bits(bits) as f32);
+                }
+            }
+            other => {
+                return Err(SoloSpecError::UnsupportedDtype {
+                    name: self.source_key.clone(),
+                    dtype: other.name().to_string(),
+                });
+            }
+        }
+        if out.iter().any(|v| !v.is_finite()) {
+            return Err(SoloSpecError::InvalidAdapter(format!(
+                "{}: non-finite value in adapter factor",
+                self.source_key
+            )));
+        }
+        Ok(out)
+    }
+}
+
+/// One bound dense SoloSpec LoRA factor pair: `gguf_module` (e.g. `attn_q`, `ssm_beta`, `ffn_down`)
+/// at `layer`, with row-major A `rank x in_dim` and B `out_dim x rank` and `scale = alpha / rank`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftLoraFactor {
+    pub layer: usize,
+    pub gguf_module: String,
+    pub gguf_tensor: String,
+    pub rank: usize,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub scale: f32,
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+/// Non-baked draft-lane adapter: decodes the PEFT factor tensors and maps them to GGUF projection names.
+/// The verifier/base model never reads this structure; only the draft forward applies its deltas.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DraftLora {
+    pub factors: Vec<DraftLoraFactor>,
+}
+
+impl DraftLora {
+    pub fn from_peft(adapter: &PeftAdapter) -> SoloSpecResult<Self> {
+        let cfg = adapter.config();
+        let rank = cfg.rank;
+        let scale = (cfg.alpha / rank as f64) as f32;
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(SoloSpecError::InvalidAdapter(format!(
+                "adapter alpha/rank scale {} is not finite positive",
+                scale
+            )));
+        }
+        let mut factors: Vec<DraftLoraFactor> = Vec::new();
+        let mut pending: BTreeMap<(usize, String), (Option<&PeftAdapterTensor>, Option<&PeftAdapterTensor>)> = BTreeMap::new();
+        for t in adapter.tensors() {
+            if t.shape.len() != 2 || t.shape[0] == 0 || t.shape[1] == 0 {
+                return Err(SoloSpecError::InvalidAdapter(format!(
+                    "{}: LoRA factor must be 2-D with positive dimensions, got {:?}",
+                    t.source_key, t.shape
+                )));
+            }
+            let slot = pending.entry((t.layer, t.gguf_module.clone())).or_insert((None, None));
+            let dst = match t.role {
+                LoraRole::A => &mut slot.0,
+                LoraRole::B => &mut slot.1,
+            };
+            if dst.is_some() {
+                return Err(SoloSpecError::InvalidAdapter(format!(
+                    "duplicate {} for layer {} {}",
+                    t.role.name(),
+                    t.layer,
+                    t.gguf_module
+                )));
+            }
+            *dst = Some(t);
+        }
+        for ((layer, gguf_module), (a, b)) in pending {
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(SoloSpecError::InvalidAdapter(format!(
+                    "layer {layer} {gguf_module} is missing {}",
+                    if a.is_none() { "lora_A" } else { "lora_B" }
+                )));
+            };
+            if a.dtype != b.dtype {
+                return Err(SoloSpecError::InvalidAdapter(format!(
+                    "layer {layer} {gguf_module} has mismatched LoRA dtypes"
+                )));
+            }
+            if a.shape[0] != rank || b.shape[1] != rank {
+                return Err(SoloSpecError::ShapeMismatch {
+                    name: format!("layer {layer} {gguf_module} LoRA rank"),
+                    expected: vec![rank],
+                    got: vec![a.shape[0].min(b.shape[1]), a.shape[0].max(b.shape[1])],
+                });
+            }
+            let (in_dim, out_dim) = (a.shape[1], b.shape[0]);
+            let a_flat = a.to_f32_vec()?;
+            let b_flat = b.to_f32_vec()?;
+            if a_flat.len() != rank * in_dim || b_flat.len() != out_dim * rank {
+                return Err(SoloSpecError::ShapeMismatch {
+                    name: format!("layer {layer} {gguf_module} LoRA factor"),
+                    expected: vec![rank, in_dim, out_dim],
+                    got: vec![a_flat.len(), b_flat.len()],
+                });
+            }
+            factors.push(DraftLoraFactor {
+                layer,
+                gguf_module,
+                gguf_tensor: a.gguf_tensor.clone(),
+                rank,
+                in_dim,
+                out_dim,
+                scale,
+                a: a_flat,
+                b: b_flat,
+            });
+        }
+        if factors.is_empty() {
+            return Err(SoloSpecError::InvalidAdapter(
+                "adapter contains no LoRA factors".into(),
+            ));
+        }
+        Ok(DraftLora { factors })
+    }
+
+    pub fn factor(&self, layer: usize, gguf_module: &str) -> Option<&DraftLoraFactor> {
+        self.factors
+            .iter()
+            .find(|f| f.layer == layer && f.gguf_module == gguf_module)
+    }
+
+    pub fn len(&self) -> usize {
+        self.factors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.factors.is_empty()
+    }
+}
+
 fn parse_lora_key(key: &str) -> SoloSpecResult<(String, LoraRole)> {
     for (marker, role) in [(".lora_A", LoraRole::A), (".lora_B", LoraRole::B)] {
         if let Some(pos) = key.find(marker) {
@@ -2370,6 +2547,234 @@ impl SoloSpecTree {
         }
         DraftTree::from_raw_nodes(nodes)
     }
+
+    /// Budgeted [`VerificationPlan`] for this SoloSpec tree expressed through the shared TreeGraft types.
+    pub fn to_verification_plan(
+        &self,
+        source: crate::spec_tree::SourceId,
+        kind: crate::spec_tree::DraftSourceKind,
+        step: u64,
+        budget: usize,
+    ) -> Result<crate::spec_tree::VerificationPlan, crate::spec_tree::TreeError> {
+        let tree = self.to_draft_tree(source, kind, step)?;
+        crate::spec_tree::try_build_verification_plan(&tree, budget)
+    }
+
+    /// Root-inclusive runtime layout for GPU/CPU tree verification. The requested row count is
+    /// the full tree size and is clamped to `runtime_capacity_rows` by the shared layout builder.
+    pub fn to_layout(
+        &self,
+        source: crate::spec_tree::SourceId,
+        kind: crate::spec_tree::DraftSourceKind,
+        step: u64,
+        runtime_capacity_rows: usize,
+    ) -> Result<crate::spec_tree::TreeVerificationLayout, crate::spec_tree::TreeError> {
+        let tree = self.to_draft_tree(source, kind, step)?;
+        if runtime_capacity_rows == 0 {
+            return Err(crate::spec_tree::TreeError::InvalidPlan(
+                "tree verification runtime capacity is 0".into(),
+            ));
+        }
+        let requested = tree.len().min(runtime_capacity_rows);
+        crate::spec_tree::TreeVerificationLayout::from_tree_with_capacity(
+            &tree,
+            self.root_token,
+            requested.max(1),
+            runtime_capacity_rows,
+        )
+    }
+}
+
+/// Free-function conversion: SoloSpec tree -> shared [`DraftTree`](crate::spec_tree::DraftTree).
+pub fn solospec_tree_to_draft_tree(
+    tree: &SoloSpecTree,
+    source: crate::spec_tree::SourceId,
+    kind: crate::spec_tree::DraftSourceKind,
+    step: u64,
+) -> Result<crate::spec_tree::DraftTree, crate::spec_tree::TreeError> {
+    tree.to_draft_tree(source, kind, step)
+}
+
+/// Free-function conversion: SoloSpec tree -> root-inclusive
+/// [`TreeVerificationLayout`](crate::spec_tree::TreeVerificationLayout) clamped to a runtime row capacity.
+pub fn solospec_tree_to_layout(
+    tree: &SoloSpecTree,
+    source: crate::spec_tree::SourceId,
+    kind: crate::spec_tree::DraftSourceKind,
+    step: u64,
+    runtime_capacity_rows: usize,
+) -> Result<crate::spec_tree::TreeVerificationLayout, crate::spec_tree::TreeError> {
+    tree.to_layout(source, kind, step, runtime_capacity_rows)
+}
+
+/// [`DraftSource`](crate::spec_tree::DraftSource) adapter that replays a prebuilt SoloSpec
+/// proposal tree as candidate children keyed by draft prefix tokens. Useful as a small/middle
+/// drafter source in [`expand_standard`](crate::spec_tree::expand_standard) /
+/// [`graft`](crate::spec_tree::graft) and for deterministic replay tests.
+#[derive(Clone, Debug)]
+pub struct SoloSpecTreeDraftSource {
+    id: crate::spec_tree::SourceId,
+    kind: crate::spec_tree::DraftSourceKind,
+    max_candidates: usize,
+    children: BTreeMap<Vec<u32>, Vec<(u32, f32)>>,
+}
+
+impl SoloSpecTreeDraftSource {
+    /// Build a replay source from a SoloSpec tree (valid prefix only). Children are ordered by
+    /// descending edge probability with deterministic token tie-break.
+    pub fn from_tree(
+        tree: &SoloSpecTree,
+        source: crate::spec_tree::SourceId,
+        kind: crate::spec_tree::DraftSourceKind,
+    ) -> Self {
+        let kind = if kind == crate::spec_tree::DraftSourceKind::Root {
+            crate::spec_tree::DraftSourceKind::Other
+        } else {
+            kind
+        };
+        let valid = tree.valid.min(tree.tokens.len()).min(tree.parents.len()).min(tree.depths.len());
+        let mut paths: Vec<Vec<u32>> = vec![Vec::new(); valid];
+        for i in 1..valid {
+            let parent = tree.parents[i].map(|p| p as usize);
+            match parent {
+                Some(p) if p < i => {
+                    let mut path = paths[p].clone();
+                    path.push(tree.tokens[i]);
+                    paths[i] = path;
+                }
+                _ => {}
+            }
+        }
+        let mut children: BTreeMap<Vec<u32>, Vec<(u32, f32)>> = BTreeMap::new();
+        for i in 1..valid {
+            let parent = tree.parents[i].map(|p| p as usize).unwrap_or(0);
+            if parent >= valid { continue; }
+            let parent_lp = if parent == 0 { 0.0 } else { tree.path_logprobs.get(parent).copied().unwrap_or(0.0) };
+            let lp = tree.path_logprobs.get(i).copied().unwrap_or(f64::NEG_INFINITY);
+            let edge = if lp.is_finite() && parent_lp.is_finite() {
+                let e = (lp - parent_lp).exp();
+                if e.is_finite() && e > 0.0 { e as f32 } else { 1.0 }
+            } else {
+                1.0
+            };
+            children.entry(paths[parent].clone()).or_default().push((tree.tokens[i], edge));
+        }
+        for list in children.values_mut() {
+            list.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
+        SoloSpecTreeDraftSource { id: source, kind, max_candidates: usize::MAX, children }
+    }
+
+    pub fn with_max_candidates(mut self, max: usize) -> Self {
+        self.max_candidates = max;
+        self
+    }
+
+    pub fn candidate_prefixes(&self) -> impl Iterator<Item = &[u32]> {
+        self.children.keys().map(Vec::as_slice)
+    }
+}
+
+impl crate::spec_tree::DraftSource for SoloSpecTreeDraftSource {
+    fn id(&self) -> crate::spec_tree::SourceId {
+        self.id
+    }
+
+    fn kind(&self) -> crate::spec_tree::DraftSourceKind {
+        self.kind
+    }
+
+    fn candidates(&mut self, ctx: &crate::spec_tree::DraftContext<'_>) -> Vec<crate::spec_tree::Candidate> {
+        let Some(list) = self.children.get(ctx.prefix) else { return Vec::new() };
+        list.iter()
+            .take(self.max_candidates)
+            .map(|&(token, prob)| crate::spec_tree::Candidate { token, prob, source: self.id })
+            .collect()
+    }
+}
+
+/// Drafter kinds the SoloSpec integration can expose to TreeGraft. Only `SoloSpecTree` is
+/// implemented in this runtime pass; `Mtp`/`DFlash`/`DSpark` are documented scaffolding that
+/// emit no candidates until model-side hidden-state hooks are wired by `main.rs`/`model.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoloSpecAdapterKind {
+    SoloSpecTree,
+    Mtp,
+    DFlash,
+    DSpark,
+    Ngram,
+}
+
+/// Empty-candidate adapter scaffold for drafters whose model-side hooks are not wired yet.
+/// It keeps the `DraftSource` contract safe: callers can graft/expand and simply get nothing.
+#[derive(Clone, Debug)]
+pub struct SoloSpecAdapterStub {
+    id: crate::spec_tree::SourceId,
+    kind: crate::spec_tree::DraftSourceKind,
+    pub adapter_kind: SoloSpecAdapterKind,
+    pub reason: &'static str,
+}
+
+impl SoloSpecAdapterStub {
+    pub fn new(id: crate::spec_tree::SourceId, kind: crate::spec_tree::DraftSourceKind, adapter_kind: SoloSpecAdapterKind) -> Self {
+        let reason = match adapter_kind {
+            SoloSpecAdapterKind::SoloSpecTree => "use SoloSpecTreeDraftSource for a prebuilt SoloSpec tree",
+            SoloSpecAdapterKind::Mtp => "MTP adapter is not implemented in the standalone SoloSpec runtime yet",
+            SoloSpecAdapterKind::DFlash => "DFlash adapter is not implemented in the standalone SoloSpec runtime yet",
+            SoloSpecAdapterKind::DSpark => "DSpark adapter is not implemented in the standalone SoloSpec runtime yet",
+            SoloSpecAdapterKind::Ngram => "use crate::ngram::NgramDraftSource for n-gram drafting",
+        };
+        SoloSpecAdapterStub { id, kind, adapter_kind, reason }
+    }
+}
+
+impl crate::spec_tree::DraftSource for SoloSpecAdapterStub {
+    fn id(&self) -> crate::spec_tree::SourceId { self.id }
+    fn kind(&self) -> crate::spec_tree::DraftSourceKind { self.kind }
+    fn candidates(&mut self, _ctx: &crate::spec_tree::DraftContext<'_>) -> Vec<crate::spec_tree::Candidate> {
+        Vec::new()
+    }
+}
+
+/// Callable loader hook for model/CLI integration (model.rs is intentionally not edited here):
+/// loads the PEFT adapter, LiteTree head and f32 projection scorer from a SoloSpec directory.
+pub fn load_solospec_pair_and_scorer_f32(
+    root: &Path,
+    embedding: &[f32],
+    pins: Option<&PinnedHashes>,
+) -> SoloSpecResult<(PeftAdapter, LiteTreeHead, LiteTreeScorer)> {
+    let (adapter, head) = load_litetree_pair_dir(root, pins)?;
+    let vocab = embedding.len() / head.config().d_embed.max(1);
+    let scorer = LiteTreeScorer::from_head_and_embedding_f32(&head, embedding, vocab)?;
+    Ok((adapter, head, scorer))
+}
+
+/// Callable loader hook for a BF16 embedding artifact with optional pinned SHA-256 validation.
+pub fn load_solospec_pair_and_scorer_bf16(
+    root: &Path,
+    embedding_bytes: &[u8],
+    shape: &[usize],
+    embedding_sha256: Option<&str>,
+    pins: Option<&PinnedHashes>,
+) -> SoloSpecResult<(PeftAdapter, LiteTreeHead, LiteTreeScorer)> {
+    let (adapter, head) = load_litetree_pair_dir(root, pins)?;
+    let scorer = LiteTreeScorer::from_head_and_embedding_bf16(&head, embedding_bytes, shape, embedding_sha256)?;
+    Ok((adapter, head, scorer))
+}
+
+/// Score aligned draft rows and build the best-first SoloSpec tree in one callable hook.
+pub fn score_and_build_solospec_tree(
+    scorer: &LiteTreeScorer,
+    ids: &[u32],
+    lp: &[f32],
+    root: u32,
+    hidden: &[f32],
+    live_rows: usize,
+    config: TreeBuildConfig,
+    mask_token: u32,
+) -> SoloSpecResult<SoloSpecTree> {
+    let scores = scorer.scores(ids, lp, root, hidden)?;
+    build_best_first_tree(ids, scores.as_slice(), root, live_rows, config, mask_token)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2710,6 +3115,12 @@ impl CarryRow {
             *w /= denom;
         }
         Ok(weights)
+    }
+
+    /// Whether this row carries probability mass on tokens other than `mask_id` after masking. Anchor
+    /// rows (`mask_id` with probability 1) return false, so the draft lane falls back to the mask embedding.
+    pub fn has_non_mask_mass(&self, mask_id: u32) -> bool {
+        self.tokens.iter().zip(&self.probs).any(|(&t, &p)| t != mask_id && p > 0.0)
     }
 
     pub fn soft_embedding(

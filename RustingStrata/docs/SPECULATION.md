@@ -1,8 +1,10 @@
 # TreeGraft / shared tree speculation
 
 Status of the TreeGraft workstream (arXiv:2608.26112) as of 2026-12-16. Documentation-only snapshot; test counts
-below are recorded from the implementation work and were not re-run during this docs pass. Master tracker:
-[IMPLEMENTATION.md](IMPLEMENTATION.md).
+below are reported from the implementation work and were not re-run during this docs sync. Master tracker:
+[IMPLEMENTATION.md](IMPLEMENTATION.md). This sync updates [SPECULATION.md](SPECULATION.md),
+[IMPLEMENTATION.md](IMPLEMENTATION.md) and [SOLOSPEC.md](SOLOSPEC.md); `USAGE.md`/`ENGRAM.md`/`KLSB_FORMAT.md` are
+being edited by other agents.
 
 ## Status
 
@@ -15,13 +17,14 @@ below are recorded from the implementation work and were not re-run during this 
 | Ancestor-preserving budgeted pruning / `VerificationPlan` | Implemented | `try_build_verification_plan`, `build_verification_plan`, `VerificationPlan::validate` |
 | Greedy and sampled path acceptance | Implemented | `verify_greedy`, `verify_sampled`, `verify_sampled_seeded`, `TreeRng`, helpers in `src/ops.rs:501-643` |
 | `OnlineScheduler` (14 features, heuristic + JSON linear/MLP) | Implemented | `SCHEDULER_FEATURE_NAMES` (14), `extract_scheduler_features`, `SchedulerWeights` version 1 JSON, `OnlineScheduler` |
-| N-gram `DraftSource` adapter (simple/suffix/map/mod/cache) | Implemented | `NgramCandidateSet`/`NgramCandidateMeta` (`src/ngram.rs:24-50`), immutable candidate queries (`1940-2020`), `NgramDraftSource` (`2261-2558`); recorded tests: ngram 37, spec_tree 19, tree_ops 1 |
-| Root-aware verification layout / target-sampling-match / sampling eligibility | In progress | `TreeVerificationLayout` (`src/spec_tree.rs:1037+`), `tree_sampled_target_step`, `TreeSamplingParams`, `tree_sampling_eligible` (`src/ops.rs:646-910`); tests added in working tree, not yet runtime-wired |
-| Other `DraftSource` adapters (MTP / DFlash / DSpark) | Queued | Existing runtime MTP/DFlash paths use linear speculative loops |
-| GPU/CPU runtime integration: tree-attention backend, CUDA kernel, CPU oracle | Queued | No tree-attention kernel/oracle in tree; layout/target-law helpers are preparation only |
-| Path commit/rollback incl. PLE/DeltaNet/QSA | Queued | Existing linear verify rollback exists separately; tree path rollback not wired |
-| CLI / serve / calibrate flags | Queued | No TreeGraft CLI flags yet; existing flags control linear speculation |
-| End-to-end distribution tests and benchmarks | Queued | Core distribution tests exist; end-to-end model-level tests/benchmarks pending |
+| N-gram `DraftSource` adapter (simple/suffix/map/mod/cache) | Implemented | `NgramCandidateSet`/`NgramCandidateMeta` (`src/ngram.rs:24-50`), immutable candidate queries (`1940-2020`), `NgramDraftSource` (`2261-2558`); reported tests: ngram suite, spec_tree 25, ops 12 |
+| Root-aware verification layout / target-sampling-match / sampling eligibility | Implemented (runtime-wired) | `TreeVerificationLayout` (`src/spec_tree.rs`), `tree_sampled_target_step`, `TreeSamplingParams`, `tree_sampling_eligible` (`src/ops.rs`), greedy/sampled layout verification helpers, `SoloSpecTree` layout/DraftSource hooks; wired into CPU/GPU tree runtime and serve rejection |
+| Other `DraftSource` adapters (MTP / DFlash / DSpark) | Queued / stubs | Existing runtime MTP/DFlash paths use linear speculative loops; `SoloSpecAdapterStub` provides fail-closed stubs in `src/solospec.rs` |
+| GPU tree verification runtime (Wave 3b) | Implemented | CUDA `attn_tree_64/128/256/512` ancestor-masked kernels (`src/cuda/kernels.cu`), `STRATA_TREE_ROWS` default 33 (chain `verify_rows`/`TMAX` 17), `GpuModel::verify_tree_greedy`/`verify_tree_sampled_target`, `TreeVerifyOutput` contract; native attention path + exact per-path fallback for mHC/Hadamard/PLE/QSA/LoRA/host-KV; KLSB exact guard; `SoloSpecTree` layout/`DraftSource` hooks; HIP/Vulkan explicit reject; reported tests: `tree_runtime` 6, GPU unit 5, `spec_tree` 25, `ops` 12, `solospec` 3 |
+| Path commit/rollback incl. PLE/DeltaNet/QSA | Implemented for tree runtime | Committed path includes root; `accepted_tokens` + uncommitted `next_token` bonus; state/KV/Delta/conv/pos committed to accepted path, no sibling rollback; Delta/conv DFS branch-state exact FP32 kernels + path-replay commit (fused tree scan future); pure-attention KV gather commit; unsupported mHC/Hadamard/PLE/QSA/LoRA/host-KV use exact per-path fallback |
+| CPU tree oracle / runtime | Implemented | `src/model.rs` (`tree_layout_logits`, `tree_verify_greedy`, `tree_verify_sampled_target`, `tree_commit_layout_rows`, `tree_verify_self_test`); `src/cpu_tree.rs` (`TreeRuntimeConfig`, layout/EOS-filtered layout, `TreeStats`, eligibility, SoloSpec draft-lane validation, scheduler loader); reported `cpu_tree` 6, `model` 58 |
+| CLI / serve / bench flags and stats | Implemented | `src/main.rs`: `--spec-tree`/`--no-spec-tree`/`--spec-adapter`/`--spec-head`/`--spec-tree-width`/`--spec-tree-k`/`--spec-tree-branch-k`/`--spec-carry-topk`/`--spec-mask-token`/`--spec-klsb-exact`/`--spec-tree-top-w`/`--spec-tree-top-m`/`--spec-tree-verify-budget`/`--spec-tree-scheduler-weights`; `CpuRunner`/`GpuRunner::tree_spec_step`, tree precedence, capacity/budget clamp, duplicate-root prevention, deterministic sampler seed, GPU reply trimming disabled in tree mode, structured serve `400` rejection, bench JSON `tree` fields; reported bin tree 9 / bin spec 26 |
+| End-to-end distribution tests and benchmarks | Partial / Queued | Core distribution tests plus CPU/GPU synthetic tree parity tests (`tests/tree_runtime.rs`); real-model tree benchmarks and solo-spec draft-lane/carry integration pending |
 | Offline value-system training | N/A | Inference-only repository; weights are loaded from external versioned JSON, no optimizer/training loop |
 | DP / multi-GPU scheduler | N/A | Single-GPU scope |
 
@@ -64,25 +67,32 @@ below are recorded from the implementation work and were not re-run during this 
 
 ## Tests present
 
-Recorded test results from the implementation work: **ngram 37**, **spec_tree 19**, **tree_ops 1** (all passing per
-that work; not re-run in this docs pass). The current working tree contains additional in-progress
-layout/target-sampling/eligibility tests (25 `#[test]` definitions in `src/spec_tree.rs` and 7 in `src/ops.rs`).
+Reported test results from the implementation work (not re-run in this docs sync): **tree_runtime 6**, **GPU tree
+unit 5**, **cpu_tree 6**, **spec_tree 25**, **ops 12**, **solospec 3**, plus **bin tree 9**, **bin spec 26** and
+**model 58** for the CLI/model tree paths. Re-run the filtered suites before promoting them to verified results.
 
-- `src/ngram.rs`: 17 module tests including candidate API/adapter behavior, plus n-gram suite tests matched by the
-  recorded filtered run.
-- `src/spec_tree.rs`: tree validation/paths, standard and small expansion, grafting, verification-plan pruning,
-  ngram adapter expansion/grafting/filtering, greedy/sampled distribution preservation, scheduler features/heuristic,
-  linear/MLP JSON/logging and history bounds, plus in-progress layout/target-law tests.
-- `src/ops.rs`: tree step tests including `tree_ops_residual_and_sampled_step_preserve_distribution`,
+- `tests/tree_runtime.rs`: tree attention vs independent causal path attention bitwise, tree conv/DeltaNet
+  branching vs sequential path, KLSB exact MoE multi-position verify reference, tree layout/backend capacity,
+  SoloSpec-to-shared layout/DraftSource conversion, CPU worker mailbox capacity for tree rows; CUDA tests skip
+  cleanly without a device.
+- `src/gpu_model.rs`: tree-greedy vs sequential greedy + KV commit, capacity boundaries + sampled target, KLSB
+  exact guard rejection, DeltaNet tree greedy, MoE rows above TMAX.
+- `src/cpu_tree.rs`: config resolution/validation, EOS-filtered layout, emission/truncation and eligibility.
+- `src/model.rs`: CPU tree oracle, greedy commit and self-test.
+- `src/spec_tree.rs`: tree validation/paths, expansion, grafting, verification-plan pruning, ngram adapter, greedy/
+  sampled laws, layout/target-sampling/eligibility and layout verification, scheduler features/heuristic/JSON.
+- `src/ops.rs` / `tests/ops.rs`: tree step laws including `tree_ops_residual_and_sampled_step_preserve_distribution`,
   `tree_ops_sampled_target_step_matches_or_emits_bonus`, and
   `tree_ops_sampling_eligibility_allows_neutral_and_rejects_unsupported_controls`.
 
 Commands:
 
 ```
-cargo test --lib ngram
+cargo test --test tree_runtime
 cargo test --lib spec_tree
-cargo test --lib ops::tests::tree_ops
+cargo test --lib ops
+cargo test --lib cpu_tree
+cargo test --lib gpu_model::tests::tree
 ```
 
 ## ngram DraftSource adapter (completed)
@@ -104,25 +114,43 @@ cargo test --lib ops::tests::tree_ops
 - **Convenience constructors**: `From<&NgramDrafter>`, `from_drafter`, `for_config(&drafter, &GraftConfig)`,
   `from_tree`/`from_tree_visited`; candidate probabilities are normalized and sorted by probability descending then
   token id ascending.
-- Recorded adapter verification: ngram 37 + spec_tree 19 + tree_ops 1 tests pass.
+- Reported adapter verification (not re-run in this docs sync): ngram 37 + spec_tree 19 + tree_ops 1 tests pass.
 
-## In progress: layout, target-sampling-match and eligibility
+## Layout, target-sampling-match and eligibility (implemented and runtime-wired)
 
 - **Root-aware verification layout** (`TreeVerificationLayout`, `clamp_verification_rows`,
   `clamp_verification_draft_budget`): root-inclusive flattened rows for CPU/GPU runtimes with parent row indices,
   relative positions, strict ancestor chains/masks, live-row flags, duplicate-sibling rejection and plan conversion.
+  Layout-based greedy/sampled verification helpers and result types are in `src/spec_tree.rs`; `SoloSpecTree`
+  exposes `to_layout`/`solospec_tree_to_layout` and `SoloSpecTreeDraftSource` (`src/solospec.rs`).
 - **Target-sampling-match law**: `tree_sampled_target_step` draws a token directly from the normalized target and
   matches it against child tokens (accept child or emit target sample as bonus), preserving exact target marginals
   with sibling isolation; exposed alongside the existing draft-proposal residual-sampling law.
 - **Sampling eligibility**: `TreeSamplingParams`, `TreeSamplingIneligibilityReason`/`TreeSamplingIneligibility`,
   `tree_sampling_eligible`/`is_tree_sampling_eligible` validate sampler/request constraints (temperature, top-k/top-p/
   min-p, penalties, logit bias, grammar/DRY, min-new-tokens, supported request controls) before tree verification.
-- Still pending: wiring these helpers into the runtime verification driver, GPU/CPU tree-attention integration,
-  path commit/rollback and CLI/serve flags.
+  The CPU/GPU tree step and serve path reject ineligible requests up front (structured `400` JSON in serve).
+- **GPU tree runtime (Wave 3b)**: `GpuModel::verify_tree_greedy` / `verify_tree_sampled_target` return
+  `TreeVerifyOutput`; the native CUDA `attn_tree` ancestor-masked path is used where supported (single-part model,
+  no windows/host-KV/mHC/Hadamard/PLE/QSA/LoRA/gated attention), with exact per-path fallback otherwise. Delta/conv
+  rows use exact FP32 branch-state stacks in DFS order; commit replays the accepted path for Delta/conv, gathers KV
+  rows for pure attention, and advances `pos`. Committed tokens include the root; `next_token` is the uncommitted
+  bonus; rejected sibling branches are never rolled back individually. `STRATA_TREE_ROWS` defaults to 33 (clamped
+  2..=64) and is decoupled from chain `TMAX` 17. KLSB exact guard rejects lossy verifier rows; HIP/Vulkan explicitly
+  reject tree verification.
+- **CPU/CLI runtime**: `src/cpu_tree.rs` builds EOS-filtered n-gram draft layouts and validates config/stats/
+  eligibility/scheduler weights; `model.rs` provides the exact CPU tree oracle/commit/self-test; `main.rs` wires
+  `--spec-tree` and related flags into `CpuRunner`/`GpuRunner::tree_spec_step`, bench JSON tree fields and serve
+  rejection, with tree mode taking precedence over linear speculation.
+- **Remaining**: MTP/DFlash/DSpark adapters; SoloSpec draft-lane LoRA/GPU scorer/head-driven k/carry and
+  `VerifierCarry` integration; fused CUDA tree scan; one-pass packed lane/sparse draft attention; real-model
+  benchmarks.
 
 ## Relationship to existing runtime speculation
 
 Existing `--spec-type`/`--spec-default`/`--no-spec` and MTP/DFlash paths use linear draft/verify loops. Exact KLSB
 mode enables automatic `ngram-mod` speculation by default (see [KLSB.md](KLSB.md) and [USAGE.md](USAGE.md)); that is
-not TreeGraft. TreeGraft's tree driver still needs adapters, backend tree attention, commit/rollback and CLI wiring
-before it can replace or complement those paths.
+not TreeGraft. `--spec-tree` selects the TreeGraft runtime path (auto enabling the `ngram-mod` draft source when no
+other source is configured) and takes precedence over linear n-gram speculation. Exact KLSB's CPU Wave 2a and GPU
+Wave 2b optimizations (multi-position verify reuse, paired kernels, fusions) improve the existing linear verify
+path; the KLSB exact tree guard keeps tree verification bit-exact when a sidecar is attached.

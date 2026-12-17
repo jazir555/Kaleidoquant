@@ -12,6 +12,7 @@ layout(push_constant) uniform P {
     uint64_t elem_base; uint64_t block_base;
     F32 o; uint rows; uint cols;
     float scale;
+    U8 q4b; uint flags; uint64_t n_elems;
 } p;
 
 void main() {
@@ -21,10 +22,12 @@ void main() {
     if (row >= p.rows) return;
     uint ng = p.cols >> 5u;
     uint64_t row_off = uint64_t(row) * uint64_t(ng) * 18u;
+    KlsbV4Cache kc; kc.key = ~uint64_t(0);
     for (uint g = 0u; g < ng; g++) {
         U8 qb = U8(uint64_t(p.q4) + row_off + uint64_t(g) * 18u);
         uint64_t sflat = uint64_t(row) * uint64_t(p.cols) + uint64_t(g) * 32u;
-        float wv = klsb_w_lane(qb, p.rec, p.idx, sflat, p.elem_base, p.block_base, lane);
+        float wv = klsb_w_lane_ext(kc, qb, p.rec, p.idx, sflat, p.elem_base, p.block_base,
+                                   p.q4b, p.flags, p.n_elems, lane);
         precise float v = wv * p.scale;
         F32 o = F32(uint64_t(p.o) + (uint64_t(row) * uint64_t(p.cols) + uint64_t(g) * 32u + uint64_t(lane)) * 4u);
         o.v[0] = v;

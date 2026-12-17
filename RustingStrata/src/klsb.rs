@@ -58,6 +58,8 @@ thread_local! {
     static KLSB_ROUND_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static KLSB_OUT_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static KLSB_FLAGS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static KLSB_TEST_FORCE_SAFE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct SendMutPtr(*mut f32);
@@ -500,6 +502,10 @@ unsafe fn block_dot_plain_ok_avx2(
     xp: *const f32,
 ) -> bool {
     unsafe {
+        #[cfg(test)]
+        if KLSB_TEST_FORCE_SAFE.with(|c| c.get()) {
+            return false;
+        }
         for gi in 0..8usize {
             let d = u16::from_le_bytes([*qb.add(gi * Q4_0_BLOCK_BYTES), *qb.add(gi * Q4_0_BLOCK_BYTES + 1)])
                 & 0x7fff;
@@ -1604,6 +1610,7 @@ fn v4_q0_mask_count(q4: &[u8], n_elems: u64, blk: u64) -> Result<([u8; 32], usiz
 /// pool start `256 - n_q0`; bitmap mode additionally requires it to equal the bitmap popcount.
 const COMPACT_POOL_HDR_BYTES: usize = 3;
 
+#[allow(dead_code)]
 #[inline]
 fn compact_pool_payload_len(n_esc: usize, width: usize) -> usize {
     if n_esc == 0 {
@@ -1615,6 +1622,7 @@ fn compact_pool_payload_len(n_esc: usize, width: usize) -> usize {
         + n_esc
 }
 
+#[allow(dead_code)]
 #[inline]
 fn compact_pool_header(n_esc: usize, width: usize, base_hi7: u8) -> [u8; COMPACT_POOL_HDR_BYTES] {
     let v = ((n_esc as u32) & 0x1ff)
@@ -1736,6 +1744,12 @@ fn validate_v4_record(
         let prefix = 32 + lo_len;
         let base = rec.as_ptr();
         if compact_pool {
+            if rec.len() < prefix {
+                return Err(format!(
+                    "{}: KLSB tensor {name}: malformed record framing at block {block} (len {}, prefix {prefix})",
+                    path.display(), rec.len()
+                ));
+            }
             let pool_payload = &rec[prefix..];
             let (pool_ptr, pool_len) = if esc_count == 0 {
                 if !pool_payload.is_empty() {
@@ -4067,6 +4081,108 @@ impl Klsb {
         }
     }
 
+    /// Fused v4 decode-and-dot over 256-aligned rows using 16-lane AVX-512 accumulators; the
+    /// per-lane accumulation order and the plain/safe precondition split match the AVX2 v4 kernel.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
+    unsafe fn exact_dot_row_sidecar_v4_avx512(
+        &self,
+        e: &KlsbEntry,
+        q4: &[u8],
+        elem0: u64,
+        cols: usize,
+        x: &[f32],
+    ) -> Option<f32> {
+        unsafe {
+            if cols == 0 || elem0 % 256 != 0 || cols % 256 != 0 {
+                return None;
+            }
+            let (idx_s, rec_s, qbase, _ng) = self.fused_row_args(e, q4, elem0, cols, x)?;
+            let lut = anchor_lut();
+            let lut_rows = lut.rows.as_ptr();
+            let lut_shuf = lut.shuf.as_ptr();
+            let lo_shuf = lut.lo_idx.as_ptr();
+            let onehot = lut.onehot.as_ptr();
+            let q4p = q4.as_ptr();
+            let xp = x.as_ptr();
+            let idxp = idx_s.as_ptr();
+            let rec_base = rec_s.as_ptr();
+            let rec_len = rec_s.len();
+            let rec_bytes = e.rec_bytes;
+            let nblocks = e.nblocks;
+            let msk = _mm_set1_epi8(0x0f);
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut pool_scratch = [0u16; 256];
+            let blocks = cols / 256;
+            let blk0 = elem0 >> 8;
+            for bi in 0..blocks {
+                let blk = blk0 + bi as u64;
+                let (rp, rlen) = resolve_block_v4_span_raw(
+                    &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
+                );
+                let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch);
+                if let Some(pb) = blk.checked_add(32) {
+                    let qahead = qbase.saturating_add(
+                        (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
+                    );
+                    prefetch_klsb_v4_avx2(
+                        idxp, e.idx_width, rec_base, rec_len, rec_bytes, nblocks, pb,
+                        q4p, q4.len(), qahead,
+                    );
+                }
+                let mut rank = 0usize;
+                let mut lo_off = 0usize;
+                let qb0 = q4p.add(qbase + bi * 8 * Q4_0_BLOCK_BYTES);
+                let mut qb = qb0;
+                let xg = xp.add(bi * 256);
+                let plain = block_dot_plain_ok_avx2(qb0, ctx.pool_ptr, ctx.pool_len, xg);
+                for gi in 0..8usize {
+                    let loc = gi * 32;
+                    let d4 = u16::from_le_bytes([*qb, *qb.add(1)]);
+                    let lrow = _mm256_loadu_si256(lut_rows.add(d4 as usize) as *const __m256i);
+                    let tlo = _mm256_castsi256_si128(lrow);
+                    let thi = _mm256_extracti128_si256(lrow, 1);
+                    let qbytes = _mm_loadu_si128(qb.add(2) as *const __m128i);
+                    let idx0 = _mm_and_si128(qbytes, msk);
+                    let idx1 = _mm_and_si128(_mm_srli_epi16(qbytes, 4), msk);
+                    let x0 = xg.add(gi * 32);
+                    let bits0 = decode_half_v4_avx2(
+                        &ctx, idx0, tlo, thi, loc, &mut lo_off, &mut rank,
+                        lo_shuf, lut_shuf, onehot,
+                    );
+                    let bits1 = decode_half_v4_avx2(
+                        &ctx, idx1, tlo, thi, loc + 16, &mut lo_off, &mut rank,
+                        lo_shuf, lut_shuf, onehot,
+                    );
+                    let safe = if plain { false } else {
+                        let zero_scale = (d4 & 0x7fff) == 0;
+                        let has_escape = ctx.has_escape_range(gi * 4, 4);
+                        zero_scale || (has_escape && group_needs_safe_avx2(bits0, bits1))
+                    };
+                    if safe {
+                        a0 = accum16_safe_avx512(a0, bits0, x0);
+                        a1 = accum16_safe_avx512(a1, bits1, x0.add(16));
+                    } else {
+                        let w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                            _mm512_cvtepu16_epi32(bits0), 16,
+                        ));
+                        a0 = _mm512_add_ps(a0, _mm512_mul_ps(w0, _mm512_loadu_ps(x0)));
+                        let w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                            _mm512_cvtepu16_epi32(bits1), 16,
+                        ));
+                        a1 = _mm512_add_ps(a1, _mm512_mul_ps(w1, _mm512_loadu_ps(x0.add(16))));
+                    }
+                    qb = qb.add(Q4_0_BLOCK_BYTES);
+                }
+            }
+            let mut acc = [0f32; 32];
+            _mm512_storeu_ps(acc.as_mut_ptr(), a0);
+            _mm512_storeu_ps(acc.as_mut_ptr().add(16), a1);
+            Some(exact_tree(&acc))
+        }
+    }
+
     /// AVX-512 variant: same reconstruction and per-lane accumulation order, widened to 16 lanes.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl")]
@@ -4086,6 +4202,11 @@ impl Klsb {
                 return None;
             }
             if self.version == VERSION_V4 {
+                if elem0 % 256 == 0 && cols % 256 == 0 {
+                    if let Some(dot) = self.exact_dot_row_sidecar_v4_avx512(e, q4, elem0, cols, x) {
+                        return Some(dot);
+                    }
+                }
                 return self.exact_dot_row_sidecar_v4_avx2(e, q4, elem0, cols, x);
             }
             let (idx_s, rec_s, qbase, ng) = self.fused_row_args(e, q4, elem0, cols, x)?;
@@ -5958,10 +6079,26 @@ mod tests {
         force_idx_width: Option<u8>,
         compact_pool: bool,
     ) -> V4Fixture {
-        let name = "blk.0.test.weight";
-        let n_elems = dims.iter().product::<u64>() as usize;
         let (q4, targets) = v4_make_q4_and_targets(dims, seed);
+        let n_elems = dims.iter().product::<u64>() as usize;
         let recs = v4_encode_records(&q4, n_elems, &targets, bitmap_mode, compact_pool);
+        write_v4_files(tag, "blk.0.test.weight", dims, q4, targets, recs,
+                       bitmap_mode, force_idx_width, compact_pool)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_v4_files(
+        tag: &str,
+        name: &'static str,
+        dims: &[u64],
+        q4: Vec<u8>,
+        targets: Vec<u16>,
+        recs: Vec<Vec<u8>>,
+        bitmap_mode: bool,
+        force_idx_width: Option<u8>,
+        compact_pool: bool,
+    ) -> V4Fixture {
+        let n_elems = dims.iter().product::<u64>() as usize;
         let nblocks = recs.len();
         let mut rec_stream = Vec::new();
         let mut idx = Vec::with_capacity(nblocks);
@@ -7293,6 +7430,264 @@ mod tests {
                 exact_dot_row_scalar(&row_f3, &xr3),
                 &format!("non-NaN-operands len={len}"),
             );
+        }
+    }
+
+    fn with_force_safe<R>(force: bool, f: impl FnOnce() -> R) -> R {
+        KLSB_TEST_FORCE_SAFE.with(|c| c.set(force));
+        let r = f();
+        KLSB_TEST_FORCE_SAFE.with(|c| c.set(false));
+        r
+    }
+
+    fn edge_q4_and_targets(dims: &[u64], mode: &str) -> (Vec<u8>, Vec<u16>) {
+        let n_elems = dims.iter().product::<u64>() as usize;
+        assert_eq!(n_elems % 32, 0);
+        let nq4 = n_elems / 32;
+        let mut q4 = vec![0u8; nq4 * 18];
+        let mut targets = vec![0u16; n_elems];
+        for gidx in 0..nq4 {
+            let blk = gidx / 8;
+            let d_bits = if mode == "zero_block" && blk == 0 { 0x0000u16 } else { 0x3c00u16 };
+            q4[gidx * 18..gidx * 18 + 2].copy_from_slice(&d_bits.to_le_bytes());
+            let d = half::f16::from_bits(d_bits).to_f32();
+            let mut qns = [0u8; 32];
+            for local32 in 0..32usize {
+                let qn = if local32 % 8 == 0 {
+                    8u8
+                } else {
+                    ((gidx * 3 + local32 * 5) % 15) as u8
+                };
+                qns[local32] = qn;
+            }
+            for local32 in 0..32usize {
+                let qn = qns[local32];
+                aux_q4_byte(&mut q4, gidx, local32, qn);
+                let global = gidx * 32 + local32;
+                let q = qn as i32 - 8;
+                let anchor = bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);
+                let ll = t_lex16(anchor);
+                let target = if qn == 8 {
+                    if mode == "subnormal_escape" {
+                        0x0001u16
+                    } else if q == 0 && (local32 & 1) == 0 {
+                        0x3f80u16
+                    } else {
+                        0xbf80u16
+                    }
+                } else {
+                    let delta = if d == 0.0 {
+                        0i32
+                    } else {
+                        32 + ((global as i32 * 5) % 64)
+                    };
+                    t_lex_to_u16(ll.saturating_add(delta).min(32767).max(-32768))
+                };
+                targets[global] = target;
+            }
+        }
+        (q4, targets)
+    }
+
+    fn aux_q4_byte(q4: &mut [u8], gidx: usize, local32: usize, qn: u8) {
+        let base = gidx * 18 + 2;
+        if local32 < 16 {
+            q4[base + local32] = (q4[base + local32] & 0xf0) | qn;
+        } else {
+            q4[base + local32 - 16] = (q4[base + local32 - 16] & 0x0f) | (qn << 4);
+        }
+    }
+
+    #[test]
+    fn cpu_fast_safe_and_scalar_match_on_normal_subnormal_zero_blocks_v2_v4() {
+        let dims = [256u64, 2];
+        let cols = 256usize;
+        let n = 512usize;
+        let modes = ["normal", "subnormal_escape", "zero_block"];
+        if !has_klsb_avx2() {
+            return;
+        }
+        let xraw: Vec<f32> = (0..cols)
+            .map(|i| if i % 3 == 0 { 0.5 } else if i % 3 == 1 { -1.25 } else { 0.75 })
+            .collect();
+        let xr = bf16_round_vec(&xraw);
+        let normal_q4 = edge_q4_and_targets(&dims, "normal").0;
+        {
+            let qb = &normal_q4[..8 * Q4_0_BLOCK_BYTES];
+            let ok = unsafe { block_dot_plain_ok_avx2(qb.as_ptr(), [].as_ptr(), 0, xr.as_ptr()) };
+            assert!(ok, "normal fixture must select the plain fast path");
+            let zero_q4 = edge_q4_and_targets(&dims, "zero_block").0;
+            let zqb = &zero_q4[..8 * Q4_0_BLOCK_BYTES];
+            let zok = unsafe { block_dot_plain_ok_avx2(zqb.as_ptr(), [].as_ptr(), 0, xr.as_ptr()) };
+            assert!(!zok, "zero-scale block must select the safe path");
+            let subpool = [0x0001u16];
+            let pok = unsafe { pool_plain_ok_avx2(subpool.as_ptr() as *const u8, 2) };
+            assert!(!pok, "subnormal escape pool must select the safe path");
+        }
+        for mode in modes {
+            let (q4, targets) = edge_q4_and_targets(&dims, mode);
+            let v2_recs = v2_encode_records(&q4, n, &targets);
+            let v2fx = write_varied_files(&format!("edge-v2-{mode}"), "blk.0.test.weight",
+                                           &dims, q4.clone(), targets.clone(), &v2_recs);
+            let v4_recs = v4_encode_records(&q4, n, &targets, false, false);
+            let v4fx = write_v4_files(&format!("edge-v4-{mode}"), "blk.0.test.weight",
+                                      &dims, q4.clone(), targets.clone(), v4_recs,
+                                      false, Some(4), false);
+            let k2 = Klsb::open(&v2fx.klsb_path).unwrap();
+            let e2 = k2.get(v2fx.name).unwrap();
+            let k4 = Klsb::open(&v4fx.klsb_path).unwrap();
+            let e4 = k4.get(v4fx.name).unwrap();
+            let scale = 0.75f32;
+            for r in 0..2usize {
+                let elem0 = (r * cols) as u64;
+                let row_w: Vec<f32> = targets[r * cols..(r + 1) * cols]
+                    .iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                let want = exact_dot_row_scalar(&row_w, &xr) * scale;
+                for (tag, k, e) in [("v2", &k2, e2), ("v4", &k4, e4)] {
+                    let got_fast = with_force_safe(false, || {
+                        k.exact_dot_bf16(e, &q4, elem0, cols, &xr, scale)
+                    });
+                    let got_safe = with_force_safe(true, || {
+                        k.exact_dot_bf16(e, &q4, elem0, cols, &xr, scale)
+                    });
+                    assert_eq!(got_fast.to_bits(), want.to_bits(), "{mode} {tag} fast r={r}");
+                    assert_eq!(got_safe.to_bits(), want.to_bits(), "{mode} {tag} safe r={r}");
+                }
+            }
+            let _ = std::fs::remove_file(&v2fx.klsb_path);
+            let _ = std::fs::remove_file(&v2fx.gguf_path);
+            let _ = std::fs::remove_file(&v4fx.klsb_path);
+            let _ = std::fs::remove_file(&v4fx.gguf_path);
+        }
+    }
+
+    #[test]
+    fn v4_compact_pool_roundtrip_and_gpu_host_helpers() {
+        let dims = [256u64, 3];
+        let n_elems = 768usize;
+        for (tag, bitmap, idx_width) in [
+            ("q0-cp-u32", false, 4u8),
+            ("bitmap-cp-u64", true, 8u8),
+        ] {
+            let fx = build_v4_fixture(tag, &dims, 0x7c0f, bitmap, Some(idx_width), true);
+            let g = Gguf::open(&fx.gguf_path).unwrap();
+            let k = Klsb::open(&fx.klsb_path).unwrap();
+            k.validate_against(&g).unwrap();
+            k.validate_deep_against(&g).unwrap();
+            let e = k.get(fx.name).unwrap();
+            assert!(e.v4_compact_pool);
+            assert!(fx.compact_pool);
+            assert_eq!(e.v4_bitmap_mode, bitmap);
+            assert_eq!(e.idx_width, idx_width);
+            assert_eq!(e.nblocks, 3);
+            let mut got = vec![0u16; n_elems];
+            k.reconstruct_bf16_into(e, &fx.q4, 0, &mut got);
+            assert_eq!(got, fx.targets);
+            let mut gotf = vec![0f32; 300];
+            k.reconstruct_f32_cached(e, &fx.q4, 128, &mut gotf);
+            for (j, &t) in fx.targets[128..428].iter().enumerate() {
+                assert_eq!(gotf[j].to_bits(), bf16_bits_to_f32(t).to_bits());
+            }
+            let xraw = varied_activations(256, 1);
+            let xr = bf16_round_vec(&xraw);
+            let row_w: Vec<f32> = fx.targets[..256].iter().map(|&b| bf16_bits_to_f32(b)).collect();
+            let want = exact_dot_row_scalar(&row_w, &xr) * 0.5;
+            assert_eq!(k.exact_dot_bf16(e, &fx.q4, 0, 256, &xr, 0.5).to_bits(), want.to_bits());
+
+            // GPU host helpers: full and partial ranges, rebased u32/u64, per-block spans.
+            let full4 = k.validated_block_range_q4(e, Some(&fx.q4), 0, 3, Some(4)).unwrap();
+            assert_eq!((full4.rec_start, full4.rec_end), (0, e.rec_bytes));
+            assert_eq!(full4.rec.len() as u64, e.rec_bytes);
+            assert_eq!(full4.version, VERSION_V4);
+            assert_eq!(full4.idx_width, idx_width);
+            assert_eq!(full4.out_idx_width, 4);
+            assert!(full4.v4_compact_pool);
+            assert_eq!(full4.idx.len(), 3 * 4);
+            let offs: Vec<u64> = (0..3).map(|b| k.idx_u64(e, b).unwrap()).collect();
+            assert_eq!(offs[0], 0);
+            for b in 0..3 {
+                let v = u32::from_le_bytes(full4.idx[b * 4..b * 4 + 4].try_into().unwrap()) as u64;
+                assert_eq!(v, offs[b]);
+            }
+            let partial8 = k.validated_block_range_q4(e, Some(&fx.q4), 1, 2, Some(8)).unwrap();
+            assert_eq!((partial8.rec_start, partial8.rec_end), (offs[1], e.rec_bytes));
+            assert_eq!(partial8.out_idx_width, 8);
+            assert_eq!(partial8.idx.len(), 2 * 8);
+            assert_eq!(u64::from_le_bytes(partial8.idx[..8].try_into().unwrap()), 0);
+            assert_eq!(u64::from_le_bytes(partial8.idx[8..16].try_into().unwrap()), offs[2] - offs[1]);
+            assert_eq!(partial8.rec, &k.rec_slice(e).unwrap()[offs[1] as usize..e.rec_bytes as usize]);
+            let spans = k.validated_block_spans(e, Some(&fx.q4), 0, 3).unwrap();
+            assert_eq!(spans.len(), 3);
+            for (b, sp) in spans.iter().enumerate() {
+                assert_eq!(sp.rec_start, offs[b]);
+                assert_eq!(sp.rec_end, if b < 2 { offs[b + 1] } else { e.rec_bytes });
+            }
+            let (rs, re, rec1) = k.validated_block_record(e, Some(&fx.q4), 1).unwrap();
+            assert_eq!((rs, re), (offs[1], offs[2]));
+            let rec_all = k.rec_slice(e).unwrap();
+            assert_eq!(rec1, &rec_all[rs as usize..re as usize]);
+            assert_eq!(rec1.len() as u64, re - rs);
+            let bytes = g.bytes(g.tensors.get(fx.name).unwrap());
+            let ks = KlsbSlice::resolve(&k, &g, bytes).unwrap();
+            assert_eq!(ks.block_geometry(3, 256).unwrap(), (0, 3));
+            assert_eq!(k.slice_geometry(&ks, 3, 256).unwrap(), (0, 3));
+            assert!(k.validated_block_range_q4(e, Some(&fx.q4), 0, 0, Some(4)).is_err());
+            assert!(k.validated_block_range_q4(e, Some(&fx.q4), 3, 1, Some(4)).is_err());
+            if !bitmap {
+                assert!(k.validated_block_range_with(e, None, 0, 3, Some(4)).is_err(),
+                        "q0 compact validation requires paired Q4 bytes");
+            }
+            let raw = std::fs::read(&fx.klsb_path).unwrap();
+            let rec_off = e.rec_off as usize;
+            let mut corrupt_block = None;
+            for b in 0..3usize {
+                let b_start = offs[b] as usize;
+                let b_len = (if b < 2 { offs[b + 1] } else { e.rec_bytes } - offs[b]) as usize;
+                let prefix = if bitmap {
+                    let bmp = &raw[rec_off + b_start..rec_off + b_start + 32];
+                    let esc: usize = bmp.iter().map(|x| x.count_ones() as usize).sum();
+                    32 + (256 - esc)
+                } else {
+                    let (_, q0_count, _) = v4_q0_mask_count(&fx.q4, n_elems as u64, b as u64).unwrap();
+                    256 - q0_count
+                };
+                if b_len > prefix {
+                    corrupt_block = Some((b, b_start, prefix));
+                    break;
+                }
+            }
+            let (corrupt_block_idx, b_start, prefix) = corrupt_block.expect("fixture needs a non-empty compact pool");
+            // Reserved header bits must be rejected by both deep validation and decoding.
+            let mut bad = raw.clone();
+            let at = rec_off + b_start + prefix + 2;
+            bad[at] |= 0x08;
+            let p = std::env::temp_dir().join(format!("strata-v4-cp-bad-{}-{tag}.klsb", std::process::id()));
+            std::fs::write(&p, &bad).unwrap();
+            let kb = Klsb::open(&p).unwrap();
+            assert!(kb.validate_deep_against(&g).is_err());
+            let eb = kb.get(fx.name).unwrap();
+            let mut out = vec![0u16; n_elems];
+            let msg = catch_panic_message(|| kb.reconstruct_bf16_into(eb, &fx.q4, 0, &mut out));
+            assert!(msg.contains("compact pool") && msg.contains(fx.name), "compact pool panic: {msg}");
+            assert_eq!(corrupt_block_idx < 3, true);
+            let _ = std::fs::remove_file(&p);
+            // Malformed index range must be rejected by the upload helper.
+            let mut bad = raw.clone();
+            let idx_at = e.idx_off as usize + e.idx_width as usize; // block 1
+            if idx_width == 4 {
+                bad[idx_at..idx_at + 4].copy_from_slice(&(0u32).to_le_bytes());
+            } else {
+                bad[idx_at..idx_at + 8].copy_from_slice(&(0u64).to_le_bytes());
+            }
+            let p = std::env::temp_dir().join(format!("strata-v4-cp-badidx-{}-{tag}.klsb", std::process::id()));
+            std::fs::write(&p, &bad).unwrap();
+            let kb = Klsb::open(&p).unwrap();
+            let eb = kb.get(fx.name).unwrap();
+            assert!(kb.validated_block_range_q4(eb, Some(&fx.q4), 0, 3, Some(8)).is_err());
+            assert!(kb.validated_block_range_q4(eb, Some(&fx.q4), 1, 1, Some(8)).is_err());
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(&fx.klsb_path);
+            let _ = std::fs::remove_file(&fx.gguf_path);
         }
     }
 }

@@ -30,6 +30,7 @@ pub(super) struct HostMatrix {
     pub(super) rec: u64,
     pub(super) idx: u64,
     pub(super) elems: u64,
+    pub(super) flags: u32,
 }
 
 /// Thread blocks of a host-share GEMV (per matrix): enough loads in flight to fill the PCIe link, few SMs held.
@@ -113,22 +114,33 @@ fn stage_klsb_matrix(
     let elems = (t.rows as u64).checked_mul(t.cols as u64).context("klsb host share: matrix size overflow")?;
     anyhow::ensure!(elems > 0 && elems % 256 == 0,
         "klsb host share: {} has {elems} elements (need a positive multiple of 256)", e.name);
-    anyhow::ensure!(e.version == 2 && e.idx_width == 8,
-        "klsb host share: {} is KLSB v{} index width {}, only v2 8-byte index is supported", e.name, e.version, e.idx_width);
+    anyhow::ensure!(e.version == 2 || e.version == 4,
+        "klsb host share: {} is unsupported KLSB v{}", e.name, e.version);
     anyhow::ensure!(e.nblocks == elems.checked_mul(n_expert as u64).context("klsb host share: block count overflow")? / 256,
         "klsb host share: {} sidecar blocks {} do not match {} experts of {elems} elements", e.name, e.nblocks, n_expert);
     let rec_s = ks.klsb.rec_slice(e).context("klsb host share: record slice unavailable")?;
-    let idx_s = ks.klsb.idx_slice(e).context("klsb host share: index slice unavailable")?;
-    anyhow::ensure!(idx_s.len() as u64 == e.nblocks.checked_mul(8).context("klsb host share: index size overflow")?,
-        "klsb host share: {} index slice length {} != nblocks * 8", e.name, idx_s.len());
-    let need = rec_s.len().checked_add(idx_s.len()).context("klsb host share: sidecar size overflow")?;
-    if used.checked_add(need).is_none_or(|v| v > cap) { return Ok(None); }
-    // Validate framing/offsets once before registering the raw streams for the kernel. (The re-based index the
-    // validator returns is for GPU slots, not this raw host index stream, so only validation is kept.)
-    ks.klsb.validated_block_range(e, 0, e.nblocks)
+    let _idx_s = ks.klsb.idx_slice(e).context("klsb host share: index slice unavailable")?;
+    let out_width = if e.version == 4 { e.idx_width } else { 8 };
+    // Validate framing/offsets once before registering the streams for the kernel. The whole-entry range starts at
+    // block 0 so its rebased index equals the raw entry index, normalized to the device width; v4 gets one trailing
+    // sentinel entry holding the record stream length so the kernel can frame its final block.
+    let range = ks.klsb.validated_block_range_with(e, Some(ks.q4), 0, e.nblocks, Some(out_width))
         .with_context(|| format!("klsb host share: malformed sidecar entry {}", e.name))?;
-    let Some((_, addrs, back)) = stage_pinned_parts(gpu, &[rec_s, idx_s])? else { return Ok(None); };
-    Ok(Some((HostMatrix { w, w_stride, rec: addrs[0], idx: addrs[1], elems }, back, need)))
+    let mut idx_stage = range.idx;
+    if e.version == 4 {
+        let rec_len = rec_s.len() as u64;
+        if out_width == 4 {
+            let v = u32::try_from(rec_len).context("klsb host share: v4 u32 index record stream exceeds u32")?;
+            idx_stage.extend_from_slice(&v.to_le_bytes());
+        } else {
+            idx_stage.extend_from_slice(&rec_len.to_le_bytes());
+        }
+    }
+    let need = rec_s.len().checked_add(idx_stage.len()).context("klsb host share: sidecar size overflow")?;
+    if used.checked_add(need).is_none_or(|v| v > cap) { return Ok(None); }
+    let Some((_, addrs, back)) = stage_pinned_parts(gpu, &[rec_s, &idx_stage])? else { return Ok(None); };
+    let flags = crate::backend::klsb_kernel_flags(e.version, out_width, e.v4_bitmap_mode, e.v4_compact_pool);
+    Ok(Some((HostMatrix { w, w_stride, rec: addrs[0], idx: addrs[1], elems, flags }, back, need)))
 }
 
 /// Translate a tensor contained entirely in one registered span into its device address.
@@ -316,6 +328,61 @@ mod tests {
         drop(m);
         drop(g);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn klsb_v4_host_share_stages_sidecar_and_runs_exact_kernel() {
+        use crate::backend::Backend;
+        for (ci, (bitmap, compact, force_w)) in [(false, false, 4u8), (true, true, 8u8)].into_iter().enumerate() {
+            let Ok(gpu) = crate::cuda::Gpu::new(0) else { crate::say!("skipping KLSB v4 host-share test: no CUDA device"); return; };
+            let b: &dyn Backend = &gpu;
+            let dir = std::env::temp_dir().join(format!("strata-klsb-v4-host-share-{}-{ci}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("model.gguf");
+            let kpath = dir.join("model.klsb");
+            crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, 64, 64, 2, crate::quant::GgmlType::Q4_0, 2, crate::quant::GgmlType::Q4_0, 2);
+            let mut g = crate::gguf::Gguf::open_with_moe_options(&path, crate::gguf::MoeOptions {
+                arena: true, host_share: 2, ..crate::gguf::MoeOptions::default()
+            }).unwrap();
+            if g.anon_spans().is_empty() {
+                crate::say!("skipping KLSB v4 host-share test: arena not available on this machine");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let names = ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"];
+            crate::expert_cache::klsb_v4_test::write_klsb_v4_for_q4(&kpath, &g, &names, bitmap, compact, Some(force_w));
+            g.attach_klsb(&kpath).unwrap();
+            let m = crate::model::Model::load(&g).unwrap();
+            let hs = HostShare::new(&m, b, &[0]).unwrap().expect("KLSB v4 host share builds with staged sidecar");
+            let lx = hs.layers[0].expect("layer 0 shares missed experts");
+            let hm = lx.klsb.expect("KLSB matrices staged")[0];
+            assert_eq!(hm.flags, crate::backend::klsb_kernel_flags(4, force_w, bitmap, compact));
+            let (rows, cols) = (64usize, 64usize);
+            let scale = 0.75f32;
+            let ids = vec![1i32];
+            let ids_buf = b.zeros::<i32>(1).unwrap(); b.put(&ids, &ids_buf, 0).unwrap();
+            let x: Vec<f32> = (0..cols).map(|i| ((i * 29 + 7) % 83) as f32 / 41.0 - 1.0).collect();
+            let x_buf = b.zeros::<f32>(cols).unwrap(); b.put(&x, &x_buf, 0).unwrap();
+            let y_buf = b.zeros::<f32>(rows).unwrap();
+            b.moe_gemv_klsb_host_mode(rows, cols, hm.w, hm.w_stride, hm.rec, hm.idx, hm.elems,
+                ids_buf.addr(), 1, x_buf.addr(), cols, 1, y_buf.addr(), scale, hm.flags).unwrap();
+            b.sync().unwrap();
+            let got = b.get::<f32>(&y_buf, 0, rows).unwrap();
+            let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap().expert(1, 2);
+            let ks = m.klsb_slice(&t).unwrap();
+            let xr = crate::klsb::bf16_round_vec(&x);
+            for r in 0..rows {
+                let mut row = vec![0f32; cols];
+                ks.reconstruct_row_f32(r, cols, &mut row);
+                let want = crate::klsb::exact_dot_row(&row, &xr) * scale;
+                assert_eq!(got[r].to_bits(), want.to_bits(), "v4 host-share gate bitmap={bitmap} compact={compact} w={force_w} row {r}");
+            }
+            drop(hs);
+            drop(m);
+            drop(g);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

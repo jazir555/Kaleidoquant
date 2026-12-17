@@ -230,6 +230,24 @@ struct HcRead { norm: GpuTensor, down: GpuTensor, up: GpuTensor, inject: Option<
 /// qwen4exp PLE block weights (see `Model::ple`); `conv` as f32 [channel][tap].
 struct Ple { key: GpuTensor, value: GpuTensor, norm_key: GpuTensor, norm_query: GpuTensor, norm_conv: GpuTensor, conv: GpuTensor }
 
+/// GPU-side PLE input staging: fixed device buffers (double buffered for graph-safe replay) fed through the backend
+/// offload side stream/events, allocated entirely at load before any graph capture. `slots[0]` aliases the existing
+/// `"emb"` buffer so single-slot/split paths keep their historical addresses; single un-split models add a second
+/// slot and key their decode graphs by parity. Prefill chunks get two fixed slots so successive chunks cannot race.
+struct PleGpu {
+    offload: std::sync::Arc<dyn crate::backend::PleOffload>,
+    slots: Vec<Buf>,
+    active: usize,
+    next_slot: usize,
+    pf_slots: Vec<Buf>,
+    pf_active: usize,
+    pf_next: usize,
+}
+
+/// Event slot ids in `PleOffload`: decode double buffer uses 0..2, prefill chunks use 2..4.
+const PLE_DECODE_SLOTS: usize = 2;
+const PLE_PREFILL_EVENT_BASE: usize = 2;
+
 /// `attn_norm` / `post_norm` for a plain residual; `hc` (attention and FFN reads) for hyper-connections.
 /// Buffers of `step_batch`: positions (2 ints a row), the KV cache addresses of each row's slot (2 a row, per
 /// layer) for `rows` rows; logits and argmax for `cap` rows; attention partials for `cap` rows at `ATT_SPLITS`
@@ -810,6 +828,63 @@ pub const SNAP_STRIDE: usize = 4;
 #[derive(Clone, Copy)]
 struct PfAuto { min: usize, max: usize }
 
+/// State of one native tree verification forward, read by `layer` while it runs. The metadata buffers live here
+/// (cloned `Buf` handles) so they stay alive through the launch queue.
+#[derive(Clone)]
+struct TreeRun {
+    /// Cache rows before the tree's root row (0..prefix_rows hold the committed prefix).
+    prefix_rows: usize,
+    /// Cache row of layout row 0 (tree rows are stored sequentially at tree_base + layout_row).
+    tree_base: usize,
+    /// Absolute logical position of prefix cache row 0.
+    prefix_logical_start: usize,
+    /// Absolute logical position of layout root row 0.
+    base_logical: usize,
+    row_depths: Vec<u32>,
+    depths_addr: u64,
+    masks_addr: u64,
+    /// Preorder traversal of layout rows (parent before child) for branch-state conv/DeltaNet scans.
+    dfs_order: Vec<usize>,
+    conv_stack: Option<Buf>,
+    conv_work: Option<Buf>,
+    s_stack: Option<Buf>,
+    s_work: Option<Buf>,
+    _meta: Vec<Buf>,
+}
+
+/// Result of one GPU/CPU tree verification step (native tree forward or exact per-path fallback).
+#[derive(Clone, Debug)]
+pub struct TreeVerifyOutput {
+    /// Number of layout rows verified (`layout.len()`).
+    pub rows: usize,
+    /// Vocabulary width of each logits row.
+    pub n_vocab: usize,
+    /// Per-row target logits, row-major `[rows * n_vocab]`.
+    pub logits: Vec<f32>,
+    /// Per-row greedy argmax token (first on ties).
+    pub argmax: Vec<u32>,
+    /// Effective target distributions used for acceptance: one-hot `(argmax, 1.0)` for greedy verification, or the
+    /// sampler's truncated temperature distribution for sampled target-sampling-match verification.
+    pub target_distributions: Vec<Vec<(u32, f32)>>,
+    /// Accepted draft tokens along the committed path (root row excluded).
+    pub accepted_tokens: Vec<u32>,
+    /// Layout rows on the committed path including the root row (length == committed_count).
+    pub committed_rows: Vec<usize>,
+    /// Tokens of the committed path including the root token (length == committed_count).
+    pub committed_tokens: Vec<u32>,
+    /// EOS-agnostic bonus / next token emitted at the stopping row (not yet committed to the KV/state).
+    pub next_token: u32,
+    /// Probability of `next_token` under the target distribution at the stopping row (greedy: 1.0).
+    pub next_token_prob: f32,
+    /// Number of rows committed (root + accepted drafts).
+    pub committed_count: usize,
+    /// True when the native CUDA tree forward kernels ran; false for the exact per-path fallback.
+    pub native_tree_forward: bool,
+}
+
+/// Backend tree capacity exposed to callers (CUDA: `STRATA_TREE_ROWS`, default 33, clamped 2..=64; other backends 0).
+/// This does not change the chain verify capacity [`GpuModel::tmax`].
+
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
@@ -824,6 +899,9 @@ pub struct GpuModel<'a> {
     /// qwen4exp PLE: the normalized rows of the last 16 positions (see `ple_conv`), its copy at `save_state`, the two
     /// previous tokens for the n-gram hash and their copy. The rings are per slot (`cur` indexes them).
     ple_ring: Option<Vec<(Buf, Buf)>>,
+    /// qwen4exp PLE GPU input staging (fixed/double buffers + side-stream copy/events); None on backends without the
+    /// offload hook (HIP/Vulkan), where the existing synchronous upload path is kept.
+    ple_gpu: Option<PleGpu>,
     qsa: Option<QsaBufs>,
     ple_prev: [i64; 2],
     saved_ple_prev: [i64; 2],
@@ -831,6 +909,12 @@ pub struct GpuModel<'a> {
     ple_undo: ([i64; 2], Vec<u32>),
     /// Scratch activations by name.
     bufs: HashMap<&'static str, Buf>,
+    /// Row capacity of the main-model row buffers (max of `TMAX` and the backend's tree verify capacity).
+    row_cap: usize,
+    /// Active native tree verification forward metadata (None outside `tree_forward`).
+    tree_run: std::cell::RefCell<Option<TreeRun>>,
+    /// Test hook: force the exact per-path fallback even when the native tree forward is supported.
+    tree_force_fallback: std::cell::Cell<bool>,
     x: Buf,
     worker: Option<CpuWorker>,
     logits: Buf,
@@ -1175,6 +1259,7 @@ impl<'a> GpuModel<'a> {
             ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
         }
         let last = range.end == m.cfg.n_layer;
+        let row_cap = crate::cpu_worker::TMAX.max(gpu.tree_verify_rows());
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
         // it would refuse the weights and scratch too, so it only sets the budget there, and the after-load check below skips.
@@ -1680,19 +1765,19 @@ impl<'a> GpuModel<'a> {
             }
             None => None,
         };
-        let mut bufs = sizes.into_iter().map(|(name, n)| Ok((name, gpu.zeros::<f32>(TMAX * n)?))).collect::<anyhow::Result<HashMap<_, _>>>()?;
+        let mut bufs = sizes.into_iter().map(|(name, n)| Ok((name, gpu.zeros::<f32>(row_cap * n)?))).collect::<anyhow::Result<HashMap<_, _>>>()?;
         // The value-head order the ssm_out of a dense rotated file reads (`config::Hadamard::ssm_out_perm`).
         if let Some(perm) = c.hadamard.as_ref().filter(|r| r.dense).and_then(|r| r.ssm_out_perm(c.ssm_d_inner, c.ssm_n_group, c.ssm_dt_rank)) {
             let b = gpu.zeros::<u32>(perm.len())?;
             gpu.put(&perm, &b, 0)?;
             bufs.insert("hperm", b);
         }
-        let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
-        let amax = gpu.zeros::<i32>(TMAX)?;
-        let slots = gpu.zeros::<i32>(TMAX * ke)?;
-        let step_rope = gpu.zeros::<i32>(4 * TMAX)?;
-        let step_buf = Buf::new(step_rope.addr(), 4 * TMAX * 4, step_rope.clone());
-        let rope_buf = Buf::new(step_rope.addr() + 8 * TMAX as u64, 8 * TMAX, step_rope);
+        let (x, logits, ids) = (gpu.zeros::<f32>(row_cap * hcn * c.n_embd)?, gpu.zeros::<f32>(row_cap * c.n_vocab)?, gpu.zeros::<i32>(row_cap * ke)?);
+        let amax = gpu.zeros::<i32>(row_cap)?;
+        let slots = gpu.zeros::<i32>(row_cap * ke)?;
+        let step_rope = gpu.zeros::<i32>(4 * row_cap)?;
+        let step_buf = Buf::new(step_rope.addr(), 4 * row_cap * 4, step_rope.clone());
+        let rope_buf = Buf::new(step_rope.addr() + 8 * row_cap as u64, 8 * row_cap, step_rope);
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         let pf_min = chunk.min(ctx);
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
@@ -1711,7 +1796,7 @@ impl<'a> GpuModel<'a> {
         // backends that over-reserves a few MB.
         let post_arena = if floor_on {
             let (qsa, qsa_bufs) = if qsa_on {
-                (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
+                (qsa_reserve + 4 * QSA_ROWS.max(row_cap) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
             } else { (0, 0) };
             qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
         } else { 0 };
@@ -1757,7 +1842,7 @@ impl<'a> GpuModel<'a> {
                     rank = rank.max(e.rank);
                 }
             }
-            if rank > 0 { lora_tmp = Some(gpu.zeros::<f32>(TMAX.max(chunk.min(ctx)) * ke * rank)?); }
+            if rank > 0 { lora_tmp = Some(gpu.zeros::<f32>(row_cap.max(chunk.min(ctx)) * ke * rank)?); }
         }
         let mut pf_arena: Option<Buf> = None;
         let mut arena_cache = None;
@@ -1825,10 +1910,10 @@ impl<'a> GpuModel<'a> {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
             let rows = pf_rows.next_multiple_of(64);
-            // Decode reads cell-list rows 0 .. TMAX; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the
-            let sel_rows = TMAX.max(pf_rows);
+            // Decode reads cell-list rows 0 .. row_cap; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the
+            let sel_rows = row_cap.max(pf_rows);
             let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
-            Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
+            Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(row_cap) * nbs)?,
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
@@ -1885,6 +1970,30 @@ impl<'a> GpuModel<'a> {
             },
             _ => None,
         };
+        // Pinned/UVA PLE hot-row cache backend hook and fixed/double PLE input buffers (allocated outside any graph
+        // capture). The pinned cache is configured even when side-stream staging is disabled so prefetch hints can
+        // populate pinned tiles; `STRATA_PLE_GPU_OFFLOAD=0` keeps the legacy synchronous `put_embed` upload path.
+        let ple_offload = if ple_ring.is_some() { gpu.ple_offload()? } else { None };
+        if let Some(off) = &ple_offload { m.configure_ple_offload(off.clone()); }
+        let ple_gpu = match ple_offload.as_ref() {
+            Some(off) if ple_ring.is_some() && std::env::var("STRATA_PLE_GPU_OFFLOAD").map_or(true, |v| v != "0") => {
+                let one_part = range.start == 0 && last;
+                let mut slots = vec![bufs["emb"].clone()];
+                if one_part { slots.push(gpu.zeros::<f32>(row_cap * c.n_embd)?); }
+                let pf_slots = match &pf {
+                    Some(p) if p.chunk > 0 => vec![
+                        gpu.zeros::<f32>(p.chunk * c.n_embd)?,
+                        gpu.zeros::<f32>(p.chunk * c.n_embd)?,
+                    ],
+                    _ => Vec::new(),
+                };
+                Some(PleGpu { offload: off.clone(), slots, active: 0, next_slot: 0, pf_slots, pf_active: 0, pf_next: 0 })
+            }
+            _ => None,
+        };
+        if ple_ring.is_some() && std::env::var_os("STRATA_PLE_STATS").is_some() {
+            crate::say!("{}", m.ple_pin_summary());
+        }
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
@@ -1958,7 +2067,7 @@ impl<'a> GpuModel<'a> {
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
-        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
+        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new_with_capacity(m, &*gpu, moe_layers, row_cap)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
         let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
@@ -2014,7 +2123,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), tree_force_fallback: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0,
@@ -2073,6 +2182,7 @@ impl<'a> GpuModel<'a> {
         self.pos = 0;
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
+        self.reset_ple_parity();
         for r in &mut self.rpc { r.send(rpc::RESET, &[])?; }
         if let Some(n) = self.next.as_mut() { n.reset()?; }
         Ok(())
@@ -2302,8 +2412,9 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&x.repeat(self.m.cfg.hc_n.max(1)), &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, vec![id]);
+            if self.ple_prefetch_on() { let _ = self.m.prefetch_ple_tokens(self.ple_prev, &[id]); }
             let pe = self.m.ple_embed(&mut self.ple_prev, id);
-            self.gpu.put(&pe, &self.bufs["emb"], 0)?;
+            self.upload_decode_ple_host(&pe)?;
         }
         self.gpu.put(&[self.pos as i32, seq as i32], &self.step_buf, 0)?;
         self.gpu.put(&pos.map(|p| [p, seq as i32]).concat(), &self.mrope_buf, 0)?;
@@ -2564,11 +2675,13 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&self.host_emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             // Each row's PLE n-gram context is its own slot's (`put_embed` used the current slot's).
+            let prefetch = self.ple_prefetch_on();
             let pe: Vec<f32> = rows.iter().flat_map(|&(s, t, _)| {
                 let prev = if s == self.cur { &mut self.ple_prev } else { &mut self.seqs[s].ple_prev };
+                if prefetch { let _ = self.m.prefetch_ple_tokens(*prev, &[t]); }
                 self.m.ple_embed(prev, t)
             }).collect();
-            self.gpu.put(&pe, &self.bufs["emb"], 0)?;
+            self.upload_decode_ple_host(&pe)?;
         }
         let res = self.rows_pass(rows, &pos).and_then(|_| {
             let t = self.tail();
@@ -2612,18 +2725,19 @@ impl<'a> GpuModel<'a> {
         self.rows = rows.iter().zip(pos).map(|(r, &p)| (r.0, p)).collect();
         let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
         let n = self.row_keys.len() as u64;
-        let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n);
+        let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n) | self.ple_graph_parity();
         if !self.lora_host { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        self.mark_decode_ple_read()?;
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         self.finish(nt, 0, None)?;
         // As in `pass`: every hyper-connection stream of the residual, and the PLE input.
         let c = &self.m.cfg;
         let xs = self.gpu.get::<f32>(&self.x, 0, nt * c.hc_n.max(1) * c.n_embd)?;
-        let pe = match self.bufs.get("emb") { Some(e) => self.gpu.get::<f32>(e, 0, nt * c.n_embd)?, None => vec![] };
+        let pe = if self.ple_ring.is_some() { self.gpu.get::<f32>(self.ple_input_buf(), 0, nt * c.n_embd)? } else { vec![] };
         let nx = self.next.as_deref_mut().unwrap();
         nx.gpu.put(&xs, &nx.x, 0)?;
-        if !pe.is_empty() { nx.gpu.put(&pe, &nx.bufs["emb"], 0)?; }
+        if !pe.is_empty() { nx.gpu.put(&pe, nx.ple_input_buf(), 0)?; }
         nx.rows_pass(rows, pos)
     }
 
@@ -2947,16 +3061,17 @@ impl<'a> GpuModel<'a> {
     fn pass(&mut self, nt: usize) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         self.run(nt)?;
+        self.mark_decode_ple_read()?;
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         let t1 = std::time::Instant::now();
         self.finish(nt, gq_min(self.pos, nt), None)?;
         let c = &self.m.cfg;
         let xs = self.gpu.get::<f32>(&self.x, 0, nt * c.hc_n.max(1) * c.n_embd)?;
-        let pe = match self.bufs.get("emb") { Some(e) => self.gpu.get::<f32>(e, 0, nt * c.n_embd)?, None => vec![] };
+        let pe = if self.ple_ring.is_some() { self.gpu.get::<f32>(self.ple_input_buf(), 0, nt * c.n_embd)? } else { vec![] };
         let nx = self.next.as_deref_mut().unwrap();
         nx.gpu.put(&xs, &nx.x, 0)?;
-        if !pe.is_empty() { nx.gpu.put(&pe, &nx.bufs["emb"], 0)?; }
+        if !pe.is_empty() { nx.gpu.put(&pe, nx.ple_input_buf(), 0)?; }
         let seq = nx.begin_seq();
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(nx.pos + t) as i32, seq as i32]).collect();
         nx.gpu.put(&steps, &nx.step_buf, 0)?;
@@ -2969,7 +3084,107 @@ impl<'a> GpuModel<'a> {
         nx.pass(nt)
     }
 
-    /// Put the embeddings of `tokens` into `x` (repeated per hyper-connection stream) and their PLE input into "emb".
+    /// Test hook: force the legacy synchronous PLE upload path on an already loaded model.
+    #[cfg(test)]
+    pub(crate) fn clear_ple_offload_for_test(&mut self) {
+        self.ple_gpu = None;
+        self.reset_ple_parity();
+    }
+
+    /// Device buffer holding the current decode/verify PLE input (`"emb"` alias or the active double-buffer slot).
+    fn ple_input_buf(&self) -> &Buf {
+        match &self.ple_gpu {
+            Some(pg) => &pg.slots[pg.active],
+            None => &self.bufs["emb"],
+        }
+    }
+
+    fn ple_input_addr(&self) -> u64 {
+        match &self.ple_gpu {
+            Some(pg) => pg.slots[pg.active].addr(),
+            None => self.bufs.get("emb").map_or(0, Buf::addr),
+        }
+    }
+
+    /// Parity bit for decode/verify graph keys when the PLE input is double buffered; 0 for single-slot/split paths.
+    fn ple_graph_parity(&self) -> u64 {
+        match &self.ple_gpu {
+            Some(pg) if pg.slots.len() > 1 => (pg.active as u64) << 53,
+            _ => 0,
+        }
+    }
+
+    /// Upload host-computed PLE input for a decode/verify forward into the active fixed device slot through the
+    /// offload side stream (waiting on the main stream before the forward reads it), or keep the legacy synchronous
+    /// `put` on backends without the hook. The fixed slots are allocated at load, outside graph capture.
+    fn upload_decode_ple_host(&mut self, pe: &[f32]) -> anyhow::Result<()> {
+        let Some(pg) = self.ple_gpu.as_mut() else {
+            return self.gpu.put(pe, &self.bufs["emb"], 0);
+        };
+        let n = pg.slots.len().max(1);
+        let idx = pg.next_slot % n;
+        pg.next_slot = (idx + 1) % n;
+        pg.active = idx;
+        let (offload, dst, evslot) = (pg.offload.clone(), pg.slots[idx].clone(), idx % PLE_DECODE_SLOTS);
+        anyhow::ensure!(pe.len().saturating_mul(4) <= dst.len(), "decode PLE input {} values exceeds {}-byte slot", pe.len(), dst.len());
+        let bytes = unsafe { std::slice::from_raw_parts(pe.as_ptr().cast::<u8>(), std::mem::size_of_val(pe)) };
+        if !self.gpu.capturing() && offload.copy_host_to_slot(bytes, &dst, 0, evslot)? {
+            offload.wait_slot(evslot)?;
+            return Ok(());
+        }
+        self.gpu.put(pe, &dst, 0)
+    }
+
+    /// Record the main-stream consumer point for the active decode/verify PLE slot after its forward is enqueued.
+    fn mark_decode_ple_read(&self) -> anyhow::Result<()> {
+        if let Some(pg) = &self.ple_gpu {
+            pg.offload.mark_slot_read(pg.active % PLE_DECODE_SLOTS)?;
+        }
+        Ok(())
+    }
+
+    fn reset_ple_parity(&mut self) {
+        if let Some(pg) = &mut self.ple_gpu {
+            pg.active = 0;
+            pg.next_slot = 0;
+            pg.pf_active = 0;
+            pg.pf_next = 0;
+        }
+    }
+
+    /// Pick the next fixed prefill PLE input slot and its event slot (None: keep the legacy slab upload path).
+    fn ple_prepare_prefill(&mut self) -> Option<(Buf, usize)> {
+        let pg = self.ple_gpu.as_mut()?;
+        if pg.pf_slots.is_empty() { return None; }
+        let n = pg.pf_slots.len();
+        let idx = pg.pf_next % n;
+        pg.pf_next = (idx + 1) % n;
+        pg.pf_active = idx;
+        Some((pg.pf_slots[idx].clone(), PLE_PREFILL_EVENT_BASE + (idx & 1)))
+    }
+
+    /// Upload host PLE input into a prefill slot on the side stream; returns true when a later `wait_slot` is needed.
+    fn ple_prefill_upload(&mut self, slot: &Buf, evslot: usize, pe: &[f32]) -> anyhow::Result<bool> {
+        let Some(pg) = self.ple_gpu.as_ref() else { return Ok(false) };
+        anyhow::ensure!(pe.len().saturating_mul(4) <= slot.len(), "prefill PLE input {} values exceeds {}-byte slot", pe.len(), slot.len());
+        let bytes = unsafe { std::slice::from_raw_parts(pe.as_ptr().cast::<u8>(), std::mem::size_of_val(pe)) };
+        if !self.gpu.capturing() && pg.offload.copy_host_to_slot(bytes, slot, 0, evslot)? { return Ok(true); }
+        self.gpu.put(pe, slot, 0)?;
+        Ok(false)
+    }
+
+    fn ple_wait_prefill(&self, evslot: usize) -> anyhow::Result<()> {
+        if let Some(pg) = &self.ple_gpu { pg.offload.wait_slot(evslot)?; }
+        Ok(())
+    }
+
+    fn ple_mark_prefill_read(&self, evslot: usize) -> anyhow::Result<()> {
+        if let Some(pg) = &self.ple_gpu { pg.offload.mark_slot_read(evslot)?; }
+        Ok(())
+    }
+
+    /// Put the embeddings of `tokens` into `x` (repeated per hyper-connection stream) and their PLE input into the
+    /// active fixed PLE device buffer.
     fn put_embed(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
         let (hc, ne) = (self.m.cfg.hc_n.max(1), self.m.cfg.n_embd);
         let n = tokens.len() * hc * ne;
@@ -2988,17 +3203,28 @@ impl<'a> GpuModel<'a> {
         for r in &mut self.rpc { r.step(self.pos, tokens.len(), &mut self.host_emb)?; }
         self.gpu.put(&self.host_emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
+            // Row indices for the whole chunk are hashed from token ids before the forward; the deterministic
+            // prefetch hint warms the bounded host/pinned row cache before ple_batch reads them.
+            if self.ple_prefetch_on() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, tokens); }
             self.ple_undo = (self.ple_prev, tokens.to_vec());
             let pe = self.m.ple_batch(&mut self.ple_prev, tokens);
-            self.gpu.put(&pe, &self.bufs["emb"], 0)?;
+            self.upload_decode_ple_host(&pe)?;
         }
         self.note_short_tokens(tokens);
         Ok(())
     }
 
+    /// Whether deterministic PLE prefetch hints are enabled on the model (reads the public API indirectly through a
+    /// bounded no-op hash when disabled is not available; callers guard by model prefetch flag via a cheap check).
+    fn ple_prefetch_on(&self) -> bool {
+        // `Model::prefetch_ple_*` already checks caches; avoid hashing twice when disabled by probing the flag through
+        // a one-row hint? The Model field is private; call into a public accessor guarded by cache enablement.
+        self.m.ple_prefetch_enabled()
+    }
+
     /// Fill the reusable step+RoPE host buffer: `nt` pairs `[kv(i), seq]` then, at the second half, `[rope(i), seq]`.
     fn fill_steps_rope(&mut self, nt: usize, seq: u32, kv: impl Fn(usize) -> i32, rope: impl Fn(usize) -> i32) {
-        let t = crate::cpu_worker::TMAX;
+        let t = self.row_cap;
         self.host_step.clear();
         self.host_step.resize(4 * t, 0);
         for i in 0..nt {
@@ -3041,6 +3267,435 @@ impl<'a> GpuModel<'a> {
                 self.pos, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
         }
         Ok(logits)
+    }
+
+    /// Total rows (including the root row) the backend's native tree verification forward supports. 0 on backends
+    /// without tree kernels (HIP/Vulkan report 0 and reject tree verification).
+    pub fn tree_capacity(&self) -> usize { self.gpu.tree_verify_rows() }
+
+    /// Shared CPU reference model borrowed by the SoloSpec draft lane / shadow state.
+    pub fn model(&self) -> &'a Model<'a> { self.m }
+
+    /// Whether this model/backend can run the native CUDA tree forward kernels (tree attention + branch-state
+    /// conv/DeltaNet). Unsupported model configs still support `verify_tree_*` through the exact per-path fallback.
+    pub fn tree_native_supported(&self) -> bool { self.tree_native_support().is_ok() }
+
+    /// Pure KLSB tree guard shared with tests: a sidecar-backed model must run exact kernels on every verifier row.
+    fn tree_klsb_guard_check(has_sidecar: bool, backend_supports: bool, backend_name: &str,
+                             dense_missing: &[String], cache_missing: &[usize]) -> anyhow::Result<()> {
+        if !has_sidecar { return Ok(()); }
+        ensure!(backend_supports,
+            "KLSB exact tree guard: a KLSB sidecar is attached but backend {backend_name} has no exact KLSB kernel path; refusing lossy verifier rows");
+        if let Some(name) = dense_missing.first() {
+            bail!("KLSB exact tree guard: tensor {name} is Q4_0 without a KLSB sidecar; refusing lossy verifier rows");
+        }
+        if let Some(&il) = cache_missing.first() {
+            bail!("KLSB exact tree guard: layer {il} expert cache has a Q4_0 matrix without exact KLSB source; refusing lossy verifier rows");
+        }
+        Ok(())
+    }
+
+    fn check_tree_klsb_guard(&self) -> anyhow::Result<()> {
+        if self.m.w.g.klsb().is_none() {
+            return Self::tree_klsb_guard_check(false, self.gpu.supports_klsb(), self.gpu.name(), &[], &[]);
+        }
+        let c = &self.m.cfg;
+        let mut dense_missing = Vec::new();
+        for (name, info) in &self.m.w.g.tensors {
+            let main = name == "output.weight" || name == "token_embd.weight"
+                || (0..c.n_layer).any(|il| name.starts_with(&format!("blk.{il}.")));
+            if !main || cpu_only(name) { continue; }
+            if GgmlType::from_u32(info.ty)? == GgmlType::Q4_0 {
+                let t = self.m.w.get(name)?;
+                if self.m.klsb_slice(&t).is_none() { dense_missing.push(name.clone()); }
+            }
+        }
+        let mut cache_missing = Vec::new();
+        if let Some(cache) = &self.cache {
+            for il in self.first..self.first + self.layers.len() {
+                if let Some(lx) = cache.layer(il) {
+                    if lx.mats.iter().any(|mat| mat.ty == GgmlType::Q4_0 && !mat.klsb_source()) {
+                        cache_missing.push(il);
+                    }
+                }
+            }
+        }
+        Self::tree_klsb_guard_check(true, self.gpu.supports_klsb(), self.gpu.name(), &dense_missing, &cache_missing)
+    }
+
+    fn tree_native_support(&self) -> anyhow::Result<()> {
+        if self.next.is_some() || self.first != 0 || !self.rpc.is_empty() {
+            bail!("tree native forward requires a single unsplit model part");
+        }
+        if !self.gpu.supports_tree_verification() || self.gpu.tree_verify_rows() < 2 {
+            bail!("tree verification is not supported on backend {}", self.gpu.name());
+        }
+        if self.tree_force_fallback.get() {
+            bail!("tree native forward disabled by test hook (exact per-path fallback)");
+        }
+        let c = &self.m.cfg;
+        if c.hc_n > 0 || c.mhc_streams > 0 { bail!("tree native forward: hyper-connections/mHC unsupported"); }
+        if c.hadamard.is_some() { bail!("tree native forward: Hadamard-rotated weights unsupported"); }
+        if c.n_embd_ple > 0 || self.ple_ring.is_some() || self.qsa.is_some() {
+            bail!("tree native forward: PLE/QSA unsupported");
+        }
+        if self.mrope || self.rope_offset != 0 { bail!("tree native forward: M-RoPE/rope offset unsupported"); }
+        if self.windowed(self.cur) { bail!("tree verification: sliding K/V cache window unsupported"); }
+        if !self.m.loras.is_empty() || self.lora_host || self.lora_host_deltas {
+            bail!("tree native forward: LoRA adapters unsupported");
+        }
+        if self.dflash.is_some() || self.ext_draft.is_some() || self.mtp.as_ref().is_some_and(|h| h.eagle.is_some()) {
+            bail!("tree native forward: draft heads unsupported");
+        }
+        if c.arch == "minicpm5_moe" { bail!("tree native forward: MiniCPM5 attention path unsupported"); }
+        if (0..c.n_layer).any(crate::host_attn::on_host) { bail!("tree native forward: host KV cache unsupported"); }
+        if !self.rows.is_empty() { bail!("tree native forward: step_rows active"); }
+        for (i, l) in self.layers.iter().enumerate() {
+            if l.hc.is_some() || l.mhc.is_some() || l.ple.is_some() {
+                bail!("tree native forward: layer {i} hyper-connection/PLE unsupported");
+            }
+            match &l.mixer {
+                Mixer::Delta { .. } => {}
+                Mixer::Attn { qsa, gate, qn, kn, .. } => {
+                    if qsa.is_some() { bail!("tree native forward: QSA layer {i} unsupported"); }
+                    if gate.is_some() { bail!("tree native forward: gated attention layer {i} unsupported"); }
+                    if qn.is_none() || kn.is_none() { bail!("tree native forward: missing Q/K norm on layer {i}"); }
+                }
+            }
+        }
+        self.check_tree_klsb_guard()?;
+        Ok(())
+    }
+
+    fn tree_common_check(&self, layout: &crate::spec_tree::TreeVerificationLayout) -> anyhow::Result<()> {
+        if !self.gpu.supports_tree_verification() || self.gpu.tree_verify_rows() < 2 {
+            bail!("tree verification is not supported on backend {} (tree capacity {})", self.gpu.name(), self.gpu.tree_verify_rows());
+        }
+        if self.next.is_some() || self.first != 0 || !self.rpc.is_empty() {
+            bail!("tree verification requires a single unsplit model part");
+        }
+        if !self.rows.is_empty() { bail!("tree verification cannot run while step_rows is active"); }
+        if self.windowed(self.cur) { bail!("tree verification: sliding K/V cache window unsupported"); }
+        if self.dflash.is_some() || self.ext_draft.is_some() { bail!("tree verification: draft model state unsupported"); }
+        layout.validate().map_err(|e| anyhow::anyhow!("invalid tree verification layout: {e}"))?;
+        ensure!(!layout.is_empty(), "tree verification layout has no rows");
+        ensure!(layout.tokens.first() == Some(&layout.root_token), "tree verification layout root token mismatch");
+        ensure!(layout.len() <= self.tree_capacity(),
+            "tree verification layout has {} rows but runtime capacity is {} (STRATA_TREE_ROWS)", layout.len(), self.tree_capacity());
+        self.check_tree_klsb_guard()?;
+        Ok(())
+    }
+
+    fn put_embed_tree(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        if self.ple_ring.is_some() { bail!("tree native forward: PLE n-gram context is unsupported"); }
+        let (hc, ne) = (self.m.cfg.hc_n.max(1), self.m.cfg.n_embd);
+        let n = tokens.len() * hc * ne;
+        self.host_emb.clear();
+        self.host_emb.resize(n, 0.0);
+        for (i, &t) in tokens.iter().enumerate() {
+            let base = i * hc * ne;
+            self.m.embed_into(t, &mut self.host_emb[base..base + ne]);
+            for h in 1..hc {
+                let (head, tail) = self.host_emb.split_at_mut(base + h * ne);
+                let src = &head[base..base + ne];
+                tail[..ne].copy_from_slice(src);
+            }
+        }
+        for r in &mut self.rpc { r.step(self.pos, tokens.len(), &mut self.host_emb)?; }
+        self.gpu.put(&self.host_emb, &self.x, 0)?;
+        Ok(())
+    }
+
+    fn tree_forward_native(&mut self, layout: &crate::spec_tree::TreeVerificationLayout) -> anyhow::Result<()> {
+        self.tree_native_support()?;
+        let nt = layout.len();
+        ensure!((1..=self.row_cap).contains(&nt) && nt <= 64, "tree forward: {nt} rows (row capacity {})", self.row_cap);
+        ensure!(self.pos + nt <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
+        ensure!(!self.windowed(self.cur), "tree verification: sliding K/V cache window unsupported");
+        self.kv_room(nt)?;
+        let drop = self.kv_drop.get(self.cur).copied().unwrap_or(0);
+        ensure!(!self.windowed(self.cur) && drop == 0, "tree verification: dropped-cache-window slot unsupported");
+        let seq = self.begin_seq();
+        self.put_embed_tree(&layout.tokens)?;
+        let prefix_rows = self.pos - drop;
+        let rope_pos: Vec<i32> = layout.depths.iter().map(|&d| (self.pos + d as usize) as i32 + self.rope_offset).collect();
+        self.fill_steps_rope(nt, seq, |i| (prefix_rows + i) as i32, |i| rope_pos[i]);
+        self.flush_steps_rope()?;
+        let depths: Vec<i32> = layout.depths.iter().map(|&d| d as i32).collect();
+        let mut masks = Vec::with_capacity(nt);
+        for row in 0..nt {
+            let mut m = layout.ancestor_masks[row].first().copied().unwrap_or(0);
+            m |= 1u64 << row;
+            masks.push(m);
+        }
+        let depths_buf = self.gpu.zeros::<i32>(nt)?;
+        self.gpu.put(&depths, &depths_buf, 0)?;
+        let masks_buf = self.gpu.zeros::<u64>(nt)?;
+        self.gpu.put(&masks, &masks_buf, 0)?;
+        let (depths_addr, masks_addr) = (depths_buf.addr(), masks_buf.addr());
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); nt];
+        for row in 1..nt {
+            if let Some(par) = layout.parent_of(row) {
+                ensure!(par < row && par < nt, "tree layout row {row} parent {par} is not before it");
+                children[par].push(row);
+            }
+        }
+        let mut dfs_order = Vec::with_capacity(nt);
+        let mut stack = vec![0usize];
+        while let Some(row) = stack.pop() {
+            dfs_order.push(row);
+            for &ch in children[row].iter().rev() { stack.push(ch); }
+        }
+        ensure!(dfs_order.len() == nt, "tree layout is not a connected rooted tree");
+        let row_depths = layout.depths.clone();
+        let has_delta = self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. }));
+        let (conv_stack, conv_work, s_stack, s_work) = if has_delta {
+            let mut conv_bytes_max = 0usize;
+            let mut s_bytes_max = 0usize;
+            for l in &self.layers {
+                if let Mixer::Delta { conv, s, .. } = &l.mixer {
+                    conv_bytes_max = conv_bytes_max.max(conv[self.cur].len());
+                    s_bytes_max = s_bytes_max.max(s[self.cur].len());
+                }
+            }
+            let slots = layout.max_depth as usize + 2;
+            let alloc = |bytes: usize| -> anyhow::Result<Buf> {
+                self.gpu.zeros::<f32>(bytes.div_ceil(4).max(1))
+            };
+            (Some(alloc(slots * conv_bytes_max.max(4))?), Some(alloc(conv_bytes_max.max(4))?),
+             Some(alloc(slots * s_bytes_max.max(4))?), Some(alloc(s_bytes_max.max(4))?))
+        } else { (None, None, None, None) };
+        let tr = TreeRun {
+            prefix_rows,
+            tree_base: prefix_rows,
+            prefix_logical_start: self.pos - prefix_rows,
+            base_logical: self.pos,
+            row_depths,
+            depths_addr,
+            masks_addr,
+            dfs_order,
+            conv_stack,
+            conv_work,
+            s_stack,
+            s_work,
+            _meta: vec![depths_buf, masks_buf],
+        };
+        self.tree_run.replace(Some(tr));
+        let gq = gq_min(self.pos, nt);
+        let r = (|| -> anyhow::Result<()> {
+            self.forward(nt, gq, None)?;
+            self.finish(nt, gq, None)?;
+            Ok(())
+        })();
+        self.tree_run.replace(None);
+        r
+    }
+
+    fn forward_path_tokens(&mut self, tokens: &[u32], want_logits: bool) -> anyhow::Result<Vec<f32>> {
+        let nvoc = self.m.cfg.n_vocab;
+        let tmax = self.tmax().max(1);
+        let mut last = Vec::new();
+        for chunk in tokens.chunks(tmax) {
+            let n = chunk.len();
+            self.verify_run(chunk)?;
+            let t = self.tail();
+            let read = |t: &Self| -> anyhow::Result<Vec<f32>> {
+                t.gpu.get::<f32>(&t.logits, (n - 1) * nvoc, nvoc)
+            };
+            let mut logits = if want_logits { read(t)? } else { Vec::new() };
+            if t.finish(n, gq_min(self.pos, n), None)? && want_logits {
+                logits = read(self.tail())?;
+            }
+            self.after_forward(n)?;
+            last = logits;
+        }
+        Ok(last)
+    }
+
+    fn tree_fallback_logits(&mut self, layout: &crate::spec_tree::TreeVerificationLayout) -> anyhow::Result<Vec<f32>> {
+        let nvoc = self.m.cfg.n_vocab;
+        let nt = layout.len();
+        let max_path = layout.max_depth as usize + 1;
+        ensure!(self.pos + max_path <= self.ctx, "context full for tree path ({} + {} > {})", self.pos, max_path, self.ctx);
+        self.save_state()?;
+        let mut flat = vec![0f32; nt * nvoc];
+        let mut result: anyhow::Result<()> = Ok(());
+        for row in 0..nt {
+            let toks = match layout.path_tokens(row) {
+                Some(t) if !t.is_empty() => t,
+                _ => { result = Err(anyhow::anyhow!("tree layout row {row} has no path tokens")); break; }
+            };
+            if let Err(e) = self.restore_state() {
+                result = Err(e); break;
+            }
+            match self.forward_path_tokens(&toks, true) {
+                Ok(last) if last.len() == nvoc => flat[row * nvoc..(row + 1) * nvoc].copy_from_slice(&last),
+                Ok(last) => { result = Err(anyhow::anyhow!("tree fallback row {row}: got {} logits, expected {nvoc}", last.len())); break; }
+                Err(e) => { result = Err(e); break; }
+            }
+        }
+        let restore = self.restore_state();
+        result?;
+        restore?;
+        Ok(flat)
+    }
+
+    fn tree_commit_native(&mut self, layout: &crate::spec_tree::TreeVerificationLayout, committed_rows: &[usize]) -> anyhow::Result<()> {
+        let committed = committed_rows.len();
+        let tokens: Vec<u32> = committed_rows.iter().map(|&r| layout.tokens[r]).collect();
+        if self.has_delta() {
+            // Prefix DeltaNet/conv state is still untouched (tree branching used scratch stacks): replay the accepted
+            // path linearly so the committed recurrent state and KV rows advance exactly as sequential verification.
+            let _ = self.forward_path_tokens(&tokens, false)?;
+            return Ok(());
+        }
+        let cap = self.kv_rows();
+        ensure!(cap > 0, "tree commit: no KV rows");
+        let drop = self.kv_drop.get(self.cur).copied().unwrap_or(0);
+        let prefix_rows = self.pos - drop;
+        for l in &self.layers {
+            if let Mixer::Attn { kc, vc, .. } = &l.mixer {
+                for b in [&kc[self.cur], &vc[self.cur]] {
+                    ensure!(b.len() % cap == 0, "tree commit: KV buffer {} bytes is not a whole number of rows ({cap})", b.len());
+                    let row_bytes = b.len() / cap;
+                    for (i, &row) in committed_rows.iter().enumerate() {
+                        ensure!(row < self.tree_capacity() && row + prefix_rows < cap, "tree commit: row {row} outside KV cache");
+                        let (src_row, dst_row) = (prefix_rows + row, prefix_rows + i);
+                        if src_row != dst_row {
+                            ensure!(src_row > dst_row, "tree commit: non-prefix-order copy {src_row} -> {dst_row}");
+                            self.gpu.dtod(b, src_row * row_bytes, b, dst_row * row_bytes, row_bytes)?;
+                        }
+                    }
+                }
+            }
+        }
+        self.after_forward(committed)?;
+        Ok(())
+    }
+
+    fn tree_argmax_row(row: &[f32]) -> anyhow::Result<u32> {
+        let mut best: Option<(u32, f32)> = None;
+        for (i, &v) in row.iter().enumerate() {
+            if !v.is_finite() { continue; }
+            match best {
+                None => best = Some((i as u32, v)),
+                Some((bi, bv)) => {
+                    if v > bv || (v == bv && (i as u32) < bi) { best = Some((i as u32, v)); }
+                }
+            }
+        }
+        best.map(|(i, _)| i).ok_or_else(|| anyhow::anyhow!("tree verification: non-finite logits row"))
+    }
+
+    fn tree_verify_impl(&mut self, layout: &crate::spec_tree::TreeVerificationLayout,
+                        greedy: bool, smp: Option<&Sampler>, seed: u64) -> anyhow::Result<TreeVerifyOutput> {
+        self.tree_common_check(layout)?;
+        let _ = self.prefetch_ple_tree(layout);
+        if !greedy {
+            let smp = smp.context("sampled tree verification requires a sampler")?;
+            crate::ops::tree_sampling_eligible(smp)?;
+        }
+        let nvoc = self.m.cfg.n_vocab;
+        let nt = layout.len();
+        let native = self.tree_native_support().is_ok();
+        let logits = if native {
+            self.tree_forward_native(layout)?;
+            self.gpu.get::<f32>(&self.logits, 0, nt * nvoc)?
+        } else {
+            self.tree_fallback_logits(layout)?
+        };
+        ensure!(logits.len() == nt * nvoc, "tree verification: {} logits, expected {}", logits.len(), nt * nvoc);
+        let mut argmax = Vec::with_capacity(nt);
+        let mut target_distributions = Vec::with_capacity(nt);
+        for row in logits.chunks_exact(nvoc) {
+            let am = Self::tree_argmax_row(row)?;
+            if greedy {
+                target_distributions.push(vec![(am, 1.0)]);
+            } else {
+                let smp = smp.unwrap();
+                target_distributions.push(smp.tree_target_distribution(row)?);
+            }
+            argmax.push(am);
+        }
+        let (accepted_tokens, committed_rows, next_token, next_token_prob) = if greedy {
+            let gv = crate::spec_tree::verify_layout_greedy(layout, &target_distributions)
+                .map_err(|e| anyhow::anyhow!("tree greedy verification: {e}"))?;
+            let mut rows = vec![0usize];
+            let mut cur = 0usize;
+            for &tok in &gv.accepted_tokens {
+                let child = layout.child_row_by_token(cur, tok)
+                    .ok_or_else(|| anyhow::anyhow!("tree greedy verification: accepted token {tok} has no live child row"))?;
+                rows.push(child);
+                cur = child;
+            }
+            (gv.accepted_tokens, rows, gv.next_token, 1.0f32)
+        } else {
+            let sv = crate::spec_tree::verify_layout_sampled_target_seeded(layout, &target_distributions, seed)
+                .map_err(|e| anyhow::anyhow!("tree sampled verification: {e}"))?;
+            let mut rows = vec![0usize];
+            rows.extend(sv.committed_rows.iter().copied());
+            (sv.accepted_tokens, rows, sv.next_token, sv.next_token_prob)
+        };
+        let committed_tokens: Vec<u32> = committed_rows.iter().map(|&r| layout.tokens[r]).collect();
+        let committed_count = committed_rows.len();
+        if native {
+            self.tree_commit_native(layout, &committed_rows)?;
+        } else {
+            self.forward_path_tokens(&committed_tokens, false)?;
+        }
+        Ok(TreeVerifyOutput {
+            rows: nt,
+            n_vocab: nvoc,
+            logits,
+            argmax,
+            target_distributions,
+            accepted_tokens,
+            committed_rows,
+            committed_tokens,
+            next_token,
+            next_token_prob,
+            committed_count,
+            native_tree_forward: native,
+        })
+    }
+
+    /// Hint-only candidate token prefetch for speculative/ngram/TreeGraft token lists: warms the bounded PLE row cache
+    /// (host/pinned) for tokens that share the current `ple_prev` without mutating PLE history or outputs.
+    pub fn prefetch_ple_candidates(&self, tokens: &[u32]) -> usize {
+        if self.ple_ring.is_none() || tokens.is_empty() || !self.m.ple_prefetch_enabled() { return 0; }
+        self.m.prefetch_ple_tokens(self.ple_prev, tokens)
+    }
+
+    /// Hint-only sequence prefetch for a known draft/verify token sequence (advances a local copy of `prev`).
+    pub fn prefetch_ple_sequence_candidates(&self, tokens: &[u32]) -> usize {
+        if self.ple_ring.is_none() || tokens.is_empty() || !self.m.ple_prefetch_enabled() { return 0; }
+        self.m.prefetch_ple_sequence(self.ple_prev, tokens)
+    }
+
+    /// Hint-only prefetch for a TreeGraft layout: its candidate token list via `prefetch_ple_tokens` plus each live
+    /// row's root-to-row path via `prefetch_ple_sequence` (bounded cache, no output/state change).
+    pub fn prefetch_ple_tree(&self, layout: &crate::spec_tree::TreeVerificationLayout) -> usize {
+        if self.ple_ring.is_none() || layout.is_empty() || !self.m.ple_prefetch_enabled() { return 0; }
+        let mut n = self.m.prefetch_ple_tokens(self.ple_prev, &layout.tokens);
+        for r in 0..layout.len() {
+            if let Some(path) = layout.path_tokens(r) { n += self.m.prefetch_ple_sequence(self.ple_prev, &path); }
+        }
+        n
+    }
+
+    /// Verify a shared draft tree greedily against the GPU target model, commit the accepted path (KV gather or
+    /// recurrent-state replay), advance `pos`, and return per-row logits/distributions plus the EOS-agnostic next token.
+    /// Uses the native CUDA tree forward when supported and falls back to exact per-path verification otherwise.
+    pub fn verify_tree_greedy(&mut self, layout: &crate::spec_tree::TreeVerificationLayout) -> anyhow::Result<TreeVerifyOutput> {
+        self.tree_verify_impl(layout, true, None, 0)
+    }
+
+    /// Verify a shared draft tree with the target-sampling-match law: validates tree-sampling eligibility of `smp`,
+    /// draws one target sample per visited row from the sampler's effective truncated distribution, commits the
+    /// accepted path, advances `pos`, and returns the outcome plus the bonus token sampled at the stopping row.
+    pub fn verify_tree_sampled_target(&mut self, layout: &crate::spec_tree::TreeVerificationLayout,
+                                      smp: &Sampler, seed: u64) -> anyhow::Result<TreeVerifyOutput> {
+        self.tree_verify_impl(layout, false, Some(smp), seed)
     }
 
     /// `step` that returns the greedy next token (argmax of the logits, first on ties) instead of the logits.
@@ -3897,7 +4552,7 @@ impl<'a> GpuModel<'a> {
         if !self.lora_host {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
-            self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | (self.qsa_par(nt) as u64) << 52, &mut || self.forward(nt, gq, None))
+            self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | (self.qsa_par(nt) as u64) << 52 | self.ple_graph_parity(), &mut || self.forward(nt, gq, None))
         } else { self.forward(nt, gq, None) }
     }
 
@@ -3910,7 +4565,7 @@ impl<'a> GpuModel<'a> {
         let (g, eps, ne, step) = (&self.gpu, c.eps, c.n_embd, self.step_buf.addr());
         let p = |n: &str| self.bufs[n].addr();
         let x = self.x.addr();
-        let vg = self.verify_gemm(nt);
+        let vg = self.verify_gemm(nt) && self.tree_run.borrow().is_none();
         let mut res = 0;
         // Nothing reads the stacks between layers but the next layer (no EAGLE features, no DFlash taps, no resume).
         self.hc_defer.set(c.hc_n > 0 && from.is_none() && self.dflash.is_none() && self.mtp.as_ref().is_none_or(|h| h.eagle.is_none()));
@@ -3989,7 +4644,7 @@ impl<'a> GpuModel<'a> {
 
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
-        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
+        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: self.ple_input_addr(), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
     }
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
@@ -4548,6 +5203,7 @@ impl<'a> GpuModel<'a> {
         }
 
         let k_prop = toks.len() - 1;
+        if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
         let (n, next) = if greedy {
             self.verify_greedy(&toks, |am| (0..k_prop).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -4711,6 +5367,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         let start = self.pos;
+        if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
         let (n, next) = if greedy {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -4803,6 +5460,7 @@ impl<'a> GpuModel<'a> {
             toks.push(d);
         }
         let start = self.pos;
+        if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -4846,6 +5504,7 @@ impl<'a> GpuModel<'a> {
                 toks.push(t);
                 toks.extend_from_slice(&draft);
                 let start = self.pos;
+                if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
                 let (n, next) = if smp.temp <= 0.0 {
                     self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
                 } else {
@@ -4877,6 +5536,7 @@ impl<'a> GpuModel<'a> {
             toks.push(t);
             toks.extend_from_slice(&draft);
             let start = self.pos;
+            if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
             let (n, next) = if smp.temp <= 0.0 {
                 self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
             } else {
@@ -4906,6 +5566,7 @@ impl<'a> GpuModel<'a> {
         toks.push(t);
         toks.extend_from_slice(&draft);
         let start = self.pos;
+        if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -5203,6 +5864,7 @@ impl<'a> GpuModel<'a> {
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
         let rope = self.rope_buf.addr();
+        let tree = self.tree_run.borrow().clone();
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read "h" read its rotation "hr" (and "hq"
         // quantizes "hr"); ssm_beta and ssm_alpha read the plain "h". `rot` rotates n wide rows of `src` into "hr".
         // The MTP draft block (il = n_layer) is stored plain (`config::Hadamard::from_gguf`).
@@ -5234,10 +5896,10 @@ impl<'a> GpuModel<'a> {
         let sink_addr = match &l.mixer { Mixer::Attn { sink: Some(s), .. } => s.ptr, _ => 0 };
         // A slot with a sliding K/V window (`kv_reserve`) attends its last `kw` positions, rows past its drop `kd`.
         // The draft head's layer (`il` = n_layer) never runs under a window: `kv_reserve` opens none with an MTP head.
-        let (kw, kd) = if il < c.n_layer && self.rows.is_empty() { self.kv_window() } else { (0, 0) };
+        let (kw, kd) = if il < c.n_layer && self.rows.is_empty() && tree.is_none() { self.kv_window() } else { (0, 0) };
         let win = win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
-        let vg = self.verify_gemm(nt) && l.hc.is_none() && l.mhc.is_none() && dense.is_none();
+        let vg = self.verify_gemm(nt) && l.hc.is_none() && l.mhc.is_none() && dense.is_none() && tree.is_none();
         let mixer_gemm = vg && ne % 64 == 0 && !matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. });
         if !resume {
             let ha = self.hc_at();
@@ -5278,7 +5940,7 @@ impl<'a> GpuModel<'a> {
                         (c_b.addr(), s_b.addr(), s_b.len() / s[self.cur].len(), y_b.addr(), b_b.addr(), g_b.addr())
                     });
                     let rows = !self.rows.is_empty();
-                    let save_snap = nt > 1 && !rows && ns > 0;
+                    let save_snap = nt > 1 && !rows && ns > 0 && tree.is_none();
                     let (y_dst, b_dst, g_dst) = if save_snap { (y_sv, b_sv, g_sv) } else { (p("y"), p("beta"), p("g")) };
                     let nn = if (nt == 1 || rows) && dk == 128 { 2 * nk } else { 0 };
                     let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
@@ -5302,13 +5964,13 @@ impl<'a> GpuModel<'a> {
                         // One token with 128-wide heads: conv_silu also does the q and k l2 norms.
                         // Overlap conv_silu (reads "qkv", writes "y") with gate/beta/alpha GEMVs (read "hq", write "z"/"beta"/"g").
                         // conv_seq stays out of the batch (see above).
-                        if nt > 1 && !rows { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
+                        if nt > 1 && !rows && tree.is_none() { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
                         g.batch(&mut || {
                             if rows {
                                 for (r, &(sl, _)) in self.rows.iter().enumerate() {
                                     g.conv_silu(at("qkv", r, channels), conv[sl].addr(), conv_w.ptr, at("y", r, channels), channels, c.ssm_conv, nn, eps)?;
                                 }
-                            } else if nt == 1 {
+                            } else if nt == 1 && tree.is_none() {
                                 g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?;
                             }
                             if !gate_paired { mv(gate, "h", ne, "z", c.ssm_d_inner)?; }
@@ -5319,9 +5981,48 @@ impl<'a> GpuModel<'a> {
                             g.gemvq2(beta, alpha, p("h"), ne, p("hq"), b_dst, g_dst, nt)
                         })?;
                     }
+                    if let Some(tr) = tree.as_ref() {
+                        // Tree conv branching: parent-before-child DFS over the layout rows with per-depth state slots.
+                        // Uses the existing conv_silu arithmetic (nn fused L2 norm only for a single-row tree) so a
+                        // linear layout equals sequential verify bit for bit. A fused CUDA tree-scan kernel is a
+                        // future optimization; this exact per-row schedule shares one global scratch stack per model.
+                        let conv_buf = &conv[self.cur];
+                        let conv_bytes = conv_buf.len();
+                        let cs = tr.conv_stack.as_ref().context("tree conv stack missing")?;
+                        let cw = tr.conv_work.as_ref().context("tree conv work missing")?;
+                        ensure!(cs.len() >= (tr.row_depths.iter().copied().max().unwrap_or(0) as usize + 2) * conv_bytes
+                            && cw.len() >= conv_bytes, "tree conv scratch too small");
+                        g.dtod(conv_buf, 0, cs, 0, conv_bytes)?;
+                        for &r in &tr.dfs_order {
+                            let d = tr.row_depths[r] as usize;
+                            g.dtod(cs, d * conv_bytes, cw, 0, conv_bytes)?;
+                            g.conv_silu(at("qkv", r, channels), cw.addr(), conv_w.ptr, at("y", r, channels), channels, c.ssm_conv, nn, eps)?;
+                            g.dtod(cw, 0, cs, (d + 1) * conv_bytes, conv_bytes)?;
+                        }
+                    }
                     if nn == 0 { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }
                     let scale = 1.0 / (dk as f32).sqrt();
-                    if rows {
+                    if let Some(tr) = tree.as_ref() {
+                        // Exact per-row FP32 DeltaNet branch scan: each row runs deltanet_seq with t=1 from its
+                        // parent's saved state slot, preserving RustingStrata's FP32 recurrence order (no SoloSpec
+                        // BF16 state rounding). A fused CUDA tree-scan kernel is a future optimization; this exact
+                        // schedule shares one global scratch stack per model. The committed model state (s[cur]) is
+                        // left at the prefix and replayed along the accepted path on commit.
+                        let s_buf = &s[self.cur];
+                        let s_bytes = s_buf.len();
+                        let ss_stack = tr.s_stack.as_ref().context("tree DeltaNet stack missing")?;
+                        let sw = tr.s_work.as_ref().context("tree DeltaNet work missing")?;
+                        ensure!(ss_stack.len() >= (tr.row_depths.iter().copied().max().unwrap_or(0) as usize + 2) * s_bytes
+                            && sw.len() >= s_bytes, "tree DeltaNet scratch too small");
+                        g.dtod(s_buf, 0, ss_stack, 0, s_bytes)?;
+                        for &r in &tr.dfs_order {
+                            let d = tr.row_depths[r] as usize;
+                            g.dtod(ss_stack, d * s_bytes, sw, 0, s_bytes)?;
+                            g.deltanet(at("y", r, channels), sw.addr(), at("beta", r, nv), at("g", r, nv), dt_bias.ptr, a.ptr,
+                                       at("o", r, c.ssm_d_inner), nk, nv, c.k_interleave, dk, dv, scale, 1, channels, 0, 0)?;
+                            g.dtod(sw, 0, ss_stack, (d + 1) * s_bytes, s_bytes)?;
+                        }
+                    } else if rows {
                         g.batch(&mut || {
                             for (r, &(sl, _)) in self.rows.iter().enumerate() {
                                 g.deltanet(at("y", r, channels), s[sl].addr(), at("beta", r, nv), at("g", r, nv), dt_bias.ptr, a.ptr, at("o", r, c.ssm_d_inner),
@@ -5432,6 +6133,49 @@ impl<'a> GpuModel<'a> {
                                             if sel == 0 { 0 } else { sel + (4 * r * sst) as u64 }, sst, sink_addr, win)?;
                         }
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
+                    } else if let Some(tr) = tree.as_ref() {
+                        // Tree rows share the KV cache: each row turns at its own path position (rope pair r),
+                        // stores into its unique cache row (step[0]..step[0]+nt-1), then tree-masked attention sees
+                        // the prefix plus only its ancestors (SWA window and sinks handled by the backend kernel).
+                        let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
+                        if use_rope && self.rope_offset == 0 && !self.mrope {
+                            g.batch(&mut || {
+                                for r in 0..nt {
+                                    g.rms_norm_rope_qk(at("qg", r, nh * qs), qs, qn.ptr, at("q", r, nh * hd), nh, nh,
+                                        at("kraw", r, kv), kn.ptr, at("k", r, kv), nkv, nkv,
+                                        hd, eps, c.n_rot, rope + 8 * r as u64, c.rope_base, 0, 0, 0)?;
+                                }
+                                Ok(())
+                            })?;
+                        } else {
+                            g.batch(&mut || {
+                                g.rms_norm(p("qg"), qs, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
+                                g.rms_norm(p("kraw"), hd, kn.ptr, p("k"), hd, hd, nt * nkv, eps)?;
+                                Ok(())
+                            })?;
+                            if use_rope {
+                                g.batch(&mut || {
+                                    for r in 0..nt {
+                                        g.rope_neox(at("q", r, nh * hd), hd, nh, nh, c.n_rot, rope + 8 * r as u64, c.rope_base)?;
+                                        g.rope_neox(at("k", r, kv), hd, nkv, nkv, c.n_rot, rope + 8 * r as u64, c.rope_base)?;
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                        }
+                        g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
+                        if kv_only { return Ok(0) }
+                        let splits = if att_gqa_min() >= 0 && self.pos + nt >= att_gqa_min() as usize { ATT_SPLITS } else { crate::backend::ATT_SPLITS_1 };
+                        let xq = if dense.is_some() { 0 } else { p("attq") };
+                        g.attn_tree(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 },
+                            p("att"), p("attp"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt, xq,
+                            sink_addr, win, tr.prefix_rows, tr.tree_base, tr.prefix_logical_start, tr.base_logical,
+                            tr.depths_addr, tr.masks_addr, 1, splits)?;
+                        if xq != 0 {
+                            g.gemvq(o, p("att"), nh * hd, xq, p("mix"), ne, nt)?;
+                        } else {
+                            mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
+                        }
                     } else {
                     // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
                     if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 {
@@ -5660,7 +6404,7 @@ impl<'a> GpuModel<'a> {
                                     if dec_g {
                                         g.moe_gemv_klsb(GgmlType::BF16, mg.rows, mg.cols, wg, sg, 0, 0, slots, kt, hx, ne, k, p("ge"), mg.scale)?;
                                     } else {
-                                        g.moe_gemv_klsb(mg.ty, mg.rows, mg.cols, wg, sg, rg, ig, slots, kt, hx, ne, k, p("ge"), mg.scale)?;
+                                        g.moe_gemv_klsb_mode(mg.ty, mg.rows, mg.cols, wg, sg, rg, ig, slots, kt, hx, ne, k, p("ge"), mg.scale, mg.klsb_kernel_flags())?;
                                     }
                                 } else {
                                     g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;
@@ -5669,7 +6413,7 @@ impl<'a> GpuModel<'a> {
                                     if dec_u {
                                         g.moe_gemv_klsb(GgmlType::BF16, mu.rows, mu.cols, wu, su, 0, 0, slots, kt, hx, ne, k, p("ue"), mu.scale)?;
                                     } else {
-                                        g.moe_gemv_klsb(mu.ty, mu.rows, mu.cols, wu, su, ru, iu, slots, kt, hx, ne, k, p("ue"), mu.scale)?;
+                                        g.moe_gemv_klsb_mode(mu.ty, mu.rows, mu.cols, wu, su, ru, iu, slots, kt, hx, ne, k, p("ue"), mu.scale, mu.klsb_kernel_flags())?;
                                     }
                                 } else {
                                     g.moe_gemv(mu.ty, mu.rows, mu.cols, wu, su, slots, kt, hx, ne, k, p("ue"), None, p("hq"))?;
@@ -5686,10 +6430,10 @@ impl<'a> GpuModel<'a> {
                         // blocks wait on PCIe, and in the usual launch shape they held the SMs the cached GEMVs needed.
                         if let Some((hid, _, hl)) = hs {
                             if let Some(hm) = hl.klsb {
-                                g.moe_gemv_klsb_host(mg.rows, mg.cols, hm[0].w, hm[0].w_stride, hm[0].rec, hm[0].idx, hm[0].elems,
-                                   hid, kt, hx, ne, k, p("ge"), mg.scale)?;
-                                g.moe_gemv_klsb_host(mu.rows, mu.cols, hm[1].w, hm[1].w_stride, hm[1].rec, hm[1].idx, hm[1].elems,
-                                   hid, kt, hx, ne, k, p("ue"), mu.scale)?;
+                                g.moe_gemv_klsb_host_mode(mg.rows, mg.cols, hm[0].w, hm[0].w_stride, hm[0].rec, hm[0].idx, hm[0].elems,
+                                   hid, kt, hx, ne, k, p("ge"), mg.scale, hm[0].flags)?;
+                                g.moe_gemv_klsb_host_mode(mu.rows, mu.cols, hm[1].w, hm[1].w_stride, hm[1].rec, hm[1].idx, hm[1].elems,
+                                   hid, kt, hx, ne, k, p("ue"), mu.scale, hm[1].flags)?;
                             } else {
                                 debug_assert!(!klsb_layer, "host-share GEMV on a KLSB sidecar layer {il}");
                                 g.moe_gemv_blocks(mg.ty, mg.rows, mg.cols, hl.gate, hl.stride_gu, hid, kt, hx, ne, k, p("ge"), Some((hl.up_off, p("ue") as i64 - p("ge") as i64)), p("hq"), HOST_BLOCKS)?;
@@ -5739,19 +6483,20 @@ impl<'a> GpuModel<'a> {
                             // Exact KLSB down + weighted combine in one launch (decoded BF16 fused kernel; the sidecar
                             // fallback runs the same two exact launches with bit-identical results).
                             let (rec, idx) = if dec_d { (0, 0) } else { (rd, id_idx) };
-                            g.moe_down_combine_klsb(md.ty, md.rows, md.cols, wd, sd, rec, idx, slots, k,
-                                p("ge"), fx, p("ye"), md.scale, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
+                            let mode = if dec_d { 0 } else { md.klsb_kernel_flags() };
+                            g.moe_down_combine_klsb_mode(md.ty, md.rows, md.cols, wd, sd, rec, idx, slots, k,
+                                p("ge"), fx, p("ye"), md.scale, p("wh"), sh, sg, mb, w.layout.y, step, nt, mode)?;
                         } else {
                             if dec_d {
                                 g.moe_gemv_klsb(GgmlType::BF16, md.rows, md.cols, wd, sd, 0, 0, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
                             } else {
-                                g.moe_gemv_klsb(md.ty, md.rows, md.cols, wd, sd, rd, id_idx, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
+                                g.moe_gemv_klsb_mode(md.ty, md.rows, md.cols, wd, sd, rd, id_idx, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale, md.klsb_kernel_flags())?;
                             }
                             if let Some((hid, _, hl)) = hs
                                 && let Some(hm) = hl.klsb
                             {
-                                g.moe_gemv_klsb_host(md.rows, md.cols, hm[2].w, hm[2].w_stride, hm[2].rec, hm[2].idx,
-                                    hm[2].elems, hid, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
+                                g.moe_gemv_klsb_host_mode(md.rows, md.cols, hm[2].w, hm[2].w_stride, hm[2].rec, hm[2].idx,
+                                    hm[2].elems, hid, kt, p("ge"), md.cols, 1, p("ye"), md.scale, hm[2].flags)?;
                             }
                             if dense_pf_here { self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?; }
                             g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
@@ -5759,8 +6504,8 @@ impl<'a> GpuModel<'a> {
                     } else {
                         if let Some((hid, _, hl)) = hs {
                             if let Some(hm) = hl.klsb {
-                                g.moe_gemv_klsb_host(md.rows, md.cols, hm[2].w, hm[2].w_stride, hm[2].rec, hm[2].idx,
-                                    hm[2].elems, hid, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
+                                g.moe_gemv_klsb_host_mode(md.rows, md.cols, hm[2].w, hm[2].w_stride, hm[2].rec, hm[2].idx,
+                                    hm[2].elems, hid, kt, p("ge"), md.cols, 1, p("ye"), md.scale, hm[2].flags)?;
                             } else {
                                 g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
                             }
@@ -5772,8 +6517,8 @@ impl<'a> GpuModel<'a> {
                             if let Some((hid, _, hl)) = hs
                                 && let Some(hm) = hl.klsb
                             {
-                                g.moe_gemv_klsb_host(md.rows, md.cols, hm[2].w, hm[2].w_stride, hm[2].rec, hm[2].idx,
-                                    hm[2].elems, hid, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
+                                g.moe_gemv_klsb_host_mode(md.rows, md.cols, hm[2].w, hm[2].w_stride, hm[2].rec, hm[2].idx,
+                                    hm[2].elems, hid, kt, p("ge"), md.cols, 1, p("ye"), md.scale, hm[2].flags)?;
                             }
                             self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?;
                             g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
@@ -6369,8 +7114,199 @@ mod tests {
 
     /// The current slot's attention K and V caches, read back.
     fn attn_kv(gm: &GpuModel) -> Vec<Vec<u8>> {
-        gm.layers.iter().filter_map(|l| match &l.mixer { super::Mixer::Attn { kc, vc, .. } => Some([&kc[gm.cur], &vc[gm.cur]]), _ => None })
+        gm.layers.iter().filter_map(|l| match &l.mixer {
+            super::Mixer::Attn { kc, vc, .. } => Some([&kc[gm.cur], &vc[gm.cur]]),
+            _ => None,
+        })
             .flatten().map(|b| gm.gpu.get::<u8>(b, 0, b.len()).unwrap()).collect()
+    }
+
+    /// Used prefix rows (`0..rows`) of the current slot's attention K/V caches, read back.
+    fn attn_kv_used(gm: &GpuModel, rows: usize) -> Vec<Vec<u8>> {
+        let cap = gm.kv_rows();
+        gm.layers.iter().filter_map(|l| match &l.mixer {
+            super::Mixer::Attn { kc, vc, .. } => Some([&kc[gm.cur], &vc[gm.cur]]),
+            _ => None,
+        })
+            .flatten().map(|b| {
+                let all = gm.gpu.get::<u8>(b, 0, b.len()).unwrap();
+                let rb = all.len() / cap.max(1);
+                all[..(rows * rb).min(all.len())].to_vec()
+            }).collect()
+    }
+
+    fn cuda_test_backend() -> Option<Box<dyn crate::backend::Backend>> {
+        match crate::cuda::Gpu::new(0) {
+            Ok(g) => Some(Box::new(g)),
+            Err(e) if e.chain().any(|c| c.to_string() == "CUDA init") => {
+                eprintln!("CUDA init: {e:#}; skipping tree GPU test");
+                None
+            }
+            Err(e) => panic!("CUDA device 0: {e:#}"),
+        }
+    }
+
+    /// Recurrent DeltaNet/conv state buffers of the current slot, read back bytewise.
+    fn delta_states(gm: &GpuModel) -> Vec<Vec<u8>> {
+        gm.layers.iter().filter_map(|l| match &l.mixer {
+            super::Mixer::Delta { conv, s, .. } => Some([&conv[gm.cur], &s[gm.cur]]),
+            _ => None,
+        })
+            .flatten().map(|b| gm.gpu.get::<u8>(b, 0, b.len()).unwrap()).collect()
+    }
+
+    /// Tiny qwen3moe fixture (1 layer, 4 experts, 2 used, F32) with Q/K norms for GPU tree verification.
+    fn make_qwen3moe_tiny(path: &std::path::Path) {
+        const N: usize = 64;
+        const N_EXPERT: usize = 4;
+        let mut kvs = Vec::new();
+        let mut n_kv = 0u64;
+        let w_str = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+        let mut kv = |k: &str, ty: u32, p: &[u8]| { w_str(&mut kvs, k); kvs.extend(ty.to_le_bytes()); kvs.extend_from_slice(p); n_kv += 1; };
+        let mk_s = |v: &str| { let mut p = Vec::new(); w_str(&mut p, v); p };
+        let u = |v: u32| v.to_le_bytes().to_vec();
+        kv("general.architecture", 8, &mk_s("qwen3moe"));
+        kv("tokenizer.ggml.model", 8, &mk_s("gpt2"));
+        for (k, v) in [
+            ("qwen3moe.block_count", 1u32), ("qwen3moe.embedding_length", N as u32),
+            ("qwen3moe.feed_forward_length", N as u32), ("qwen3moe.attention.head_count", 1),
+            ("qwen3moe.attention.head_count_kv", 1), ("qwen3moe.attention.key_length", N as u32),
+            ("qwen3moe.expert_count", N_EXPERT as u32), ("qwen3moe.expert_used_count", 2),
+            ("qwen3moe.expert_feed_forward_length", N as u32),
+        ] { kv(k, 4, &u(v)); }
+        kv("qwen3moe.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut n_tensors = 0u64;
+        let mut seed = 5u64;
+        let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+            w_str(&mut hdr, name);
+            hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes());
+            hdr.extend((body.len() as u64).to_le_bytes());
+            let n: usize = dims.iter().product::<u64>() as usize;
+            for i in 0..n {
+                let v = if scale == 0.0 { 1.0f32 } else { (((seed * 37 + i as u64 * 19 + 5) % 101) as f32 - 51.0) * scale };
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            seed += 1;
+            n_tensors += 1;
+            while body.len() % 32 != 0 { body.push(0); }
+        };
+        let n = N as u64;
+        let ne = N_EXPERT as u64;
+        add_t("token_embd.weight", &[n, 8], 0.02);
+        add_t("output_norm.weight", &[n], 0.0);
+        add_t("output.weight", &[n, 8], 0.02);
+        add_t("blk.0.attn_norm.weight", &[n], 0.0);
+        add_t("blk.0.ffn_norm.weight", &[n], 0.0);
+        add_t("blk.0.attn_q_norm.weight", &[n], 0.0);
+        add_t("blk.0.attn_k_norm.weight", &[n], 0.0);
+        add_t("blk.0.attn_q.weight", &[n, n], 0.01);
+        add_t("blk.0.attn_k.weight", &[n, n], 0.01);
+        add_t("blk.0.attn_v.weight", &[n, n], 0.01);
+        add_t("blk.0.attn_output.weight", &[n, n], 0.01);
+        add_t("blk.0.ffn_gate_inp.weight", &[n, ne], 0.01);
+        add_t("blk.0.ffn_gate_exps.weight", &[n, n, ne], 0.01);
+        add_t("blk.0.ffn_up_exps.weight", &[n, n, ne], 0.01);
+        add_t("blk.0.ffn_down_exps.weight", &[n, n, ne], 0.01);
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(n_tensors.to_le_bytes());
+        gg.extend(n_kv.to_le_bytes());
+        gg.extend(kvs);
+        gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        gg.extend(body);
+        std::fs::write(path, &gg).unwrap();
+    }
+
+    /// Tiny qwen35 hybrid fixture: 2 layers (Delta, Attn), 64-wide, one attention head, all F32.
+    fn make_qwen35_tiny(path: &std::path::Path) {
+        let mut kvs = Vec::new();
+        let mut n_kv = 0u64;
+        let w_str = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+        let mut kv = |k: &str, ty: u32, p: &[u8]| { w_str(&mut kvs, k); kvs.extend(ty.to_le_bytes()); kvs.extend_from_slice(p); n_kv += 1; };
+        let mk_s = |v: &str| { let mut p = Vec::new(); w_str(&mut p, v); p };
+        let u32v = |v: u32| v.to_le_bytes().to_vec();
+        let f32v = |v: f32| v.to_le_bytes().to_vec();
+        let bools = |vs: &[bool]| {
+            let mut p = Vec::new();
+            p.extend(7u32.to_le_bytes());
+            p.extend((vs.len() as u64).to_le_bytes());
+            p.extend(vs.iter().map(|&v| u8::from(v)));
+            p
+        };
+        let arch_v = mk_s("qwen35");
+        kv("general.architecture", 8, &arch_v);
+        for (k, v) in [
+            ("qwen35.block_count", 2u32), ("qwen35.embedding_length", 64), ("qwen35.feed_forward_length", 64),
+            ("qwen35.attention.head_count", 1), ("qwen35.attention.head_count_kv", 1), ("qwen35.attention.key_length", 64),
+            ("qwen35.ssm.inner_size", 128), ("qwen35.ssm.state_size", 64), ("qwen35.ssm.group_count", 1),
+            ("qwen35.ssm.time_step_rank", 2), ("qwen35.ssm.conv_kernel", 4),
+        ] { kv(k, 4, &u32v(v)); }
+        kv("qwen35.attention.layer_norm_rms_epsilon", 6, &f32v(1e-6));
+        kv("qwen35.attention.recurrent_layers", 9, &bools(&[true, false]));
+
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut n_tensors = 0u64;
+        let mut seed = 3u64;
+        let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+            w_str(&mut hdr, name);
+            hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes());
+            hdr.extend((body.len() as u64).to_le_bytes());
+            let n: usize = dims.iter().product::<u64>() as usize;
+            for i in 0..n {
+                let v = if scale == 0.0 { 1.0f32 } else { (((seed * 37 + i as u64 * 19 + 5) % 101) as f32 - 51.0) * scale };
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            seed += 1;
+            n_tensors += 1;
+            while body.len() % 32 != 0 { body.push(0); }
+        };
+        add_t("token_embd.weight", &[64, 8], 0.02);
+        add_t("output_norm.weight", &[64], 0.0);
+        add_t("output.weight", &[64, 8], 0.02);
+        for il in 0..2usize {
+            add_t(&format!("blk.{il}.attn_norm.weight"), &[64], 0.0);
+            add_t(&format!("blk.{il}.post_attention_norm.weight"), &[64], 0.0);
+            add_t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64], 0.01);
+            add_t(&format!("blk.{il}.ffn_up.weight"), &[64, 64], 0.01);
+            add_t(&format!("blk.{il}.ffn_down.weight"), &[64, 64], 0.01);
+        }
+        // Layer 0: DeltaNet.
+        add_t("blk.0.attn_qkv.weight", &[64, 256], 0.01);
+        add_t("blk.0.attn_gate.weight", &[64, 128], 0.01);
+        add_t("blk.0.ssm_beta.weight", &[64, 2], 0.01);
+        add_t("blk.0.ssm_alpha.weight", &[64, 2], 0.01);
+        add_t("blk.0.ssm_dt.bias", &[2], 0.01);
+        add_t("blk.0.ssm_a", &[2], 0.01);
+        add_t("blk.0.ssm_conv1d.weight", &[4, 256], 0.01);
+        add_t("blk.0.ssm_norm.weight", &[64], 0.0);
+        add_t("blk.0.ssm_out.weight", &[128, 64], 0.01);
+        // Layer 1: gated full attention (q_gate).
+        add_t("blk.1.attn_q_norm.weight", &[64], 0.0);
+        add_t("blk.1.attn_k_norm.weight", &[64], 0.0);
+        add_t("blk.1.attn_q.weight", &[64, 128], 0.01);
+        add_t("blk.1.attn_k.weight", &[64, 64], 0.01);
+        add_t("blk.1.attn_v.weight", &[64, 64], 0.01);
+        add_t("blk.1.attn_output.weight", &[64, 64], 0.01);
+
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(n_tensors.to_le_bytes());
+        gg.extend(n_kv.to_le_bytes());
+        gg.extend(kvs);
+        gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        gg.extend(body);
+        std::fs::write(path, &gg).unwrap();
     }
 
     /// `n` token ids from `seed`, past the control tokens.
@@ -6536,6 +7472,406 @@ mod tests {
             }
             gm.reset().unwrap();
         });
+    }
+
+    /// Tiny CUDA fixture: greedy tree verification over a shared tree accepts the exact greedy draft path and its
+    /// committed KV rows are bit-identical to sequential greedy stepping; a rejected sibling branch commits only its
+    /// prefix and the continued decode matches sequential greedy.
+    #[test]
+    fn tree_greedy_matches_sequential_greedy_and_kv_commit_tiny_cuda() {
+        use crate::spec_tree::{DraftSourceKind, DraftTree, TreeVerificationLayout, ROOT};
+        let dir = std::env::temp_dir().join(format!("strata_tree_greedy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let Some(bk_a) = cuda_test_backend() else { return };
+        let Some(bk_b) = cuda_test_backend() else { return };
+        let mut a = GpuModel::load(&m, bk_a, 64, 0, 0, 0).unwrap();
+        let mut gm = GpuModel::load(&m, bk_b, 64, 0, 0, 0).unwrap();
+        assert!(gm.tree_native_supported(), "tiny attention + CUDA must support native tree forward");
+        assert!(gm.tree_capacity() >= 4);
+
+        // Sequential reference: feed prefix [1,2], then root token 3 and two greedy drafts.
+        for &t in &[1u32, 2] { a.step(t).unwrap(); }
+        for &t in &[1u32, 2] { gm.step(t).unwrap(); }
+        let root = 3u32;
+        let t1 = a.step_greedy(root).unwrap();
+        let t2 = a.step_greedy(t1).unwrap();
+        let t3 = a.step_greedy(t2).unwrap();
+        assert_eq!(a.pos, 5);
+        let baseline_kv = attn_kv_used(&a, a.pos);
+
+        let mut draft = DraftTree::new();
+        let n1 = draft.add_child(ROOT, t1, 0.9, 1, DraftSourceKind::Small, 0).unwrap();
+        let n2 = draft.add_child(n1, t2, 0.9, 1, DraftSourceKind::Small, 1).unwrap();
+        let wrong_root = (t1 + 1) % m.cfg.n_vocab as u32;
+        let _sib = draft.add_child(ROOT, wrong_root, 0.1, 1, DraftSourceKind::Small, 0).unwrap();
+        let layout = TreeVerificationLayout::from_tree_with_capacity(&draft, root, draft.len(), gm.tree_capacity()).unwrap();
+        let row_of = |node: u32| layout.node_ids.iter().position(|&n| n == node).unwrap();
+        let out = gm.verify_tree_greedy(&layout).unwrap();
+        assert!(out.native_tree_forward);
+        assert_eq!(out.accepted_tokens, vec![t1, t2]);
+        assert_eq!(out.committed_tokens, vec![root, t1, t2]);
+        assert_eq!(out.committed_rows, vec![0, row_of(n1), row_of(n2)]);
+        assert_eq!(out.next_token, t3);
+        assert_eq!(out.committed_count, 3);
+        assert_eq!(gm.pos, 5);
+        assert_eq!(attn_kv_used(&gm, gm.pos), baseline_kv, "tree commit KV rows must equal sequential greedy");
+        // Continued decode stays identical.
+        assert_eq!(a.step_greedy(t3).unwrap(), gm.step_greedy(t3).unwrap());
+        assert_eq!(attn_kv_used(&gm, gm.pos), attn_kv_used(&a, a.pos));
+
+        // Rejected branch: wrong child under the first accepted draft emits t2 as bonus and commits only [root,t1].
+        let Some(bk_c) = cuda_test_backend() else { return };
+        let Some(bk_r) = cuda_test_backend() else { return };
+        let mut gm2 = GpuModel::load(&m, bk_c, 64, 0, 0, 0).unwrap();
+        let mut ref2 = GpuModel::load(&m, bk_r, 64, 0, 0, 0).unwrap();
+        for &t in &[1u32, 2] { gm2.step(t).unwrap(); ref2.step(t).unwrap(); }
+        assert_eq!(ref2.step_greedy(root).unwrap(), t1);
+        assert_eq!(ref2.step_greedy(t1).unwrap(), t2);
+        let mut rej = DraftTree::new();
+        let rn1 = rej.add_child(ROOT, t1, 0.9, 1, DraftSourceKind::Small, 0).unwrap();
+        let wrong_child = (t2 + 1) % m.cfg.n_vocab as u32;
+        let _bad = rej.add_child(rn1, wrong_child, 0.5, 1, DraftSourceKind::Small, 1).unwrap();
+        let layout2 = TreeVerificationLayout::from_tree_with_capacity(&rej, root, rej.len(), gm2.tree_capacity()).unwrap();
+        let out2 = gm2.verify_tree_greedy(&layout2).unwrap();
+        assert_eq!(out2.accepted_tokens, vec![t1]);
+        assert_eq!(out2.committed_tokens, vec![root, t1]);
+        assert_eq!(out2.next_token, t2);
+        assert_eq!(gm2.pos, 4);
+        let got_used = attn_kv_used(&gm2, gm2.pos);
+        let want_used = attn_kv_used(&ref2, ref2.pos);
+        for (bi, (gb, wb)) in got_used.iter().zip(&want_used).enumerate() {
+            assert_eq!(gb.len(), wb.len(), "buffer {bi} length");
+            if let Some(i) = gb.iter().zip(wb).position(|(x, y)| x != y) {
+                let rb = gb.len() / 4;
+                panic!("buffer {bi} differs at byte {i} (row {} within row byte {}): {} vs {}", i / rb.max(1), i % rb.max(1), gb[i], wb[i]);
+            }
+        }
+        let next_a = ref2.step_greedy(t2).unwrap();
+        let next_b = gm2.step_greedy(t2).unwrap();
+        assert_eq!(next_a, next_b);
+        assert_eq!(attn_kv_used(&gm2, gm2.pos), attn_kv_used(&ref2, ref2.pos));
+
+        // Force the exact per-path fallback: identical accepted path, next token, position and committed KV state.
+        let Some(bk_f) = cuda_test_backend() else { return };
+        let Some(bk_g) = cuda_test_backend() else { return };
+        let mut gm_fb = GpuModel::load(&m, bk_f, 64, 0, 0, 0).unwrap();
+        let mut ref_fb = GpuModel::load(&m, bk_g, 64, 0, 0, 0).unwrap();
+        for &t in &[1u32, 2] { gm_fb.step(t).unwrap(); ref_fb.step(t).unwrap(); }
+        let t1f = ref_fb.step_greedy(root).unwrap();
+        let t2f = ref_fb.step_greedy(t1f).unwrap();
+        let t3f = ref_fb.step_greedy(t2f).unwrap();
+        let mut dfb = DraftTree::new();
+        let f1 = dfb.add_child(ROOT, t1f, 0.9, 1, DraftSourceKind::Small, 0).unwrap();
+        dfb.add_child(f1, t2f, 0.9, 1, DraftSourceKind::Small, 1).unwrap();
+        let lfb = TreeVerificationLayout::from_tree_with_capacity(&dfb, root, dfb.len(), gm_fb.tree_capacity()).unwrap();
+        gm_fb.tree_force_fallback.set(true);
+        assert!(!gm_fb.tree_native_supported());
+        let out_fb = gm_fb.verify_tree_greedy(&lfb).unwrap();
+        assert!(!out_fb.native_tree_forward);
+        assert_eq!(out_fb.accepted_tokens, vec![t1f, t2f]);
+        assert_eq!(out_fb.committed_tokens, vec![root, t1f, t2f]);
+        assert_eq!(out_fb.next_token, t3f);
+        assert_eq!(gm_fb.pos, 5);
+        assert_eq!(attn_kv_used(&gm_fb, gm_fb.pos), attn_kv_used(&ref_fb, ref_fb.pos),
+            "fallback committed KV must match sequential");
+        assert_eq!(ref_fb.step_greedy(t3f).unwrap(), gm_fb.step_greedy(t3f).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Capacity boundaries: layouts clamp to the runtime row capacity and a layout past `tree_capacity()` is rejected
+    /// before any forward runs. Sampled target verification uses the eligibility check and the seeded target law.
+    #[test]
+    fn tree_capacity_boundaries_and_sampled_target_tiny_cuda() {
+        use crate::spec_tree::{DraftSourceKind, DraftTree, TreeVerificationLayout, TreeRng, ROOT};
+        let dir = std::env::temp_dir().join(format!("strata_tree_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let Some(bk) = cuda_test_backend() else { return };
+        let mut gm = GpuModel::load(&m, bk, 64, 0, 0, 0).unwrap();
+        let cap = gm.tree_capacity();
+        assert!(cap >= 2 && cap <= 64);
+
+        // Clamped layout from a long chain stays within the requested runtime rows.
+        let mut long = DraftTree::new();
+        let mut parent = ROOT;
+        for i in 0..40u32 {
+            parent = long.add_child(parent, (i % 7 + 1) as u32, 0.9, 1, DraftSourceKind::Small, i as u64).unwrap();
+        }
+        let clamped = TreeVerificationLayout::from_tree_with_capacity(&long, 3, 40, 4).unwrap();
+        assert!(clamped.len() <= 4, "clamped layout has {} rows", clamped.len());
+        if cap < 40 {
+            let big = TreeVerificationLayout::from_tree_with_capacity(&long, 3, 40, 64).unwrap();
+            assert!(big.len() > cap);
+            let err = gm.verify_tree_greedy(&big).unwrap_err().to_string();
+            assert!(err.contains("capacity"), "expected capacity error, got {err}");
+            assert_eq!(gm.pos, 0, "capacity rejection must not run a forward");
+        }
+        // A native forward with more rows than chain TMAX (17) succeeds when the runtime capacity allows it.
+        if cap >= 20 {
+            let Some(bk_big) = cuda_test_backend() else { return };
+            let mut gmb = GpuModel::load(&m, bk_big, 64, 0, 0, 0).unwrap();
+            for &t in &[1u32, 2] { gmb.step(t).unwrap(); }
+            let mut wide = DraftTree::new();
+            let mut first_child = 0u32;
+            for tok in 0..7u32 {
+                let id = wide.add_child(ROOT, tok, 0.5, 1, DraftSourceKind::Small, 0).unwrap();
+                if tok == 0 { first_child = id; }
+            }
+            let mut p = first_child;
+            for i in 0..12u32 {
+                p = wide.add_child(p, i % 7, 0.5, 1, DraftSourceKind::Small, i as u64).unwrap();
+            }
+            assert_eq!(wide.len(), 20);
+            let wide_layout = TreeVerificationLayout::from_tree_with_capacity(&wide, 3, wide.len(), cap).unwrap();
+            assert!(wide_layout.len() > crate::cpu_worker::TMAX, "layout has {} rows", wide_layout.len());
+            let out = gmb.verify_tree_greedy(&wide_layout).unwrap();
+            assert!(out.native_tree_forward);
+            assert_eq!(out.rows, wide_layout.len());
+            assert_eq!(gmb.pos, 2 + out.committed_count);
+        }
+
+        // Sampled target verification: eligibility guard rejects unsupported controls; neutral sampling follows the
+        // target-sampling-match law and commits its accepted path.
+        for &t in &[1u32, 2] { gm.step(t).unwrap(); }
+        gm.save_state().unwrap();
+        let root = 3u32;
+        let mut draft = DraftTree::new();
+        for tok in 0..m.cfg.n_vocab as u32 {
+            draft.add_child(ROOT, tok, 0.5, 1, DraftSourceKind::Small, 0).unwrap();
+        }
+        let layout = TreeVerificationLayout::from_tree_with_capacity(&draft, root, draft.len(), cap).unwrap();
+        let mut bad_smp = crate::ops::Sampler { temp: 0.8, presence: 0.1, ..crate::ops::Sampler::greedy() };
+        let err = gm.verify_tree_sampled_target(&layout, &bad_smp, 7).unwrap_err().to_string();
+        assert!(err.contains("presence_penalty"), "expected eligibility error, got {err}");
+        assert_eq!(gm.pos, 2, "ineligible sampled tree verification must not advance pos");
+        bad_smp.presence = 0.0;
+        let smp = crate::ops::Sampler { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, ..crate::ops::Sampler::greedy() };
+        // Root-only layout: the single emitted bonus token must equal sample_dist(root target, first uniform).
+        let root_only = TreeVerificationLayout::from_tree_with_capacity(&DraftTree::new(), root, 1, cap).unwrap();
+        let out0 = gm.verify_tree_sampled_target(&root_only, &smp, 7).unwrap();
+        assert_eq!(out0.committed_count, 1);
+        assert!(out0.accepted_tokens.is_empty());
+        assert_eq!(out0.next_token, crate::ops::sample_dist(&out0.target_distributions[0], TreeRng::new(7).uniform()).unwrap());
+        gm.restore_state().unwrap();
+        let out = gm.verify_tree_sampled_target(&layout, &smp, 7).unwrap();
+        assert_eq!(out.rows, layout.len());
+        assert_eq!(out.committed_rows[0], 0);
+        assert_eq!(out.committed_tokens[0], root);
+        assert_eq!(out.committed_count, 1 + out.accepted_tokens.len());
+        assert_eq!(gm.pos, 2 + out.committed_count);
+        for dist in &out.target_distributions {
+            let sum: f32 = dist.iter().map(|&(_, p)| p).sum();
+            assert!((sum - 1.0).abs() < 1e-4, "target distribution sums to {sum}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Synthetic KLSB exact guard: sidecar-backed models require the exact backend and exact coverage of every Q4_0
+    /// tensor and expert cache matrix; no lossy verifier fallback is accepted.
+    #[test]
+    fn tree_klsb_exact_guard_rejects_lossy_paths() {
+        assert!(GpuModel::tree_klsb_guard_check(false, false, "hip", &["x".into()], &[0]).is_ok());
+        let e = GpuModel::tree_klsb_guard_check(true, false, "hip", &[], &[]).unwrap_err().to_string();
+        assert!(e.contains("exact KLSB") && e.contains("hip"), "{e}");
+        let e = GpuModel::tree_klsb_guard_check(true, true, "cuda", &["blk.0.attn_q.weight".into()], &[]).unwrap_err().to_string();
+        assert!(e.contains("blk.0.attn_q.weight") && e.contains("lossy"), "{e}");
+        let e = GpuModel::tree_klsb_guard_check(true, true, "cuda", &[], &[3]).unwrap_err().to_string();
+        assert!(e.contains("layer 3") && e.contains("lossy"), "{e}");
+        assert!(GpuModel::tree_klsb_guard_check(true, true, "cuda", &[], &[]).is_ok());
+    }
+
+    /// Tiny qwen35 hybrid fixture: attention + DeltaNet tree verification runs end-to-end; greedy accepted path,
+    /// committed KV rows, and committed DeltaNet/conv state are bit-identical to sequential greedy stepping.
+    #[test]
+    fn tree_greedy_matches_sequential_greedy_deltanet_tiny_cuda() {
+        use crate::spec_tree::{DraftSourceKind, DraftTree, TreeVerificationLayout, ROOT};
+        let dir = std::env::temp_dir().join(format!("strata_tree_delta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_qwen35.gguf");
+        make_qwen35_tiny(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert!(m.cfg.layers.iter().any(|&k| k == super::LayerKind::Delta) && m.cfg.layers.iter().any(|&k| k == super::LayerKind::Attn));
+        let Some(bk_a) = cuda_test_backend() else { return };
+        let Some(bk_b) = cuda_test_backend() else { return };
+        let mut refm = GpuModel::load(&m, bk_a, 64, 0, 0, 0).unwrap();
+        let mut gm = GpuModel::load(&m, bk_b, 64, 0, 0, 0).unwrap();
+        assert!(gm.tree_native_supported(), "tiny hybrid attention+DeltaNet must support native tree forward");
+        for &t in &[1u32, 2] { refm.step(t).unwrap(); gm.step(t).unwrap(); }
+        let root = 3u32;
+        let t1 = refm.step_greedy(root).unwrap();
+        let t2 = refm.step_greedy(t1).unwrap();
+        let t3 = refm.step_greedy(t2).unwrap();
+        assert_eq!(refm.pos, 5);
+        let want_states = delta_states(&refm);
+        let want_kv = attn_kv_used(&refm, refm.pos);
+
+        let mut draft = DraftTree::new();
+        let n1 = draft.add_child(ROOT, t1, 0.9, 1, DraftSourceKind::Small, 0).unwrap();
+        let _n2 = draft.add_child(n1, t2, 0.9, 1, DraftSourceKind::Small, 1).unwrap();
+        let layout = TreeVerificationLayout::from_tree_with_capacity(&draft, root, draft.len(), gm.tree_capacity()).unwrap();
+        let out = gm.verify_tree_greedy(&layout).unwrap();
+        assert!(out.native_tree_forward);
+        assert_eq!(out.accepted_tokens, vec![t1, t2]);
+        assert_eq!(out.committed_tokens, vec![root, t1, t2]);
+        assert_eq!(out.next_token, t3);
+        assert_eq!(gm.pos, 5);
+        assert_eq!(delta_states(&gm), want_states, "committed DeltaNet/conv state must match sequential greedy");
+        assert_eq!(attn_kv_used(&gm, gm.pos), want_kv, "committed attention KV must match sequential greedy");
+        // Continuation matches sequentially.
+        assert_eq!(refm.step_greedy(t3).unwrap(), gm.step_greedy(t3).unwrap());
+        assert_eq!(delta_states(&gm), delta_states(&refm));
+        assert_eq!(attn_kv_used(&gm, gm.pos), attn_kv_used(&refm, refm.pos));
+
+        // Forced exact per-path fallback on the attention+DeltaNet model (the path used for hybrid configs such as
+        // hyper-connections/PLE/QSA): logits/acceptance and committed recurrent/KV state match sequential greedy.
+        let Some(bk_f) = cuda_test_backend() else { return };
+        let Some(bk_g) = cuda_test_backend() else { return };
+        let mut gm_fb = GpuModel::load(&m, bk_f, 64, 0, 0, 0).unwrap();
+        let mut ref_fb = GpuModel::load(&m, bk_g, 64, 0, 0, 0).unwrap();
+        for &t in &[1u32, 2] { gm_fb.step(t).unwrap(); ref_fb.step(t).unwrap(); }
+        let t1_fb = ref_fb.step_greedy(root).unwrap();
+        let t2_fb = ref_fb.step_greedy(t1_fb).unwrap();
+        let t3_fb = ref_fb.step_greedy(t2_fb).unwrap();
+        let mut dfb = DraftTree::new();
+        let fbn = dfb.add_child(ROOT, t1_fb, 0.9, 1, DraftSourceKind::Small, 0).unwrap();
+        dfb.add_child(fbn, t2_fb, 0.9, 1, DraftSourceKind::Small, 1).unwrap();
+        let lfb = TreeVerificationLayout::from_tree_with_capacity(&dfb, root, dfb.len(), gm_fb.tree_capacity()).unwrap();
+        gm_fb.tree_force_fallback.set(true);
+        let out_fb = gm_fb.verify_tree_greedy(&lfb).unwrap();
+        assert!(!out_fb.native_tree_forward);
+        assert_eq!(out_fb.accepted_tokens, vec![t1_fb, t2_fb]);
+        assert_eq!(out_fb.next_token, t3_fb);
+        assert_eq!(gm_fb.pos, 5);
+        assert_eq!(delta_states(&gm_fb), delta_states(&ref_fb));
+        assert_eq!(attn_kv_used(&gm_fb, gm_fb.pos), attn_kv_used(&ref_fb, ref_fb.pos));
+
+        // Rejected child on a fresh pair: only the root is committed and the DeltaNet state equals one sequential step.
+        let Some(bk_c) = cuda_test_backend() else { return };
+        let Some(bk_d) = cuda_test_backend() else { return };
+        let mut gm2 = GpuModel::load(&m, bk_c, 64, 0, 0, 0).unwrap();
+        let mut ref2 = GpuModel::load(&m, bk_d, 64, 0, 0, 0).unwrap();
+        for &t in &[1u32, 2] { gm2.step(t).unwrap(); ref2.step(t).unwrap(); }
+        assert_eq!(ref2.step_greedy(root).unwrap(), t1);
+        let mut rej = DraftTree::new();
+        let wrong = (t1 + 1) % m.cfg.n_vocab as u32;
+        rej.add_child(ROOT, wrong, 0.8, 1, DraftSourceKind::Small, 0).unwrap();
+        let layout2 = TreeVerificationLayout::from_tree_with_capacity(&rej, root, rej.len(), gm2.tree_capacity()).unwrap();
+        let out2 = gm2.verify_tree_greedy(&layout2).unwrap();
+        assert_eq!(out2.accepted_tokens, Vec::<u32>::new());
+        assert_eq!(out2.committed_tokens, vec![root]);
+        assert_eq!(out2.next_token, t1);
+        assert_eq!(gm2.pos, 3);
+        assert_eq!(delta_states(&gm2), delta_states(&ref2));
+        assert_eq!(attn_kv_used(&gm2, gm2.pos), attn_kv_used(&ref2, ref2.pos));
+        assert_eq!(gm2.step_greedy(t1).unwrap(), ref2.step_greedy(t1).unwrap());
+        assert_eq!(delta_states(&gm2), delta_states(&ref2));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MoE tree forward above chain TMAX (20 layout rows) exercises the enlarged row buffers and the CPU expert
+    /// worker mailbox capacity; greedy verification matches sequential greedy over the same 20-token chain.
+    #[test]
+    fn tree_moe_rows_above_tmax_match_sequential_greedy_tiny_cuda() {
+        use crate::spec_tree::{DraftSourceKind, DraftTree, TreeVerificationLayout, ROOT};
+        let dir = std::env::temp_dir().join(format!("strata_tree_moe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_moe.gguf");
+        make_qwen3moe_tiny(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert!(m.cfg.is_moe());
+        let Some(bk_a) = cuda_test_backend() else { return };
+        let Some(bk_b) = cuda_test_backend() else { return };
+        let mut refm = GpuModel::load(&m, bk_a, 64, 0, 0, 0).unwrap();
+        let mut gm = GpuModel::load(&m, bk_b, 64, 0, 0, 0).unwrap();
+        assert!(gm.tree_native_supported());
+        for &t in &[1u32, 2] { refm.step(t).unwrap(); gm.step(t).unwrap(); }
+        let root = 3u32;
+        let drafts_len = 19usize;
+        let mut seq = Vec::with_capacity(drafts_len + 1);
+        let mut t = root;
+        for _ in 0..drafts_len { t = refm.step_greedy(t).unwrap(); seq.push(t); }
+        let next_want = refm.step_greedy(t).unwrap();
+        assert_eq!(refm.pos, 2 + 1 + drafts_len);
+        let mut draft = DraftTree::new();
+        let mut parent = ROOT;
+        for (i, &tok) in seq.iter().enumerate() {
+            parent = draft.add_child(parent, tok, 0.9, 1, DraftSourceKind::Small, i as u64).unwrap();
+        }
+        let layout = TreeVerificationLayout::from_tree_with_capacity(&draft, root, draft.len(), gm.tree_capacity()).unwrap();
+        assert_eq!(layout.len(), 1 + drafts_len);
+        assert!(layout.len() > crate::cpu_worker::TMAX);
+        let out = gm.verify_tree_greedy(&layout).unwrap();
+        assert!(out.native_tree_forward);
+        assert_eq!(out.rows, layout.len());
+        assert_eq!(out.accepted_tokens, seq);
+        assert_eq!(out.next_token, next_want);
+        assert_eq!(gm.pos, 2 + 1 + drafts_len);
+        assert_eq!(refm.step_greedy(next_want).unwrap(), gm.step_greedy(next_want).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Tiny qwen4exp PLE model through the CUDA offload path: prompt chunks (fixed/double prefill buffers, side-stream
+    /// copies), decode graph capture/replay with parity-keyed fixed buffers, and bit parity with the legacy synchronous
+    /// PLE upload path (multi-PLE layers 1 and 2, hyper-connections, QSA). Skips cleanly without a CUDA device.
+    #[test]
+    fn qwen4exp_ple_gpu_offload_prefill_graph_replay_and_legacy_parity() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-gpu-offload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ple.gguf");
+        crate::model::tests::make_qwen4exp_gpu_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let make = || match crate::cuda::Gpu::new(0) {
+            Ok(g) => Some(Box::new(g) as Box<dyn crate::backend::Backend>),
+            Err(e) if e.chain().any(|c| c.to_string() == "CUDA init") => {
+                eprintln!("CUDA init: {e:#}; skipping PLE GPU offload test");
+                None
+            }
+            Err(e) => panic!("CUDA device 0: {e:#}"),
+        };
+        let Some(bk) = make() else { let _ = std::fs::remove_dir_all(&dir); return; };
+        let mut gm = GpuModel::load(&m, bk, 128, 16, 0, 0).unwrap();
+        assert!(gm.ple_gpu.is_some(), "CUDA PLE offload staging should be active");
+        let prompt: Vec<u32> = (0..40).map(|i| (i % 7 + 1) as u32).collect();
+        let steps: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5];
+        let run = |gm: &mut GpuModel| -> (Vec<u32>, Vec<Vec<u32>>) {
+            let prefill = gm.prefill(&prompt).unwrap();
+            let mut outs = vec![prefill.iter().map(|v| v.to_bits()).collect::<Vec<_>>()];
+            for &t in &steps {
+                let l = gm.step(t).unwrap();
+                outs.push(l.iter().map(|v| v.to_bits()).collect());
+            }
+            (outs[0].clone(), outs)
+        };
+        let (_first, bits1) = run(&mut gm);
+        // Reset parity and graphs: replayed graph captures must reproduce the exact bits with new PLE inputs.
+        gm.reset().unwrap();
+        assert!(gm.ple_gpu.is_some());
+        let (_first2, bits2) = run(&mut gm);
+        assert_eq!(bits1, bits2, "PLE decode graph replay changed logits");
+
+        // Legacy synchronous PLE upload path on an identical tiny fixture: same prefill chunks and decode bits.
+        let Some(bk2) = make() else { let _ = std::fs::remove_dir_all(&dir); return; };
+        let mut gm_legacy = GpuModel::load(&m, bk2, 128, 16, 0, 0).unwrap();
+        gm_legacy.clear_ple_offload_for_test();
+        assert!(gm_legacy.ple_gpu.is_none());
+        let (_first_l, bits_l) = run(&mut gm_legacy);
+        assert_eq!(bits1, bits_l, "GPU PLE offload path differs from legacy upload path");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

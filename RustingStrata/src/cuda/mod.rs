@@ -3,7 +3,7 @@
 
 use crate::quant::{GgmlType, tables::*};
 use anyhow::{Context, bail};
-use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, KlsbSide, MOE_GATE_X, PrefillRead, SAME_X};
+use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, KlsbSide, MOE_GATE_X, PLE_OFFLOAD_SLOTS, PleOffload, PinnedHost, PrefillRead, SAME_X};
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -20,8 +20,8 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 108] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 110] = [
+    "solospec_lora_a", "solospec_lora_b", "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
@@ -430,6 +430,15 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         FA_BK,
         include_str!("kernels.cu"),
     )
+}
+
+/// Default total tree verification rows (root row included) on CUDA when `STRATA_TREE_ROWS` is unset; clamped to
+/// 2..=64 (the tree attention kernel's ancestor bitset is one u64). Chain verification capacity `verify_rows` stays
+/// `cpu_worker::TMAX`.
+pub const TREE_ROWS_DEFAULT: usize = 33;
+pub fn tree_rows_from_env() -> usize {
+    std::env::var("STRATA_TREE_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(TREE_ROWS_DEFAULT).clamp(2, 64)
 }
 
 /// Shared memory one `attn_prefill_*` launch requests: `FA_BQ` query rows, `FA_BK` K and `FA_BK` V rows at
@@ -895,7 +904,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1435,8 +1444,9 @@ impl Gpu {
         let skip = ((side.elem_base % 256) / 32) as usize;
         let groups = elems / 32;
         let grid = (groups + skip).div_ceil(8 * 8);
-        launch!(self, "klsb_unpack", cfg((grid as u32, 1), 256, 0), q4, side.rec.addr(),
-            side.idx.addr(), skip as i32, groups as u64, out);
+        let q4b = side.q4_block_addr(q4);
+        launch!(self, "klsb_unpack", cfg((grid as u32, 1), 256, 0), q4, q4b, side.rec.addr(),
+            side.idx.addr(), skip as i32, groups as u64, out, side.kernel_flags(), side.n_elems, side.block_base);
         Ok(())
     }
 
@@ -1450,8 +1460,9 @@ impl Gpu {
         let groups = elems / 32;
         let grid = (groups + skip).div_ceil(8 * 8);
         let Ok(buf) = self.alloc(bytes) else { return Ok(()) };
-        launch!(self, "klsb_unpack", cfg((grid as u32, 1), 256, 0), gt.ptr, side.rec.addr(),
-            side.idx.addr(), skip as i32, groups as u64, buf.addr());
+        let q4b = side.q4_block_addr(gt.ptr);
+        launch!(self, "klsb_unpack", cfg((grid as u32, 1), 256, 0), gt.ptr, q4b, side.rec.addr(),
+            side.idx.addr(), skip as i32, groups as u64, buf.addr(), side.kernel_flags(), side.n_elems, side.block_base);
         self.sync()?;
         *gt = GpuTensor::new(GgmlType::BF16, gt.rows, gt.cols, buf).with_scale(gt.scale);
         gt.klsb_decoded = true;
@@ -1466,10 +1477,11 @@ impl Gpu {
         const NTW: usize = 8;
         const WPB: usize = 8;
         let grid = (w.rows.div_ceil(WPB) as u32, nt.div_ceil(NTW) as u32);
+        let q4b = side.q4_block_addr(w.ptr);
         launch!(self, "klsb_matvec", cfg(grid, (32 * WPB) as u32, 0),
             w.ptr, side.rec.addr(), side.idx.addr(), side.elem_base, side.block_base,
             x, x_stride as i32, nt as i32, y, y_stride as i32, w.rows as i32, w.cols as i32,
-            w.scale, act & 3);
+            w.scale, act & 3, q4b, side.kernel_flags(), side.n_elems);
         crate::backend::klsb_gpu_prof::add_exact_kernel((w.rows as u64) * (w.cols as u64) * nt as u64);
         Ok(())
     }
@@ -1654,6 +1666,148 @@ impl DeviceTimer for CudaTimer {
     }
 }
 
+/// CUDA side of the Qwen4Exp PLE offload path: page-locked mapped host tiles plus an independent side stream with
+/// one main/side event pair per double-buffer slot. All events are created outside graph capture; `copy_host_to_slot`,
+/// `wait_slot` and `mark_slot_read` only queue copies/waits/events, so graph replay stays allocation- and sync-free.
+struct PleOffloadCuda {
+    ctx: Arc<CudaContext>,
+    main: Arc<CudaStream>,
+    side: Arc<CudaStream>,
+    slots: std::sync::Mutex<Vec<PleSlotState>>,
+    gpu_use: AtomicBool,
+}
+
+struct PleSlotState {
+    main_done: Option<CudaEvent>,
+    copy_done: Option<CudaEvent>,
+    main_used: bool,
+    copy_pending: bool,
+}
+
+struct CudaPinnedHost {
+    slice: PinnedHostSlice<u8>,
+    host_ptr: usize,
+    device: u64,
+    ctx: Arc<CudaContext>,
+}
+
+impl Drop for CudaPinnedHost {
+    fn drop(&mut self) {
+        // A side-stream copy may still read the tile; finish it before the pinned allocation is freed.
+        let _ = self.ctx.bind_to_thread();
+        let _ = self.ctx.synchronize();
+    }
+}
+
+impl PinnedHost for CudaPinnedHost {
+    fn len(&self) -> usize { self.slice.num_bytes() }
+    fn as_slice(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.host_ptr as *const u8, self.len()) } }
+    fn as_mut_slice(&mut self) -> &mut [u8] { unsafe { std::slice::from_raw_parts_mut(self.host_ptr as *mut u8, self.len()) } }
+    fn device_addr(&self) -> u64 { self.device }
+}
+
+impl PleOffloadCuda {
+    fn new(gpu: &Gpu) -> anyhow::Result<Self> {
+        let side = gpu.stream.fork()?;
+        let slots = (0..PLE_OFFLOAD_SLOTS).map(|_| PleSlotState {
+            main_done: None, copy_done: None, main_used: false, copy_pending: false,
+        }).collect();
+        Ok(Self {
+            ctx: gpu.ctx.clone(), main: gpu.stream.clone(), side,
+            slots: std::sync::Mutex::new(slots), gpu_use: AtomicBool::new(false),
+        })
+    }
+
+    fn enqueue_copy(&self, src: &[u8], dst: &Buf, dst_off: usize, slot: usize) -> anyhow::Result<bool> {
+        anyhow::ensure!(dst_off.checked_add(src.len()).is_some_and(|end| end <= dst.len()),
+            "PLE side copy: {} bytes at {dst_off} out of {}", src.len(), dst.len());
+        self.ctx.bind_to_thread()?;
+        let mut st = self.slots.lock().unwrap();
+        let i = slot.min(PLE_OFFLOAD_SLOTS - 1);
+        if st[i].main_used {
+            if let Some(ev) = &st[i].main_done { self.side.wait(ev)?; }
+            st[i].main_used = false;
+        }
+        if !src.is_empty() {
+            unsafe { result::memcpy_htod_async(dst.addr() + dst_off as u64, src, self.side.cu_stream()) }?;
+        }
+        let ev = self.side.record_event(None)?;
+        st[i].copy_done = Some(ev);
+        st[i].copy_pending = true;
+        Ok(true)
+    }
+}
+
+impl PleOffload for PleOffloadCuda {
+    fn alloc_pinned(&self, bytes: usize) -> anyhow::Result<Option<Box<dyn PinnedHost>>> {
+        if bytes == 0 { return Ok(None); }
+        self.ctx.bind_to_thread()?;
+        let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE;
+        let slice = match unsafe { self.ctx.alloc_pinned_with_flags::<u8>(bytes, flags) } {
+            Ok(s) => s,
+            Err(e) => {
+                crate::say!("PLE pinned cache: allocating {} MiB of page-locked host memory failed ({e}); using ordinary host RAM", bytes >> 20);
+                return Ok(None);
+            }
+        };
+        let host_ptr = slice.as_ptr()? as usize;
+        let mut dev: sys::CUdeviceptr = 0;
+        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, host_ptr as *mut _, 0) };
+        if r != sys::CUresult::CUDA_SUCCESS || dev == 0 {
+            crate::say!("PLE pinned cache: device mapping {} MiB of host memory failed ({r:?}); using ordinary host RAM", bytes >> 20);
+            return Ok(None);
+        }
+        Ok(Some(Box::new(CudaPinnedHost { slice, host_ptr, device: dev, ctx: self.ctx.clone() })))
+    }
+
+    fn copy_host_to_slot(&self, src: &[u8], dst: &Buf, dst_off: usize, slot: usize) -> anyhow::Result<bool> {
+        self.enqueue_copy(src, dst, dst_off, slot)
+    }
+
+    fn copy_pinned_to_slot(&self, src: &dyn PinnedHost, src_off: usize, bytes: usize, dst: &Buf, dst_off: usize, slot: usize)
+        -> anyhow::Result<bool> {
+        let all = src.as_slice();
+        anyhow::ensure!(src_off.checked_add(bytes).is_some_and(|end| end <= all.len()),
+            "PLE pinned copy: {bytes} bytes at {src_off} out of {}", all.len());
+        self.note_gpu_read();
+        self.enqueue_copy(&all[src_off..src_off + bytes], dst, dst_off, slot)
+    }
+
+    fn wait_slot(&self, slot: usize) -> anyhow::Result<()> {
+        self.ctx.bind_to_thread()?;
+        let mut st = self.slots.lock().unwrap();
+        let i = slot.min(PLE_OFFLOAD_SLOTS - 1);
+        if st[i].copy_pending {
+            if let Some(ev) = &st[i].copy_done { self.main.wait(ev)?; }
+            st[i].copy_pending = false;
+        }
+        Ok(())
+    }
+
+    fn mark_slot_read(&self, slot: usize) -> anyhow::Result<()> {
+        self.ctx.bind_to_thread()?;
+        let mut st = self.slots.lock().unwrap();
+        let i = slot.min(PLE_OFFLOAD_SLOTS - 1);
+        let ev = self.main.record_event(None)?;
+        st[i].main_done = Some(ev);
+        st[i].main_used = true;
+        Ok(())
+    }
+
+    fn note_gpu_read(&self) { self.gpu_use.store(true, Relaxed); }
+    fn fence_host_write(&self) {
+        if self.gpu_use.swap(false, Relaxed) {
+            let _ = self.main.synchronize();
+            let _ = self.side.synchronize();
+        }
+    }
+    fn sync(&self) -> anyhow::Result<()> {
+        self.main.synchronize()?;
+        self.side.synchronize()?;
+        Ok(())
+    }
+}
+
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
@@ -1736,6 +1890,9 @@ impl Backend for Gpu {
     // marks are events: `side_mark`/`main_mark` record the point a stream has reached, `main_waits`/`side_waits`
     // hold the other stream there (the callers in `prefill_ffn_pool` order the staging slots with them).
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_to(src, dst, off, &self.side) }
+    fn ple_offload(&self) -> anyhow::Result<Option<std::sync::Arc<dyn PleOffload>>> {
+        Ok(Some(Arc::new(PleOffloadCuda::new(self)?)))
+    }
 
     /// `cuMemHostRegister` of the whole pages inside `data` (the mapped model file: read-only where the driver takes
     /// that flag, else plain), portable, so every device's `htod` DMAs from them without the ring. The edge pages
@@ -2123,28 +2280,39 @@ impl Backend for Gpu {
     fn attach_klsb(&self, gt: &mut GpuTensor, ks: &crate::klsb::KlsbSlice<'_>) -> anyhow::Result<()> {
         if gt.ty != GgmlType::Q4_0 || gt.rows == 0 || gt.cols == 0 { return Ok(()); }
         let e = ks.entry;
-        let elem_base = ks.elem_base;
-        let (block_base, nblocks) = crate::backend::klsb_slice_geometry(ks, gt.rows, gt.cols)?;
-        let (rec_start, rec_end, idx_bytes) = crate::expert_cache::klsb_validated_upload(ks, block_base, nblocks)?;
+        let up = crate::expert_cache::klsb_dense_range(ks, gt.rows, gt.cols)?;
         let rec_s = ks.klsb.rec_slice(e).context("klsb: record slice unavailable after validation")?;
-        let rec = &rec_s[rec_start..rec_end];
-        crate::backend::klsb_gpu_prof::add_sidecar_upload(rec.len() + idx_bytes.len());
+        let rec = &rec_s[up.rec_start..up.rec_end];
+        crate::backend::klsb_gpu_prof::add_sidecar_upload(rec.len() + up.idx.len());
         let rec_buf = self.klsb_alloc(rec.len()).context("klsb: dense sidecar record buffer")?;
         self.htod(rec, &rec_buf, 0)?;
-        let idx_buf = self.klsb_alloc(idx_bytes.len()).context("klsb: dense sidecar index buffer")?;
-        self.htod(&idx_bytes, &idx_buf, 0)?;
+        let idx_buf = self.klsb_alloc(up.idx.len()).context("klsb: dense sidecar index buffer")?;
+        self.htod(&up.idx, &idx_buf, 0)?;
+        let q4_blocks = match &up.q4_blocks {
+            Some(v) => {
+                let b = self.klsb_alloc(v.len()).context("klsb: dense aligned Q4_0 buffer")?;
+                self.htod(v, &b, 0)?;
+                Some(b)
+            }
+            None => None,
+        };
+        let side = KlsbSide {
+            rec: rec_buf, idx: idx_buf, elem_base: up.elem_base, block_base: up.block_base,
+            version: up.version, idx_width: up.idx_width,
+            v4_bitmap_mode: up.v4_bitmap_mode, v4_compact_pool: up.v4_compact_pool,
+            n_elems: up.n_elems, q4_blocks,
+        };
         if gt.klsb_decoded {
             // Expert slot placement: decode directly into the caller's preallocated BF16 view (kept in `klsb.rec`).
             let dst = gt.klsb.as_ref().context("klsb: missing preallocated decode destination")?.rec.clone();
             let elems = gt.rows.checked_mul(gt.cols).context("KLSB dense element count overflow")?;
             let bytes = elems.checked_mul(2).context("KLSB dense byte count overflow")?;
             anyhow::ensure!(dst.len() >= bytes, "klsb: decode destination {} bytes < {bytes}", dst.len());
-            let side = KlsbSide { rec: rec_buf, idx: idx_buf, elem_base, block_base };
             self.klsb_unpack_into(gt.ptr, &side, gt.rows, gt.cols, dst.addr())?;
             gt.klsb = None;
             return Ok(());
         }
-        gt.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base, block_base });
+        gt.klsb = Some(side);
         if std::env::var("STRATA_KLSB_DENSE").as_deref() != Ok("0") {
             self.klsb_decode_dense(gt)?;
         }
@@ -2220,9 +2388,9 @@ impl Backend for Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn moe_gemv_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
-                     rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
-                     y: u64, scale: f32) -> anyhow::Result<()> {
+    fn moe_gemv_klsb_mode(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
+                          rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
+                          y: u64, scale: f32, mode: u32) -> anyhow::Result<()> {
         if ty == GgmlType::BF16 {
             if k == 0 || rows == 0 { return Ok(()); }
             anyhow::ensure!(cols % 32 == 0, "klsb exact BF16 moe_gemv: {cols} columns is not a multiple of 32");
@@ -2253,22 +2421,22 @@ impl Backend for Gpu {
         let lc = LaunchConfig { grid_dim: grid, block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
         launch!(self, "klsb_moe_gemv", lc,
             w, stride as i64, rec0, idx0, ids, x, x_stride as i32, xg as i32,
-            y, rows as i32, cols as i32, scale);
+            y, rows as i32, cols as i32, scale, mode);
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * k as u64);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn moe_gemv_klsb_host(&self, rows: usize, cols: usize, w: u64, w_stride: usize, rec: u64, idx: u64,
-                          elems: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
-                          y: u64, scale: f32) -> anyhow::Result<()> {
+    fn moe_gemv_klsb_host_mode(&self, rows: usize, cols: usize, w: u64, w_stride: usize, rec: u64, idx: u64,
+                               elems: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
+                               y: u64, scale: f32, mode: u32) -> anyhow::Result<()> {
         if k == 0 || rows == 0 { return Ok(()); }
         anyhow::ensure!(cols % 32 == 0 && xg > 0, "klsb exact host moe_gemv: bad geometry {rows}x{cols} xg={xg}");
         const WPB: usize = 8;
         let lc = LaunchConfig { grid_dim: (rows.div_ceil(WPB) as u32, k as u32, 1), block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
         launch!(self, "klsb_moe_gemv_host", lc,
             w, w_stride as i64, rec, idx, elems, ids, x, x_stride as i32, xg as i32,
-            y, rows as i32, cols as i32, scale);
+            y, rows as i32, cols as i32, scale, mode);
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * k as u64);
         Ok(())
     }
@@ -2278,6 +2446,15 @@ impl Backend for Gpu {
                              rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
                              ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
                              step: u64, t: usize) -> anyhow::Result<()> {
+        self.moe_down_combine_klsb_mode(ty, rows, cols, w, stride, rec0, idx0, slots, k, ge, xout,
+            ye, scale, wh, sh, sg, mb, y_off, step, t, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_down_combine_klsb_mode(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
+                                  rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
+                                  ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
+                                  step: u64, t: usize, mode: u32) -> anyhow::Result<()> {
         if ty == GgmlType::BF16 && rec0 == 0 && idx0 == 0 && rows > 0 && t > 0 && cols % 32 == 0 {
             const WPB: usize = 8;
             let lc = LaunchConfig { grid_dim: (rows.div_ceil(WPB) as u32, t as u32, 1), block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
@@ -2288,14 +2465,14 @@ impl Backend for Gpu {
             let _ = ye;
             return Ok(());
         }
-        self.moe_gemv_klsb(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale)?;
+        self.moe_gemv_klsb_mode(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale, mode)?;
         self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn klsb_gemm_grouped(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
-                         x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
-                         scale: f32, act: i32) -> anyhow::Result<()> {
+    fn klsb_gemm_grouped_mode(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+                              x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
+                              scale: f32, act: i32, mode: u32) -> anyhow::Result<()> {
         anyhow::ensure!(cols % 32 == 0, "klsb exact grouped gemm: {cols} columns is not a multiple of 32");
         anyhow::ensure!(tiles_host.len() % 4 == 0, "klsb exact grouped gemm: tile list of {} words is not a multiple of 4", tiles_host.len());
         let n_tiles = tiles_host.len() / 4;
@@ -2310,7 +2487,7 @@ impl Backend for Gpu {
         c.grid_dim.2 = n_tiles as u32;
         launch!(self, "klsb_gemm_grouped", c,
             tiles, x, x_stride as i32, xrow, y, y_stride as i32,
-            rows as i32, cols as i32, scale, act & 3);
+            rows as i32, cols as i32, scale, act & 3, mode);
         let positions: u64 = tiles_host.chunks_exact(4).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
@@ -2348,9 +2525,11 @@ impl Backend for Gpu {
             const NTW: usize = 8;
             let grid = (n_rows.div_ceil(WPB) as u32, nt.div_ceil(NTW) as u32);
             // Exact path: reads f32 x (BF16-rounded in the kernel), not the lossy pre-quantized xq.
+            let q4b = side.q4_block_addr(w.ptr);
             launch!(self, "klsb_gemv_rows", cfg(grid, (32 * WPB) as u32, 0),
                 w.ptr, side.rec.addr(), side.idx.addr(), side.elem_base, side.block_base,
-                ids, x, x_stride as i32, nt as i32, y, n_rows as i32, w.cols as i32, w.scale);
+                ids, x, x_stride as i32, nt as i32, y, n_rows as i32, w.cols as i32, w.scale,
+                q4b, side.kernel_flags(), side.n_elems);
             return Ok(());
         }
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
@@ -2371,9 +2550,10 @@ impl Backend for Gpu {
         if let Some(side) = &w.klsb {
             anyhow::ensure!(w.ty == GgmlType::Q4_0, "klsb exact dequant: weight type {}", w.ty.name());
             if rows == 0 { return Ok(()); }
+            let q4b = side.q4_block_addr(w.ptr);
             launch!(self, "klsb_dequant", cfg((rows as u32, 1), 32, 0),
                 w.ptr, side.rec.addr(), side.idx.addr(), side.elem_base, side.block_base,
-                out, rows as i32, w.cols as i32, w.scale);
+                out, rows as i32, w.cols as i32, w.scale, q4b, side.kernel_flags(), side.n_elems);
             return Ok(());
         }
         launch!(self, &kname("dequant", w.ty), cfg((rows as u32, 1), 256, 0), w.ptr, out, Self::gemv_cols("dequant", w.ty, w.cols)?.0, w.scale);
@@ -2953,6 +3133,34 @@ impl Backend for Gpu {
         Ok(xq)
     }
 
+    fn tree_verify_rows(&self) -> usize { tree_rows_from_env() }
+    fn supports_tree_verification(&self) -> bool {
+        self.tree_verify_rows() >= 2 && self.kv_k_mode < 4 && self.kv_v_mode < 4 && !llama_numerics()
+    }
+    fn supports_tree_attention(&self) -> bool { self.supports_tree_verification() }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_tree(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64,
+                 nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize, xq: u64,
+                 sink: u64, win: usize, prefix_rows: usize, tree_base: usize,
+                 prefix_logical_start: usize, base_logical: usize,
+                 depths: u64, masks: u64, words: usize, splits: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4,
+                        "attn_tree: turbo K/V cache requires rotated queries (not implemented)");
+        anyhow::ensure!(matches!(hd, 64 | 128 | 256 | 512), "attn_tree: head_dim {hd} unsupported");
+        anyhow::ensure!(nkv > 0 && nh % nkv == 0, "attn_tree: {nh} heads on {nkv} KV heads");
+        anyhow::ensure!((1..=64).contains(&nt) && words == 1, "attn_tree: {nt} rows / {words} mask words (max 64, one word)");
+        anyhow::ensure!((1..=ATT_SPLITS).contains(&splits), "attn_tree: {splits} splits");
+        let ns = splits;
+        let xq = if llama_numerics() { 0 } else { xq };
+        launch!(self, &format!("attn_tree_{hd}"), cfg(((nh * nt) as u32, ns as u32), 256, (8 * hd * 4) as u32),
+            q, kc, vc, part, depths, masks, nh as i32, nkv as i32, scale, win as i32, nt as i32,
+            prefix_rows as i32, tree_base as i32, prefix_logical_start as i32, base_logical as i32);
+        launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+            part, qg, out, hd as i32, ns as i32, step, ns as i32, 0i32, xq, sink);
+        Ok(())
+    }
+
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
         launch!(self, "router_topk", cfg((t as u32, 1), 32, 0), p, n as i32, k as i32, extra_scale, ids, wts, sigmoid as i32);
@@ -2990,6 +3198,22 @@ impl Backend for Gpu {
         if rows == 0 { return Ok(()); }
         launch!(self, "lora_a", cfg((rows as u32, rank as u32), 128, 0), a, rank as i32, n as i32, nexp as i32, x, xq, rows as i32, ids, gate, tmp);
         launch!(self, "lora_b", cfg(((rows / group) as u32, ne.div_ceil(256) as u32), 256, 0), b, rank as i32, ne as i32, nexp as i32, ids, gate, wts, mult, tmp, group as i32, y);
+        Ok(())
+    }
+
+    fn supports_lora_delta(&self) -> bool { true }
+
+    fn lora_delta(&self, a: u64, b: u64, x: u64, x_stride: usize, y: u64, y_stride: usize,
+                  rows: usize, in_dim: usize, out_dim: usize, rank: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(rank > 0 && in_dim > 0 && out_dim > 0, "lora_delta: rank/in_dim/out_dim must be positive");
+        anyhow::ensure!(scale.is_finite(), "lora_delta: scale must be finite");
+        if rows == 0 || scale == 0.0 { return Ok(()); }
+        let tmp = self.alloc(rows.checked_mul(rank).and_then(|n| n.checked_mul(4)).context("lora_delta temp overflow")?)?;
+        let ga = (rows.checked_mul(rank).context("lora_delta A grid overflow")? .div_ceil(256)) as u32;
+        let gb = (rows.checked_mul(out_dim).context("lora_delta B grid overflow")? .div_ceil(256)) as u32;
+        anyhow::ensure!(ga > 0 && gb > 0 && ga <= 0x7FFF_FFFF && gb <= 0x7FFF_FFFF, "lora_delta grid overflow");
+        launch!(self, "solospec_lora_a", cfg((ga, 1), 256, 0), a, rank as i32, in_dim as i32, x, x_stride as i32, tmp.addr(), rows as i32);
+        launch!(self, "solospec_lora_b", cfg((gb, 1), 256, 0), b, rank as i32, out_dim as i32, tmp.addr(), y, y_stride as i32, rows as i32, scale);
         Ok(())
     }
 
@@ -3295,9 +3519,11 @@ mod tests {
             let (q, r, i, p, o) = (q4.device_ptr(&stream).0, rec.device_ptr(&stream).0, idx.device_ptr(&stream).0,
                                    x.device_ptr(&stream).0, y.device_ptr(&stream).0);
             let (xs, nt32, ys, r32, c32) = (x_stride as i32, nt as i32, y_stride as i32, rows as i32, cols as i32);
+            let (zero_flags, zero_elems) = (0u32, 0u64);
             let mut b = stream.launch_builder(&f_matvec);
             let _ = b.arg(&q).arg(&r).arg(&i).arg(&elem_base).arg(&block_base).arg(&p)
-                .arg(&xs).arg(&nt32).arg(&o).arg(&ys).arg(&r32).arg(&c32).arg(&scale).arg(&act);
+                .arg(&xs).arg(&nt32).arg(&o).arg(&ys).arg(&r32).arg(&c32).arg(&scale).arg(&act)
+                .arg(&q).arg(&zero_flags).arg(&zero_elems);
             unsafe { b.launch(super::cfg((rows.div_ceil(8) as u32, nt.div_ceil(8) as u32), 256, 0)) }.unwrap();
             stream.synchronize().unwrap();
         };
@@ -3310,9 +3536,11 @@ mod tests {
             let (q, r, i, d, p, o) = (q4.device_ptr(&stream).0, rec.device_ptr(&stream).0, idx.device_ptr(&stream).0,
                                       ids.device_ptr(&stream).0, x.device_ptr(&stream).0, y.device_ptr(&stream).0);
             let (xs, nt32, nr32, c32) = (x_stride as i32, nt as i32, n_rows as i32, cols as i32);
+            let (zero_flags, zero_elems) = (0u32, 0u64);
             let mut b = stream.launch_builder(&f_gemv_rows);
             let _ = b.arg(&q).arg(&r).arg(&i).arg(&elem_base).arg(&block_base).arg(&d)
-                .arg(&p).arg(&xs).arg(&nt32).arg(&o).arg(&nr32).arg(&c32).arg(&scale);
+                .arg(&p).arg(&xs).arg(&nt32).arg(&o).arg(&nr32).arg(&c32).arg(&scale)
+                .arg(&q).arg(&zero_flags).arg(&zero_elems);
             unsafe { b.launch(super::cfg((n_rows.div_ceil(8) as u32, nt.div_ceil(8) as u32), 256, 0)) }.unwrap();
             stream.synchronize().unwrap();
         };
@@ -3344,8 +3572,10 @@ mod tests {
             let (q, r, i, o) = (q4_d.device_ptr(&stream).0, rec_d.device_ptr(&stream).0, idx_d.device_ptr(&stream).0,
                                 out_d.device_ptr(&stream).0);
             let (eb, bb, r32, c32) = (0u64, 0u64, 4i32, 512i32);
+            let (zero_flags, zero_elems) = (0u32, 0u64);
             let mut b = stream.launch_builder(&f_dequant);
-            let _ = b.arg(&q).arg(&r).arg(&i).arg(&eb).arg(&bb).arg(&o).arg(&r32).arg(&c32).arg(&scale2);
+            let _ = b.arg(&q).arg(&r).arg(&i).arg(&eb).arg(&bb).arg(&o).arg(&r32).arg(&c32).arg(&scale2)
+                .arg(&q).arg(&zero_flags).arg(&zero_elems);
             unsafe { b.launch(super::cfg((4, 1), 32, 0)) }.unwrap();
             stream.synchronize().unwrap();
         }
@@ -3459,9 +3689,10 @@ mod tests {
             let (ids_p, x_p, y_p) = (ids_d.device_ptr(&stream).0, mx_d.device_ptr(&stream).0, my_d.device_ptr(&stream).0);
             let (stride64, xs32, xg32, r32, c32) = (stride as i64, 256i32, 1i32, 2i32, 256i32);
             let mscale = 0.5f32;
+            let zero_flags = 0u32;
             let mut b = stream.launch_builder(&f_moe);
             let _ = b.arg(&w0).arg(&stride64).arg(&rec0).arg(&idx0).arg(&ids_p).arg(&x_p)
-                .arg(&xs32).arg(&xg32).arg(&y_p).arg(&r32).arg(&c32).arg(&mscale);
+                .arg(&xs32).arg(&xg32).arg(&y_p).arg(&r32).arg(&c32).arg(&mscale).arg(&zero_flags);
             unsafe { b.launch(super::cfg((1, 2), 256, 0)) }.unwrap();
             stream.synchronize().unwrap();
         }
@@ -3496,8 +3727,9 @@ mod tests {
         let run_grouped = |tiles: &CudaSlice<u8>, x: &CudaSlice<f32>, y: &CudaSlice<f32>, act: i32| {
             let (tp, xp, xr, yp) = (gptr(tiles), x.device_ptr(&stream).0, gptr(&xrows_d), y.device_ptr(&stream).0);
             let (xs32, ys32, r32, c32) = (xg_s as i32, yg_s as i32, rows_g as i32, cols_g as i32);
+            let zero_flags = 0u32;
             let mut b = stream.launch_builder(&f_grouped);
-            let _ = b.arg(&tp).arg(&xp).arg(&xs32).arg(&xr).arg(&yp).arg(&ys32).arg(&r32).arg(&c32).arg(&gscale).arg(&act);
+            let _ = b.arg(&tp).arg(&xp).arg(&xs32).arg(&xr).arg(&yp).arg(&ys32).arg(&r32).arg(&c32).arg(&gscale).arg(&act).arg(&zero_flags);
             let mut gc = super::cfg((rows_g.div_ceil(8) as u32, 2), 256, 0);
             gc.grid_dim.2 = 2;
             unsafe { b.launch(gc) }.unwrap();
@@ -3552,7 +3784,7 @@ mod tests {
         let idx_buf = b.alloc(idx.len()).unwrap();
         b.htod(&idx, &idx_buf, 0).unwrap();
         let mut w = GpuTensor::new(GgmlType::Q4_0, 4, 512, q4_buf).with_scale(0.75);
-        w.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base: 0, block_base: 0 });
+        w.klsb = Some(KlsbSide::v2(rec_buf, idx_buf, 0, 0));
         let (nt, xs, ys) = (3usize, 520usize, 6usize);
         let x: Vec<f32> = (0..nt * xs).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013).collect();
         let x_buf = b.zeros::<f32>(nt * xs).unwrap();
@@ -3582,9 +3814,9 @@ mod tests {
         let rec_s_buf = b.alloc(rec_s.len()).unwrap(); b.htod(&rec_s, &rec_s_buf, 0).unwrap();
         let idx_s_buf = b.alloc(idx_s.len()).unwrap(); b.htod(&idx_s, &idx_s_buf, 0).unwrap();
         let mut sa = GpuTensor::new(GgmlType::Q4_0, 4, 512, q4_s_buf.clone()).with_scale(1.0);
-        sa.klsb = Some(KlsbSide { rec: rec_s_buf.clone(), idx: idx_s_buf.clone(), elem_base: 0, block_base: 0 });
+        sa.klsb = Some(KlsbSide::v2(rec_s_buf.clone(), idx_s_buf.clone(), 0, 0));
         let mut sb = GpuTensor::new(GgmlType::Q4_0, 4, 512, q4_s_buf).with_scale(0.6);
-        sb.klsb = Some(KlsbSide { rec: rec_s_buf, idx: idx_s_buf, elem_base: 0, block_base: 0 });
+        sb.klsb = Some(KlsbSide::v2(rec_s_buf, idx_s_buf, 0, 0));
         let (ya_s, yb_s) = (b.zeros::<f32>(4).unwrap(), b.zeros::<f32>(4).unwrap());
         let sc = 0.5f32;
         assert!(!b.gemvq2_silu(&sa, &sb, x_buf.addr(), 0, ya_s.addr(), yb_s.addr(), sc, 1).unwrap(),
@@ -3669,7 +3901,7 @@ mod tests {
         let vrec_buf = b.alloc(vrec.len()).unwrap(); b.htod(&vrec, &vrec_buf, 0).unwrap();
         let vidx_buf = b.alloc(vidx.len()).unwrap(); b.htod(&vidx, &vidx_buf, 0).unwrap();
         let mut wv = GpuTensor::new(GgmlType::Q4_0, vr, vc, vq4_buf).with_scale(0.75);
-        wv.klsb = Some(KlsbSide { rec: vrec_buf, idx: vidx_buf, elem_base: eb, block_base: vbb });
+        wv.klsb = Some(KlsbSide::v2(vrec_buf, vidx_buf, eb, vbb));
         let vids: Vec<i32> = vec![2, 0, 1, 2];
         let vids_buf = b.zeros::<i32>(vids.len()).unwrap();
         b.put(&vids, &vids_buf, 0).unwrap();
@@ -3743,7 +3975,7 @@ mod tests {
             let rec_buf = b.alloc(rec.len()).unwrap(); b.htod(&rec, &rec_buf, 0).unwrap();
             let idx_buf = b.alloc(idx.len()).unwrap(); b.htod(&idx, &idx_buf, 0).unwrap();
             let mut t = GpuTensor::new(GgmlType::Q4_0, 2, 256, q4_buf).with_scale(scale);
-            t.klsb = Some(KlsbSide { rec: rec_buf, idx: idx_buf, elem_base: 0, block_base: 0 });
+            t.klsb = Some(KlsbSide::v2(rec_buf, idx_buf, 0, 0));
             gpu.klsb_decode_dense(&mut t).unwrap();
             assert!(t.klsb_decoded && t.ty == GgmlType::BF16);
             t
@@ -4270,8 +4502,8 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 602);
-        assert_eq!(sm70.len(), 530);
+        assert_eq!(sm80.len(), 608);
+        assert_eq!(sm70.len(), 536);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -4285,7 +4517,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 578);
+        assert_eq!(tu11x.len(), 584);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -4676,6 +4908,44 @@ mod tests {
             assert!(rel < 2e-3, "precision drift too high for hd={hd} outlier={outlier}: max_abs={max_abs}, rel={rel}");
         }
         Ok(())
+    }
+
+    /// CUDA PLE offload hook: pinned UVA slab allocation/copy and double-buffer slot event ordering (host copies into
+    /// the same slot must wait for the recorded main-stream read; the main stream waits for the side copy before
+    /// reading). Skips cleanly when no CUDA device is present.
+    #[test]
+    fn ple_offload_cuda_pinned_and_slot_event_ordering() {
+        use crate::backend::Backend;
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping CUDA PLE offload test: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let off = b.ple_offload().expect("CUDA offload hook").expect("CUDA offload present");
+        let mut host = off.alloc_pinned(4096).expect("alloc pinned").expect("pinned memory");
+        assert_ne!(host.device_addr(), 0, "mapped pinned slab has a device address");
+        assert_eq!(host.as_slice().len(), 4096);
+        host.as_mut_slice()[..32].fill(7);
+        host.as_mut_slice()[32..64].fill(9);
+        let dst = b.zeros::<u8>(64).unwrap();
+        let first: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(3)).collect();
+        assert!(off.copy_host_to_slot(&first, &dst, 0, 0).unwrap(), "side copy queued");
+        off.wait_slot(0).unwrap();
+        assert_eq!(b.get::<u8>(&dst, 0, 32).unwrap(), first);
+        // Mark the main consumer, then overwrite the same slot from the host: the side stream waits for the main
+        // event before writing, and the next main wait observes the new bytes.
+        off.mark_slot_read(0).unwrap();
+        let second: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(5).wrapping_add(1)).collect();
+        assert!(off.copy_host_to_slot(&second, &dst, 0, 0).unwrap());
+        off.wait_slot(0).unwrap();
+        assert_eq!(b.get::<u8>(&dst, 0, 32).unwrap(), second);
+        // Pinned source copy into another slot (double buffer) preserves exact bytes.
+        off.note_gpu_read();
+        assert!(off.copy_pinned_to_slot(host.as_ref(), 32, 32, &dst, 32, 1).unwrap());
+        off.wait_slot(1).unwrap();
+        assert_eq!(b.get::<u8>(&dst, 32, 32).unwrap(), vec![9u8; 32]);
+        off.fence_host_write();
+        off.sync().unwrap();
+        drop(host);
+        drop(off);
+        drop(gpu);
     }
 }
 

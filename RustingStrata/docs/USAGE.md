@@ -160,7 +160,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
 | `--ple-cache-mb MB` | 64 | Host-side exact PLE row cache budget in MiB for Qwen4Exp PLE table reads (bounded LRU, keyed by table and row). Default is conservative; `0` disables the cache and keeps the legacy synchronous read path. `STRATA_PLE_CACHE_MB` is the env fallback; the flag wins. Cached rows preserve exact BF16/KLSB reconstruction and F32 bits. |
-| `--ple-prefetch [BOOL]` | on | Deterministic hint-only prefetch of known prompt-chunk PLE rows into that row cache before batch reads, plus candidate-token/sequence hook APIs for speculative decoding/TreeGraft/GPU integration. Never mutates PLE history or outputs. `--ple-prefetch false` or `STRATA_PLE_PREFETCH=0` disables; Qwen4Exp PLE only. |
+| `--ple-pin-mb MB` | 0 | Bounded pinned/UVA hot-row PLE cache budget in MiB (CUDA page-locked mapped host slab; `STRATA_PLE_PIN_MB` env fallback; flag wins). Only the bounded hot tile slab is pinned, never the whole table; `0` disables pinned tiles. Allocation/pinning failure or budget exhaustion falls back to the ordinary host cache/pageable path with identical bits. Stats via `Model::ple_pin_stats`/`ple_pin_summary`; `STRATA_PLE_STATS=1` prints a summary after GPU PLE setup. CUDA uses an independent side stream with fixed/double PLE input buffers; `STRATA_PLE_GPU_OFFLOAD=0` restores the legacy synchronous upload path. HIP/Vulkan keep the legacy path. |
+| `--ple-prewarm PATH` | none | Hint-only startup prewarm of hot PLE row ids from a saved profile file (`STRATA_PLE_PREWARM` env fallback): each non-comment line holds `row_id [count]` (whitespace/comma separated; blank lines and `#` comments ignored), sorted by descending count then id, validated against the table and truncated to configured cache capacity; prefetches into the host/pinned row cache. Invalid explicit paths warn and leave outputs unchanged. |
+| `--ple-prefetch [BOOL]` | on | Deterministic hint-only prefetch of known prompt-chunk/candidate PLE rows into the row cache before batch reads, plus candidate-token/sequence/path hooks for speculative decoding/TreeGraft/GPU side-stream integration (`prefetch_ple_tokens`, `prefetch_ple_sequence`, `precompute_ple_rows`). Never mutates PLE history, ring order or outputs. `--ple-prefetch false` or `STRATA_PLE_PREFETCH=0` disables; Qwen4Exp PLE only. |
 | `--engram-diagnostics` | off | Observation-only Qwen4 PLE route/hash/alpha diagnostics (also `STRATA_ENGRAM_DIAG=1`; DeepSeek/Hy4 own paths read the environment variable directly and get it set by own-path commands). No extra sync or logits changes when off. |
 | `--engram-route-strata` | off | Includes the route-stratified diagnostics summary in perplexity/eval output; implies diagnostics. |
 | `--engram-alpha-buckets N` | 5 | Number of alpha/gate histogram buckets (`1..=64`) for Qwen4 PLE diagnostics. |
@@ -356,6 +358,16 @@ flags work with the Qwen-family models only.
 | `--spec-ngram-cache-p-min F` | 0.5 | ngram-cache: stop chaining when the dominant token's empirical share is below F (0 disables). |
 | `--lookup-cache-static FILE`, `--lookup-cache-dynamic FILE` (aliases `-lcs`, `-lcd`) | none | `--spec-type`: lookup cache files. |
 | `--spec-draft-p-min F` (alias `--draft-p-min`) | `STRATA_DFLASH_PMIN`, else 0 | DFlash/DSpark greedy draft confidence gate; 0 disables. |
+| `--spec-tree` / `--no-spec-tree` | off | Opt into TreeGraft shared-tree speculation on the CPU reference runner or a CUDA GPU runner (`--no-spec-tree` disables it for presets). Default keeps the existing linear chain behavior; with `--spec-tree`, GPU tree mode takes precedence over linear n-gram speculation. When no `--spec-type` is given and no KLSB auto default applies, `--spec-tree` enables `ngram-mod` as the draft source. HIP/Vulkan fail closed (no tree kernels). |
+| `--spec-tree-width N` | 32 | Root-inclusive verification rows (root + 31 drafts), clamped to the runner's tree capacity (64 CPU; `STRATA_TREE_ROWS` on CUDA) and the request's remaining draft room. |
+| `--spec-tree-k N`, `--spec-tree-branch-k N` | 20, `--spec-tree-top-m` | SoloSpec LiteTree K, and the maximum children attached/queried per expanded tree node. |
+| `--spec-tree-top-w N`, `--spec-tree-top-m N` | 8, 4 | TreeGraft Top-W expanded positions per step and Top-M children attached per expanded position. |
+| `--spec-tree-verify-budget N` | `--spec-tree-width - 1` | Draft-row verification budget (clamped to the tree width). |
+| `--spec-tree-scheduler-weights PATH` | built-in heuristic | OnlineScheduler JSON weights for middle-drafter call/skip decisions; bad paths or JSON fail at load. |
+| `--spec-carry-topk N` | 8 | SoloSpec verifier carry top-k rows (validated and carried for the carry integration). |
+| `--spec-mask-token ID` | none | Optional SoloSpec mask token override; rejected when it is outside the model vocabulary. |
+| `--spec-klsb-exact` | off, auto with KLSB | Require exact KLSB reconstruction for tree verification. Implied when a KLSB sidecar is attached; rejected clearly when no sidecar is attached. |
+| `--spec-adapter PATH`, `--spec-head PATH` | none | Validate SoloSpec PEFT adapter / LiteTree head artifacts via the SoloSpec core loaders. The draft-lane LoRA/GPU scorer is not integrated in this wave, so valid artifacts fail closed with a clear message instead of being ignored; omit them for the n-gram tree path. |
 | `--prefill-cpu`, `--cpu-frac F` | off, adapts | Prompt chunks run a share of the experts outside VRAM on the CPU. `--cpu-frac` fixes the share, 0 to 1. Output can differ slightly. |
 | `--pin` | off | Pins CPU expert pool threads to physical cores (Windows hybrid CPUs automatically prefer performance cores and above-normal priority when `--threads` fits; `--pin` also opts into physical-core affinity on non-hybrid Windows). Measured on one machine only. |
 | `--host-share N` | 0 (off) | Needs `--arena`, CUDA. It was slower in every measurement. |
@@ -408,6 +420,21 @@ flags work with the Qwen-family models only.
   the sampler) both work, drafts are capped by the request's remaining token budget, and a verify keeps the accepted
   prefix and rolls back the rest. MTP, DFlash/DSpark and standalone draft models remain GPU-only (Inkling 2 also
   shares the GPU-only drafting rule).
+- `--spec-tree` builds a fresh TreeGraft tree from the n-gram draft source each step, verifies it exactly (greedy or
+  target-sampling-match), commits only the accepted root-to-node path (EOS and token cap truncated) and feeds only
+  accepted tokens to the n-gram history. On the CPU runner the oracle is `crate::model`; on a CUDA GPU runner it uses
+  `GpuModel::verify_tree_greedy`/`verify_tree_sampled_target` (native tree attention for standard layers, exact
+  per-path fallback for mHC/Hadamard/PLE/QSA/LoRA/host-KV and other non-native configs). GPU tree mode requires a single
+  unsplit model part and `--spec-klsb-exact` with a KLSB sidecar still runs the exact KLSB guard; `keep_reply`/`mark_reply`
+  reply-cache trimming is disabled in tree mode (the next prompt reuses its prefix). It requires sampling controls
+  compatible with tree verification: presence/frequency/repeat penalties, DRY, grammar/logit_bias, `min_new_tokens`, and
+  out-of-range top-p/min-p are rejected with a 400 JSON error on `serve` before streaming (and as an error before output
+  on CLI commands). Tree mode rejects `--parallel` above 1, `--rpc`, MTP/DFlash/standalone draft models, and own-forward
+  architectures; HIP/Vulkan report unsupported and fail closed, never falling back to causal decoding. SoloSpec
+  `--spec-adapter`/`--spec-head` still validate and fail closed with an explicit unsupported message because the
+  draft-lane LoRA/scorer is not integrated; plain n-gram TreeGraft needs neither. Bench JSON records `tree_rounds`,
+  `tree_nodes_proposed`, `accepted_nodes`, `bonus_tokens`, `klsb_exact_verify`, `scheduler_calls`, `scheduler_skips`
+  and a `tree` object (zeros when tree speculation is off).
 - Exact KLSB runs (`--klsb` or `KALEIDOSCOPE_KLSB`, on the CPU exact runner or a KLSB-capable GPU backend) enable
   `ngram-mod` speculation with the parent defaults when no `--spec-type` is given, so each verify shares CPU expert
   weight reads across tokens. `--no-spec` or `STRATA_NO_SPEC=1` (also `STRATA_SPEC=0`) turns the automatic default

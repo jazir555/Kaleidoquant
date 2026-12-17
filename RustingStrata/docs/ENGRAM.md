@@ -156,7 +156,9 @@ cargo test --test engram_deepseek
 cargo check --lib --bin rustingstrata
 ```
 
-New Qwen4 PLE tests in `src/model.rs`:
+New Qwen4 PLE tests in `src/model.rs` (recorded results in this pass: `model::tests` 49 passed, 2 ignored;
+`tokenizer` filter 6 passed; `deepseek` 35 passed; `hy4` 2 passed; `engram_deepseek` 1 passed; main CLI parse test
+1 passed; `cargo check --lib --bin rustingstrata` finished with only pre-existing out-of-scope warnings):
 
 - `qwen4exp_ple_rows_match_shared_helper_and_strict_gate`: raw fixture parity with `qwen4exp_rows`, strict composite
   rejection with a real-checkpoint marker, and image/non-ngram Keep policy.
@@ -196,15 +198,54 @@ New Qwen4 PLE tests in `src/model.rs`:
 - Existing host-table protection: DeepSeek uses `Mat::load_host` + `validate_table` and `random_access`; Hy4 uses
   `host_mat`; Qwen4 PLE applies `random_access` to the table and now caches rows on the host.
 
-## Remaining GPU offload / prefetch integration steps
+## Completed Wave 3a-gpu GPU/offload path
 
-1. **Pinned/UVA hot tiles**: allocate pinned host memory or device-mapped UVA tiles for the hottest PLE rows/tiles
-   and feed `prefetch_ple_rows` into that allocator (the host `ple_cache` is ordinary process RAM today).
-2. **GPU side-stream prefetch**: issue prefetch of candidate/next-token PLE rows from `prefetch_ple_tokens` and GPU
-   speculative/verify paths on a side stream; current prefetch hooks are synchronous host-side hints only.
-3. **GPU graph-safe fixed/double PLE buffers**: add stable input/output buffers and bindings so graph capture can use
-   the row cache/prefetch path without host-pointer churn; no `gpu_model*` files were changed in this pass.
-4. **Deterministic host index precompute / speculative multi-path**: call `prefetch_ple_tokens` from TreeGraft /
-   speculative verify for candidate token lists and optionally precompute per-chunk row indices for GPU batching.
-5. **Profile-driven row prewarm**: derive hot PLE row indices from a saved routing/profile trace and preload the
-   bounded cache at startup; `STRATA_PRELOAD_PLE` today only reads the shard into page cache.
+- **Pinned/UVA hot-row PLE cache** (`src/model.rs` `model::ple_pin`, `src/backend.rs` `PinnedHost`/`PleOffload`,
+  `src/cuda/mod.rs`): `Backend::ple_offload` returns CUDA's page-locked mapped host slab hook (`alloc_pinned` backed by
+  `cuMemHostAlloc` DEVICEMAP|PORTABLE and `cuMemHostGetDevicePointer`); HIP/Vulkan return `None` and fall back to the
+  ordinary host row cache/pageable reads. The slab is bounded by `--ple-pin-mb MB` / `STRATA_PLE_PIN_MB` (default 0:
+  off; `--ple-pin-mb 0` keeps it off; budget is rows * exact row bytes, never the whole 20-36 GB table). It stores
+  exact f32 row bits copied from the same KLSB/DirectRows/F32 loaders as `ple_cache`, is fed by
+  `prefetch_ple_rows`/`prefetch_ple_tokens`/`prefetch_ple_sequence`, serves hits in front of the host cache, migrates
+  existing resident host rows on configuration, evicts LRU tiles (fencing device reads before rewriting a tile), and
+  is released/unregistered on resize/drop. `Model::ple_pin_stats`, `ple_pin_available`, `ple_pin_summary` expose stats;
+  `STRATA_PLE_STATS=1` prints the summary after GPU PLE setup. Any allocation/pinning failure or budget exhaustion
+  degrades cleanly to the ordinary host cache/pageable path with identical bits.
+- **GPU side-stream staging + fixed/double buffers** (`src/gpu_model.rs`, `src/gpu_model/prefill.rs`,
+  `src/cuda/mod.rs`): decode/verify uses two fixed device PLE input slots (`"emb"` alias + alternate) keyed by a parity
+  bit in the graph keys, and prefill chunks use two fixed device slots allocated at load. CUDA's `PleOffload` queues
+  host-to-device copies on a dedicated side stream with per-slot events: side copies wait for the previous main-stream
+  read of a slot, and the main queue waits before consuming the new slot. Prefill starts the copy before the layer loop
+  and waits only immediately before the first PLE block, so the copy overlaps preceding layers; decode waits before
+  graph capture/replay. No allocations, syncs, or host-pointer churn occur inside graph capture. `STRATA_PLE_GPU_OFFLOAD=0`
+  restores the legacy synchronous upload path; HIP/Vulkan and CPU paths keep their existing upload semantics.
+- **Speculative/TreeGraft candidate prefetch + chunk index precompute** (`src/gpu_model.rs`, `src/main.rs`,
+  `src/model.rs`): `Model::precompute_ple_rows` computes deterministic row indices for a token list without mutating
+  `prev`/diagnostics; prompt chunks hash token ids before forward and warm the row cache. Linear MTP/DFlash/external/
+  N-gram/hybrid draft paths and TreeGraft verification call the hint APIs for candidate token lists and paths
+  (`GpuModel::prefetch_ple_candidates`/`prefetch_ple_sequence_candidates`/`prefetch_ple_tree`, `Model::prefetch_ple_tokens`/
+  `prefetch_ple_sequence`); hints never alter PLE state, ring order, diagnostics hash counts or outputs.
+- **Profile-driven hot-row prewarm** (`src/model.rs`, `src/main.rs`): `--ple-prewarm PATH` / `STRATA_PLE_PREWARM=FILE`
+  reads a documented plain-text profile (each non-comment line `row_id [count]`, whitespace or comma separated; blank
+  lines and `#` comments ignored), orders rows by descending count then id, validates row ids against the PLE table,
+  truncates to host/pin cache capacity and prefetches into the bounded caches at startup. It is a hint only; invalid
+  profile files on explicit CLI/env paths warn and leave outputs unchanged. `STRATA_PRELOAD_PLE` still warms the shard
+  page cache separately.
+- **KLSB exact decoded PLE row cache**: KLSB v2/v4 PLE sidecar rows are decoded once into exact BF16-widened f32 bits
+  through `reconstruct_row_f32` and stored by the exact host `ple_cache` and/or pinned tiles; repeated hot-row reads
+  serve cached exact bits without re-decoding records. A v2/v4 fixture test checks cached/pinned rows and token-level
+  PLE embeddings are bit-identical to direct KLSB reconstruction.
+- **Scope / remaining limitations**: the device-side gather kernel from pinned memory is not implemented; the pinned
+  cache accelerates CPU row resolution and staging uses staged pageable side-stream htod into the fixed device slots
+  (documented as the accepted fallback in this pass). Pinned budget defaults to 0 to preserve prior memory behavior;
+  real Qwen4-35B benchmark numbers were not measured here. HIP/Vulkan have no-op offload hooks (legacy path).
+  `STRATA_PLE_PIN_MB`/`--ple-pin-mb` bounds only host slabs; VRAM overhead is two fixed decode slots and two
+  chunk-sized prefill slots for PLE models on CUDA.
+
+## Remaining follow-ups
+
+1. Optional CUDA gather kernel reading pinned/UVA slots directly into the fixed `emb` buffer (avoiding the staged
+   pageable copy); the current hook `PleOffload::copy_pinned_to_slot` is ready for it.
+2. Bounded in-flight staging ring for large prefill chunks if profiling shows the side-stream pageable copy staging
+   cost dominates over preceding-layer overlap.
+3. Real-model measurements of pinned hit rate and candidate-prefetch beneficial scope on Qwen4-35B-A3B.

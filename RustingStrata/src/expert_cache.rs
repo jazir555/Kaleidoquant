@@ -30,6 +30,11 @@ pub struct Mat {
     pub side_idx_bytes: usize,
     pub side_rec_cap: usize,
     pub side_blocks: usize,
+    /// Source sidecar kernel metadata (kept even for decoded BF16 slots for prefill staging).
+    pub side_version: u32,
+    pub side_idx_width: u8,
+    pub side_v4_bitmap_mode: bool,
+    pub side_v4_compact_pool: bool,
     /// Decoded BF16 layout in the slot (when nonzero): offset and bytes of this matrix.
     pub bf16_off: usize,
     pub bf16_bytes: usize,
@@ -41,6 +46,7 @@ pub struct Mat {
 pub(crate) const MAT_EMPTY: Mat = Mat {
     ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0, scale: 1.0,
     side_idx_off: 0, side_rec_off: 0, side_idx_bytes: 0, side_rec_cap: 0, side_blocks: 0,
+    side_version: 2, side_idx_width: 8, side_v4_bitmap_mode: false, side_v4_compact_pool: false,
     bf16_off: 0, bf16_bytes: 0, klsb_src: false,
 };
 
@@ -48,10 +54,21 @@ impl Mat {
     pub fn has_klsb_side(&self) -> bool { self.side_idx_bytes != 0 }
     pub fn klsb_source(&self) -> bool { self.klsb_src || self.has_klsb_side() }
     pub fn decoded_bf16(&self) -> bool { self.bf16_bytes != 0 }
+    pub fn klsb_kernel_flags(&self) -> u32 {
+        crate::backend::klsb_kernel_flags(self.side_version, self.side_idx_width, self.side_v4_bitmap_mode, self.side_v4_compact_pool)
+    }
 }
 
 #[derive(Clone, Copy)]
-struct SideNeed { blocks: usize, idx_bytes: usize, rec_cap: usize }
+struct SideNeed {
+    blocks: usize,
+    idx_bytes: usize,
+    rec_cap: usize,
+    version: u32,
+    idx_width: u8,
+    v4_bitmap: bool,
+    v4_compact: bool,
+}
 
 /// Slot stride of a pool: q4 matrices [0, base), then per-matrix sidecar index + record sections.
 fn pooled_slot_bytes(base: usize, idx: &[usize; 3], cap: &[usize; 3]) -> usize {
@@ -66,10 +83,12 @@ fn pooled_slot_bytes(base: usize, idx: &[usize; 3], cap: &[usize; 3]) -> usize {
     o.next_multiple_of(16)
 }
 
-fn klsb_idx_at(idx: &[u8], block: u64) -> anyhow::Result<u64> {
-    let at = usize::try_from(block).ok().and_then(|b| b.checked_mul(8)).context("klsb: index offset overflow")?;
-    let bytes = idx.get(at..at.checked_add(8).context("klsb: index offset overflow")?).context("klsb: index block out of range")?;
-    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+fn klsb_idx_at(idx: &[u8], block: u64, width: u8) -> anyhow::Result<u64> {
+    let w = width as usize;
+    anyhow::ensure!(w == 4 || w == 8, "klsb: invalid index width {width}");
+    let at = usize::try_from(block).ok().and_then(|b| b.checked_mul(w)).context("klsb: index offset overflow")?;
+    let bytes = idx.get(at..at.checked_add(w).context("klsb: index offset overflow")?).context("klsb: index block out of range")?;
+    Ok(match width { 4 => u32::from_le_bytes(bytes.try_into().unwrap()) as u64, _ => u64::from_le_bytes(bytes.try_into().unwrap()) })
 }
 
 /// Per-expert sidecar need of an expert matrix when `whole` is KLSB-backed. Requires the pool layout assumption:
@@ -87,17 +106,27 @@ fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize) 
     anyhow::ensure!(ks.entry.nblocks == total / 256,
         "klsb: expert tensor blk.{il}.{name} has {} sidecar blocks, expected {}", ks.entry.nblocks, total / 256);
     let idx = ks.klsb.idx_slice(ks.entry).context("klsb: expert index slice unavailable")?;
+    let idx_width = if ks.entry.version == 4 { ks.entry.idx_width } else { 8 };
+    anyhow::ensure!(idx_width == 4 || idx_width == 8, "klsb: expert tensor blk.{il}.{name}: invalid index width {idx_width}");
     let mut rec_cap = 0usize;
     for e in 0..n_expert {
         let b0 = e as u64 * blocks;
         let b1 = b0 + blocks;
-        let start = klsb_idx_at(idx, b0)?;
-        let end = if b1 < ks.entry.nblocks { klsb_idx_at(idx, b1)? } else { ks.entry.rec_bytes };
+        let start = klsb_idx_at(idx, b0, ks.entry.idx_width)?;
+        let end = if b1 < ks.entry.nblocks { klsb_idx_at(idx, b1, ks.entry.idx_width)? } else { ks.entry.rec_bytes };
         anyhow::ensure!(start <= end && end <= ks.entry.rec_bytes,
             "klsb: expert {e} of blk.{il}.{name}: record range {start}..{end} outside rec_bytes {}", ks.entry.rec_bytes);
         rec_cap = rec_cap.max(usize::try_from(end - start).context("klsb: expert record length overflow")?);
     }
-    Ok(Some(SideNeed { blocks: blocks as usize, idx_bytes: blocks as usize * 8, rec_cap }))
+    let idx_bytes = (blocks as usize)
+        .checked_mul(idx_width as usize)
+        .and_then(|n| n.checked_add(if ks.entry.version == 4 { idx_width as usize } else { 0 }))
+        .context("klsb: expert index size overflow")?;
+    Ok(Some(SideNeed {
+        blocks: blocks as usize, idx_bytes, rec_cap,
+        version: ks.entry.version, idx_width,
+        v4_bitmap: ks.entry.v4_bitmap_mode, v4_compact: ks.entry.v4_compact_pool,
+    }))
 }
 
 /// Per-matrix expert sidecar need of layer `il` (index bytes, maximum record bytes, sidecar blocks): a non-fallible
@@ -125,12 +154,18 @@ struct KlsbRangeKey {
     idx_len: usize,
     rec_ptr: usize,
     rec_len: usize,
+    q4_ptr: usize,
+    q4_len: usize,
     rec_off: u64,
     idx_off: u64,
     rec_bytes: u64,
     nblocks: u64,
     block_start: u64,
     block_count: u64,
+    version: u32,
+    idx_width: u8,
+    v4_bitmap: bool,
+    v4_compact: bool,
     fingerprint: u64,
 }
 
@@ -182,32 +217,61 @@ fn klsb_range_fingerprint(ks: &crate::klsb::KlsbSlice<'_>, idx_s: &[u8], rec_s: 
         let tail = s.len().min(64);
         s[s.len() - tail..].hash(&mut h);
     }
+    // v4 q0 validation consumes the paired Q4_0 bytes, so distinguish the slice contents too.
+    let q = ks.q4;
+    q.len().hash(&mut h);
+    let head = q.len().min(64);
+    q[..head].hash(&mut h);
+    let tail = q.len().min(64);
+    q[q.len() - tail..].hash(&mut h);
     h.finish()
 }
 
-/// Validate (and cache) one expert matrix's sidecar block range: returns `(rec_start, rec_end, rebased_idx)` into
-/// the entry's record slice plus the rebased u64 index stream. Subsequent calls for the same entry/expert/range skip
-/// re-scanning every block and rebuilding the index vector.
-pub(crate) fn klsb_validated_upload(
+/// Validated and rebased upload streams for one KLSB block range (record slice bounds + device index bytes).
+pub(crate) struct KlsbUpload {
+    pub rec_start: usize,
+    pub rec_end: usize,
+    pub idx: Arc<[u8]>,
+    pub version: u32,
+    pub idx_width: u8,
+    pub v4_bitmap_mode: bool,
+    pub v4_compact_pool: bool,
+}
+
+/// Validate (and cache) one expert matrix's sidecar block range: returns the record bounds and the rebased index
+/// stream at the device index width (v2: u64, v4: the entry's u32/u64 width). v4 streams append one sentinel entry
+/// holding the record slice byte length so kernels can frame the final block without an extra length argument.
+pub(crate) fn klsb_validated_upload_info(
     ks: &crate::klsb::KlsbSlice<'_>,
     block_start: u64,
     block_count: u64,
-) -> anyhow::Result<(usize, usize, Arc<[u8]>)> {
+) -> anyhow::Result<KlsbUpload> {
     let e = ks.entry;
     let idx_s = ks.klsb.idx_slice(e).with_context(|| format!("klsb: index slice unavailable for {}", e.name))?;
     let rec_s = ks.klsb.rec_slice(e).with_context(|| format!("klsb: record slice unavailable for {}", e.name))?;
+    let out_width = if e.version == 4 { e.idx_width } else { 8 };
     let key = KlsbRangeKey {
         idx_ptr: idx_s.as_ptr() as usize,
         idx_len: idx_s.len(),
         rec_ptr: rec_s.as_ptr() as usize,
         rec_len: rec_s.len(),
+        q4_ptr: ks.q4.as_ptr() as usize,
+        q4_len: ks.q4.len(),
         rec_off: e.rec_off,
         idx_off: e.idx_off,
         rec_bytes: e.rec_bytes,
         nblocks: e.nblocks,
         block_start,
         block_count,
+        version: e.version,
+        idx_width: out_width,
+        v4_bitmap: e.v4_bitmap_mode,
+        v4_compact: e.v4_compact_pool,
         fingerprint: klsb_range_fingerprint(ks, idx_s, rec_s),
+    };
+    let make = |rec_start: usize, rec_end: usize, idx: Arc<[u8]>| KlsbUpload {
+        rec_start, rec_end, idx, version: e.version, idx_width: out_width,
+        v4_bitmap_mode: e.v4_bitmap_mode, v4_compact_pool: e.v4_compact_pool,
     };
     if let Some((rec_start, rec_end, idx)) = {
         let mut cache = KLSB_UPLOAD_CACHE.lock().unwrap();
@@ -222,13 +286,24 @@ pub(crate) fn klsb_validated_upload(
         }
         hit
     } {
-        return Ok((rec_start, rec_end, idx));
+        return Ok(make(rec_start, rec_end, idx));
     }
-    let range = ks.klsb.validated_block_range(e, block_start, block_count)?;
+    let range = ks.klsb.validated_block_range_with(e, Some(ks.q4), block_start, block_count, Some(out_width))?;
     let rec_start = usize::try_from(range.rec_start).context("klsb: record start offset overflow")?;
     let rec_end = usize::try_from(range.rec_end).context("klsb: record end offset overflow")?;
     anyhow::ensure!(rec_start <= rec_end && rec_end <= rec_s.len(), "klsb: validated record range out of bounds");
-    let idx: Arc<[u8]> = Arc::from(range.idx);
+    anyhow::ensure!(range.idx_width == e.idx_width && range.out_idx_width == out_width, "klsb: validated index width mismatch");
+    let mut raw_idx = range.idx;
+    if e.version == 4 {
+        let rec_len = (rec_end - rec_start) as u64;
+        if out_width == 4 {
+            let v = u32::try_from(rec_len).context("klsb: v4 u32 index record slice exceeds u32")?;
+            raw_idx.extend_from_slice(&v.to_le_bytes());
+        } else {
+            raw_idx.extend_from_slice(&rec_len.to_le_bytes());
+        }
+    }
+    let idx: Arc<[u8]> = Arc::from(raw_idx);
     if idx.len() <= KLSB_UPLOAD_CACHE.lock().unwrap().cap {
         let mut cache = KLSB_UPLOAD_CACHE.lock().unwrap();
         if !cache.map.contains_key(&key) {
@@ -240,7 +315,69 @@ pub(crate) fn klsb_validated_upload(
             cache.order.push_back((key, tick));
         }
     }
-    Ok((rec_start, rec_end, idx))
+    Ok(make(rec_start, rec_end, idx))
+}
+
+/// Backward-compatible tuple view of `klsb_validated_upload_info`.
+pub(crate) fn klsb_validated_upload(
+    ks: &crate::klsb::KlsbSlice<'_>,
+    block_start: u64,
+    block_count: u64,
+) -> anyhow::Result<(usize, usize, Arc<[u8]>)> {
+    let u = klsb_validated_upload_info(ks, block_start, block_count)?;
+    Ok((u.rec_start, u.rec_end, u.idx))
+}
+
+/// Dense GPU upload metadata for one tensor slice: record slice bounds, rebased index, version flags and the
+/// auxiliary block-aligned Q4_0 bytes when a v4 q==0 slice does not cover whole sidecar blocks.
+pub(crate) struct KlsbDenseRange {
+    pub rec_start: usize,
+    pub rec_end: usize,
+    pub idx: Arc<[u8]>,
+    pub elem_base: u64,
+    pub block_base: u64,
+    pub n_elems: u64,
+    pub version: u32,
+    pub idx_width: u8,
+    pub v4_bitmap_mode: bool,
+    pub v4_compact_pool: bool,
+    pub q4_blocks: Option<Vec<u8>>,
+}
+
+pub(crate) fn klsb_dense_range(
+    ks: &crate::klsb::KlsbSlice<'_>,
+    rows: usize,
+    cols: usize,
+) -> anyhow::Result<KlsbDenseRange> {
+    let (block_base, nblocks) = crate::backend::klsb_slice_geometry(ks, rows, cols)?;
+    let up = klsb_validated_upload_info(ks, block_base, nblocks)?;
+    let e = ks.entry;
+    let elems = (rows as u64).checked_mul(cols as u64).context("KLSB tensor element count overflow")?;
+    let mut q4_blocks = None;
+    if e.version == 4 && !e.v4_bitmap_mode {
+        let end = ks.elem_base.checked_add(elems).context("KLSB slice end overflow")?;
+        let aligned_start = ks.elem_base % 256 == 0;
+        let aligned_end = end % 256 == 0 || end == e.n_elems;
+        if !(aligned_start && aligned_end) {
+            let start = usize::try_from(block_base.checked_mul(144).context("KLSB q4 block offset overflow")?)
+                .context("KLSB q4 block offset overflow")?;
+            let end_b = nblocks
+                .checked_mul(144)
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| start.checked_add(n))
+                .context("KLSB q4 block size overflow")?;
+            let end_b = end_b.min(ks.q4.len());
+            anyhow::ensure!(start < end_b, "klsb: block-aligned Q4_0 bytes unavailable for v4 dense upload (range {start}..{end_b}, q4 {})", ks.q4.len());
+            q4_blocks = Some(ks.q4[start..end_b].to_vec());
+        }
+    }
+    Ok(KlsbDenseRange {
+        rec_start: up.rec_start, rec_end: up.rec_end, idx: up.idx,
+        elem_base: ks.elem_base, block_base, n_elems: e.n_elems,
+        version: up.version, idx_width: up.idx_width,
+        v4_bitmap_mode: up.v4_bitmap_mode, v4_compact_pool: up.v4_compact_pool,
+        q4_blocks,
+    })
 }
 
 /// Upload one expert's KLSB record slice and rebased index at explicit destination offsets (pool slots or prefill
@@ -307,7 +444,12 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
             gpu.htod(t.data, &q4, 0)?;
             let view = Buf::new(dst.addr() + dst_off as u64, mat.bf16_bytes, dst.clone());
             let mut gt = GpuTensor::new(GgmlType::Q4_0, mat.rows, mat.cols, q4).with_scale(mat.scale);
-            gt.klsb = Some(KlsbSide { rec: view, idx: Buf::new(0, 0, ()), elem_base: 0, block_base: 0 });
+            gt.klsb = Some(KlsbSide {
+                rec: view, idx: Buf::new(0, 0, ()), elem_base: 0, block_base: 0,
+                version: ks.entry.version, idx_width: if ks.entry.version == 4 { ks.entry.idx_width } else { 8 },
+                v4_bitmap_mode: ks.entry.v4_bitmap_mode, v4_compact_pool: ks.entry.v4_compact_pool,
+                n_elems: 0, q4_blocks: None,
+            });
             gt.klsb_decoded = true;
             gpu.attach_klsb(&mut gt, &ks)
         }
@@ -676,6 +818,13 @@ impl ExpertCache {
                 // sidecar-backed so prefill staging still uploads the source sidecar for missed experts.
                 for i in 0..3 {
                     mats[i].klsb_src = p.sides[i].is_some();
+                    if let Some(s) = p.sides[i] {
+                        mats[i].side_version = s.version;
+                        mats[i].side_idx_width = s.idx_width;
+                        mats[i].side_v4_bitmap_mode = s.v4_bitmap;
+                        mats[i].side_v4_compact_pool = s.v4_compact;
+                        mats[i].side_blocks = s.blocks;
+                    }
                 }
             } else {
                 let mut o = p.base_off;
@@ -691,6 +840,10 @@ impl ExpertCache {
                         mats[i].side_idx_bytes = s.idx_bytes;
                         mats[i].side_rec_cap = pool.cap[i];
                         mats[i].side_blocks = s.blocks;
+                        mats[i].side_version = s.version;
+                        mats[i].side_idx_width = s.idx_width;
+                        mats[i].side_v4_bitmap_mode = s.v4_bitmap;
+                        mats[i].side_v4_compact_pool = s.v4_compact;
                         mats[i].klsb_src = true;
                     }
                 }
@@ -1296,6 +1449,166 @@ fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::c
 }
 
 #[cfg(test)]
+#[cfg(test)]
+pub(crate) mod klsb_v4_test {
+    use std::io::Write;
+
+    fn align_up(v: usize, a: usize) -> usize { v.div_ceil(a) * a }
+
+    fn compact_pool_append(rec: &mut Vec<u8>, pool: &[u16]) {
+        if pool.is_empty() { return; }
+        let n = pool.len();
+        let mut base = 0x7fu32;
+        let mut max_hi = 0u32;
+        for &v in pool {
+            let hi7 = ((v >> 8) & 0x7f) as u32;
+            base = base.min(hi7);
+            max_hi = max_hi.max(hi7);
+        }
+        let width = if max_hi == base { 0 } else { (max_hi - base).ilog2() as usize + 1 };
+        let base = base as u8;
+        let sign_len = n.div_ceil(8);
+        let hi_len = (n * width).div_ceil(8);
+        let hdr = ((n as u32) & 0x1ff) | (((width as u32) & 7) << 9) | (((base as u32) & 0x7f) << 12);
+        rec.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        let mut signs = vec![0u8; sign_len];
+        for (i, &v) in pool.iter().enumerate() {
+            if (v >> 15) & 1 != 0 { signs[i >> 3] |= 1u8 << (i & 7); }
+        }
+        rec.extend_from_slice(&signs);
+        let mut hi = vec![0u8; hi_len];
+        if width > 0 {
+            for (i, &v) in pool.iter().enumerate() {
+                let delta = (((v >> 8) & 0x7f) as u32).wrapping_sub(base as u32) as u32;
+                let bit = i * width;
+                let mut shifted = delta << (bit & 7);
+                let mut by = bit >> 3;
+                while shifted != 0 {
+                    hi[by] |= shifted as u8;
+                    shifted >>= 8;
+                    by += 1;
+                }
+            }
+        }
+        rec.extend_from_slice(&hi);
+        rec.extend(pool.iter().map(|&v| (v & 0xff) as u8));
+    }
+
+    /// Write a deterministic KLSB v4 sidecar for the named Q4_0 tensors of `g` (whole-tensor entries).
+    pub(crate) fn write_klsb_v4_for_q4(
+        path: &std::path::Path,
+        g: &crate::gguf::Gguf,
+        names: &[&str],
+        bitmap: bool,
+        compact: bool,
+        force_idx_width: Option<u8>,
+    ) {
+        use crate::quant::GgmlType;
+        struct T {
+            name: String, dims: Vec<u64>, n_elems: u64, nblocks: u64,
+            recs: Vec<Vec<u8>>, rec_off: u64, idx_off: u64, rec_bytes: u64,
+            idx_width: u8, flags: u64,
+        }
+        let mut ts: Vec<T> = names.iter().map(|&name| {
+            let ti = g.tensors.get(name).expect("named tensor");
+            assert_eq!(GgmlType::from_u32(ti.ty).unwrap(), GgmlType::Q4_0, "KLSB v4 fixture needs Q4_0");
+            let q4 = g.bytes(ti);
+            let dims = ti.dims.clone();
+            let n_elems: u64 = dims.iter().product();
+            let nblocks = n_elems.div_ceil(256);
+            let mut recs = Vec::with_capacity(nblocks as usize);
+            for blk in 0..nblocks {
+                let blk_start = blk * 256;
+                let real = (n_elems - blk_start).min(256) as usize;
+                let mut esc_bmp = [0u8; 32];
+                let mut exc_pos: Vec<u8> = Vec::new();
+                let mut lo: Vec<u8> = Vec::new();
+                let mut pool: Vec<u16> = Vec::new();
+                for local in 0..256usize {
+                    if local >= real {
+                        lo.push(0);
+                        continue;
+                    }
+                    let global = blk_start as usize + local;
+                    let group = global / 32;
+                    let p = global % 32;
+                    let qb = &q4[group * 18..group * 18 + 18];
+                    let qn = if p < 16 { qb[2 + p] & 0x0f } else { qb[2 + p - 16] >> 4 };
+                    let is_q0 = qn == 8;
+                    let esc = if bitmap {
+                        (global.wrapping_mul(37).wrapping_add(13)) % 13 == 0
+                    } else {
+                        is_q0 || (global.wrapping_mul(53).wrapping_add(7)) % 97 == 0
+                    };
+                    if esc {
+                        esc_bmp[local >> 3] |= 1u8 << (7 - (local & 7));
+                        if !bitmap && !is_q0 { exc_pos.push(local as u8); }
+                        pool.push(0x3c00u16.wrapping_add(((global.wrapping_mul(17).wrapping_add(3)) % 0x800) as u16));
+                    } else {
+                        lo.push(((global.wrapping_mul(29).wrapping_add(5)) & 0xff) as u8);
+                    }
+                }
+                let mut rec = Vec::new();
+                if bitmap { rec.extend_from_slice(&esc_bmp); } else { rec.extend_from_slice(&exc_pos); }
+                rec.extend_from_slice(&lo);
+                if compact { compact_pool_append(&mut rec, &pool); }
+                else { for v in &pool { rec.extend_from_slice(&v.to_le_bytes()); } }
+                recs.push(rec);
+            }
+            let rec_bytes: u64 = recs.iter().map(|r| r.len() as u64).sum();
+            let idx_width = force_idx_width.unwrap_or_else(|| crate::klsb::v4_idx_width_for(rec_bytes));
+            let flags = u64::from(bitmap) | if compact { 2 } else { 0 };
+            T {
+                name: name.to_string(), dims, n_elems, nblocks, recs,
+                rec_off: 0, idx_off: 0, rec_bytes, idx_width, flags,
+            }
+        }).collect();
+        let entry_bytes: usize = ts.iter().map(|t| 4 + 8 + 8 * t.dims.len() + 48 + t.name.len()).sum();
+        let data_off = align_up(20 + entry_bytes, 256);
+        let mut cur = align_up(data_off, 8);
+        for t in &mut ts { t.rec_off = cur as u64; cur = align_up(cur + t.rec_bytes as usize, 8); }
+        for t in &mut ts {
+            t.idx_off = cur as u64;
+            cur = align_up(cur + t.nblocks as usize * t.idx_width as usize, 8);
+        }
+        let total = align_up(cur, 8);
+        let mut file = vec![0u8; total];
+        {
+            let mut w = &mut file[..];
+            w.write_all(b"KLSB").unwrap();
+            w.write_all(&4u32.to_le_bytes()).unwrap();
+            w.write_all(&(ts.len() as u32).to_le_bytes()).unwrap();
+            w.write_all(&(data_off as u64).to_le_bytes()).unwrap();
+            for t in &ts {
+                w.write_all(&(t.name.len() as u16).to_le_bytes()).unwrap();
+                w.write_all(&[t.dims.len() as u8, 0]).unwrap();
+                w.write_all(&t.n_elems.to_le_bytes()).unwrap();
+                for &d in &t.dims { w.write_all(&d.to_le_bytes()).unwrap(); }
+                w.write_all(&t.rec_off.to_le_bytes()).unwrap();
+                w.write_all(&t.idx_off.to_le_bytes()).unwrap();
+                w.write_all(&(t.idx_width as u64).to_le_bytes()).unwrap();
+                w.write_all(&t.flags.to_le_bytes()).unwrap();
+                w.write_all(&t.rec_bytes.to_le_bytes()).unwrap();
+                w.write_all(&0u64.to_le_bytes()).unwrap();
+                w.write_all(t.name.as_bytes()).unwrap();
+            }
+        }
+        for t in &ts {
+            let ro = t.rec_off as usize;
+            let mut off = 0usize;
+            for (b, rec) in t.recs.iter().enumerate() {
+                file[ro + off..ro + off + rec.len()].copy_from_slice(rec);
+                let io = t.idx_off as usize + b * t.idx_width as usize;
+                if t.idx_width == 4 { file[io..io + 4].copy_from_slice(&(off as u32).to_le_bytes()); }
+                else { file[io..io + 8].copy_from_slice(&(off as u64).to_le_bytes()); }
+                off += rec.len();
+            }
+        }
+        std::fs::write(path, &file).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1721,6 +2034,187 @@ mod tests {
         drop(gb);
         drop(m);
         drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_klsb_v4_expert_and_dense_ranges_support_modes_and_reject_malformed() {
+        let dir = std::env::temp_dir().join(format!("strata-ec-klsb-v4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = MATS[0];
+        let entry_name = "blk.0.ffn_gate_exps.weight";
+        let dst = Buf::new(0x10000, 1 << 20, ());
+        let stub = StubPin::new(|_| Ok(false), vec![]);
+        for (ci, (bitmap, compact, force_w)) in [
+            (false, false, Some(4u8)),
+            (false, true, Some(4u8)),
+            (true, false, Some(8u8)),
+            (true, true, Some(4u8)),
+        ].into_iter().enumerate() {
+            let path = dir.join(format!("model-{ci}.gguf"));
+            let kpath = dir.join(format!("model-{ci}.klsb"));
+            crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, 128, 128, 2, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+            let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+            let names = ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"];
+            super::klsb_v4_test::write_klsb_v4_for_q4(&kpath, &g, &names, bitmap, compact, force_w);
+            g.attach_klsb(&kpath).unwrap();
+            let m = Model::load(&g).unwrap();
+            let t = m.w.layer(0, name).unwrap().expert(0, 2);
+            let mut mat = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off: 0, bytes: t.data.len(), scale: t.scale, ..MAT_EMPTY };
+            let need = klsb_side_need(&m, 0, name, &mat, 2).unwrap().expect("v4 sidecar-backed experts");
+            assert_eq!(need.version, 4);
+            assert_eq!(need.idx_width, force_w.unwrap());
+            assert_eq!(need.v4_bitmap, bitmap);
+            assert_eq!(need.v4_compact, compact);
+            let blocks = need.blocks;
+            let width = need.idx_width as usize;
+            assert_eq!(need.idx_bytes, blocks * width + width, "v4 upload index includes one sentinel entry");
+            mat.side_idx_bytes = need.idx_bytes;
+            mat.side_rec_cap = need.rec_cap;
+            mat.side_blocks = need.blocks;
+            mat.side_idx_off = 0;
+            mat.side_rec_off = need.idx_bytes;
+            upload_klsb_expert_at(&m, &stub, 0, name, &mat, 0, 2, &dst, 0, need.idx_bytes).unwrap();
+            upload_klsb_expert_at(&m, &stub, 0, name, &mat, 1, 2, &dst, 0, need.idx_bytes).unwrap();
+
+            // Whole-entry and unaligned block-crossing dense upload metadata.
+            let whole = m.w.layer(0, name).unwrap();
+            let ks = m.klsb_slice(&whole).unwrap();
+            let dr = crate::expert_cache::klsb_dense_range(&ks, whole.rows, whole.cols).unwrap();
+            assert_eq!(dr.version, 4);
+            assert_eq!(dr.idx_width, need.idx_width);
+            assert_eq!(dr.v4_bitmap_mode, bitmap);
+            assert_eq!(dr.v4_compact_pool, compact);
+            assert_eq!(dr.idx.len(), (ks.entry.nblocks as usize + 1) * width, "dense v4 idx carries sentinel");
+            assert!(dr.q4_blocks.is_none(), "whole aligned entry uses the tensor Q4 buffer");
+            let sub = crate::klsb::KlsbSlice {
+                klsb: ks.klsb, entry: ks.entry, q4: ks.q4,
+                elem_base: 3 * 128, // mid-block start, unaligned for v4 q0 derivation
+            };
+            let sr = crate::expert_cache::klsb_dense_range(&sub, 2, 128).unwrap();
+            assert_eq!(sr.block_base, 1);
+            assert_eq!(sr.n_elems, ks.entry.n_elems);
+            if !bitmap {
+                assert!(sr.q4_blocks.is_some(), "unaligned v4 q0 dense upload uploads block-aligned Q4_0 bytes");
+            }
+
+            // Corrupt an index entry inside expert 1's range: host validation rejects with context.
+            let raw = std::fs::read(&kpath).unwrap();
+            let k = g.klsb().unwrap();
+            let e = k.get(entry_name).unwrap();
+            let w = e.idx_width as usize;
+            let idx_at = |b: u64| {
+                let off = e.idx_off as usize + b as usize * w;
+                if w == 4 { u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as u64 }
+                else { u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) }
+            };
+            let dup = idx_at(blocks as u64);
+            let bad_at = e.idx_off as usize + (blocks + 1) * w;
+            let mut bad = raw;
+            if w == 4 { bad[bad_at..bad_at + 4].copy_from_slice(&(dup as u32).to_le_bytes()); }
+            else { bad[bad_at..bad_at + 8].copy_from_slice(&dup.to_le_bytes()); }
+            let bad_path = dir.join(format!("bad-{ci}.klsb"));
+            std::fs::write(&bad_path, &bad).unwrap();
+            let mut gb = crate::gguf::Gguf::open_plain(&path).unwrap();
+            gb.attach_klsb(&bad_path).unwrap();
+            let mb = Model::load(&gb).unwrap();
+            let err = upload_klsb_expert_at(&mb, &stub, 0, name, &mat, 1, 2, &dst, 0, need.idx_bytes).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("malformed") && msg.contains(entry_name), "{msg}");
+            drop(mb); drop(gb); drop(m); drop(g);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn klsb_v4_dense_attach_unaligned_slice_uses_block_aligned_q4_and_matches_cpu() {
+        use crate::backend::{Backend, GpuTensor};
+        let dir = std::env::temp_dir().join(format!("strata-ec-klsb-v4-dense-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let kpath = dir.join("model.klsb");
+        crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, 128, 128, 2, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+        let names = ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"];
+        super::klsb_v4_test::write_klsb_v4_for_q4(&kpath, &g, &names, false, true, Some(4));
+        g.attach_klsb(&kpath).unwrap();
+        let m = Model::load(&g).unwrap();
+        let whole = m.w.layer(0, MATS[0]).unwrap();
+        let ks = m.klsb_slice(&whole).unwrap();
+        let (elem_base, rows, cols) = (3 * 128u64, 2usize, 128usize);
+        let elems = (rows * cols) as u64;
+        let g0 = (elem_base / 32) as usize;
+        let gn = (elems / 32) as usize;
+        let q4_sub = ks.q4[g0 * 18..(g0 + gn) * 18].to_vec();
+        let sub = crate::klsb::KlsbSlice { klsb: ks.klsb, entry: ks.entry, q4: ks.q4, elem_base };
+        let up = crate::expert_cache::klsb_dense_range(&sub, rows, cols).unwrap();
+        let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+        let rec = rec_s[up.rec_start..up.rec_end].to_vec();
+        let mut bits = vec![0u16; elems as usize];
+        ks.klsb.reconstruct_bf16_bits(ks.entry, ks.q4, elem_base, &mut bits);
+        let weights: Vec<f32> = bits.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+        let scale = 0.5f32;
+        let nt = 2usize;
+        let x: Vec<f32> = (0..nt * cols).map(|i| ((i * 41 % 97) as f32 - 48.0) * 0.017).collect();
+        let xr = crate::klsb::bf16_round_vec(&x[..cols]);
+        let want: Vec<f32> = (0..rows).map(|r| crate::klsb::exact_dot_row(&weights[r * cols..(r + 1) * cols], &xr) * scale).collect();
+
+        let mut tried = 0;
+        let gpus: Vec<Box<dyn Backend>> = [
+            crate::cuda::Gpu::new(0).ok().map(|x| Box::new(x) as Box<dyn Backend>),
+            crate::vulkan::Vk::new(0).ok().map(|x| Box::new(x) as Box<dyn Backend>),
+        ].into_iter().flatten().collect();
+        for b in &gpus {
+            tried += 1;
+            assert!(b.supports_klsb());
+            // Compressed dense matvec path with the uploaded block-aligned Q4_0 auxiliary buffer.
+            let q4b = b.alloc(q4_sub.len()).unwrap(); b.htod(&q4_sub, &q4b, 0).unwrap();
+            let recb = b.alloc(rec.len()).unwrap(); b.htod(&rec, &recb, 0).unwrap();
+            let idxb = b.alloc(up.idx.len()).unwrap(); b.htod(&up.idx, &idxb, 0).unwrap();
+            let q4a = b.alloc(up.q4_blocks.as_ref().unwrap().len()).unwrap();
+            b.htod(up.q4_blocks.as_ref().unwrap(), &q4a, 0).unwrap();
+            let mut gt = GpuTensor::new(GgmlType::Q4_0, rows, cols, q4b).with_scale(scale);
+            gt.klsb = Some(KlsbSide {
+                rec: recb, idx: idxb, elem_base: up.elem_base, block_base: up.block_base,
+                version: up.version, idx_width: up.idx_width,
+                v4_bitmap_mode: up.v4_bitmap_mode, v4_compact_pool: up.v4_compact_pool,
+                n_elems: up.n_elems, q4_blocks: Some(q4a),
+            });
+            let xb = b.zeros::<f32>(nt * cols).unwrap(); b.put(&x, &xb, 0).unwrap();
+            let yb = b.zeros::<f32>(nt * rows).unwrap();
+            b.gemm_dense(&gt, nt, xb.addr(), cols, yb.addr(), rows, 0).unwrap();
+            b.sync().unwrap();
+            let got = b.get::<f32>(&yb, 0, nt * rows).unwrap();
+            for t in 0..nt {
+                let xt = crate::klsb::bf16_round_vec(&x[t * cols..(t + 1) * cols]);
+                for r in 0..rows {
+                    let w = crate::klsb::exact_dot_row(&weights[r * cols..(r + 1) * cols], &xt) * scale;
+                    assert_eq!(got[t * rows + r].to_bits(), w.to_bits(), "{} v4 unaligned dense t={t} r={r}", b.name());
+                }
+            }
+            let _ = &want;
+            // Attach path (pure Q4_0 tensor, KS slice): uploads Q4 blocks and decodes when BF16 fits.
+            let q4c = b.alloc(q4_sub.len()).unwrap(); b.htod(&q4_sub, &q4c, 0).unwrap();
+            let mut gt2 = GpuTensor::new(GgmlType::Q4_0, rows, cols, q4c).with_scale(scale);
+            b.attach_klsb(&mut gt2, &sub).unwrap();
+            let xb2 = b.zeros::<f32>(nt * cols).unwrap(); b.put(&x, &xb2, 0).unwrap();
+            let yb2 = b.zeros::<f32>(nt * rows).unwrap();
+            b.gemm_dense(&gt2, nt, xb2.addr(), cols, yb2.addr(), rows, 0).unwrap();
+            b.sync().unwrap();
+            let got2 = b.get::<f32>(&yb2, 0, nt * rows).unwrap();
+            for t in 0..nt {
+                let xt = crate::klsb::bf16_round_vec(&x[t * cols..(t + 1) * cols]);
+                for r in 0..rows {
+                    let w = crate::klsb::exact_dot_row(&weights[r * cols..(r + 1) * cols], &xt) * scale;
+                    assert_eq!(got2[t * rows + r].to_bits(), w.to_bits(), "{} v4 attached dense t={t} r={r}", b.name());
+                }
+            }
+        }
+        if tried == 0 { crate::say!("skipping KLSB v4 dense attach test: no GPU backend"); }
+        drop(gpus);
+        drop(m); drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

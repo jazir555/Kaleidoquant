@@ -400,7 +400,7 @@ fn vk_klsb_tensor(b: &dyn rusting_strata::backend::Backend, q4: &[u8], rec: &[u8
     let idxb = b.alloc(idx.len()).unwrap();
     b.htod(idx, &idxb, 0).unwrap();
     let mut gt = GpuTensor::new(GgmlType::Q4_0, rows, cols, q4b).with_scale(scale);
-    gt.klsb = Some(KlsbSide { rec: recb, idx: idxb, elem_base, block_base });
+    gt.klsb = Some(KlsbSide::v2(recb, idxb, elem_base, block_base));
     gt
 }
 
@@ -765,6 +765,269 @@ fn vulkan_klsb_grouped_gemm_matches_cpu() {
         for r in 0..d_rows {
             let want = exact_dot_row(&down[e].w[r * d_cols..(r + 1) * d_cols], &xr) * down_scale;
             assert_eq!(yd_got[p * d_rows + r].to_bits(), want.to_bits(), "grouped down p={p} r={r}");
+        }
+    }
+}
+
+fn v4_compact_pool_append(rec: &mut Vec<u8>, pool: &[u16]) {
+    if pool.is_empty() { return; }
+    let n = pool.len();
+    let mut base = 0x7fu32;
+    let mut max_hi = 0u32;
+    for &v in pool {
+        let hi7 = ((v >> 8) & 0x7f) as u32;
+        base = base.min(hi7);
+        max_hi = max_hi.max(hi7);
+    }
+    let width = if max_hi == base { 0 } else { (max_hi - base).ilog2() as usize + 1 };
+    let base = base as u8;
+    let sign_len = n.div_ceil(8);
+    let hi_len = (n * width).div_ceil(8);
+    let hdr = ((n as u32) & 0x1ff) | (((width as u32) & 7) << 9) | (((base as u32) & 0x7f) << 12);
+    rec.extend_from_slice(&hdr.to_le_bytes()[..3]);
+    let mut signs = vec![0u8; sign_len];
+    for (i, &v) in pool.iter().enumerate() {
+        if (v >> 15) & 1 != 0 { signs[i >> 3] |= 1u8 << (i & 7); }
+    }
+    rec.extend_from_slice(&signs);
+    let mut hi = vec![0u8; hi_len];
+    if width > 0 {
+        for (i, &v) in pool.iter().enumerate() {
+            let delta = (((v >> 8) & 0x7f) as u32).wrapping_sub(base as u32) as u32;
+            let bit = i * width;
+            let mut shifted = delta << (bit & 7);
+            let mut by = bit >> 3;
+            while shifted != 0 {
+                hi[by] |= shifted as u8;
+                shifted >>= 8;
+                by += 1;
+            }
+        }
+    }
+    rec.extend_from_slice(&hi);
+    rec.extend(pool.iter().map(|&v| (v & 0xff) as u8));
+}
+
+/// v4 synthetic fixture: q4 bytes, record stream, idx stream (with one trailing sentinel entry), weights.
+fn synthetic_klsb_v4_fixture(rows: usize, cols: usize, mut seed: u64, bitmap_mode: bool, compact_pool: bool, idx_width: u8)
+    -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<f32>) {
+    use rusting_strata::klsb::bf16_ceil_bits;
+    let elems = rows * cols;
+    assert_eq!(elems % 256, 0, "synthetic KLSB v4 expects whole 256-element blocks");
+    assert!(idx_width == 4 || idx_width == 8);
+    let nblocks = elems / 256;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let mut q4 = vec![0u8; elems / 32 * 18];
+    for g in 0..elems / 32 {
+        let d = 0.03125f32 * (1.0 + (rnd() % 8) as f32 * 0.25);
+        let bits = half::f16::from_f32(d).to_bits();
+        q4[g * 18] = bits as u8;
+        q4[g * 18 + 1] = (bits >> 8) as u8;
+        for i in 0..16 { q4[g * 18 + 2 + i] = (rnd() & 0xFF) as u8; }
+    }
+    let mut weights = vec![0f32; elems];
+    let mut rec_stream = Vec::new();
+    let mut offsets: Vec<u64> = Vec::with_capacity(nblocks + 1);
+    for b in 0..nblocks {
+        offsets.push(rec_stream.len() as u64);
+        let mut esc_bmp = [0u8; 32];
+        let mut exc_pos: Vec<u8> = Vec::new();
+        let mut lo: Vec<u8> = Vec::new();
+        let mut pool: Vec<u16> = Vec::new();
+        for local in 0..256usize {
+            let global = b * 256 + local;
+            let group = global / 32;
+            let p = global % 32;
+            let qb = &q4[group * 18..group * 18 + 18];
+            let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+            let qn = if p < 16 { qb[2 + p] & 0x0F } else { qb[2 + p - 16] >> 4 };
+            let anchor = bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);
+            let mask: i32 = if anchor >> 15 != 0 { -1 } else { 0 };
+            let is_q0 = qn == 8;
+            let esc = if bitmap_mode { rnd() % 13 == 0 } else { is_q0 || rnd() % 97 == 0 };
+            let bits = if esc {
+                esc_bmp[local >> 3] |= 1 << (7 - (local & 7));
+                if !bitmap_mode && !is_q0 { exc_pos.push(local as u8); }
+                let v = 0x3C00u16.wrapping_add((rnd() % 0x0800) as u16);
+                pool.push(v);
+                v
+            } else {
+                let delta = (rnd() & 0xFF) as u8;
+                lo.push(delta);
+                (anchor as i32 + ((delta as i32 ^ mask) - mask)) as u16
+            };
+            weights[global] = f32::from_bits((bits as u32) << 16);
+        }
+        if bitmap_mode { rec_stream.extend_from_slice(&esc_bmp); } else { rec_stream.extend_from_slice(&exc_pos); }
+        rec_stream.extend_from_slice(&lo);
+        if compact_pool { v4_compact_pool_append(&mut rec_stream, &pool); }
+        else { for v in &pool { rec_stream.extend_from_slice(&v.to_le_bytes()); } }
+    }
+    offsets.push(rec_stream.len() as u64);
+    let mut idx_bytes = Vec::with_capacity(offsets.len() * idx_width as usize);
+    for &off in &offsets {
+        if idx_width == 4 { idx_bytes.extend_from_slice(&(off as u32).to_le_bytes()); }
+        else { idx_bytes.extend_from_slice(&off.to_le_bytes()); }
+    }
+    (q4, rec_stream, idx_bytes, weights)
+}
+
+fn klsb_v4_tensor(b: &dyn rusting_strata::backend::Backend, q4: &[u8], rec: &[u8], idx: &[u8], rows: usize, cols: usize,
+                  scale: f32, idx_width: u8, bitmap_mode: bool, compact_pool: bool) -> rusting_strata::backend::GpuTensor {
+    use rusting_strata::backend::{GpuTensor, KlsbSide};
+    use rusting_strata::quant::GgmlType;
+    let q4b = b.alloc(q4.len()).unwrap();
+    b.htod(q4, &q4b, 0).unwrap();
+    let recb = b.alloc(rec.len()).unwrap();
+    b.htod(rec, &recb, 0).unwrap();
+    let idxb = b.alloc(idx.len()).unwrap();
+    b.htod(idx, &idxb, 0).unwrap();
+    let mut gt = GpuTensor::new(GgmlType::Q4_0, rows, cols, q4b).with_scale(scale);
+    gt.klsb = Some(KlsbSide {
+        rec: recb, idx: idxb, elem_base: 0, block_base: 0,
+        version: 4, idx_width, v4_bitmap_mode: bitmap_mode, v4_compact_pool: compact_pool,
+        n_elems: (rows * cols) as u64, q4_blocks: None,
+    });
+    gt
+}
+
+#[test]
+fn klsb_v4_dense_dequant_and_indexed_match_cpu() {
+    use rusting_strata::backend::Backend;
+    for (bk, g) in common::backends() {
+        let b: &dyn Backend = &*g;
+        if !b.supports_klsb() { continue; }
+        for (bitmap, compact, idx_width) in [(false, false, 4u8), (false, true, 4), (true, false, 8), (true, true, 4), (false, false, 8)] {
+            let (rows, cols, scale) = (6usize, 256usize, 0.875f32);
+            let (q4, rec, idx, weights) = synthetic_klsb_v4_fixture(rows, cols, 0x1234_5678, bitmap, compact, idx_width);
+            let gt = klsb_v4_tensor(b, &q4, &rec, &idx, rows, cols, scale, idx_width, bitmap, compact);
+            let nt = 5usize;
+            let x: Vec<f32> = (0..nt * cols).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013).collect();
+            let xb = common::up(b, &x);
+            let want = klsb_dense_ref(&weights, rows, cols, &x, cols, nt, scale);
+            let ybuf = b.zeros::<f32>(nt * rows).unwrap();
+            b.gemm_dense(&gt, nt, xb.addr(), cols, ybuf.addr(), rows, 0).unwrap();
+            b.sync().unwrap();
+            let got = b.get::<f32>(&ybuf, 0, nt * rows).unwrap();
+            for t in 0..nt {
+                for r in 0..rows {
+                    assert_eq!(got[t * rows + r].to_bits(), want[t * rows + r].to_bits(),
+                        "{bk} v4 dense bitmap={bitmap} compact={compact} idx={idx_width} t={t} r={r}");
+                }
+            }
+            let dbuf = b.zeros::<f32>(rows * cols).unwrap();
+            b.dequant(&gt, rows, dbuf.addr()).unwrap();
+            b.sync().unwrap();
+            let dgot = b.get::<f32>(&dbuf, 0, rows * cols).unwrap();
+            for (i, &w) in weights.iter().enumerate() {
+                let want = w * scale;
+                assert_eq!(dgot[i].to_bits(), want.to_bits(),
+                    "{bk} v4 dequant bitmap={bitmap} compact={compact} idx={idx_width} i={i}");
+            }
+            let ids: Vec<i32> = vec![5, 1, 3];
+            let idsb = b.zeros::<i32>(ids.len()).unwrap();
+            b.put(&ids, &idsb, 0).unwrap();
+            let yrows = b.zeros::<f32>(ids.len()).unwrap();
+            b.gemv_rows_n(&gt, xb.addr(), cols, 0, idsb.addr(), ids.len(), yrows.addr(), 1).unwrap();
+            b.sync().unwrap();
+            let rgot = b.get::<f32>(&yrows, 0, ids.len()).unwrap();
+            let xr = rusting_strata::klsb::bf16_round_vec(&x[..cols]);
+            for (i, &row) in ids.iter().enumerate() {
+                let want = rusting_strata::klsb::exact_dot_row(&weights[row as usize * cols..(row as usize + 1) * cols], &xr) * scale;
+                assert_eq!(rgot[i].to_bits(), want.to_bits(), "{bk} v4 gemv_rows i={i} idx={idx_width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn klsb_v4_moe_gemv_matches_cpu_all_modes() {
+    use rusting_strata::backend::Backend;
+    use rusting_strata::klsb::{bf16_round_vec, exact_dot_row};
+    use rusting_strata::quant::GgmlType;
+    for (bk, g) in common::backends() {
+        let b: &dyn Backend = &*g;
+        if !b.supports_klsb() { continue; }
+        for (bitmap, compact, idx_width) in [(false, false, 4u8), (false, true, 4), (true, false, 8), (true, true, 4)] {
+            let (rows, cols) = (4usize, 256usize);
+            let e0 = synthetic_klsb_v4_fixture(rows, cols, 0x1111, bitmap, compact, idx_width);
+            let e1 = synthetic_klsb_v4_fixture(rows, cols, 0x2222, bitmap, compact, idx_width);
+            let q4_len = e0.0.len();
+            let rec_cap = e0.1.len().max(e1.1.len()).next_multiple_of(16);
+            let idx_len = e0.2.len().max(e1.2.len());
+            let stride = (q4_len + rec_cap + idx_len).next_multiple_of(16);
+            let slots = b.zeros::<u8>(stride * 2).unwrap();
+            let mut image = vec![0u8; stride * 2];
+            let experts = [&e0, &e1];
+            for (e, ex) in experts.iter().enumerate() {
+                let base = e * stride;
+                let (q4, rec, idx) = (&ex.0, &ex.1, &ex.2);
+                image[base..base + q4.len()].copy_from_slice(q4);
+                image[base + q4_len..base + q4_len + rec.len()].copy_from_slice(rec);
+                image[base + q4_len + rec_cap..base + q4_len + rec_cap + idx.len()].copy_from_slice(idx);
+            }
+            b.htod(&image, &slots, 0).unwrap();
+            let ids = vec![1i32, 0];
+            let idsb = b.zeros::<i32>(2).unwrap();
+            b.put(&ids, &idsb, 0).unwrap();
+            let x: Vec<f32> = (0..2 * cols).map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.021).collect();
+            let xb = common::up(b, &x);
+            let y = b.zeros::<f32>(2 * rows).unwrap();
+            let flags = rusting_strata::backend::klsb_kernel_flags(4, idx_width, bitmap, compact);
+            b.moe_gemv_klsb_mode(GgmlType::Q4_0, rows, cols, slots.addr(), stride,
+                slots.addr() + q4_len as u64, slots.addr() + (q4_len + rec_cap) as u64,
+                idsb.addr(), 2, xb.addr(), cols, 1, y.addr(), 0.5, flags).unwrap();
+            b.sync().unwrap();
+            let got = b.get::<f32>(&y, 0, 2 * rows).unwrap();
+            for (j, &e) in ids.iter().enumerate() {
+                let w = if e == 0 { &e0.3 } else { &e1.3 };
+                let xr = bf16_round_vec(&x[j * cols..(j + 1) * cols]);
+                for r in 0..rows {
+                    let want = exact_dot_row(&w[r * cols..(r + 1) * cols], &xr) * 0.5;
+                    assert_eq!(got[j * rows + r].to_bits(), want.to_bits(),
+                        "{bk} v4 moe bitmap={bitmap} compact={compact} idx={idx_width} j={j} r={r}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn klsb_v4_grouped_gemm_matches_cpu_all_modes() {
+    use rusting_strata::backend::Backend;
+    use rusting_strata::klsb::{bf16_round_vec, exact_dot_row};
+    for (bk, g) in common::backends() {
+        let b: &dyn Backend = &*g;
+        if !b.supports_klsb() || !b.supports_klsb_grouped() { continue; }
+        for (bitmap, compact, idx_width) in [(false, false, 4u8), (false, true, 4), (true, false, 8), (true, true, 4)] {
+            let (rows, cols) = (4usize, 256usize);
+            let (q4, rec, idx, weights) = synthetic_klsb_v4_fixture(rows, cols, 0x7777, bitmap, compact, idx_width);
+            let q4b = b.alloc(q4.len()).unwrap(); b.htod(&q4, &q4b, 0).unwrap();
+            let recb = b.alloc(rec.len()).unwrap(); b.htod(&rec, &recb, 0).unwrap();
+            let idxb = b.alloc(idx.len()).unwrap(); b.htod(&idx, &idxb, 0).unwrap();
+            let positions = 3usize;
+            let tiles: Vec<u64> = vec![q4b.addr(), recb.addr(), idxb.addr(), ((positions as u64) << 32)];
+            let tb = b.zeros::<u64>(4).unwrap(); b.put(&tiles, &tb, 0).unwrap();
+            let x: Vec<f32> = (0..positions * cols).map(|i| ((i * 23 % 89) as f32 - 44.0) * 0.019).collect();
+            let xb = common::up(b, &x);
+            let y = b.zeros::<f32>(positions * rows).unwrap();
+            let scale = 0.75f32;
+            let flags = rusting_strata::backend::klsb_kernel_flags(4, idx_width, bitmap, compact);
+            b.klsb_gemm_grouped_mode(rows, cols, tb.addr(), &tiles, xb.addr(), cols, positions, 0,
+                y.addr(), rows, scale, 0, flags).unwrap();
+            b.sync().unwrap();
+            let got = b.get::<f32>(&y, 0, positions * rows).unwrap();
+            for p in 0..positions {
+                let xr = bf16_round_vec(&x[p * cols..(p + 1) * cols]);
+                for r in 0..rows {
+                    let want = exact_dot_row(&weights[r * cols..(r + 1) * cols], &xr) * scale;
+                    assert_eq!(got[p * rows + r].to_bits(), want.to_bits(),
+                        "{bk} v4 grouped bitmap={bitmap} compact={compact} idx={idx_width} p={p} r={r}");
+                }
+            }
         }
     }
 }

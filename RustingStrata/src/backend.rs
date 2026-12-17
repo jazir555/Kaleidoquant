@@ -93,17 +93,124 @@ impl Buf {
     pub fn len(&self) -> usize { self.len }
 }
 
-/// Device-resident KLSB sidecar for a dense `GpuTensor` slice: its record slice and a rebased u64 index.
+/// Page-locked host memory allocated for the bounded Qwen4Exp PLE hot-row/tile cache. The CPU accesses it through
+/// the slice methods; the backend's side stream (or a kernel) reads it through `device_addr`. Implementations keep the
+/// registration alive until drop and release it there.
+pub trait PinnedHost: Send {
+    fn len(&self) -> usize;
+    fn as_slice(&self) -> &[u8];
+    fn as_mut_slice(&mut self) -> &mut [u8];
+    /// Device-visible address (UVA or mapped device pointer) for side-stream DMA or kernels.
+    fn device_addr(&self) -> u64;
+    #[inline] fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
+/// Number of fixed event-ordering slots a [`PleOffload`] implements: two slots for decode/verify double buffering and
+/// two more for prefill chunks.
+pub const PLE_OFFLOAD_SLOTS: usize = 4;
+
+/// Backend hook for the GPU side of the Qwen4Exp PLE offload path. CUDA implements pinned UVA tiles, a dedicated
+/// side stream with per-slot events and graph-safe fixed-buffer copies; other backends return `None` from
+/// `Backend::ple_offload` and keep the existing synchronous upload path.
+///
+/// Ordering contract for a slot `s < PLE_OFFLOAD_SLOTS`:
+/// 1. `copy_host_to_slot` queues the copy on the side stream, after the main queue's last recorded read of `s`
+///    (`mark_slot_read`) so it cannot overwrite memory still in use.
+/// 2. `wait_slot` makes the main queue wait for that copy. Call it outside graph capture, before `dst` is read.
+/// 3. `mark_slot_read` records an event on the main queue after the consumer of `dst` has been enqueued; the next
+///    side copy into `s` waits for it.
+pub trait PleOffload: Send + Sync {
+    /// Allocate `bytes` of page-locked host memory readable by CPU and device. `None`: fall back to ordinary host RAM.
+    fn alloc_pinned(&self, bytes: usize) -> anyhow::Result<Option<Box<dyn PinnedHost>>> {
+        let _ = bytes;
+        Ok(None)
+    }
+    /// Copy `src` into `dst` at `dst_off` (bytes) on the side stream for event slot `s`. Returns `true` when a side
+    /// copy was queued and `wait_slot(s)` must be called before the main queue reads `dst`; `false` when the caller
+    /// should use its existing synchronous upload path (no copy was queued).
+    fn copy_host_to_slot(&self, src: &[u8], dst: &Buf, dst_off: usize, slot: usize) -> anyhow::Result<bool> {
+        let _ = (src, dst, dst_off, slot);
+        Ok(false)
+    }
+    /// Copy `bytes` from a pinned host tile at `src_off` into `dst` on the side stream for `slot`, same contract.
+    fn copy_pinned_to_slot(&self, src: &dyn PinnedHost, src_off: usize, bytes: usize, dst: &Buf, dst_off: usize, slot: usize)
+        -> anyhow::Result<bool> {
+        let _ = (src, src_off, bytes, dst, dst_off, slot);
+        Ok(false)
+    }
+    /// Make the main queue wait for the side-stream copy queued for `slot`. Must be called outside graph capture.
+    fn wait_slot(&self, slot: usize) -> anyhow::Result<()> { let _ = slot; Ok(()) }
+    /// Record on the main queue that the consumer of `slot` has been enqueued; later side copies into `slot` wait
+    /// for this event before overwriting the destination.
+    fn mark_slot_read(&self, slot: usize) -> anyhow::Result<()> { let _ = slot; Ok(()) }
+    /// Record that device work may currently read pinned host tiles (host writes/evictions fence on this).
+    fn note_gpu_read(&self) {}
+    /// Before the host overwrites/evicts a pinned tile, wait for any device reads noted by `note_gpu_read`.
+    fn fence_host_write(&self) {}
+    /// Wait for all side-stream work and main-queue reads to finish (resize/drop/cleanup).
+    fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+}
+
+/// Exact KLSB kernel mode bits (shared with CUDA/HIP kernels and Vulkan push constants).
+/// Bit 0: v4 compact records; bit 1: v4 explicit-bitmap mode; bit 2: v4 compact escape-pool payload;
+/// bit 3: device index entries are 32-bit offsets (u64 when clear).
+pub const KLSB_KERNEL_V4: u32 = 1;
+pub const KLSB_KERNEL_BITMAP: u32 = 2;
+pub const KLSB_KERNEL_COMPACT: u32 = 4;
+pub const KLSB_KERNEL_IDX32: u32 = 8;
+
+pub fn klsb_kernel_flags(version: u32, idx_width: u8, v4_bitmap_mode: bool, v4_compact_pool: bool) -> u32 {
+    if version != 4 { return 0; }
+    (KLSB_KERNEL_V4
+        | if v4_bitmap_mode { KLSB_KERNEL_BITMAP } else { 0 }
+        | if v4_compact_pool { KLSB_KERNEL_COMPACT } else { 0 }
+        | if idx_width == 4 { KLSB_KERNEL_IDX32 } else { 0 }) as u32
+}
+
+/// Device-resident KLSB sidecar for a dense `GpuTensor` slice: its record slice and a rebased index.
 #[derive(Clone)]
 pub struct KlsbSide {
     /// Record stream bytes covering blocks `block_base ..` of the sidecar entry.
     pub rec: Buf,
-    /// Rebased u64 record offsets (relative to `rec`) for blocks `block_base ..`.
+    /// Rebased record offsets (relative to `rec`) for blocks `block_base ..`, at `idx_width` bytes
+    /// each. v4 streams carry one trailing sentinel entry holding the record slice length.
     pub idx: Buf,
     /// Flat element offset of this tensor slice inside the sidecar entry.
     pub elem_base: u64,
     /// First 256-element sidecar block held by `idx`.
     pub block_base: u64,
+    /// On-disk sidecar version (2 or 4).
+    pub version: u32,
+    /// Device index entry width in bytes (4 or 8).
+    pub idx_width: u8,
+    /// v4 explicit-bitmap record mode.
+    pub v4_bitmap_mode: bool,
+    /// v4 compact escape-pool payload flag.
+    pub v4_compact_pool: bool,
+    /// Real element count of the sidecar entry (for v4 partial-block q==0 derivation); 0 = all
+    /// submitted blocks are whole 256-element blocks.
+    pub n_elems: u64,
+    /// Block-aligned Q4_0 bytes starting at entry block `block_base` when the tensor slice's own
+    /// Q4 buffer does not cover whole sidecar blocks (unaligned v4 dense subview).
+    pub q4_blocks: Option<Buf>,
+}
+
+impl KlsbSide {
+    /// v2 sidecar metadata helper (8-byte u64 index, full-block records).
+    pub fn v2(rec: Buf, idx: Buf, elem_base: u64, block_base: u64) -> KlsbSide {
+        KlsbSide {
+            rec, idx, elem_base, block_base, version: 2, idx_width: 8,
+            v4_bitmap_mode: false, v4_compact_pool: false, n_elems: 0, q4_blocks: None,
+        }
+    }
+    /// Kernel mode flags for this sidecar upload.
+    pub fn kernel_flags(&self) -> u32 {
+        klsb_kernel_flags(self.version, self.idx_width, self.v4_bitmap_mode, self.v4_compact_pool)
+    }
+    /// Q4_0 byte address at entry block `block_base` (auxiliary aligned copy when present).
+    pub fn q4_block_addr(&self, fallback: u64) -> u64 {
+        self.q4_blocks.as_ref().map_or(fallback, Buf::addr)
+    }
 }
 
 /// Geometry of the sidecar blocks a dense GPU tensor slice covers: `(block_base, block_count)`.
@@ -344,6 +451,9 @@ pub trait Backend: Send {
     /// `main_waits`/`side_waits` hold the other queue there. A backend with one queue copies in order with its
     /// kernels, so these defaults are already correct.
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
+    /// PLE GPU offload hook (side-stream copies + pinned host tiles). None (default): the caller keeps the existing
+    /// synchronous `put_embed`/prefill upload semantics. HIP and Vulkan leave this unimplemented and fall back cleanly.
+    fn ple_offload(&self) -> anyhow::Result<Option<std::sync::Arc<dyn PleOffload>>> { Ok(None) }
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
@@ -507,19 +617,33 @@ pub trait Backend: Send {
     /// Exact KLSB MoE decode GEMV: like `moe_gemv` for one matrix whose per-slot KLSB sidecar pools start at
     /// `rec0`/`idx0` and advance by `stride` bytes with `w` (the three matrices share one slot layout).
     #[allow(clippy::too_many_arguments)]
-    fn moe_gemv_klsb(&self, ty: GgmlType, rows: usize, cols: usize, _w: u64, _stride: usize,
-                     _rec0: u64, _idx0: u64, _ids: u64, _k: usize, _x: u64, _x_stride: usize, _xg: usize,
-                     _y: u64, _scale: f32) -> anyhow::Result<()> {
+    fn moe_gemv_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
+                     rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
+                     y: u64, scale: f32) -> anyhow::Result<()> {
+        self.moe_gemv_klsb_mode(ty, rows, cols, w, stride, rec0, idx0, ids, k, x, x_stride, xg, y, scale, 0)
+    }
+    /// As `moe_gemv_klsb` with KLSB kernel mode flags (`KLSB_KERNEL_*`).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemv_klsb_mode(&self, ty: GgmlType, rows: usize, cols: usize, _w: u64, _stride: usize,
+                          _rec0: u64, _idx0: u64, _ids: u64, _k: usize, _x: u64, _x_stride: usize, _xg: usize,
+                          _y: u64, _scale: f32, mode: u32) -> anyhow::Result<()> {
         let _ = (ty, rows, cols);
+        if mode != 0 { anyhow::bail!("{}: KLSB v4 exact MoE GEMV not implemented", self.name()) }
         anyhow::bail!("{}: KLSB exact MoE GEMV not implemented", self.name())
     }
-    /// Exact KLSB MoE decode GEMV over host-registered tensors (`--host-share`): `ids` holds per-position expert ids
-    /// (-1 elsewhere), `w`/`w_stride` one matrix's registered model-file tensor and bytes per expert, `rec`/`idx`/
-    /// `elems` its whole-sidecar entry slices and elements per expert. Default: unavailable (caller leaves CPU).
+    /// Exact KLSB MoE decode GEMV over host-registered tensors (`--host-share`, v2).
     #[allow(clippy::too_many_arguments)]
-    fn moe_gemv_klsb_host(&self, _rows: usize, _cols: usize, _w: u64, _w_stride: usize, _rec: u64, _idx: u64,
-                          _elems: u64, _ids: u64, _k: usize, _x: u64, _x_stride: usize, _xg: usize,
-                          _y: u64, _scale: f32) -> anyhow::Result<()> {
+    fn moe_gemv_klsb_host(&self, rows: usize, cols: usize, w: u64, w_stride: usize, rec: u64, idx: u64,
+                          elems: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
+                          y: u64, scale: f32) -> anyhow::Result<()> {
+        self.moe_gemv_klsb_host_mode(rows, cols, w, w_stride, rec, idx, elems, ids, k, x, x_stride, xg, y, scale, 0)
+    }
+    /// As `moe_gemv_klsb_host` with KLSB kernel mode flags (`KLSB_KERNEL_*`).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemv_klsb_host_mode(&self, _rows: usize, _cols: usize, _w: u64, _w_stride: usize, _rec: u64, _idx: u64,
+                               _elems: u64, _ids: u64, _k: usize, _x: u64, _x_stride: usize, _xg: usize,
+                               _y: u64, _scale: f32, mode: u32) -> anyhow::Result<()> {
+        if mode != 0 { anyhow::bail!("{}: KLSB v4 exact host-share GEMV not implemented", self.name()) }
         anyhow::bail!("{}: KLSB exact host-share GEMV not implemented", self.name())
     }
     /// `moe_gemv` in about `blocks` thread blocks (more rows a warp): for weights read over PCIe (the host share),
@@ -840,9 +964,17 @@ pub trait Backend: Send {
     /// device array of four u64 per tile: `[q4, rec, idx, m0 | cnt << 32]`, where `rec`/`idx` are the slot's rebased
     /// sidecar streams. `scale` applies at the end of each dot, `act` as in `gemm`.
     #[allow(clippy::too_many_arguments)]
-    fn klsb_gemm_grouped(&self, _rows: usize, _cols: usize, _tiles: u64, _tiles_host: &[u64],
-                         _x: u64, _x_stride: usize, _n_x: usize, _xrow: u64, _y: u64, _y_stride: usize,
-                         _scale: f32, _act: i32) -> anyhow::Result<()> {
+    fn klsb_gemm_grouped(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+                         x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize,
+                         scale: f32, act: i32) -> anyhow::Result<()> {
+        self.klsb_gemm_grouped_mode(rows, cols, tiles, tiles_host, x, x_stride, n_x, xrow, y, y_stride, scale, act, 0)
+    }
+    /// As `klsb_gemm_grouped` with KLSB kernel mode flags (`KLSB_KERNEL_*`).
+    #[allow(clippy::too_many_arguments)]
+    fn klsb_gemm_grouped_mode(&self, _rows: usize, _cols: usize, _tiles: u64, _tiles_host: &[u64],
+                              _x: u64, _x_stride: usize, _n_x: usize, _xrow: u64, _y: u64, _y_stride: usize,
+                              _scale: f32, _act: i32, mode: u32) -> anyhow::Result<()> {
+        if mode != 0 { anyhow::bail!("{}: exact KLSB v4 grouped prefill GEMM not implemented", self.name()) }
         anyhow::bail!("{}: exact KLSB grouped prefill GEMM not implemented", self.name())
     }
 
@@ -960,6 +1092,23 @@ pub trait Backend: Send {
                  _splits: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: no per-row KV kernels", self.name())
     }
+    /// Tree-masked decode attention for `nt` layout rows sharing one KV cache. Each query row `r` attends to
+    /// prefix cache rows `0..prefix_rows` plus only the layout rows whose bit is set in `masks[r]` (which must
+    /// include row `r` itself and only its ancestors, never siblings), in ascending cache-row order. Tree layout
+    /// row `r` is stored at cache row `tree_base + r`; prefix cache row `i` has logical position
+    /// `prefix_logical_start + i`; root row 0 has absolute logical position `base_logical` and row `r` is at
+    /// `base_logical + depths[r]`. `win` > 0 filters both prefix and ancestor keys by that sliding window on
+    /// logical positions. `masks` is `nt` little-endian u64 words (`words == 1`, `nt <= 64`). Partials use
+    /// `nh * splits * (hd + 2)` floats per row and are merged with the backend's `attn_merge` (sinks and output
+    /// gate `qg` included). Factored `qg` is optional; `xq` receives the quantized output for `gemvq` when nonzero.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_tree(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _part: u64, _step: u64,
+                 _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _xq: u64,
+                 _sink: u64, _win: usize, _prefix_rows: usize, _tree_base: usize,
+                 _prefix_logical_start: usize, _base_logical: usize,
+                 _depths: u64, _masks: u64, _words: usize, _splits: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: tree attention not implemented", self.name())
+    }
     /// `attn_decode` that shares K/V loads across a GQA group from `gq_min` positions on (tests use 0 to force it).
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()>;
     /// Route `t` tokens (logit rows of n, ids / wts rows of k). `sigmoid` selects sigmoid scores instead of softmax.
@@ -989,6 +1138,14 @@ pub trait Backend: Send {
     /// nothing (no mailbox traffic at all). False where the kernels read the mailbox unconditionally (Vulkan).
     /// Most tokens of one `gemvn`/verify forward: 4 unless the backend's kernels take `cpu_worker::TMAX`.
     fn verify_rows(&self) -> usize { 4 }
+    /// Total rows (including the root row) a tree verification forward may carry on this backend. 0 means tree
+    /// verification is unsupported (chain verification capacity `verify_rows` is unchanged).
+    fn tree_verify_rows(&self) -> usize { 0 }
+    /// Whether this backend implements native tree verification kernels (tree attention and tree recurrence/commit).
+    /// Unsupported backends explicitly return false so callers reject instead of using causal attention for tree rows.
+    fn supports_tree_verification(&self) -> bool { false }
+    /// Whether `attn_tree` is implemented (tree-masked attention over a shared KV cache).
+    fn supports_tree_attention(&self) -> bool { false }
     /// Whether `moe_route` takes a host share and `host_register` can make host memory readable by kernels.
     fn host_share(&self) -> bool { false }
 
@@ -1017,6 +1174,21 @@ pub trait Backend: Send {
     fn lora_rows(&self, _a: u64, _b: u64, _rank: usize, _n: usize, _ne: usize, _nexp: usize, _x: u64, _xq: u64, _rows: usize,
                  _ids: u64, _gate: u64, _wts: u64, _mult: f32, _tmp: u64, _group: usize, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("{}: lora_rows not implemented", self.name())
+    }
+
+    /// Whether `lora_delta` runs the SoloSpec draft-lane dense LoRA delta on this backend (CUDA). Other
+    /// backends fail closed; the draft lane runs its parser/reference delta on the host instead.
+    fn supports_lora_delta(&self) -> bool { false }
+
+    /// SoloSpec draft-lane dense LoRA delta `y += scale * B(A x)` for `rows` token rows. `a` is a device
+    /// buffer of `rank x in_dim` FP32 values (row-major), `b` is `out_dim x rank` FP32, `x` holds `rows`
+    /// rows of stride `x_stride` floats, and `y` holds `rows` rows of stride `y_stride` floats. Order and
+    /// BF16/FP32 boundaries match [`crate::ops::lora_delta_apply`] bit-for-bit (sequential FP32 accumulators,
+    /// BF16-rounded inputs/weights/delta).
+    #[allow(clippy::too_many_arguments)]
+    fn lora_delta(&self, _a: u64, _b: u64, _x: u64, _x_stride: usize, _y: u64, _y_stride: usize,
+                  _rows: usize, _in_dim: usize, _out_dim: usize, _rank: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: lora_delta not implemented (SoloSpec draft-lane LoRA is supported on CUDA and the CPU reference)", self.name())
     }
 
     /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).
@@ -1057,6 +1229,15 @@ pub trait Backend: Send {
                              ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
                              step: u64, t: usize) -> anyhow::Result<()> {
         self.moe_gemv_klsb(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale)?;
+        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
+    }
+    /// As `moe_down_combine_klsb` with KLSB kernel mode flags for compressed slots.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_down_combine_klsb_mode(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
+                                  rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
+                                  ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
+                                  step: u64, t: usize, mode: u32) -> anyhow::Result<()> {
+        self.moe_gemv_klsb_mode(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale, mode)?;
         self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
     }
 }

@@ -19,6 +19,7 @@ pub mod weights;
 pub mod ops;
 pub mod spec_tree;
 pub mod solospec;
+pub mod cpu_tree;
 pub mod sampling;
 pub mod grammar;
 pub mod tokenizer;

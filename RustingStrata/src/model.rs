@@ -390,6 +390,16 @@ pub mod ple_cache {
             self.entries.contains_key(&(table, r))
         }
 
+        /// Borrow a resident row without touching hit/miss counters (used to feed the pinned tier).
+        pub fn peek(&self, table: usize, r: u64) -> Option<&[f32]> {
+            self.entries.get(&(table, r)).map(|e| e.row.as_slice())
+        }
+
+        /// Snapshot resident rows in LRU order (oldest first) for migrating them into the pinned tier.
+        pub fn snapshot_lru(&self) -> Vec<(usize, u64, Vec<f32>)> {
+            self.order.values().filter_map(|&key| self.entries.get(&key).map(|e| (key.0, key.1, e.row.clone()))).collect()
+        }
+
         /// Copy a resident row into `out`; returns false on a miss. Hits and misses are counted only when enabled.
         pub fn get(&mut self, table: usize, r: u64, out: &mut [f32]) -> bool {
             if self.budget_bytes == 0 { return false; }
@@ -444,6 +454,204 @@ pub mod ple_cache {
     }
 }
 
+/// Bounded pinned/UVA hot-row cache for the Qwen4Exp PLE table (CUDA: page-locked mapped host memory; other backends
+/// leave it unavailable and fall back to the ordinary `ple_cache`/pageable path). It stores exact f32 row bits in a
+/// fixed-size slab supplied by `Backend::ple_offload`; the slab is never larger than the configured budget and is
+/// released (unregistered) when the cache is resized or dropped. Rows are fed by deterministic `prefetch_ple_rows` /
+/// `prefetch_ple_tokens` hints and on-demand reads. KLSB sidecar rows are reconstructed through the exact BF16 path
+/// once and cached here as exact bits (v2 and v4 share `KlsbSlice::reconstruct_row_f32`).
+pub mod ple_pin {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+    use crate::backend::{PleOffload, PinnedHost};
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Stats {
+        pub budget_bytes: usize,
+        pub capacity_bytes: usize,
+        pub capacity_rows: usize,
+        pub resident_rows: usize,
+        pub resident_bytes: usize,
+        pub hits: u64,
+        pub misses: u64,
+        pub inserts: u64,
+        pub evictions: u64,
+        pub bypassed: u64,
+        pub prefetch_inserted: u64,
+        pub migrated: u64,
+        pub configured: bool,
+        pub available: bool,
+    }
+
+    struct Entry { slot: usize, stamp: u64 }
+
+    struct Slab {
+        host: Box<dyn PinnedHost>,
+        device_addr: u64,
+        slots: usize,
+        entries: HashMap<(usize, u64), Entry>,
+        order: BTreeMap<u64, (usize, u64)>,
+        slot_key: Vec<Option<(usize, u64)>>,
+        clock: u64,
+        used: usize,
+    }
+
+    pub(super) struct Cache {
+        budget_bytes: usize,
+        row_bytes: usize,
+        offload: Option<Arc<dyn PleOffload>>,
+        slab: Option<Slab>,
+        pub(super) stats: Stats,
+    }
+
+    impl Cache {
+        pub fn new(budget_bytes: usize, row_bytes: usize) -> Self {
+            Self {
+                budget_bytes, row_bytes, offload: None, slab: None,
+                stats: Stats { budget_bytes, ..Default::default() },
+            }
+        }
+
+        pub fn stats(&self) -> Stats {
+            let mut s = self.stats;
+            if let Some(slab) = &self.slab {
+                s.capacity_rows = slab.slots;
+                s.capacity_bytes = slab.slots.saturating_mul(self.row_bytes);
+                s.resident_rows = slab.used;
+                s.resident_bytes = slab.used.saturating_mul(self.row_bytes);
+            }
+            s.available = self.active();
+            s.configured = self.offload.is_some();
+            s
+        }
+
+        pub fn active(&self) -> bool { self.slab.is_some() && self.row_bytes > 0 && self.budget_bytes >= self.row_bytes }
+        pub fn capacity_rows(&self) -> usize { self.slab.as_ref().map_or(0, |s| s.slots) }
+
+        pub fn configure(&mut self, offload: Arc<dyn PleOffload>, row_bytes: usize, budget_bytes: usize) {
+            if self.offload.is_none() { self.offload = Some(offload); }
+            self.row_bytes = row_bytes;
+            self.set_budget(budget_bytes);
+        }
+
+        pub fn set_budget(&mut self, budget_bytes: usize) {
+            let changed = self.budget_bytes != budget_bytes;
+            self.budget_bytes = budget_bytes;
+            self.stats.budget_bytes = budget_bytes;
+            if !changed && self.slab.is_some() { return; }
+            self.rebuild();
+        }
+
+        fn rebuild(&mut self) {
+            if let Some(old) = self.slab.take() {
+                if let Some(off) = &self.offload { let _ = off.sync(); }
+                drop(old);
+            }
+            let slots = if self.row_bytes == 0 { 0 } else { self.budget_bytes / self.row_bytes };
+            if let (Some(off), true) = (self.offload.clone(), slots > 0) {
+                let bytes = slots.saturating_mul(self.row_bytes);
+                match off.alloc_pinned(bytes) {
+                    Ok(Some(host)) => {
+                        let device_addr = host.device_addr();
+                        self.slab = Some(Slab {
+                            host, device_addr, slots, entries: HashMap::new(), order: BTreeMap::new(),
+                            slot_key: vec![None; slots], clock: 0, used: 0,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => crate::say!("PLE pinned cache: allocation of {} MiB failed ({e:#}); using ordinary host RAM", bytes >> 20),
+                }
+            }
+        }
+
+        pub fn is_cached(&self, table: usize, r: u64) -> bool {
+            self.slab.as_ref().is_some_and(|s| s.entries.contains_key(&(table, r)))
+        }
+
+        pub fn get(&mut self, table: usize, r: u64, out: &mut [f32]) -> bool {
+            let Some(slab) = self.slab.as_mut() else { return false; };
+            if self.row_bytes == 0 || self.row_bytes != out.len().saturating_mul(4) { return false; }
+            let key = (table, r);
+            let Some(entry) = slab.entries.get(&key) else {
+                self.stats.misses += 1;
+                return false;
+            };
+            let slot = entry.slot;
+            let old = entry.stamp;
+            let off = slot * self.row_bytes;
+            let bytes = &slab.host.as_slice()[off..off + self.row_bytes];
+            for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                *dst = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            slab.order.remove(&old);
+            slab.clock += 1;
+            let stamp = slab.clock;
+            if let Some(entry) = slab.entries.get_mut(&key) { entry.stamp = stamp; }
+            slab.order.insert(stamp, key);
+            self.stats.hits += 1;
+            true
+        }
+
+        /// Insert exact row bits into the pinned slab, evicting least-recently-used tiles. Returns true when stored.
+        pub fn insert(&mut self, table: usize, r: u64, row: &[f32]) -> bool {
+            let row_bytes = row.len().saturating_mul(4);
+            if row_bytes != self.row_bytes || self.row_bytes == 0 {
+                self.stats.bypassed += 1;
+                return false;
+            }
+            let Some(offload) = self.offload.clone() else {
+                self.stats.bypassed += 1;
+                return false;
+            };
+            let Some(slab) = self.slab.as_mut() else {
+                self.stats.bypassed += 1;
+                return false;
+            };
+            if row_bytes > self.budget_bytes || slab.slots == 0 {
+                self.stats.bypassed += 1;
+                return false;
+            }
+            let key = (table, r);
+            if let Some(entry) = slab.entries.get_mut(&key) {
+                slab.order.remove(&entry.stamp);
+                slab.clock += 1;
+                entry.stamp = slab.clock;
+                let stamp = slab.clock;
+                slab.order.insert(stamp, key);
+                return true;
+            }
+            let slot = if slab.used < slab.slots {
+                let s = slab.used;
+                slab.used += 1;
+                s
+            } else {
+                let Some((&stamp, &old_key)) = slab.order.iter().next() else { self.stats.bypassed += 1; return false; };
+                slab.order.remove(&stamp);
+                let Some(old) = slab.entries.remove(&old_key) else { self.stats.bypassed += 1; return false; };
+                // The evicted tile may still be the source of an in-flight device read; finish those reads first.
+                offload.fence_host_write();
+                slab.slot_key[old.slot] = None;
+                self.stats.evictions += 1;
+                old.slot
+            };
+            let off = slot * row_bytes;
+            let bytes = unsafe { std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), row_bytes) };
+            slab.host.as_mut_slice()[off..off + row_bytes].copy_from_slice(bytes);
+            slab.clock += 1;
+            let stamp = slab.clock;
+            slab.entries.insert(key, Entry { slot, stamp });
+            slab.order.insert(stamp, key);
+            slab.slot_key[slot] = Some(key);
+            self.stats.inserts += 1;
+            true
+        }
+
+        /// Device address of the pinned slab (for the optional GPU gather path); None when unavailable.
+        #[allow(dead_code)]
+        pub fn device_addr(&self) -> Option<u64> { self.slab.as_ref().map(|s| s.device_addr) }
+    }
+}
+
 /// Result of validating an opt-in Engram-Nine MPHF artifact for the Qwen4Exp host path. PLE row lookup remains on
 /// the cold collision-preserving multi-head hash because the artifact maps one key to one row while Qwen4Exp PLE
 /// needs all `(ngram order, head)` rows; the guard only validates/checksums and falls back fail-safely.
@@ -492,6 +700,9 @@ pub struct Model<'a> {
     lora_rt: HashMap<usize, Vec<RtLora>>,
     ple_cache: std::sync::Mutex<ple_cache::RowCache>,
     ple_cache_budget: AtomicUsize,
+    ple_pin: std::sync::Mutex<ple_pin::Cache>,
+    ple_pin_budget: AtomicUsize,
+    ple_pin_ready: AtomicBool,
     ple_prefetch: AtomicBool,
     engram_diag: std::sync::Mutex<Option<crate::deepseek::engram::EngramDiagnostics>>,
     engram_diag_on: AtomicBool,
@@ -601,6 +812,27 @@ fn env_ple_prefetch() -> bool {
     }
 }
 
+/// Pinned/UVA PLE hot-row cache budget in bytes (`STRATA_PLE_PIN_MB`, default 0: off, preserving ordinary host RAM
+/// behavior). `--ple-pin-mb` overrides this before the GPU backend configures the cache.
+fn env_ple_pin_bytes() -> usize {
+    match std::env::var("STRATA_PLE_PIN_MB").ok() {
+        Some(v) => {
+            let s = v.trim();
+            if s.is_empty() { 0 }
+            else {
+                match s.parse::<u64>() {
+                    Ok(mb) => (mb as usize).saturating_mul(1 << 20),
+                    Err(_) => {
+                        crate::say!("warning: STRATA_PLE_PIN_MB='{v}' is not a whole number of MiB; pinned PLE cache disabled");
+                        0
+                    }
+                }
+            }
+        }
+        None => 0,
+    }
+}
+
 fn env_engram_alpha_buckets() -> Option<usize> {
     let raw = std::env::var("STRATA_ENGRAM_ALPHA_BUCKETS").ok()?;
     let s = raw.trim();
@@ -699,6 +931,7 @@ fn engram_strict_layout_declared(g: &Gguf, arch: &str) -> bool {
 /// QSA: cells per pooled indexer key.
 const QSA_POOL: usize = 4;
 
+#[derive(Clone)]
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
@@ -706,6 +939,7 @@ pub enum LayerState {
     Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
 }
 
+#[derive(Clone)]
 pub struct State {
     pub layers: Vec<LayerState>,
     pub pos: usize,
@@ -792,6 +1026,88 @@ pub struct StateSnapshot {
     pub rope_pos: [i32; 4],
     pub ple_hist: Vec<f32>,
     pub ple_prev: [i64; 2],
+}
+
+/// Report from [`Model::tree_verify_self_test`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeExactnessReport {
+    /// Live tree rows compared against sequential replay.
+    pub rows_checked: usize,
+    /// True when every live row's path logits matched sequential `step` bit for bit.
+    pub logits_bitwise_equal: bool,
+    /// Largest absolute logit difference observed (0 when bitwise equal).
+    pub max_abs_diff: f32,
+    /// Greedy tree verification tokens (accepted draft tokens followed by the bonus/next token).
+    pub greedy_tree_tokens: Vec<u32>,
+    /// Sequential greedy tokens following the same live tree edges from the root.
+    pub greedy_sequential_tokens: Vec<u32>,
+    /// True when the greedy tree tokens equal the sequential greedy tokens.
+    pub greedy_match: bool,
+}
+
+fn greedy_argmax(logits: &[f32]) -> anyhow::Result<u32> {
+    anyhow::ensure!(!logits.is_empty(), "tree layout produced an empty logits row");
+    let token = ops::argmax(logits);
+    anyhow::ensure!(
+        logits[token].is_finite(),
+        "tree layout produced non-finite greedy logits"
+    );
+    Ok(token as u32)
+}
+
+/// Greedy one-hot target distributions for each live layout row from its path logits.
+pub fn tree_greedy_target_distributions(
+    layout: &crate::spec_tree::TreeVerificationLayout,
+    row_logits: &[Vec<f32>],
+) -> anyhow::Result<Vec<Vec<(u32, f32)>>> {
+    anyhow::ensure!(row_logits.len() == layout.len(), "tree row logits count {} does not match layout rows {}", row_logits.len(), layout.len());
+    let mut out = Vec::with_capacity(layout.len());
+    for row in 0..layout.len() {
+        if !layout.is_live_row(row) {
+            out.push(Vec::new());
+            continue;
+        }
+        out.push(vec![(greedy_argmax(&row_logits[row])?, 1.0)]);
+    }
+    Ok(out)
+}
+
+/// Effective target distributions for each live layout row from its path logits using the sampler's
+/// temperature/top-k/top-p/min-p truncation. Callers must validate eligibility with
+/// [`crate::ops::tree_sampling_eligible`] first.
+pub fn tree_sampled_target_distributions(
+    layout: &crate::spec_tree::TreeVerificationLayout,
+    row_logits: &[Vec<f32>],
+    sampler: &crate::ops::Sampler,
+) -> anyhow::Result<Vec<Vec<(u32, f32)>>> {
+    anyhow::ensure!(row_logits.len() == layout.len(), "tree row logits count {} does not match layout rows {}", row_logits.len(), layout.len());
+    let mut out = Vec::with_capacity(layout.len());
+    for row in 0..layout.len() {
+        if !layout.is_live_row(row) {
+            out.push(Vec::new());
+            continue;
+        }
+        out.push(sampler.tree_target_distribution(&row_logits[row])?);
+    }
+    Ok(out)
+}
+
+/// Map accepted draft tokens along a layout path to their layout rows (root row excluded).
+pub fn tree_layout_rows_for_tokens(
+    layout: &crate::spec_tree::TreeVerificationLayout,
+    accepted_drafts: &[u32],
+) -> anyhow::Result<Vec<usize>> {
+    layout.validate().map_err(|e| anyhow::anyhow!("invalid tree verification layout: {e}"))?;
+    let mut rows = Vec::with_capacity(accepted_drafts.len());
+    let mut current = layout.root_row();
+    for (i, &token) in accepted_drafts.iter().enumerate() {
+        let child = layout.child_row_by_token(current, token).ok_or_else(|| {
+            anyhow::anyhow!("tree accepted token {token} at step {i} has no live child from layout row {current}")
+        })?;
+        rows.push(child);
+        current = child;
+    }
+    Ok(rows)
 }
 
 /// Test-visible CPU batched-forward instrumentation (`STRATA_KLSB_PROF` style counters, plus a small public API).
@@ -987,6 +1303,203 @@ impl<'a> Model<'a> {
         st.pos = start_pos;
         st.truncate_attention(&self.cfg, start_pos);
         for &t in &tokens[..keep] { let _ = self.step(st, t); }
+    }
+
+    /// Restore the CPU state to the saved prefix at `start_pos` (recurrent/PLE snapshot plus attention/QSA trim).
+    pub fn tree_restore_prefix(&self, st: &mut State, snap: &StateSnapshot, start_pos: usize) {
+        debug_assert_eq!(snap.pos, start_pos, "snapshot position must match the tree prefix start");
+        st.restore_recurrent(snap);
+        st.pos = start_pos;
+        st.truncate_attention(&self.cfg, start_pos);
+    }
+
+    /// Exact per-row target logits for a root-inclusive [`crate::spec_tree::TreeVerificationLayout`].
+    ///
+    /// Every live layout row is evaluated by restoring `snap` (the prefix state before the root token), trimming
+    /// attention/QSA to `start_pos`, and replaying the root-to-row layout path with `step`. The result is therefore
+    /// bit-identical to sequential token stepping for attention-only, DeltaNet, hyper-connection and PLE states.
+    /// Non-live rows return an empty vector. `st` is left restored to the prefix at `start_pos`.
+    pub fn tree_layout_logits(
+        &self,
+        st: &mut State,
+        snap: &StateSnapshot,
+        start_pos: usize,
+        layout: &crate::spec_tree::TreeVerificationLayout,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        layout.validate().map_err(|e| anyhow::anyhow!("invalid tree verification layout: {e}"))?;
+        anyhow::ensure!(snap.layers.len() == st.layers.len(), "tree snapshot layer count does not match state");
+        anyhow::ensure!(snap.pos == start_pos, "tree snapshot position {} does not match start_pos {}", snap.pos, start_pos);
+        let result = (|| -> anyhow::Result<Vec<Vec<f32>>> {
+            let mut out = Vec::with_capacity(layout.len());
+            for row in 0..layout.len() {
+                if !layout.is_live_row(row) {
+                    out.push(Vec::new());
+                    continue;
+                }
+                self.tree_restore_prefix(st, snap, start_pos);
+                let rows = layout.path_rows(row)
+                    .ok_or_else(|| anyhow::anyhow!("tree layout row {row} has no root-to-row path"))?;
+                let mut logits = Vec::new();
+                for r in rows {
+                    let token = *layout.tokens.get(r)
+                        .ok_or_else(|| anyhow::anyhow!("tree layout row {r} has no token"))?;
+                    logits = self.step(st, token);
+                }
+                anyhow::ensure!(!logits.is_empty(), "tree layout row {row} produced empty logits");
+                out.push(logits);
+            }
+            Ok(out)
+        })();
+        self.tree_restore_prefix(st, snap, start_pos);
+        result
+    }
+
+    /// Greedy verification over a layout using the exact per-path CPU logits.
+    pub fn tree_verify_greedy(
+        &self,
+        st: &mut State,
+        snap: &StateSnapshot,
+        start_pos: usize,
+        layout: &crate::spec_tree::TreeVerificationLayout,
+    ) -> anyhow::Result<(crate::spec_tree::GreedyVerification, Vec<Vec<f32>>)> {
+        let row_logits = self.tree_layout_logits(st, snap, start_pos, layout)?;
+        let targets = tree_greedy_target_distributions(layout, &row_logits)?;
+        let verified = crate::spec_tree::verify_layout_greedy(layout, &targets)
+            .map_err(|e| anyhow::anyhow!("tree greedy verification failed: {e}"))?;
+        Ok((verified, row_logits))
+    }
+
+    /// Target-sampling-match verification over a layout using the exact per-path CPU logits.
+    pub fn tree_verify_sampled_target<F: FnMut() -> f64>(
+        &self,
+        st: &mut State,
+        snap: &StateSnapshot,
+        start_pos: usize,
+        layout: &crate::spec_tree::TreeVerificationLayout,
+        sampler: &crate::ops::Sampler,
+        rng: &mut F,
+    ) -> anyhow::Result<(crate::spec_tree::TargetSampledVerification, Vec<Vec<f32>>)> {
+        let row_logits = self.tree_layout_logits(st, snap, start_pos, layout)?;
+        let targets = tree_sampled_target_distributions(layout, &row_logits, sampler)?;
+        let verified = crate::spec_tree::verify_layout_sampled_target(layout, &targets, rng)
+            .map_err(|e| anyhow::anyhow!("tree sampled-target verification failed: {e}"))?;
+        Ok((verified, row_logits))
+    }
+
+    /// Commit a verified root-to-node path: restore the prefix snapshot, then replay `tokens` (root token
+    /// included) with `step` so recurrent/PLE/attention state matches sequential processing bit for bit.
+    pub fn tree_commit_path(
+        &self,
+        st: &mut State,
+        snap: &StateSnapshot,
+        start_pos: usize,
+        tokens: &[u32],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(snap.layers.len() == st.layers.len(), "tree snapshot layer count does not match state");
+        anyhow::ensure!(snap.pos == start_pos, "tree snapshot position {} does not match start_pos {}", snap.pos, start_pos);
+        self.tree_restore_prefix(st, snap, start_pos);
+        for &t in tokens {
+            let _ = self.step(st, t);
+        }
+        Ok(())
+    }
+
+    /// Commit accepted draft layout rows (ordered root child, grandchild, ...). The root row token
+    /// is always committed first. Returns the committed path tokens including the root token.
+    pub fn tree_commit_layout_rows(
+        &self,
+        st: &mut State,
+        snap: &StateSnapshot,
+        start_pos: usize,
+        layout: &crate::spec_tree::TreeVerificationLayout,
+        accepted_draft_rows: &[usize],
+    ) -> anyhow::Result<Vec<u32>> {
+        layout.validate().map_err(|e| anyhow::anyhow!("invalid tree verification layout: {e}"))?;
+        let mut tokens = Vec::with_capacity(accepted_draft_rows.len() + 1);
+        tokens.push(layout.root_token);
+        let mut current = layout.root_row();
+        for &row in accepted_draft_rows {
+            anyhow::ensure!(row < layout.len(), "tree commit row {row} is out of range");
+            anyhow::ensure!(layout.is_live_row(row), "tree commit row {row} is not live");
+            anyhow::ensure!(
+                layout.parent_of(row) == Some(current),
+                "tree commit row {row} does not continue the accepted root-to-node path"
+            );
+            tokens.push(layout.tokens[row]);
+            current = row;
+        }
+        self.tree_commit_path(st, snap, start_pos, &tokens)?;
+        Ok(tokens)
+    }
+
+    /// Exactness self-test: compare every live layout row's path logits and the greedy accepted
+    /// path against sequential `step` calls from the same prefix. Leaves `st` restored to the prefix.
+    pub fn tree_verify_self_test(
+        &self,
+        st: &mut State,
+        layout: &crate::spec_tree::TreeVerificationLayout,
+    ) -> anyhow::Result<TreeExactnessReport> {
+        layout.validate().map_err(|e| anyhow::anyhow!("invalid tree verification layout: {e}"))?;
+        let snap = st.snapshot_recurrent();
+        let start = st.pos;
+        let row_logits = self.tree_layout_logits(st, &snap, start, layout)?;
+        let mut rows_checked = 0usize;
+        let mut logits_bitwise_equal = true;
+        let mut max_abs_diff = 0.0f32;
+        for row in layout.live_rows() {
+            self.tree_restore_prefix(st, &snap, start);
+            let rows = layout.path_rows(row)
+                .ok_or_else(|| anyhow::anyhow!("tree layout row {row} has no root-to-row path"))?;
+            let mut logits = Vec::new();
+            for r in rows {
+                logits = self.step(st, layout.tokens[r]);
+            }
+            let got = &row_logits[row];
+            if got.len() != logits.len() || !got.iter().zip(&logits).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                logits_bitwise_equal = false;
+            }
+            if got.len() == logits.len() {
+                for (a, b) in got.iter().zip(&logits) {
+                    if a.is_finite() && b.is_finite() {
+                        max_abs_diff = max_abs_diff.max((a - b).abs());
+                    }
+                }
+            }
+            rows_checked += 1;
+        }
+        let targets = tree_greedy_target_distributions(layout, &row_logits)?;
+        let gv = crate::spec_tree::verify_layout_greedy(layout, &targets)
+            .map_err(|e| anyhow::anyhow!("tree greedy verification failed: {e}"))?;
+        let mut greedy_tree_tokens = gv.accepted_tokens.clone();
+        greedy_tree_tokens.push(gv.next_token);
+
+        self.tree_restore_prefix(st, &snap, start);
+        let mut current = layout.root_row();
+        let mut current_logits = self.step(st, layout.tokens[current]);
+        let mut greedy_sequential_tokens = Vec::new();
+        loop {
+            let tok = greedy_argmax(&current_logits)?;
+            greedy_sequential_tokens.push(tok);
+            match layout.child_row_by_token(current, tok) {
+                Some(child) => {
+                    current = child;
+                    current_logits = self.step(st, layout.tokens[child]);
+                }
+                None => break,
+            }
+            if greedy_sequential_tokens.len() > layout.len() {
+                anyhow::bail!("tree sequential greedy simulation failed to terminate");
+            }
+        }
+        self.tree_restore_prefix(st, &snap, start);
+        Ok(TreeExactnessReport {
+            rows_checked,
+            logits_bitwise_equal,
+            max_abs_diff,
+            greedy_match: greedy_tree_tokens == greedy_sequential_tokens,
+            greedy_tree_tokens,
+            greedy_sequential_tokens,
+        })
     }
 
     /// One batched forward chunk of `ts` (RoPE positions `rope`), returning logits according to `mode`.
@@ -1619,12 +2132,17 @@ impl<'a> Model<'a> {
             None
         };
         let cache_budget = env_ple_cache_bytes();
+        let pin_budget = env_ple_pin_bytes();
+        let ple_row_bytes = cfg.n_embd_ple.saturating_mul(4);
         let (engram_diag, _, engram_alpha_buckets) = initial_engram_diagnostics();
         let engram_diag_on = engram_diag.is_some();
         let mut m = Model {
             cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new(),
             ple_cache: std::sync::Mutex::new(ple_cache::RowCache::new(cache_budget)),
             ple_cache_budget: AtomicUsize::new(cache_budget),
+            ple_pin: std::sync::Mutex::new(ple_pin::Cache::new(pin_budget, ple_row_bytes)),
+            ple_pin_budget: AtomicUsize::new(pin_budget),
+            ple_pin_ready: AtomicBool::new(false),
             ple_prefetch: AtomicBool::new(env_ple_prefetch()),
             engram_diag: std::sync::Mutex::new(engram_diag),
             engram_diag_on: AtomicBool::new(engram_diag_on),
@@ -1636,6 +2154,15 @@ impl<'a> Model<'a> {
             if !p.is_empty() { m.configure_engram_mphf(Path::new(p)); }
         }
         m.apply_lora(loras)?;
+        if let Ok(p) = std::env::var("STRATA_PLE_PREWARM") {
+            let p = p.trim();
+            if !p.is_empty() {
+                match m.prewarm_ple_profile(Path::new(p)) {
+                    Ok(n) => if n > 0 { crate::say!("PLE prewarm: {n} rows loaded into the exact row cache from {p}"); },
+                    Err(e) => crate::say!("warning: STRATA_PLE_PREWARM='{p}' not used: {e:#}"),
+                }
+            }
+        }
         Ok(m)
     }
 
@@ -2072,10 +2599,125 @@ impl<'a> Model<'a> {
         self.ple_cache.lock().unwrap_or_else(|e| e.into_inner()).set_budget(bytes);
     }
 
+    /// Current pinned/UVA PLE hot-row cache counters (capacity, hits/misses, inserts/evictions, availability).
+    pub fn ple_pin_stats(&self) -> ple_pin::Stats {
+        self.ple_pin.lock().unwrap_or_else(|e| e.into_inner()).stats()
+    }
+
+    /// Whether the pinned PLE hot-row tier is active.
+    pub fn ple_pin_available(&self) -> bool { self.ple_pin_ready.load(Ordering::Relaxed) }
+
+    /// One-line PLE cache/pin summary for diagnostics/CLI stats (`STRATA_PLE_STATS=1` or tests).
+    pub fn ple_pin_summary(&self) -> String {
+        let h = self.ple_cache_stats();
+        let p = self.ple_pin_stats();
+        format!(
+            "PLE caches: host budget={} resident={} hits={} misses={} entries={}; pin budget={} capacity={} resident={} hits={} misses={} entries={} evictions={} available={}",
+            h.budget_bytes, h.resident_bytes, h.hits, h.misses, h.entries,
+            p.budget_bytes, p.capacity_rows, p.resident_rows, p.hits, p.misses, p.resident_rows, p.evictions, p.available,
+        )
+    }
+
+    /// Set the bounded pinned/UVA PLE hot-row budget in bytes (`0` disables pinned tiles; safe fallback to the
+    /// ordinary host row cache/pageable reads). When a backend offload handle is already configured, the slab is
+    /// resized immediately (outside graph capture).
+    pub fn set_ple_pin_bytes(&mut self, bytes: usize) {
+        self.ple_pin_budget.store(bytes, Ordering::Relaxed);
+        let active = {
+            let mut cache = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+            cache.set_budget(bytes);
+            cache.active()
+        };
+        self.ple_pin_ready.store(active, Ordering::Relaxed);
+    }
+
+    /// Attach a backend PLE offload handle (CUDA) to the pinned cache and allocate up to the configured budget.
+    /// Returns whether the pinned tier is active; unavailable/allocation failure/zero budget keeps the host path.
+    /// Existing exact rows in the bounded host cache are migrated into the pinned tier (oldest/LRU first).
+    pub fn configure_ple_offload(&self, offload: std::sync::Arc<dyn crate::backend::PleOffload>) -> bool {
+        if self.ple.is_none() { return false; }
+        let row_bytes = self.cfg.n_embd_ple.saturating_mul(4);
+        let budget = self.ple_pin_budget.load(Ordering::Relaxed);
+        let active = {
+            let mut cache = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+            cache.configure(offload, row_bytes, budget);
+            cache.active()
+        };
+        self.ple_pin_ready.store(active, Ordering::Relaxed);
+        if active {
+            let snapshot = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner()).snapshot_lru();
+            if !snapshot.is_empty() {
+                let mut cache = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+                for (table, r, vals) in snapshot {
+                    if cache.insert(table, r, &vals) { cache.stats.migrated += 1; }
+                }
+            }
+            crate::say!("PLE pinned cache: {} MiB pinned host slab ({} rows x {} B)", budget >> 20, self.ple_pin_stats().capacity_rows, row_bytes);
+        }
+        active
+    }
+
+    /// Hint-only row-index precompute for a sequence: returns the flat `(ngram order, head)` table row ids for
+    /// `tokens` from `prev` without mutating caller state, diagnostics or caches.
+    pub fn precompute_ple_rows(&self, prev: [i64; 2], tokens: &[u32]) -> Vec<u64> {
+        if self.ple.is_none() || tokens.is_empty() { return Vec::new(); }
+        let mut p = prev;
+        let mut rows = Vec::with_capacity(tokens.len() * self.cfg.n_embd / self.cfg.n_embd_ple.max(1));
+        for &t in tokens { rows.extend(self.ple_rows_inner(&mut p, t, false)); }
+        rows
+    }
+
+    /// Prewarm hot rows from a saved frequency profile file: each non-comment line holds `row_id [count]`
+    /// (whitespace/comma separated; blank lines and `#` comments ignored). Rows are ordered by descending count then
+    /// ascending id, validated against the PLE table row count, truncated to the configured cache capacity and
+    /// prefetched into the host/pinned row cache. Hint only: never changes outputs or token history.
+    pub fn prewarm_ple_profile(&self, path: &Path) -> anyhow::Result<usize> {
+        if self.ple.is_none() { return Ok(0); }
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading PLE prewarm profile {}", path.display()))?;
+        self.prewarm_ple_profile_text(&text)
+    }
+
+    /// As `prewarm_ple_profile` from profile text (embedded tests/hooks).
+    pub(crate) fn prewarm_ple_profile_text(&self, text: &str) -> anyhow::Result<usize> {
+        if self.ple.is_none() { return Ok(0); }
+        let table = self.w.get("per_layer_token_embd.weight")?;
+        let mut counts: HashMap<u64, u64> = HashMap::new();
+        for (i, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() { continue; }
+            let mut parts = line.split(|c: char| c.is_whitespace() || c == ',');
+            let id_s = parts.next().unwrap_or("").trim();
+            if id_s.is_empty() { continue; }
+            let id: u64 = id_s.parse().with_context(|| format!("line {}: bad PLE row id '{id_s}'", i + 1))?;
+            let count = match parts.next() {
+                Some(s) if !s.trim().is_empty() => s.trim().parse::<u64>().with_context(|| format!("line {}: bad count '{s}'", i + 1))?,
+                _ => 1,
+            };
+            if id >= table.rows as u64 { continue; }
+            *counts.entry(id).or_insert(0) = counts.get(&id).copied().unwrap_or(0).saturating_add(count.max(1));
+        }
+        if counts.is_empty() { return Ok(0); }
+        let mut ordered: Vec<(u64, u64)> = counts.into_iter().collect();
+        ordered.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let row_bytes = (self.cfg.n_embd_ple.saturating_mul(4)).max(1);
+        let host_max = if self.ple_cache_budget.load(Ordering::Relaxed) > 0 { self.ple_cache_budget.load(Ordering::Relaxed) / row_bytes } else { 0 };
+        let pin_max = if self.ple_pin_ready.load(Ordering::Relaxed) { self.ple_pin.lock().unwrap_or_else(|e| e.into_inner()).capacity_rows() } else { 0 };
+        let max_rows = host_max.max(pin_max);
+        if max_rows == 0 { return Ok(0); }
+        let rows: Vec<u64> = ordered.into_iter().take(max_rows).map(|(r, _)| r).collect();
+        Ok(self.prefetch_ple_rows(&rows))
+    }
+
+    /// Prewarm explicit PLE table row ids (bounded hint; identical to `prefetch_ple_rows`).
+    pub fn prewarm_ple_rows(&self, rows: &[u64]) -> usize { self.prefetch_ple_rows(rows) }
+
     /// Enable/disable the deterministic prompt/candidate PLE prefetch hints (hints never alter output rows).
     pub fn set_ple_prefetch(&mut self, enabled: bool) {
         self.ple_prefetch.store(enabled, Ordering::Relaxed);
     }
+
+    /// Whether deterministic PLE prefetch hints are enabled.
+    pub fn ple_prefetch_enabled(&self) -> bool { self.ple_prefetch.load(Ordering::Relaxed) }
 
     /// Whether observation-only Qwen4 PLE diagnostics are enabled.
     pub fn engram_diagnostics_enabled(&self) -> bool { self.engram_diag_on.load(Ordering::Relaxed) }
@@ -2175,9 +2817,10 @@ impl<'a> Model<'a> {
         self.engram_mphf.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Prefetch exact PLE rows into the bounded cache as a hint; never mutates token history or model outputs.
+    /// Prefetch exact PLE rows into the bounded host/pinned caches as a hint; never mutates token history or outputs.
     pub fn prefetch_ple_rows(&self, rows: &[u64]) -> usize {
-        if self.ple.is_none() || rows.is_empty() || self.ple_cache_budget.load(Ordering::Relaxed) == 0 { return 0; }
+        if self.ple.is_none() || rows.is_empty()
+            || (self.ple_cache_budget.load(Ordering::Relaxed) == 0 && !self.ple_pin_ready.load(Ordering::Relaxed)) { return 0; }
         let table = self.w.get("per_layer_token_embd.weight").unwrap();
         let klsb = self.klsb_slice(&table);
         self.prefetch_ple_rows_with(&table, klsb.as_ref(), rows)
@@ -2401,10 +3044,73 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Exact row read with the pinned/UVA tier in front of the ordinary host row cache: pinned hits avoid both the
+    /// host cache touch and any KLSB record decode; cold rows load once through the exact KLSB/DirectRows path and
+    /// are inserted into both tiers. Outputs are copied as f32 bits, so this is bit-identical to the legacy path.
+    fn ple_read_inner_pinned(&self, table: &Tensor, klsb: Option<&crate::klsb::KlsbSlice>, rows: &[u64], out: &mut [f32], allow_parallel: bool) {
+        let d = self.cfg.n_embd_ple;
+        if rows.is_empty() { return; }
+        let table_key = table.data.as_ptr() as usize;
+        let host_budget = self.ple_cache_budget.load(Ordering::Relaxed);
+        let mut remaining: Vec<usize> = (0..rows.len()).collect();
+        let mut hit_rows = 0usize;
+        {
+            let mut pin = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = Vec::with_capacity(remaining.len());
+            for i in remaining {
+                let r = rows[i];
+                let dst = &mut out[i * d..(i + 1) * d];
+                if pin.get(table_key, r, dst) { hit_rows += 1; } else { next.push(i); }
+            }
+            remaining = next;
+        }
+        if host_budget > 0 && !remaining.is_empty() {
+            let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = Vec::with_capacity(remaining.len());
+            for i in remaining {
+                let r = rows[i];
+                let dst = &mut out[i * d..(i + 1) * d];
+                if cache.get(table_key, r, dst) { hit_rows += 1; } else { next.push(i); }
+            }
+            remaining = next;
+        }
+        let miss_rows = remaining.len();
+        if self.engram_diag_on.load(Ordering::Relaxed) {
+            self.record_ple_route(hit_rows, miss_rows, rows.len());
+        }
+        if remaining.is_empty() { return; }
+        let mut misses: HashMap<u64, Vec<usize>> = HashMap::new();
+        for i in remaining { misses.entry(rows[i]).or_default().push(i); }
+        let mut unique: Vec<u64> = misses.keys().copied().collect();
+        unique.sort_unstable();
+        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
+        let prof = klsb_prof::enabled();
+        let t0 = (prof && klsb.is_some()).then(std::time::Instant::now);
+        let values = Self::ple_load_unique_rows(table, klsb, direct, &unique, d, allow_parallel);
+        if let Some(t0) = t0 { klsb_prof::record_threads(); klsb_prof::add_reconstruct(unique.len(), unique.len() * d, t0.elapsed()); }
+        for (r, vals) in &values {
+            if let Some(ps) = misses.get(r) {
+                for &i in ps { out[i * d..(i + 1) * d].copy_from_slice(vals); }
+            }
+        }
+        if host_budget > 0 {
+            let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (r, vals) in &values { cache.insert(table_key, *r, vals); }
+        }
+        {
+            let mut pin = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+            for (r, vals) in &values { let _ = pin.insert(table_key, *r, vals); }
+        }
+    }
+
     fn ple_read_inner(&self, table: &Tensor, klsb: Option<&crate::klsb::KlsbSlice>, rows: &[u64], out: &mut [f32], allow_parallel: bool) {
         let d = self.cfg.n_embd_ple;
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
         if rows.is_empty() { return; }
+        if self.ple_pin_ready.load(Ordering::Relaxed) {
+            self.ple_read_inner_pinned(table, klsb, rows, out, allow_parallel);
+            return;
+        }
         let budget = self.ple_cache_budget.load(Ordering::Relaxed);
         if budget == 0 {
             self.ple_read_inner_uncached(table, klsb, rows, out, allow_parallel);
@@ -2448,37 +3154,78 @@ impl<'a> Model<'a> {
 
     fn prefetch_ple_rows_with(&self, table: &Tensor, klsb: Option<&crate::klsb::KlsbSlice>, rows: &[u64]) -> usize {
         let budget = self.ple_cache_budget.load(Ordering::Relaxed);
+        let pin_on = self.ple_pin_ready.load(Ordering::Relaxed);
         let d = self.cfg.n_embd_ple;
-        if budget == 0 || rows.is_empty() || d == 0 { return 0; }
+        if rows.is_empty() || d == 0 || (budget == 0 && !pin_on) { return 0; }
         let table_key = table.data.as_ptr() as usize;
         let row_bytes = d.saturating_mul(4);
-        let max_rows = (budget / row_bytes.max(1)).max(1);
+        let host_max = if budget > 0 { (budget / row_bytes.max(1)).max(1) } else { 0 };
+        let pin_max = if pin_on { self.ple_pin.lock().unwrap_or_else(|e| e.into_inner()).capacity_rows() } else { 0 };
+        let max_rows = if budget > 0 { host_max } else { pin_max };
+        if max_rows == 0 { return 0; }
         let mut seen = std::collections::HashSet::new();
+        let mut unique = Vec::with_capacity(rows.len());
+        for &r in rows { if seen.insert(r) { unique.push(r); } }
+        let mut pin_has = std::collections::HashSet::new();
+        if pin_on {
+            let pin = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+            for &r in &unique { if pin.is_cached(table_key, r) { pin_has.insert(r); } }
+        }
         let mut todo = Vec::new();
-        {
+        if budget > 0 {
             let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.stats.prefetch_calls += 1;
             let mut hits = 0u64;
-            for &r in rows {
-                if !seen.insert(r) { continue; }
-                if cache.is_cached(table_key, r) { hits += 1; } else { todo.push(r); }
+            for &r in &unique {
+                if cache.is_cached(table_key, r) {
+                    hits += 1;
+                } else if !pin_has.contains(&r) {
+                    todo.push(r);
+                }
             }
             cache.stats.prefetch_hits += hits;
+        } else {
+            for &r in &unique { if !pin_has.contains(&r) { todo.push(r); } }
         }
-        if todo.is_empty() || todo.len() > max_rows { return 0; }
+        if todo.len() > max_rows { return 0; }
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        let values = Self::ple_load_unique_rows(table, klsb, direct, &todo, d, false);
-        let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let values = if todo.is_empty() { Vec::new() } else { Self::ple_load_unique_rows(table, klsb, direct, &todo, d, false) };
+        let values_map: HashMap<u64, Vec<f32>> = values.iter().map(|(r, v)| (*r, v.clone())).collect();
         let mut inserted = 0usize;
-        let ev_before = cache.stats.evictions;
-        for (r, vals) in &values {
-            cache.stats.prefetch_rows += 1;
-            if cache.insert(table_key, *r, vals) {
-                cache.stats.prefetch_inserted += 1;
-                inserted += 1;
+        if budget > 0 && !values.is_empty() {
+            let mut cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let ev_before = cache.stats.evictions;
+            for (r, vals) in &values {
+                cache.stats.prefetch_rows += 1;
+                if cache.insert(table_key, *r, vals) {
+                    cache.stats.prefetch_inserted += 1;
+                    inserted += 1;
+                }
+            }
+            cache.stats.prefetch_evictions += cache.stats.evictions.saturating_sub(ev_before);
+        }
+        if pin_on && !unique.is_empty() {
+            let missing: Vec<u64> = unique.iter().copied().filter(|r| !pin_has.contains(r)).collect();
+            if !missing.is_empty() {
+                let mut to_insert: Vec<(u64, Vec<f32>)> = Vec::with_capacity(missing.len());
+                let mut host_rows: Vec<(u64, Vec<f32>)> = Vec::new();
+                {
+                    let cache = self.ple_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    for &r in &missing {
+                        if let Some(v) = values_map.get(&r) { to_insert.push((r, v.clone())); }
+                        else if let Some(v) = cache.peek(table_key, r) { host_rows.push((r, v.to_vec())); }
+                    }
+                }
+                to_insert.extend(host_rows);
+                let mut pin = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+                for (r, vals) in &to_insert {
+                    if pin.insert(table_key, *r, vals) {
+                        pin.stats.prefetch_inserted += 1;
+                        if budget == 0 { inserted += 1; }
+                    }
+                }
             }
         }
-        cache.stats.prefetch_evictions += cache.stats.evictions.saturating_sub(ev_before);
         inserted
     }
 
@@ -3079,6 +3826,720 @@ impl<'a> Model<'a> {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Wave 3d SoloSpec draft lane, LiteTree integration and verifier carry state
+// ---------------------------------------------------------------------------
+
+/// Exact BF16 embedding table materialized from `token_embd.weight` for LiteTree scoring.
+/// Quantized embeddings are accepted only when a KLSB sidecar covers the full tensor and reconstructs
+/// the exact BF16 bits; they are never silently dequantized.
+#[derive(Clone, Debug)]
+pub struct SoloSpecEmbedding {
+    /// Little-endian BF16 bytes, row-major `[vocab, dim]`.
+    pub bytes: Vec<u8>,
+    /// Same values widened to f32 for soft-carry embedding arithmetic.
+    pub values: Vec<f32>,
+    pub vocab: usize,
+    pub dim: usize,
+    pub sha256_hex: String,
+    pub exact_from_klsb: bool,
+}
+
+impl<'a> Model<'a> {
+    /// Materialize the exact BF16 token embedding table for SoloSpec. Fails closed for quantized embeddings
+    /// without full KLSB coverage and for dense Hadamard-rotated storage.
+    pub fn solospec_embedding(&self) -> anyhow::Result<SoloSpecEmbedding> {
+        let (vocab, dim) = (self.cfg.n_vocab, self.cfg.n_embd);
+        anyhow::ensure!(vocab > 0 && dim > 0, "SoloSpec embedding: model vocab/hidden size is zero");
+        if self.cfg.hadamard.is_some() {
+            anyhow::bail!("SoloSpec embedding: Hadamard-rotated token embeddings are unsupported (fail closed)");
+        }
+        let t = self.w.get("token_embd.weight").context("SoloSpec embedding: missing token_embd.weight")?;
+        anyhow::ensure!(t.rows == vocab && t.cols == dim,
+            "SoloSpec embedding: token_embd.weight is {}x{}, expected vocab {} x hidden {}", t.rows, t.cols, vocab, dim);
+        let elems = vocab.checked_mul(dim).context("SoloSpec embedding size overflow")?;
+        let mut bytes = Vec::new();
+        let mut values = Vec::with_capacity(elems);
+        let mut exact_from_klsb = false;
+        if t.ty == crate::quant::GgmlType::BF16 && t.scale == 1.0 {
+            let need = elems.checked_mul(2).context("SoloSpec embedding byte size overflow")?;
+            anyhow::ensure!(t.data.len() == need,
+                "SoloSpec embedding: BF16 token_embd.weight has {} bytes, expected {need} (shape [{vocab}, {dim}])", t.data.len());
+            bytes.extend_from_slice(t.data);
+            for c in t.data.chunks_exact(2) {
+                values.push(half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32());
+            }
+        } else if let Some(ks) = self.klsb_slice(&t) {
+            anyhow::ensure!(t.scale == 1.0,
+                "SoloSpec embedding: scaled token_embd.weight (scale {}) cannot be materialized as exact BF16", t.scale);
+            anyhow::ensure!(ks.elem_base == 0 && ks.entry.n_elems == elems as u64,
+                "SoloSpec embedding: KLSB sidecar entry '{}' covers {} elements at offset {}, expected the full token_embd.weight of {elems} elements (fail closed)",
+                ks.entry.name, ks.entry.n_elems, ks.elem_base);
+            let mut bits = vec![0u16; dim];
+            for r in 0..vocab {
+                let elem0 = (r as u64).checked_mul(dim as u64).context("SoloSpec embedding element offset overflow")?;
+                ks.klsb.reconstruct_bf16_into(ks.entry, ks.q4, elem0, &mut bits);
+                for &b in &bits {
+                    bytes.extend_from_slice(&b.to_le_bytes());
+                    values.push(half::bf16::from_bits(b).to_f32());
+                }
+            }
+            exact_from_klsb = true;
+        } else {
+            anyhow::bail!(
+                "SoloSpec LiteTree requires an exact BF16 token_embd.weight or a KLSB sidecar covering the full tensor; \
+                 token_embd.weight is {} and no exact KLSB embedding source is attached (refusing Q4/shared dequantized embedding)",
+                t.ty.name());
+        }
+        let sha256_hex = crate::solospec::sha256_hex(&bytes);
+        Ok(SoloSpecEmbedding { bytes, values, vocab, dim, sha256_hex, exact_from_klsb })
+    }
+
+    /// Explicit draft-lane architecture gate. The CPU reference draft forward implements dense Qwen-family
+    /// attention + DeltaNet + dense/MoE FFN; exotic features fail closed instead of running a wrong lane.
+    pub fn solospec_draft_support(&self) -> anyhow::Result<()> {
+        let c = &self.cfg;
+        if !matches!(c.arch.as_str(), "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen3next") {
+            anyhow::bail!(
+                "SoloSpec draft lane: unsupported architecture '{}' (supported: qwen3, qwen3moe, qwen35, qwen35moe, qwen3next)",
+                c.arch);
+        }
+        if c.hc_n > 0 || c.mhc_streams > 0 {
+            anyhow::bail!("SoloSpec draft lane: hyper-connection/mHC architectures are unsupported (arch '{}')", c.arch);
+        }
+        if c.hadamard.is_some() {
+            anyhow::bail!("SoloSpec draft lane: Hadamard-rotated weights are unsupported (arch '{}')", c.arch);
+        }
+        if c.n_embd_ple > 0 || c.idx_top_k > 0 || c.idx_n_head > 0 || c.idx_head_dim > 0 {
+            anyhow::bail!("SoloSpec draft lane: PLE/QSA indexer layers are unsupported (arch '{}')", c.arch);
+        }
+        if c.attn_sinks {
+            anyhow::bail!("SoloSpec draft lane: attention sinks are unsupported (arch '{}')", c.arch);
+        }
+        if c.n_swa > 0 || c.swa.iter().any(|&x| x) {
+            anyhow::bail!("SoloSpec draft lane: sliding-window attention is unsupported (arch '{}')", c.arch);
+        }
+        if c.mrope_sections.is_some() {
+            anyhow::bail!("SoloSpec draft lane: M-RoPE is unsupported (arch '{}')", c.arch);
+        }
+        if !c.rope_layer.is_empty() && c.rope_layer.len() != c.n_layer {
+            anyhow::bail!("SoloSpec draft lane: malformed rope_layer flags");
+        }
+        for il in 0..c.n_layer {
+            if self.w.layer(il, "attn_norm.weight").is_err() || self.w.layer(il, "ffn_norm.weight").is_err() {
+                anyhow::bail!("SoloSpec draft lane: layer {il} lacks attn_norm/ffn_norm (unsupported layout)");
+            }
+            match c.layers[il] {
+                LayerKind::Attn => {
+                    for suffix in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                                   "attn_q_norm.weight", "attn_k_norm.weight"] {
+                        if self.w.layer(il, suffix).is_err() {
+                            anyhow::bail!("SoloSpec draft lane: attention layer {il} lacks required tensor '{suffix}' (unsupported architecture/layout)");
+                        }
+                    }
+                }
+                LayerKind::Delta => {
+                    for suffix in ["attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight",
+                                   "ssm_out.weight", "ssm_dt.bias", "ssm_a", "ssm_conv1d.weight", "ssm_norm.weight"] {
+                        if self.w.layer(il, suffix).is_err() {
+                            anyhow::bail!("SoloSpec draft lane: DeltaNet layer {il} lacks required tensor '{suffix}' (unsupported architecture/layout)");
+                        }
+                    }
+                }
+            }
+            if c.is_moe_layer(il) {
+                for suffix in ["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                    if self.w.layer(il, suffix).is_err() {
+                        anyhow::bail!("SoloSpec draft lane: MoE layer {il} lacks required tensor '{suffix}' (unsupported architecture/layout)");
+                    }
+                }
+            } else {
+                for suffix in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                    if self.w.layer(il, suffix).is_err() {
+                        anyhow::bail!("SoloSpec draft lane: dense layer {il} lacks required tensor '{suffix}' (unsupported architecture/layout)");
+                    }
+                }
+            }
+        }
+        if self.w.get("output_norm.weight").is_err() || self.w.get("token_embd.weight").is_err() {
+            anyhow::bail!("SoloSpec draft lane: missing output_norm/token_embd");
+        }
+        let _ = self.solospec_embedding()?;
+        Ok(())
+    }
+
+    /// Bind a PEFT adapter to model base tensors without mutating the model or the verifier path. Validates
+    /// mapped layer/module support, base tensor existence, shapes, dtypes and scale. Verifier bits are identical
+    /// with or without this adapter because the returned `DraftLora` is only read by the draft forward.
+    pub fn bind_draft_lora(&self, adapter: &crate::solospec::PeftAdapter) -> anyhow::Result<crate::solospec::DraftLora> {
+        self.solospec_draft_support()?;
+        let draft = crate::solospec::DraftLora::from_peft(adapter)
+            .map_err(|e| anyhow::anyhow!("--spec-adapter: {e}"))?;
+        let c = &self.cfg;
+        for f in &draft.factors {
+            anyhow::ensure!(f.layer < c.n_layer,
+                "--spec-adapter: tensor {} targets layer {} outside model layer count {}",
+                f.gguf_tensor, f.layer, c.n_layer);
+            let allowed = match c.layers[f.layer] {
+                LayerKind::Attn => matches!(f.gguf_module.as_str(), "attn_q" | "attn_k" | "attn_v" | "attn_output"),
+                LayerKind::Delta => matches!(f.gguf_module.as_str(), "attn_qkv" | "attn_gate" | "ssm_beta" | "ssm_alpha" | "ssm_out"),
+            };
+            let ffn = matches!(f.gguf_module.as_str(), "ffn_gate" | "ffn_up" | "ffn_down");
+            if !allowed && !ffn {
+                anyhow::bail!("--spec-adapter: module '{}' is unsupported for layer {} ({:?}); supported dense attention/DeltaNet/MLP projections only",
+                    f.gguf_module, f.layer, c.layers[f.layer]);
+            }
+            if ffn {
+                anyhow::ensure!(!c.is_moe_layer(f.layer),
+                    "--spec-adapter: {} targets dense FFN module '{}' on MoE layer {} (routed expert adapters are unsupported)",
+                    f.gguf_tensor, f.gguf_module, f.layer);
+            }
+            let base = self.w.get(&f.gguf_tensor).with_context(|| format!(
+                "--spec-adapter: target tensor {} is absent in model {} (unsupported target/architecture)", f.gguf_tensor, c.arch))?;
+            anyhow::ensure!(base.cols == f.in_dim && base.rows == f.out_dim,
+                "--spec-adapter: shape mismatch for {}: adapter A/B expects in_dim {} out_dim {}, base tensor is {}x{}",
+                f.gguf_tensor, f.in_dim, f.out_dim, base.rows, base.cols);
+            anyhow::ensure!(f.a.len() == f.rank * f.in_dim && f.b.len() == f.out_dim * f.rank,
+                "--spec-adapter: malformed factor buffers for {}", f.gguf_tensor);
+        }
+        Ok(draft)
+    }
+
+    /// Verify that `--spec-klsb-exact` has exact sidecar coverage for every dense Q4_0 verifier tensor.
+    pub fn check_solospec_klsb_exact(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.w.g.klsb().is_some(),
+            "--spec-klsb-exact requires an attached KLSB sidecar (--klsb or KALEIDOSCOPE_KLSB); no KLSB sidecar is attached");
+        for (name, info) in &self.w.g.tensors {
+            if crate::quant::GgmlType::from_u32(info.ty)? != crate::quant::GgmlType::Q4_0 { continue; }
+            let main = name == "output.weight" || name == "token_embd.weight"
+                || name.starts_with("blk.") || name.starts_with("dflash.");
+            if !main { continue; }
+            let t = self.w.get(name).with_context(|| format!("KLSB exact guard: reading {name}"))?;
+            anyhow::ensure!(self.klsb_slice(&t).is_some(),
+                "KLSB exact tree guard: tensor {name} is Q4_0 without an exact KLSB sidecar entry; refusing lossy verifier rows");
+        }
+        Ok(())
+    }
+
+    fn draft_mv(&self, t: &Tensor, x: &[f32], draft: Option<&crate::solospec::DraftLora>, layer: usize, module: &str) -> anyhow::Result<Vec<f32>> {
+        let mut y = self.mv(t, x);
+        if let Some(d) = draft && let Some(f) = d.factor(layer, module) {
+            anyhow::ensure!(y.len() == f.out_dim && x.len() == f.in_dim,
+                "SoloSpec draft LoRA delta shape for layer {layer} {module}: base output {}, input {}, adapter out {} in {}",
+                y.len(), x.len(), f.out_dim, f.in_dim);
+            ops::lora_delta_apply(&f.a, &f.b, x, f.rank, f.in_dim, f.out_dim, f.scale, &mut y)
+                .with_context(|| format!("SoloSpec draft LoRA delta layer {layer} {module}"))?;
+        }
+        Ok(y)
+    }
+
+    /// Reference CPU draft-lane forward for SoloSpec. Runs `width` rows starting at the pending root token:
+    /// row 0 embeds `root`, rows 1.. embed `masked_embeddings` when provided (soft verifier carry) else the mask
+    /// token. Full-attention layers use block-bidirectional attention within the draft block with causal prefix
+    /// attention; recurrent DeltaNet layers run a causal read-only recurrence on cloned prefix state. Neither
+    /// the base state nor the model weights are mutated and `draft` deltas are applied only to this lane.
+    /// Returns pre-output-norm last-layer hidden rows and per-row vocabulary logits.
+    pub fn draft_block_forward(
+        &self,
+        draft: Option<&crate::solospec::DraftLora>,
+        base: &State,
+        root: u32,
+        width: usize,
+        masked_embeddings: Option<&[Vec<f32>]>,
+        mask_token: u32,
+    ) -> anyhow::Result<DraftBlockOutput> {
+        self.solospec_draft_support()?;
+        let c = &self.cfg;
+        let n = c.n_embd;
+        anyhow::ensure!(width > 0 && width <= 4096, "SoloSpec draft block width {width} is invalid");
+        anyhow::ensure!(base.layers.len() == c.n_layer, "SoloSpec draft block: base state does not match model");
+        if let Some(embs) = masked_embeddings {
+            anyhow::ensure!(embs.len() == width.saturating_sub(1),
+                "SoloSpec draft block: {} masked embeddings for {} draft rows", embs.len(), width);
+            anyhow::ensure!(embs.iter().all(|e| e.len() == n), "SoloSpec draft block: masked embedding width mismatch");
+        }
+        if let Some(d) = draft {
+            for f in &d.factors {
+                anyhow::ensure!(f.layer < c.n_layer, "SoloSpec draft LoRA layer {} is out of range", f.layer);
+            }
+        }
+        let start = base.pos;
+        let mut xs: Vec<Vec<f32>> = Vec::with_capacity(width);
+        xs.push(self.embed(root));
+        for i in 1..width {
+            match masked_embeddings {
+                Some(embs) => xs.push(embs[i - 1].clone()),
+                None => xs.push(self.embed(mask_token)),
+            }
+        }
+        let rope_pos: Vec<[i32; 4]> = (0..width).map(|i| {
+            let mut p = base.rope_pos;
+            for v in &mut p { *v += i as i32; }
+            p
+        }).collect();
+        // Cloned recurrent state only: attention layers read prefix KV immutably and keep draft KV locally,
+        // so the committed state is untouched and no prefix KV cache is copied.
+        let mut rec: Vec<Option<(Vec<f32>, Vec<f32>)>> = base.layers.iter().map(|ls| match ls {
+            LayerState::Recurrent { conv, s } => Some((conv.clone(), s.clone())),
+            LayerState::Attn { .. } => None,
+        }).collect();
+        for il in 0..c.n_layer {
+            let mut hs = Vec::with_capacity(width);
+            let attn_norm = self.t(il, "attn_norm.weight").to_f32();
+            for x in &xs {
+                let mut h = vec![0f32; n];
+                ops::rms_norm(x, &attn_norm, c.eps, &mut h);
+                hs.push(h);
+            }
+            let mix: Vec<Vec<f32>> = match c.layers[il] {
+                LayerKind::Delta => {
+                    let (conv, s) = rec[il].as_mut().expect("Delta layer state is recurrent");
+                    let mut out_rows = Vec::with_capacity(width);
+                    for h in &hs {
+                        let qkv = self.draft_mv(&self.t(il, "attn_qkv.weight"), h, draft, il, "attn_qkv")?;
+                        let z = self.draft_mv(&self.t(il, "attn_gate.weight"), h, draft, il, "attn_gate")?;
+                        let beta = self.draft_mv(&self.t(il, "ssm_beta.weight"), h, draft, il, "ssm_beta")?;
+                        let alpha = self.draft_mv(&self.t(il, "ssm_alpha.weight"), h, draft, il, "ssm_alpha")?;
+                        let o = self.deltanet_mix(il, &qkv, &z, &beta, &alpha, conv, s);
+                        out_rows.push(self.draft_mv(&self.t(il, "ssm_out.weight"), &o, draft, il, "ssm_out")?);
+                    }
+                    out_rows
+                }
+                LayerKind::Attn => {
+                    let (pk, pv) = match &base.layers[il] {
+                        LayerState::Attn { k, v, .. } => (&k[..], &v[..]),
+                        _ => anyhow::bail!("SoloSpec draft block: layer {il} is attention but base state is recurrent"),
+                    };
+                    let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
+                    let qs = if c.q_gate { 2 * hd } else { hd };
+                    let stride = nkv * hd;
+                    anyhow::ensure!(pk.len() == start * stride && pv.len() == pk.len(),
+                        "SoloSpec draft block: layer {il} attention cache rows {} do not match prefix position {start}", pk.len() / stride.max(1));
+                    let prefix_rows = start;
+                    let qn = self.f(il, "attn_q_norm.weight");
+                    let kn = self.f(il, "attn_k_norm.weight");
+                    let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
+                    let mut qs_all: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(width);
+                    let mut ks: Vec<Vec<f32>> = Vec::with_capacity(width);
+                    let mut vs: Vec<Vec<f32>> = Vec::with_capacity(width);
+                    for t in 0..width {
+                        let h = &hs[t];
+                        let qraw = self.draft_mv(&self.t(il, "attn_q.weight"), h, draft, il, "attn_q")?;
+                        let kraw = self.draft_mv(&self.t(il, "attn_k.weight"), h, draft, il, "attn_k")?;
+                        let vv = self.draft_mv(&self.t(il, "attn_v.weight"), h, draft, il, "attn_v")?;
+                        anyhow::ensure!(qraw.len() == nh * qs && kraw.len() == stride && vv.len() == stride,
+                            "SoloSpec draft block: layer {il} attention projection shape mismatch");
+                        let mut qflat = vec![0f32; nh * hd];
+                        for i in 0..nh {
+                            let dst = &mut qflat[i * hd..(i + 1) * hd];
+                            ops::rms_norm(&qraw[i * qs..i * qs + hd], &qn, c.eps, dst);
+                            if use_rope { self.rope(dst, start + t, rope_pos[t]); }
+                        }
+                        let mut kflat = vec![0f32; stride];
+                        for i in 0..nkv {
+                            let dst = &mut kflat[i * hd..(i + 1) * hd];
+                            ops::rms_norm(&kraw[i * hd..(i + 1) * hd], &kn, c.eps, dst);
+                            if use_rope { self.rope(dst, start + t, rope_pos[t]); }
+                        }
+                        qs_all.push((qflat, qraw));
+                        ks.push(kflat);
+                        vs.push(vv);
+                    }
+                    let scale = 1.0 / (hd as f32).sqrt();
+                    let total = prefix_rows + width;
+                    let mut out_rows = Vec::with_capacity(width);
+                    for r in 0..width {
+                        let (qflat, qraw) = &qs_all[r];
+                        let mut out = vec![0f32; nh * hd];
+                        for i in 0..nh {
+                            let g = i / (nh / nkv);
+                            let qh = &qflat[i * hd..(i + 1) * hd];
+                            let mut sc = vec![0f32; total];
+                            for p in 0..prefix_rows {
+                                let kt = &pk[(p * nkv + g) * hd..(p * nkv + g + 1) * hd];
+                                sc[p] = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                            }
+                            for j in 0..width {
+                                let kt = &ks[j][g * hd..(g + 1) * hd];
+                                sc[prefix_rows + j] = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                            }
+                            ops::softmax(&mut sc);
+                            let oh = &mut out[i * hd..(i + 1) * hd];
+                            for p in 0..prefix_rows {
+                                let pr = sc[p];
+                                if pr == 0.0 { continue; }
+                                let vt = &pv[(p * nkv + g) * hd..(p * nkv + g + 1) * hd];
+                                for (o, v) in oh.iter_mut().zip(vt) { *o += pr * v; }
+                            }
+                            for j in 0..width {
+                                let pr = sc[prefix_rows + j];
+                                if pr == 0.0 { continue; }
+                                let vt = &vs[j][g * hd..(g + 1) * hd];
+                                for (o, v) in oh.iter_mut().zip(vt) { *o += pr * v; }
+                            }
+                            if c.q_gate {
+                                let gate = &qraw[i * qs + hd..(i + 1) * qs];
+                                for (o, gv) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gv); }
+                            }
+                        }
+                        out_rows.push(self.draft_mv(&self.t(il, "attn_output.weight"), &out, draft, il, "attn_output")?);
+                    }
+                    out_rows
+                }
+            };
+            for (x, m) in xs.iter_mut().zip(&mix) {
+                for (a, b) in x.iter_mut().zip(m) { *a += b; }
+            }
+            let mut fhs = Vec::with_capacity(width);
+            let ffn_norm = self.t(il, "ffn_norm.weight").to_f32();
+            for x in &xs {
+                let mut h = vec![0f32; n];
+                ops::rms_norm(x, &ffn_norm, c.eps, &mut h);
+                fhs.push(h);
+            }
+            if c.is_moe_layer(il) {
+                for (x, h) in xs.iter_mut().zip(&fhs) {
+                    let f = self.moe(il, h);
+                    for (a, b) in x.iter_mut().zip(&f) { *a += b; }
+                }
+            } else {
+                for (x, h) in xs.iter_mut().zip(&fhs) {
+                    let gate = self.draft_mv(&self.t(il, "ffn_gate.weight"), h, draft, il, "ffn_gate")?;
+                    let up = self.draft_mv(&self.t(il, "ffn_up.weight"), h, draft, il, "ffn_up")?;
+                    let mut a = gate;
+                    for (g, u) in a.iter_mut().zip(&up) { *g = ops::silu(*g) * u; }
+                    let down = self.draft_mv(&self.t(il, "ffn_down.weight"), &a, draft, il, "ffn_down")?;
+                    for (xx, b) in x.iter_mut().zip(&down) { *xx += b; }
+                }
+            }
+        }
+        let norm = self.w.get("output_norm.weight").context("SoloSpec draft block: missing output_norm.weight")?.to_f32();
+        let mut logits = Vec::with_capacity(width);
+        for x in &xs {
+            let l = self.head(x, &norm);
+            anyhow::ensure!(l.len() == c.n_vocab && l.iter().all(|v| v.is_finite()),
+                "SoloSpec draft block: non-finite or malformed output logits");
+            logits.push(l);
+        }
+        Ok(DraftBlockOutput { hidden: xs, logits })
+    }
+}
+
+/// Output of one CPU reference draft-lane block.
+#[derive(Clone, Debug)]
+pub struct DraftBlockOutput {
+    /// Pre-output-norm last-layer hidden rows, `width x n_embd`.
+    pub hidden: Vec<Vec<f32>>,
+    /// Per-row vocabulary logits, `width x n_vocab`.
+    pub logits: Vec<Vec<f32>>,
+}
+
+/// Verifier carry state for the serving/decode loop. Rows store top-k verifier target probabilities per
+/// position (mask token excluded and probabilities renormalized by [`crate::solospec::CarryRow`]); after a
+/// verified/committed path they are shifted/aligned to the next draft block's masked draft rows.
+#[derive(Clone, Debug)]
+pub struct SoloSpecCarryState {
+    pub rows: usize,
+    pub mask_id: u32,
+    pub topk: usize,
+    carry: Option<crate::solospec::VerifierCarry>,
+}
+
+impl SoloSpecCarryState {
+    pub fn new(rows: usize, mask_id: u32, topk: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(rows > 0 && topk > 0, "SoloSpec carry rows/topk must be positive");
+        Ok(SoloSpecCarryState { rows, mask_id, topk, carry: None })
+    }
+
+    pub fn reset(&mut self) { self.carry = None; }
+    pub fn carry(&self) -> Option<&crate::solospec::VerifierCarry> { self.carry.as_ref() }
+
+    /// Rebuild carry rows from the committed verifier logits: top-k probabilities per committed position
+    /// excluding the mask token and renormalized (`from_verifier_logits`), shifted after the accepted prefix
+    /// and bonus token (`shift_after_accept`), then aligned to `rows` mask positions. Rows with no remaining
+    /// non-mask mass fall back to mask anchors (never silently reuse stale masked mass).
+    pub fn update_after_commit(
+        &mut self,
+        committed_logits: &[f32],
+        committed_count: usize,
+        vocab: usize,
+        temperature: f32,
+        bonus: u32,
+    ) -> anyhow::Result<()> {
+        use crate::solospec::{CarryRow, VerifierCarry};
+        anyhow::ensure!(committed_count > 0 && vocab > 0 && self.rows > 0,
+            "SoloSpec carry update: empty committed path/vocab/rows");
+        anyhow::ensure!(self.topk > 0 && self.topk <= vocab,
+            "SoloSpec carry update: top-k {} exceeds vocabulary {vocab} or is zero", self.topk);
+        anyhow::ensure!(committed_logits.len() == committed_count.checked_mul(vocab).context("SoloSpec carry logits size overflow")?,
+            "SoloSpec carry update: {} logits, expected {committed_count} x {vocab}", committed_logits.len());
+        let temp = if temperature.is_finite() && temperature > 0.0 { temperature } else { 0.0 };
+        let fresh = VerifierCarry::from_verifier_logits(committed_logits, committed_count, vocab, self.topk, temp, self.mask_id)
+            .map_err(|e| anyhow::anyhow!("SoloSpec verifier carry: {e}"))?;
+        let shifted = fresh.shift_after_accept(committed_count, bonus, self.mask_id)
+            .map_err(|e| anyhow::anyhow!("SoloSpec verifier carry shift: {e}"))?;
+        let old_shifted = match &self.carry {
+            Some(old) if old.len() == self.rows => old.shift_after_accept(committed_count, bonus, self.mask_id).ok(),
+            _ => None,
+        };
+        let anchor = |mask_id: u32, k: usize| {
+            let mut tokens = vec![mask_id; k];
+            let mut probs = vec![0.0f32; k];
+            probs[0] = 1.0;
+            tokens[0] = mask_id;
+            CarryRow { tokens, probs }
+        };
+        let mut rows: Vec<CarryRow> = Vec::with_capacity(self.rows);
+        rows.push(shifted.row(0).cloned().unwrap_or_else(|| anchor(self.mask_id, self.topk)));
+        for i in 1..self.rows {
+            let mut row = if i < fresh.len() {
+                fresh.row(i).cloned().unwrap_or_else(|| anchor(self.mask_id, self.topk))
+            } else {
+                anchor(self.mask_id, self.topk)
+            };
+            if !row.has_non_mask_mass(self.mask_id)
+                && let Some(old) = &old_shifted
+                && let Some(orow) = old.row(i)
+                && orow.has_non_mask_mass(self.mask_id)
+            {
+                row = orow.clone();
+            }
+            rows.push(row);
+        }
+        self.carry = Some(VerifierCarry::from_rows(rows).map_err(|e| anyhow::anyhow!("SoloSpec verifier carry: {e}"))?);
+        Ok(())
+    }
+
+    /// Soft-carry embedding rows for masked draft rows `1..=count` (Bf16 accumulator contract). Returns one
+    /// entry per mask position with `Some(embedding)` on carry hits and `None` when the row has no non-mask mass.
+    pub fn masked_embeddings(
+        &self,
+        embedding: &[f32],
+        vocab: usize,
+        dim: usize,
+        mask_id: u32,
+        count: usize,
+    ) -> anyhow::Result<(Vec<Option<Vec<f32>>>, usize)> {
+        let Some(carry) = &self.carry else { return Ok((vec![None; count], 0)); };
+        let mut out = Vec::with_capacity(count);
+        let mut hits = 0usize;
+        for i in 1..=count {
+            let mut row_emb = None;
+            if let Some(row) = carry.row(i)
+                && row.has_non_mask_mass(mask_id)
+            {
+                let emb = row.soft_embedding(embedding, vocab, dim, Some(mask_id), crate::solospec::CarryPrecision::Bf16)
+                    .map_err(|e| anyhow::anyhow!("SoloSpec soft carry embedding: {e}"))?;
+                row_emb = Some(emb);
+                hits += 1;
+            }
+            out.push(row_emb);
+        }
+        Ok((out, hits))
+    }
+}
+
+/// Loaded SoloSpec draft-lane runtime: non-baked LoRA factors, validated LiteTree head/scorer, exact BF16
+/// embedding table and mask token. Holds no mutable state; carry lives in [`SoloSpecCarryState`].
+#[derive(Clone, Debug)]
+pub struct SoloSpecRuntime {
+    pub draft: crate::solospec::DraftLora,
+    pub head: crate::solospec::LiteTreeHead,
+    pub scorer: crate::solospec::LiteTreeScorer,
+    pub embedding: SoloSpecEmbedding,
+    pub mask_token: u32,
+    pub carry_topk: usize,
+    pub depth: usize,
+    pub k: usize,
+    pub tree_width: usize,
+}
+
+fn expected_head_embedding_sha(head: &crate::solospec::LiteTreeHead) -> Option<String> {
+    const KEYS: [&str; 4] = ["embedding_sha256", "token_embd_sha256", "embedding_sha", "embedding.sha256"];
+    for k in KEYS {
+        if let Some(v) = head.metadata().get(k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(v.to_string());
+        }
+    }
+    for k in KEYS {
+        if let Some(v) = head.config().extra.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_solospec_head_dir(path: &Path) -> anyhow::Result<crate::solospec::LiteTreeHead> {
+    anyhow::ensure!(path.exists(), "--spec-head path does not exist: {}", path.display());
+    let candidates: Vec<std::path::PathBuf> = if path.is_dir() {
+        vec![path.to_path_buf(), path.join("litetree")]
+    } else {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        vec![parent.to_path_buf(), parent.join("litetree")]
+    };
+    let mut last_err = None;
+    for dir in candidates {
+        if !dir.is_dir() { continue; }
+        match crate::solospec::load_litetree_head_dir(&dir, None) {
+            Ok(h) => return Ok(h),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    anyhow::bail!("--spec-head {}: {}", path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_else(|| "config.json/head.safetensors not found".to_string()))
+}
+
+impl SoloSpecRuntime {
+    /// Load and validate `--spec-adapter` and `--spec-head`, bind the adapter against base tensors, materialize
+    /// the exact BF16 embedding and construct the CPU LiteTree scorer. Both flags are required together.
+    pub fn load(
+        m: &Model<'_>,
+        adapter_path: Option<&Path>,
+        head_path: Option<&Path>,
+        tree_cfg: &crate::cpu_tree::TreeRuntimeConfig,
+    ) -> anyhow::Result<Self> {
+        let adapter_path = adapter_path.context("SoloSpec draft lane requires --spec-adapter PATH together with --spec-head PATH")?;
+        let head_path = head_path.context("SoloSpec draft lane requires --spec-head PATH together with --spec-adapter PATH")?;
+        anyhow::ensure!(adapter_path.exists(), "--spec-adapter path does not exist: {}", adapter_path.display());
+        anyhow::ensure!(head_path.exists(), "--spec-head path does not exist: {}", head_path.display());
+        let adapter_dir = if adapter_path.is_dir() {
+            adapter_path.to_path_buf()
+        } else {
+            adapter_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+        };
+        let adapter = crate::solospec::load_peft_adapter_dir(&adapter_dir, None)
+            .map_err(|e| anyhow::anyhow!("--spec-adapter {}: {e}", adapter_path.display()))?;
+        let head = resolve_solospec_head_dir(head_path)?;
+        let (hc_d_embed, hc_d_h, hc_depth, hc_k) = {
+            let hc = head.config();
+            (hc.d_embed, hc.d_h, hc.depth, hc.k)
+        };
+        let (vocab, dim) = (m.cfg.n_vocab, m.cfg.n_embd);
+        anyhow::ensure!(hc_d_embed == dim,
+            "--spec-head {}: config d_embed {} does not match model embedding width {dim}", head_path.display(), hc_d_embed);
+        anyhow::ensure!(hc_d_h == dim,
+            "--spec-head {}: config d_h {} does not match model hidden width {dim}", head_path.display(), hc_d_h);
+        anyhow::ensure!(hc_depth > 0 && hc_k > 0, "--spec-head: depth/K must be positive");
+        if let Some(v) = head.metadata().get("vocab_size").and_then(|s| s.trim().parse::<usize>().ok())
+            .or_else(|| head.config().extra.get("vocab_size").and_then(|v| v.as_u64()).map(|n| n as usize))
+        {
+            anyhow::ensure!(v == vocab, "--spec-head: declared vocab_size {v} does not match model vocabulary {vocab}");
+        }
+        let embedding = m.solospec_embedding()?;
+        let expected_sha = expected_head_embedding_sha(&head);
+        crate::solospec::check_embedding_bf16(&embedding.bytes, crate::solospec::SafeDtype::BF16, &[vocab, dim], vocab, dim, expected_sha.as_deref())
+            .map_err(|e| anyhow::anyhow!("SoloSpec LiteTree embedding validation failed: {e}"))?;
+        let scorer = crate::solospec::LiteTreeScorer::from_head_and_embedding_bf16(&head, &embedding.bytes, &[vocab, dim], expected_sha.as_deref())
+            .map_err(|e| anyhow::anyhow!("SoloSpec LiteTree scorer failed: {e}"))?;
+        let draft = m.bind_draft_lora(&adapter)
+            .map_err(|e| anyhow::anyhow!("--spec-adapter {}: {e:#}", adapter_path.display()))?;
+        if tree_cfg.klsb_exact {
+            m.check_solospec_klsb_exact()?;
+        }
+        let gguf_mask = m.w.g.meta.get("tokenizer.ggml.mask_token_id")
+            .or_else(|| m.w.g.meta.get(&format!("{}.mask_token_id", m.cfg.arch)))
+            .and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
+        let head_mask = head.config().extra.get("mask_token_id").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok())
+            .or_else(|| head.metadata().get("mask_token_id").and_then(|s| s.trim().parse::<u32>().ok()));
+        let mask_token = match tree_cfg.mask_token.or(gguf_mask).or(head_mask) {
+            Some(v) => v,
+            None if vocab == crate::solospec::QWEN38_VOCAB_SIZE && dim == crate::solospec::QWEN38_D_EMBED => crate::solospec::QWEN38_MASK_TOKEN,
+            None => anyhow::bail!(
+                "SoloSpec draft lane requires --spec-mask-token: model {} has no tokenizer.ggml.mask_token_id / {}.mask_token_id metadata and head has no mask_token_id",
+                m.cfg.arch, m.cfg.arch),
+        };
+        anyhow::ensure!((mask_token as usize) < vocab,
+            "SoloSpec mask token {mask_token} is outside the model vocabulary ({vocab})");
+        Ok(SoloSpecRuntime {
+            draft, head, scorer, embedding, mask_token,
+            carry_topk: tree_cfg.carry_topk,
+            depth: hc_depth,
+            k: hc_k,
+            tree_width: tree_cfg.width,
+        })
+    }
+
+    /// Run the draft lane, score its hidden/candidate rows with the CPU LiteTree scorer, build the best-first
+    /// SoloSpecTree and convert it to a root-inclusive verification layout clamped to `capacity_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_tree_layout(
+        &self,
+        m: &Model<'_>,
+        base: &State,
+        root: u32,
+        capacity_rows: usize,
+        max_draft: usize,
+        tree_cfg: &crate::cpu_tree::TreeRuntimeConfig,
+        eos: &[u32],
+        carry: Option<&SoloSpecCarryState>,
+        stats: &mut crate::cpu_tree::TreeStats,
+    ) -> anyhow::Result<Option<crate::spec_tree::TreeVerificationLayout>> {
+        let rows = tree_cfg.effective_rows(capacity_rows, max_draft);
+        if rows <= 1 || max_draft == 0 || capacity_rows <= 1 { return Ok(None); }
+        let run_depth = self.depth.min(rows.saturating_sub(1)).max(1);
+        let width = run_depth;
+        // Masked draft rows 1..width receive soft verifier carry embeddings where available, else mask embed.
+        let mut masked = Vec::with_capacity(width.saturating_sub(1));
+        let mut carry_hits = 0usize;
+        if width > 1 {
+            if let Some(c) = carry {
+                let (rows_emb, hits) = c.masked_embeddings(&self.embedding.values, self.embedding.vocab, self.embedding.dim, self.mask_token, width - 1)?;
+                carry_hits = hits;
+                for e in rows_emb {
+                    masked.push(e.unwrap_or_else(|| m.embed(self.mask_token)));
+                }
+            } else {
+                for _ in 1..width { masked.push(m.embed(self.mask_token)); }
+            }
+        }
+        stats.solo_draft_calls = stats.solo_draft_calls.saturating_add(1);
+        stats.solo_carry_hits = stats.solo_carry_hits.saturating_add(carry_hits as u64);
+        let out = m.draft_block_forward(Some(&self.draft), base, root, width,
+            if width > 1 { Some(&masked) } else { None }, self.mask_token)?;
+        let vocab = self.embedding.vocab;
+        let d_h = self.head.config().d_h;
+        let mut ids = vec![self.mask_token; self.depth.saturating_mul(self.k)];
+        let mut lp = vec![0.0f32; self.depth.saturating_mul(self.k)];
+        let mut hidden_flat = vec![0.0f32; self.depth.saturating_mul(d_h)];
+        for j in 0..run_depth {
+            let logits = &out.logits[j];
+            anyhow::ensure!(logits.len() == vocab, "SoloSpec draft logits width {} does not match vocabulary {vocab}", logits.len());
+            anyhow::ensure!(out.hidden[j].len() == d_h, "SoloSpec draft hidden width {} does not match head d_h {d_h}", out.hidden[j].len());
+            hidden_flat[j * d_h..(j + 1) * d_h].copy_from_slice(&out.hidden[j]);
+            let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            anyhow::ensure!(max.is_finite(), "SoloSpec draft logits are non-finite");
+            let sum: f32 = logits.iter().map(|&v| (v - max).exp()).sum();
+            anyhow::ensure!(sum.is_finite() && sum > 0.0, "SoloSpec draft logsumexp is non-finite");
+            let lse = max + sum.ln();
+            let mut order: Vec<usize> = (0..vocab)
+                .filter(|&t| logits[t].is_finite() && t as u32 != self.mask_token && !eos.contains(&(t as u32)))
+                .collect();
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+            anyhow::ensure!(order.len() >= self.k,
+                "SoloSpec draft candidate selection: only {} non-EOS/non-mask tokens available, head K is {} (vocab {vocab})",
+                order.len(), self.k);
+            for rank in 0..self.k {
+                let token = order[rank] as u32;
+                ids[j * self.k + rank] = token;
+                lp[j * self.k + rank] = logits[token as usize] - lse;
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let scores = self.scorer.scores(&ids, &lp, root, &hidden_flat)
+            .map_err(|e| anyhow::anyhow!("SoloSpec LiteTree scorer failed: {e}"))?;
+        let scorer_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        stats.solo_scorer_us = stats.solo_scorer_us.saturating_add(scorer_us);
+        let build_cfg = crate::solospec::TreeBuildConfig::new(self.depth, self.k, rows);
+        let tree = crate::solospec::build_best_first_tree(&ids, scores.as_slice(), root, run_depth, build_cfg, self.mask_token)
+            .map_err(|e| anyhow::anyhow!("SoloSpec best-first tree failed: {e}"))?;
+        let layout = tree.to_layout(1, crate::spec_tree::DraftSourceKind::Small, 0, capacity_rows)
+            .map_err(|e| anyhow::anyhow!("SoloSpec tree layout failed: {e}"))?;
+        if layout.len() <= 1 { return Ok(None); }
+        Ok(Some(layout))
+    }
+}
+
 pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
     use crate::quant::GgmlType;
     use crate::weights::Tensor;
@@ -3128,7 +4589,7 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::make_qwen3;
 
@@ -4251,6 +5712,16 @@ mod tests {
             p.extend(vs.iter().map(|&v| u8::from(v)));
             self.kv(k, 9, &p);
         }
+        fn raw_t(&mut self, name: &str, dims: &[u64], ty: u32, data: &[u8]) {
+            w_str(&mut self.hdr, name);
+            self.hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { self.hdr.extend(d.to_le_bytes()); }
+            self.hdr.extend(ty.to_le_bytes());
+            self.hdr.extend((self.body.len() as u64).to_le_bytes());
+            self.body.extend_from_slice(data);
+            self.n_tensors += 1;
+            while self.body.len() % 32 != 0 { self.body.push(0); }
+        }
         fn t(&mut self, name: &str, dims: &[u64], scale: f32) {
             w_str(&mut self.hdr, name);
             self.hdr.extend((dims.len() as u32).to_le_bytes());
@@ -4282,8 +5753,14 @@ mod tests {
 
     /// Tiny qwen4exp: 4 layers (Delta, Attn, Delta, Attn), 2 PLE layers (1 and 2, one Attn and one Delta),
     /// hyper-connections hc_n=2, a QSA indexer on the attention layers, and mhc_streams metadata > 0.
-    fn make_qwen4exp_fixture(path: &Path) {
+    pub(crate) fn make_qwen4exp_fixture(path: &Path) {
         make_qwen4exp_ple_fixture(path, 4, 2, 2, &[true, false, true, false], &[1, 2]);
+    }
+
+    /// Tiny qwen4exp with routed experts (GPU PLE path requires hyper-connections with MoE layers).
+    pub(crate) fn make_qwen4exp_gpu_fixture(path: &Path) {
+        make_qwen4exp_ple_fixture_opts(path, 4, 2, 2, &[true, false, true, false], &[1, 2],
+            PleFixtureOpts { moe: true, ..Default::default() });
     }
 
     #[derive(Default)]
@@ -4295,6 +5772,8 @@ mod tests {
         tokenizer: bool,
         stored_map: Option<Vec<u64>>,
         real_file_type: bool,
+        moe: bool,
+        ple_q4: bool,
     }
 
     fn make_qwen4exp_ple_fixture(path: &Path, n_layer: usize, hc_n: usize, mhc_streams: usize, recurrent: &[bool], ple_layers: &[usize]) {
@@ -4307,6 +5786,7 @@ mod tests {
     ) {
         let d = 64 * hc_n;
         let du = d as u64;
+        let hc_rank = if opts.moe { 64u64 } else { 8u64 };
         let mut f = Fx::new("qwen4exp");
         if opts.real_file_type { f.u32("general.file_type", 15); }
         f.u32("qwen4exp.block_count", n_layer as u32);
@@ -4317,13 +5797,16 @@ mod tests {
         f.u32("qwen4exp.attention.key_length", 64);
         f.f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
         f.arr_bool("qwen4exp.attention.recurrent_layers", recurrent);
-        f.u32("qwen4exp.ssm.inner_size", 8);
-        f.u32("qwen4exp.ssm.state_size", 4);
-        f.u32("qwen4exp.ssm.group_count", 1);
-        f.u32("qwen4exp.ssm.time_step_rank", 2);
+        let (ssm_inner, ssm_state, ssm_group, ssm_rank): (u64, u64, u64, u64) = if opts.moe { (128, 32, 1, 2) } else { (8, 4, 1, 2) };
+        let ssm_channels = (ssm_inner + 2 * ssm_group * ssm_state) as usize;
+        let ssm_dv = (ssm_inner / ssm_rank) as usize;
+        f.u32("qwen4exp.ssm.inner_size", ssm_inner as u32);
+        f.u32("qwen4exp.ssm.state_size", ssm_state as u32);
+        f.u32("qwen4exp.ssm.group_count", ssm_group as u32);
+        f.u32("qwen4exp.ssm.time_step_rank", ssm_rank as u32);
         f.u32("qwen4exp.ssm.conv_kernel", 3);
         f.u32("qwen4exp.hyper_connection.count", hc_n as u32);
-        f.u32("qwen4exp.hyper_connection.low_rank", 8);
+        f.u32("qwen4exp.hyper_connection.low_rank", hc_rank as u32);
         f.u32("qwen4exp.mhc.streams", mhc_streams as u32);
         f.u32("qwen4exp.embedding_length_per_layer_input", 32);
         f.arr_u64("qwen4exp.ple.layer_multipliers", &[3, 5, 7]);
@@ -4335,6 +5818,11 @@ mod tests {
         f.u32("qwen4exp.ple.heads_per_ngram", 1);
         f.u32("qwen4exp.ple.ngram_size", 3);
         f.u32("qwen4exp.ple.conv_kernel", 4);
+        if opts.moe {
+            f.u32("qwen4exp.expert_count", 2);
+            f.u32("qwen4exp.expert_used_count", 1);
+            f.u32("qwen4exp.expert_feed_forward_length", 64);
+        }
         if let Some(size) = opts.compressed_vocab_size { f.u32("qwen4exp.engram_compressed_vocab_size", size); }
         if let Some(map) = &opts.stored_map { f.arr_u64("engram.token_map", map); }
         if opts.tokenizer {
@@ -4346,21 +5834,40 @@ mod tests {
             f.arr_u64("tokenizer.ggml.token_type", &[1; 8]);
             f.u32("tokenizer.ggml.eos_token_id", 0);
         }
-        f.u32("qwen4exp.attention.indexer.head_count", 2);
-        f.u32("qwen4exp.attention.indexer.key_length", 64);
-        f.u32("qwen4exp.attention.indexer.top_k", 8);
+        if !opts.moe {
+            f.u32("qwen4exp.attention.indexer.head_count", 2);
+            f.u32("qwen4exp.attention.indexer.key_length", 64);
+            f.u32("qwen4exp.attention.indexer.top_k", 8);
+        }
         f.t("token_embd.weight", &[64, 8], 0.02);
         f.t("output_norm.weight", &[64], 0.0);
         f.t("output.weight", &[64, 8], 0.02);
-        f.t("per_layer_token_embd.weight", &[32, opts.rows.unwrap_or(16)], 0.02);
+        let ple_rows = opts.rows.unwrap_or(16);
+        if opts.ple_q4 {
+            // Q4_0 PLE table (cols 32 = one 18-byte block a row) with deterministic bytes, for KLSB sidecar tests.
+            let mut raw = vec![0u8; ple_rows as usize * 18];
+            let mut seed = 0x1234_5678u64;
+            for r in 0..ple_rows as usize {
+                let off = r * 18;
+                let d = 0.01f32 + 0.002 * (r % 5) as f32;
+                raw[off..off + 2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+                for i in 0..16 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    raw[off + 2 + i] = ((seed >> 33) & 0xff) as u8;
+                }
+            }
+            f.raw_t("per_layer_token_embd.weight", &[32, ple_rows], 2, &raw);
+        } else {
+            f.t("per_layer_token_embd.weight", &[32, ple_rows], 0.02);
+        }
         f.t("output_hc_norm.weight", &[du], 0.0);
-        f.t("output_hc_down.weight", &[du, 8], 0.01);
-        f.t("output_hc_up.weight", &[8, du], 0.01);
+        f.t("output_hc_down.weight", &[du, hc_rank], 0.01);
+        f.t("output_hc_up.weight", &[hc_rank, du], 0.01);
         for il in 0..n_layer {
             for half in ["attn", "ffn"] {
                 f.t(&format!("blk.{il}.hc_{half}_norm.weight"), &[du], 0.0);
-                f.t(&format!("blk.{il}.hc_{half}_down.weight"), &[du, 8], 0.01);
-                f.t(&format!("blk.{il}.hc_{half}_up.weight"), &[8, du], 0.01);
+                f.t(&format!("blk.{il}.hc_{half}_down.weight"), &[du, hc_rank], 0.01);
+                f.t(&format!("blk.{il}.hc_{half}_up.weight"), &[hc_rank, du], 0.01);
                 f.t(&format!("blk.{il}.hc_{half}_inject.weight"), &[du, hc_n as u64], 0.01);
             }
             if ple_layers.contains(&il) {
@@ -4372,15 +5879,15 @@ mod tests {
                 f.t(&format!("blk.{il}.ple_conv1d.weight"), &[4, du], 0.01);
             }
             if recurrent[il] {
-                f.t(&format!("blk.{il}.attn_qkv.weight"), &[64, 16], 0.01);
-                f.t(&format!("blk.{il}.attn_gate.weight"), &[64, 8], 0.01);
-                f.t(&format!("blk.{il}.ssm_beta.weight"), &[64, 2], 0.01);
-                f.t(&format!("blk.{il}.ssm_alpha.weight"), &[64, 2], 0.01);
-                f.t(&format!("blk.{il}.ssm_dt.bias"), &[2], 0.01);
-                f.t(&format!("blk.{il}.ssm_a"), &[2], 0.01);
-                f.t(&format!("blk.{il}.ssm_conv1d.weight"), &[3, 16], 0.01);
-                f.t(&format!("blk.{il}.ssm_norm.weight"), &[4], 0.0);
-                f.t(&format!("blk.{il}.ssm_out.weight"), &[8, 64], 0.01);
+                f.t(&format!("blk.{il}.attn_qkv.weight"), &[64, ssm_channels as u64], 0.01);
+                f.t(&format!("blk.{il}.attn_gate.weight"), &[64, ssm_inner], 0.01);
+                f.t(&format!("blk.{il}.ssm_beta.weight"), &[64, ssm_rank], 0.01);
+                f.t(&format!("blk.{il}.ssm_alpha.weight"), &[64, ssm_rank], 0.01);
+                f.t(&format!("blk.{il}.ssm_dt.bias"), &[ssm_rank], 0.01);
+                f.t(&format!("blk.{il}.ssm_a"), &[ssm_rank], 0.01);
+                f.t(&format!("blk.{il}.ssm_conv1d.weight"), &[3, ssm_channels as u64], 0.01);
+                f.t(&format!("blk.{il}.ssm_norm.weight"), &[ssm_dv as u64], 0.0);
+                f.t(&format!("blk.{il}.ssm_out.weight"), &[ssm_inner, 64], 0.01);
             } else {
                 f.t(&format!("blk.{il}.attn_q_norm.weight"), &[64], 0.0);
                 f.t(&format!("blk.{il}.attn_k_norm.weight"), &[64], 0.0);
@@ -4388,14 +5895,23 @@ mod tests {
                 f.t(&format!("blk.{il}.attn_k.weight"), &[64, 64], 0.01);
                 f.t(&format!("blk.{il}.attn_v.weight"), &[64, 64], 0.01);
                 f.t(&format!("blk.{il}.attn_output.weight"), &[64, 64], 0.01);
-                f.t(&format!("blk.{il}.indexer.k_proj.weight"), &[64, 64], 0.01);
-                f.t(&format!("blk.{il}.indexer.q_proj.weight"), &[64, 128], 0.01);
-                f.t(&format!("blk.{il}.indexer.k_norm.weight"), &[64], 0.0);
-                f.t(&format!("blk.{il}.indexer.q_norm.weight"), &[64], 0.0);
+                if !opts.moe {
+                    f.t(&format!("blk.{il}.indexer.k_proj.weight"), &[64, 64], 0.01);
+                    f.t(&format!("blk.{il}.indexer.q_proj.weight"), &[64, 128], 0.01);
+                    f.t(&format!("blk.{il}.indexer.k_norm.weight"), &[64], 0.0);
+                    f.t(&format!("blk.{il}.indexer.q_norm.weight"), &[64], 0.0);
+                }
             }
-            f.t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64], 0.01);
-            f.t(&format!("blk.{il}.ffn_up.weight"), &[64, 64], 0.01);
-            f.t(&format!("blk.{il}.ffn_down.weight"), &[64, 64], 0.01);
+            if opts.moe {
+                f.t(&format!("blk.{il}.ffn_gate_inp.weight"), &[64, 2], 0.01);
+                f.t(&format!("blk.{il}.ffn_gate_exps.weight"), &[64, 64, 2], 0.01);
+                f.t(&format!("blk.{il}.ffn_up_exps.weight"), &[64, 64, 2], 0.01);
+                f.t(&format!("blk.{il}.ffn_down_exps.weight"), &[64, 64, 2], 0.01);
+            } else {
+                f.t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64], 0.01);
+                f.t(&format!("blk.{il}.ffn_up.weight"), &[64, 64], 0.01);
+                f.t(&format!("blk.{il}.ffn_down.weight"), &[64, 64], 0.01);
+            }
         }
         f.write(path);
     }
@@ -4447,6 +5963,222 @@ mod tests {
             (LayerState::Attn { k, v, ik }, LayerState::Attn { k: k2, v: v2, ik: ik2 }) => same_f32_bits(k, k2) && same_f32_bits(v, v2) && same_f32_bits(ik, ik2),
             _ => false,
         })
+    }
+
+    fn tree_layout_for_paths(
+        root_token: u32,
+        paths: &[&[u32]],
+        rows: usize,
+    ) -> crate::spec_tree::TreeVerificationLayout {
+        use crate::spec_tree::{DraftSourceKind, DraftTree, TreeVerificationLayout, ROOT};
+        let mut tree = DraftTree::new();
+        let mut seen = HashMap::<Vec<u32>, u32>::new();
+        seen.insert(Vec::new(), ROOT);
+        for path in paths {
+            let mut prefix = Vec::new();
+            for &token in *path {
+                let parent = *seen.get(&prefix).expect("parent path inserted");
+                if let Some(child) = tree.child_by_token(parent, token) {
+                    prefix.push(token);
+                    seen.insert(prefix.clone(), child);
+                    continue;
+                }
+                let child = tree
+                    .add_child(parent, token, 1.0, 1, DraftSourceKind::Small, 0)
+                    .expect("add tree child");
+                prefix.push(token);
+                seen.insert(prefix.clone(), child);
+            }
+        }
+        TreeVerificationLayout::from_tree(&tree, root_token, rows).expect("tree layout")
+    }
+
+    #[test]
+    fn tree_greedy_verification_matches_sequential_and_self_test() {
+        let dir = std::env::temp_dir().join(format!("strata-tree-greedy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qwen3.gguf");
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let prompt = [1u32, 2, 3, 4];
+        let mut st = State::new(&m.cfg);
+        let mut logits = Vec::new();
+        for &t in &prompt {
+            logits = m.step(&mut st, t);
+        }
+        let root_token = ops::argmax(&logits) as u32;
+        let mut seq = State::new(&m.cfg);
+        for &t in &prompt {
+            let _ = m.step(&mut seq, t);
+        }
+        let g1 = ops::argmax(&m.step(&mut seq, root_token)) as u32;
+        let g2 = ops::argmax(&m.step(&mut seq, g1)) as u32;
+        let g3 = ops::argmax(&m.step(&mut seq, g2)) as u32;
+        let wrong_root = (0..m.cfg.n_vocab as u32).find(|&t| t != g1).unwrap();
+        let wrong_mid = (0..m.cfg.n_vocab as u32).find(|&t| t != g2).unwrap();
+        let layout = tree_layout_for_paths(root_token, &[&[g1, g2], &[wrong_root], &[g1, wrong_mid]], 16);
+        let snap = st.snapshot_recurrent();
+        let start = st.pos;
+        let (verified, row_logits) = m.tree_verify_greedy(&mut st, &snap, start, &layout).unwrap();
+        assert_eq!(verified.accepted_tokens, vec![g1, g2]);
+        assert_eq!(verified.next_token, g3);
+        assert_eq!(row_logits.len(), layout.len());
+        for row in layout.live_rows() {
+            assert!(!row_logits[row].is_empty());
+        }
+        let report = m.tree_verify_self_test(&mut st, &layout).unwrap();
+        assert_eq!(report.rows_checked, layout.live_count());
+        assert!(report.logits_bitwise_equal, "tree row logits differ from sequential replay");
+        assert_eq!(report.max_abs_diff, 0.0);
+        assert_eq!(report.greedy_tree_tokens, vec![g1, g2, g3]);
+        assert_eq!(report.greedy_sequential_tokens, vec![g1, g2, g3]);
+        assert!(report.greedy_match);
+        let mut want = State::new(&m.cfg);
+        for &t in &prompt {
+            let _ = m.step(&mut want, t);
+        }
+        assert!(same_state_bits(&st, &want), "tree verification did not restore prefix state");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_forced_root_middle_leaf_mismatches() {
+        let dir = std::env::temp_dir().join(format!("strata-tree-mismatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qwen3.gguf");
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let prompt = [1u32, 2, 3];
+        let mut st = State::new(&m.cfg);
+        let mut logits = Vec::new();
+        for &t in &prompt {
+            logits = m.step(&mut st, t);
+        }
+        let root_token = ops::argmax(&logits) as u32;
+        let mut seq = State::new(&m.cfg);
+        for &t in &prompt {
+            let _ = m.step(&mut seq, t);
+        }
+        let g1 = ops::argmax(&m.step(&mut seq, root_token)) as u32;
+        let g2 = ops::argmax(&m.step(&mut seq, g1)) as u32;
+        let g3 = ops::argmax(&m.step(&mut seq, g2)) as u32;
+        let wrong_root = (0..m.cfg.n_vocab as u32).find(|&t| t != g1).unwrap();
+        let wrong_mid = (0..m.cfg.n_vocab as u32).find(|&t| t != g2).unwrap();
+        let wrong_leaf = (0..m.cfg.n_vocab as u32).find(|&t| t != g3).unwrap();
+        let snap = st.snapshot_recurrent();
+        let start = st.pos;
+
+        // Root mismatch: the root child is not the target argmax.
+        let root_layout = tree_layout_for_paths(root_token, &[&[wrong_root]], 8);
+        let (v, _) = m.tree_verify_greedy(&mut st, &snap, start, &root_layout).unwrap();
+        assert!(v.accepted_tokens.is_empty());
+        assert_eq!(v.next_token, g1);
+
+        // Middle mismatch: the first child matches, its child does not.
+        let mid_layout = tree_layout_for_paths(root_token, &[&[g1, wrong_mid]], 8);
+        let (v, _) = m.tree_verify_greedy(&mut st, &snap, start, &mid_layout).unwrap();
+        assert_eq!(v.accepted_tokens, vec![g1]);
+        assert_eq!(v.next_token, g2);
+
+        // Leaf mismatch / bonus at the last matched row.
+        let leaf_layout = tree_layout_for_paths(root_token, &[&[g1, g2, wrong_leaf]], 8);
+        let (v, _) = m.tree_verify_greedy(&mut st, &snap, start, &leaf_layout).unwrap();
+        assert_eq!(v.accepted_tokens, vec![g1, g2]);
+        assert_eq!(v.next_token, g3);
+
+        // A chain ending at a leaf still emits the target bonus token once.
+        let chain_layout = tree_layout_for_paths(root_token, &[&[g1, g2]], 8);
+        let (v, _) = m.tree_verify_greedy(&mut st, &snap, start, &chain_layout).unwrap();
+        assert_eq!(v.accepted_tokens, vec![g1, g2]);
+        assert_eq!(v.next_token, g3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_path_commit_matches_sequential_for_attention_hybrid_ple() {
+        let dir = std::env::temp_dir().join(format!("strata-tree-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [("qwen3.gguf", 0), ("qwen4exp.gguf", 1), ("mhc.gguf", 2)];
+        for (name, kind) in paths {
+            let path = dir.join(name);
+            match kind {
+                0 => make_qwen3(&path, 0),
+                1 => make_qwen4exp_fixture(&path),
+                _ => make_mhc_fixture(&path),
+            }
+            let g = Gguf::open(&path).unwrap();
+            let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+            let prompt = [1u32, 2, 3, 2];
+            let mut probe = State::new(&m.cfg);
+            let mut logits = Vec::new();
+            for &t in &prompt {
+                logits = m.step(&mut probe, t);
+            }
+            let root_token = ops::argmax(&logits) as u32;
+            let d1 = ops::argmax(&m.step(&mut probe, root_token)) as u32;
+            let d2 = ops::argmax(&m.step(&mut probe, d1)) as u32;
+            let layout = tree_layout_for_paths(root_token, &[&[d1, d2]], 8);
+            let rows = tree_layout_rows_for_tokens(&layout, &[d1, d2]).unwrap();
+            for keep in [0usize, 1, 2] {
+                let mut st_commit = State::new(&m.cfg);
+                for &t in &prompt {
+                    let _ = m.step(&mut st_commit, t);
+                }
+                let snap = st_commit.snapshot_recurrent();
+                let start = st_commit.pos;
+                let committed = m
+                    .tree_commit_layout_rows(&mut st_commit, &snap, start, &layout, &rows[..keep])
+                    .unwrap();
+                let mut expected = vec![root_token, d1, d2];
+                expected.truncate(keep + 1);
+                assert_eq!(committed, expected, "{name}: committed path tokens");
+                let mut want = State::new(&m.cfg);
+                for &t in prompt.iter().chain(expected.iter()) {
+                    let _ = m.step(&mut want, t);
+                }
+                assert!(same_state_bits(&want, &st_commit), "{name}: commit keep={keep} state differs");
+                let a = m.step(&mut st_commit, 7);
+                let b = m.step(&mut want, 7);
+                assert!(same_f32_bits(&a, &b), "{name}: next logits after commit differ keep={keep}");
+            }
+            let mut st_v = State::new(&m.cfg);
+            for &t in &prompt {
+                let _ = m.step(&mut st_v, t);
+            }
+            let snap = st_v.snapshot_recurrent();
+            let start = st_v.pos;
+            let _ = m.tree_layout_logits(&mut st_v, &snap, start, &layout).unwrap();
+            let mut want = State::new(&m.cfg);
+            for &t in &prompt {
+                let _ = m.step(&mut want, t);
+            }
+            assert!(same_state_bits(&want, &st_v), "{name}: tree logits left state off prefix");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_eos_and_cap_helpers_truncate_path_and_count_bonus_once() {
+        use crate::cpu_tree::tree_step_emission;
+        let e = tree_step_emission(1, &[2, 3, 4], 9, &[3], 8);
+        assert_eq!(e.path, vec![1, 2, 3]);
+        assert_eq!(e.accepted_drafts, 2);
+        assert_eq!(e.bonus, None);
+        assert!(e.stopped_on_eos);
+        let e = tree_step_emission(1, &[2, 3, 4], 9, &[], 2);
+        assert_eq!(e.path, vec![1, 2, 3]);
+        assert_eq!(e.accepted_drafts, 2);
+        assert_eq!(e.bonus, Some(9));
+        assert!(!e.stopped_on_eos);
+        let e = tree_step_emission(1, &[], 9, &[9], 4);
+        assert_eq!(e.path, vec![1]);
+        assert_eq!(e.accepted_drafts, 0);
+        assert_eq!(e.bonus, Some(9));
     }
 
     #[test]
@@ -4996,6 +6728,302 @@ mod tests {
         let mut after = State::new(&m.cfg);
         let got = m.step(&mut after, 3);
         for (x, y) in want.iter().zip(&got) { assert_eq!(x.to_bits(), y.to_bits(), "MPHF guard changed logits"); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FakePinned { data: Vec<u8>, drops: std::sync::Arc<AtomicUsize> }
+    impl crate::backend::PinnedHost for FakePinned {
+        fn len(&self) -> usize { self.data.len() }
+        fn as_slice(&self) -> &[u8] { &self.data }
+        fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.data }
+        fn device_addr(&self) -> u64 { self.data.as_ptr() as u64 }
+    }
+    impl Drop for FakePinned {
+        fn drop(&mut self) { self.drops.fetch_add(1, Ordering::Relaxed); }
+    }
+    struct FakeOffload {
+        limit: usize,
+        fail: bool,
+        allocs: AtomicUsize,
+        drops: std::sync::Arc<AtomicUsize>,
+        fenced: std::sync::Arc<AtomicUsize>,
+        synced: std::sync::Arc<AtomicUsize>,
+    }
+    impl crate::backend::PleOffload for FakeOffload {
+        fn alloc_pinned(&self, bytes: usize) -> anyhow::Result<Option<Box<dyn crate::backend::PinnedHost>>> {
+            self.allocs.fetch_add(1, Ordering::Relaxed);
+            if self.fail || bytes > self.limit { return Ok(None); }
+            Ok(Some(Box::new(FakePinned { data: vec![0u8; bytes], drops: self.drops.clone() })))
+        }
+        fn fence_host_write(&self) { self.fenced.fetch_add(1, Ordering::Relaxed); }
+        fn sync(&self) -> anyhow::Result<()> { self.synced.fetch_add(1, Ordering::Relaxed); Ok(()) }
+    }
+    fn fake_offload(limit: usize, fail: bool) -> (std::sync::Arc<FakeOffload>, std::sync::Arc<AtomicUsizeST>) {
+        let drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let fenced = std::sync::Arc::new(AtomicUsize::new(0));
+        let synced = std::sync::Arc::new(AtomicUsize::new(0));
+        (std::sync::Arc::new(FakeOffload { limit, fail, allocs: AtomicUsize::new(0), drops: drops.clone(), fenced, synced }), drops)
+    }
+    type AtomicUsizeST = AtomicUsize;
+
+    #[test]
+    fn qwen4exp_ple_pinned_cache_fallback_limits_and_exact_parity() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pin.gguf");
+        make_qwen4exp_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let d = 32usize;
+        let row = d * 4;
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 1];
+
+        let mut base = Model::load(&g).unwrap();
+        base.set_engram_diagnostics(false);
+        base.set_ple_prefetch(false);
+        base.set_ple_cache_bytes(0);
+        base.set_ple_pin_bytes(0);
+        let mut base_emb = Vec::new();
+        let mut base_prev = [-1i64, -1];
+        for &t in &tokens { base_emb.extend(base.ple_embed(&mut base_prev, t)); }
+        let mut st_base = State::new(&base.cfg);
+        let base_logits = base.prefill(&mut st_base, &tokens, &mut |_| {});
+
+        // No backend hook: pinned tier unavailable, ordinary host cache still serves exact rows.
+        let mut m = Model::load(&g).unwrap();
+        m.set_engram_diagnostics(false);
+        m.set_ple_prefetch(false);
+        m.set_ple_cache_bytes(4 * row);
+        m.set_ple_pin_bytes(4 * row);
+        assert!(!m.ple_pin_available());
+        assert!(!m.ple_pin_stats().configured && !m.ple_pin_stats().available);
+        let mut m_prev = [-1i64, -1];
+        let mut m_emb = Vec::new();
+        for &t in &tokens { m_emb.extend(m.ple_embed(&mut m_prev, t)); }
+        for (x, y) in base_emb.iter().zip(&m_emb) { assert_eq!(x.to_bits(), y.to_bits(), "fallback host cache changed bits"); }
+
+        // Allocation failure falls back cleanly and records unavailability.
+        let (off_fail, _drops_fail) = fake_offload(usize::MAX, true);
+        m.configure_ple_offload(off_fail.clone());
+        assert_eq!(off_fail.allocs.load(Ordering::Relaxed), 1);
+        assert!(!m.ple_pin_available());
+        let sp = m.ple_pin_stats();
+        assert!(sp.configured && !sp.available && sp.capacity_rows == 0);
+        let mut m_prev2 = [-1i64, -1];
+        let mut m_emb2 = Vec::new();
+        for &t in &tokens { m_emb2.extend(m.ple_embed(&mut m_prev2, t)); }
+        for (x, y) in base_emb.iter().zip(&m_emb2) { assert_eq!(x.to_bits(), y.to_bits(), "failed pin fallback changed bits"); }
+
+        // Allocation limit smaller than the requested budget: capacity is clamped by the backend limit? A backend
+        // returning None on any failure falls back; a budget below one row simply never allocates.
+        let mut m_small = Model::load(&g).unwrap();
+        m_small.set_engram_diagnostics(false);
+        m_small.set_ple_prefetch(false);
+        m_small.set_ple_cache_bytes(0);
+        m_small.set_ple_pin_bytes(row / 2);
+        let (off_small, _drops_small) = fake_offload(usize::MAX, false);
+        assert!(!m_small.configure_ple_offload(off_small.clone()));
+        assert_eq!(off_small.allocs.load(Ordering::Relaxed), 0, "a sub-row budget must not allocate a slab");
+        assert!(!m_small.ple_pin_available());
+        let mut prev_small = base_prev;
+        for &t in &tokens {
+            let got = m_small.ple_embed(&mut prev_small, t);
+            assert_eq!(got.len(), base.cfg.n_embd);
+        }
+
+        // Active pinned tier with host cache disabled: exact bits through pinned inserts/evictions, cleanup on
+        // resize to zero releases the slab.
+        let mut m_pin = Model::load(&g).unwrap();
+        m_pin.set_engram_diagnostics(false);
+        m_pin.set_ple_prefetch(false);
+        m_pin.set_ple_cache_bytes(0);
+        m_pin.set_ple_pin_bytes(2 * row);
+        let (off, drops) = fake_offload(usize::MAX, false);
+        assert!(m_pin.configure_ple_offload(off.clone()));
+        let s0 = m_pin.ple_pin_stats();
+        assert!(s0.available && s0.capacity_rows == 2 && s0.capacity_bytes == 2 * row);
+        assert_eq!(s0.resident_rows, 0);
+        // Prefetch hint feeds pinned tiles (capacity 2 rows, one token's two heads fit) and never changes outputs.
+        let pref = m_pin.prefetch_ple_tokens([-1, -1], &[1]);
+        assert_eq!(pref, 2);
+        let sp = m_pin.ple_pin_stats();
+        assert_eq!(sp.resident_rows, 2);
+        assert!(sp.prefetch_inserted >= 2);
+        let mut pin_prev = [-1i64, -1];
+        let mut pin_emb = Vec::new();
+        for &t in &tokens { pin_emb.extend(m_pin.ple_embed(&mut pin_prev, t)); }
+        for (x, y) in base_emb.iter().zip(&pin_emb) { assert_eq!(x.to_bits(), y.to_bits(), "pinned path changed PLE bits"); }
+        let s1 = m_pin.ple_pin_stats();
+        assert_eq!(s1.resident_rows, 2);
+        assert!(s1.inserts > 0 && s1.evictions > 0 && s1.misses > 0, "{s1:?}");
+        assert!(off.fenced.load(Ordering::Relaxed) > 0, "eviction must fence host writes");
+        assert!(m_pin.ple_pin_summary().contains("available=true"));
+        let mut pin_prev2 = [-1i64, -1];
+        let mut pin_emb2 = Vec::new();
+        for &t in &tokens { pin_emb2.extend(m_pin.ple_embed(&mut pin_prev2, t)); }
+        for (x, y) in base_emb.iter().zip(&pin_emb2) { assert_eq!(x.to_bits(), y.to_bits(), "prefetch changed pinned PLE bits"); }
+        let mut st_pin = State::new(&m_pin.cfg);
+        let pin_logits = m_pin.prefill(&mut st_pin, &tokens, &mut |_| {});
+        for (x, y) in base_logits.iter().zip(&pin_logits) { assert_eq!(x.to_bits(), y.to_bits(), "pinned path changed logits"); }
+        // Shrinking to zero drops/unregisters the slab exactly once and falls back to the uncached host path.
+        m_pin.set_ple_pin_bytes(0);
+        assert!(!m_pin.ple_pin_available());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(off.synced.load(Ordering::Relaxed) >= 1);
+        assert_eq!(m_pin.ple_pin_stats().resident_rows, 0);
+        let mut pin_prev3 = [-1i64, -1];
+        let mut pin_emb3 = Vec::new();
+        for &t in &tokens { pin_emb3.extend(m_pin.ple_embed(&mut pin_prev3, t)); }
+        for (x, y) in base_emb.iter().zip(&pin_emb3) { assert_eq!(x.to_bits(), y.to_bits(), "post-cleanup path changed PLE bits"); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_ple_pin_prewarm_and_candidate_hints_are_hint_only() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-prem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prewarm.gguf");
+        make_qwen4exp_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let row = 32 * 4;
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 1, 2, 3];
+        let mut base = Model::load(&g).unwrap();
+        base.set_engram_diagnostics(false);
+        base.set_ple_prefetch(false);
+        base.set_ple_cache_bytes(0);
+        base.set_ple_pin_bytes(0);
+        let mut st_base = State::new(&base.cfg);
+        let base_logits = base.prefill(&mut st_base, &tokens, &mut |_| {});
+        let prev_base = [7i64, 3];
+        let base_rows = base.precompute_ple_rows(prev_base, &tokens);
+        assert_eq!(prev_base, [7, 3], "precompute must not mutate caller prev");
+        assert_eq!(base_rows.len(), tokens.len() * (base.cfg.n_embd / base.cfg.n_embd_ple));
+        let mut manual = [7i64, 3];
+        let mut want_rows = Vec::new();
+        for &t in &tokens { want_rows.extend(base.ple_rows_inner(&mut manual, t, false)); }
+        assert_eq!(base_rows, want_rows);
+        assert_eq!(prev_base, [7, 3], "precompute must not mutate caller prev after calls");
+
+        // Pinned + host caches prefetched and prewarmed from a profile file: identical embeddings/logits.
+        let mut m = Model::load(&g).unwrap();
+        m.set_engram_diagnostics(false);
+        m.set_ple_prefetch(false);
+        m.set_ple_cache_bytes(64 * row);
+        m.set_ple_pin_bytes(64 * row);
+        let (off, _drops) = fake_offload(usize::MAX, false);
+        assert!(m.configure_ple_offload(off));
+        let profile = dir.join("hot.rows");
+        std::fs::write(&profile, "# hot PLE rows\n0 5\n1,3\n2\n2\n999999\n").unwrap();
+        let n = m.prewarm_ple_profile(&profile).unwrap();
+        assert_eq!(n, 3, "three valid unique rows prewarmed");
+        let ps = m.ple_pin_stats();
+        assert_eq!(ps.resident_rows, 3, "{ps:?}");
+        assert!(ps.prefetch_inserted >= 3);
+        // An invalid profile errors without changing outputs; missing/blank profiles return 0.
+        let bad = dir.join("bad.rows");
+        std::fs::write(&bad, "not-a-row\n").unwrap();
+        assert!(m.prewarm_ple_profile(&bad).is_err());
+        assert_eq!(m.prewarm_ple_profile_text("# empty\n\n").unwrap(), 0);
+        assert_eq!(m.prewarm_ple_profile_text("999999 1\n").unwrap(), 0);
+        // Candidate token hints are bounded hints and never mutate PLE history.
+        let prev = [5i64, 2];
+        assert_eq!(prev, [5, 2]);
+        let _ = m.prefetch_ple_tokens(prev, &[1, 2, 3]);
+        let _ = m.prefetch_ple_sequence(prev, &tokens);
+        let _ = m.prefetch_ple_rows(&[0, 1, 2]);
+        let mut st = State::new(&m.cfg);
+        let logits = m.prefill(&mut st, &tokens, &mut |_| {});
+        for (x, y) in base_logits.iter().zip(&logits) { assert_eq!(x.to_bits(), y.to_bits(), "prewarm/prefetch changed logits"); }
+        assert_eq!(st.ple_prev, st_base.ple_prev);
+        let mut prev_m = [-1i64, -1];
+        let mut prev_b = [-1i64, -1];
+        for &t in &tokens {
+            let a = m.ple_embed(&mut prev_m, t);
+            let b = base.ple_embed(&mut prev_b, t);
+            for (x, y) in a.iter().zip(&b) { assert_eq!(x.to_bits(), y.to_bits(), "prewarm/prefetch changed PLE bits"); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4exp_klsb_ple_decoded_row_cache_exact_parity_v2_v4() {
+        let dir = std::env::temp_dir().join(format!("strata-ple-klsb-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (tag, v4) in [("v2", None), ("v4", Some((true, true, Some(4u8)))), ("v4q0", Some((false, false, None)))] {
+            let path = dir.join(format!("ple-{tag}.gguf"));
+            make_qwen4exp_ple_fixture_opts(&path, 4, 2, 2, &[true, false, true, false], &[1, 2],
+                PleFixtureOpts { ple_q4: true, ..Default::default() });
+            let mut g = Gguf::open(&path).unwrap();
+            let kpath = dir.join(format!("ple-{tag}.klsb"));
+            if let Some((bitmap, compact, width)) = v4 {
+                crate::expert_cache::klsb_v4_test::write_klsb_v4_for_q4(&kpath, &g, &["per_layer_token_embd.weight"], bitmap, compact, width);
+            } else {
+                crate::cpu_moe::klsb_test_util::write_klsb_for_q4(&kpath, &g, &["per_layer_token_embd.weight"]);
+            }
+            g.attach_klsb(&kpath).unwrap();
+            let rows = [0u64, 1, 2, 3, 7, 8, 12, 15];
+            let d = 32usize;
+            let row_bytes = d * 4;
+            // Uncached exact reference directly through the KLSB sidecar.
+            let t = g.tensors.get("per_layer_token_embd.weight").unwrap();
+            let raw = g.bytes(t);
+            let mut want = vec![0f32; rows.len() * d];
+            {
+                let m_ref = Model::load(&g).unwrap();
+                let ts = m_ref.w.get("per_layer_token_embd.weight").unwrap();
+                if let Some(ks) = m_ref.klsb_slice(&ts) {
+                    for (i, &r) in rows.iter().enumerate() {
+                        ks.reconstruct_row_f32(r as usize, d, &mut want[i * d..(i + 1) * d]);
+                        if ts.scale != 1.0 { for x in &mut want[i * d..(i + 1) * d] { *x *= ts.scale; } }
+                    }
+                } else {
+                    panic!("{tag}: PLE table did not match the KLSB sidecar");
+                }
+            }
+            let _ = raw;
+
+            let mut base = Model::load(&g).unwrap();
+            base.set_engram_diagnostics(false);
+            base.set_ple_prefetch(false);
+            base.set_ple_cache_bytes(0);
+            base.set_ple_pin_bytes(0);
+            let mut base_out = vec![0f32; rows.len() * d];
+            base.ple_read(&rows, &mut base_out);
+            for (x, y) in want.iter().zip(&base_out) { assert_eq!(x.to_bits(), y.to_bits(), "{tag}: uncached read differs from KLSB reference"); }
+
+            // Host decoded-row cache + pinned exact tile cache: repeat reads hit the decoded cache with identical bits.
+            let mut m = Model::load(&g).unwrap();
+            m.set_engram_diagnostics(false);
+            m.set_ple_prefetch(false);
+            m.set_ple_cache_bytes(4 * row_bytes);
+            m.set_ple_pin_bytes(4 * row_bytes);
+            let (off, _drops) = fake_offload(usize::MAX, false);
+            assert!(m.configure_ple_offload(off));
+            let mut first = vec![0f32; rows.len() * d];
+            m.ple_read(&rows, &mut first);
+            for (x, y) in want.iter().zip(&first) { assert_eq!(x.to_bits(), y.to_bits(), "{tag}: cached first read differs from KLSB reference"); }
+            let st1 = m.ple_cache_stats();
+            let ps1 = m.ple_pin_stats();
+            let mut second = vec![0f32; rows.len() * d];
+            m.ple_read(&rows, &mut second);
+            for (x, y) in want.iter().zip(&second) { assert_eq!(x.to_bits(), y.to_bits(), "{tag}: cached second read differs from KLSB reference"); }
+            let st = m.ple_cache_stats();
+            let ps = m.ple_pin_stats();
+            assert!(st.hits > 0 || ps.hits > 0, "{tag}: decoded hot rows were not served from a cache ({st:?} {ps:?})");
+            assert!(st.hits + ps.hits > st1.hits + ps1.hits, "{tag}: repeat read did not hit the decoded row cache");
+            assert!(st.misses >= st1.misses && ps.misses >= ps1.misses, "{tag}: cache miss accounting regressed");
+            // Token-level PLE output uses the same exact decoded bits.
+            let mut prev_a = [-1i64, -1];
+            let mut prev_b = [-1i64, -1];
+            for &tok in &[1u32, 2, 3, 4, 5, 6, 7, 1] {
+                let a = m.ple_embed(&mut prev_a, tok);
+                let b = base.ple_embed(&mut prev_b, tok);
+                for (x, y) in a.iter().zip(&b) { assert_eq!(x.to_bits(), y.to_bits(), "{tag}: PLE embedding differs after cache"); }
+            }
+            let _ = row_bytes;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

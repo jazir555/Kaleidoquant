@@ -97,7 +97,7 @@ Entry size = `60 + 8*ndim + len(name)`.
 ### v4 layout (current default; q==0-aware compact records)
 
 Same header/entry framing (`version = 4`). Entry fields:
-`rec_off, idx_off, idx_width (4|8), flags (bit0: 0=q0-compact, 1=explicit-bitmap compact), rec_bytes, crc32`.
+`rec_off, idx_off, idx_width (4|8), flags (bit0: 0=q0-compact, 1=explicit-bitmap compact; bit1: 1=compact escape-pool payload), rec_bytes, crc32`.
 The Q4 q nibbles == 0 positions (`qn == 8`, centered zero bucket) form the
 base escape set and are derived from the paired Q4_0 file at decode time, so
 the 32-byte v2 bitmap and the duplicated `lo` bytes of q==0 escapes are gone.
@@ -106,12 +106,50 @@ anchor-sign-crossing), and the pool holds absolute `u16` bits for every escape
 in ascending element order:
 
 ```
-q0 record[b]     = exc_pos[u8; nexc] | lo[256 - nq0 - nexc] | pool[u16; nq0+nexc]
-                   record_len = 256 + nq0 + 2*nexc
-bitmap record[b] = bmp[32] | lo[256 - esc] | pool[u16; esc]      // convert mode
-                   record_len = 288 + esc
+q0 record[b]     = exc_pos[u8; nexc] | lo[256 - nq0 - nexc] | pool
+                   raw pool:  u16[nq0+nexc];  record_len = 256 + nq0 + 2*nexc
+                   compact:   compact_pool(nq0+nexc) (see below)
+bitmap record[b] = bmp[32] | lo[256 - esc] | pool      // convert mode
+                   raw pool:  u16[esc];       record_len = 288 + esc
+                   compact:   compact_pool(esc) or no bytes when esc == 0
 idx[b]           = u32 or u64 byte offset of record[b] relative to rec_off
 ```
+
+### v4 optional compact escape pool (flag bit1)
+
+Entry flag bit 1 (`field3 & 2`) selects the deterministic lossless compact
+pool payload emitted by `--compact-pool` (klsb_tool build/convert and Python
+`klsb`). Default v4 leaves bit 1 clear and stores the raw little-endian `u16`
+pool above. In compact mode, a non-empty pool is encoded per block as:
+
+```
+hdr[u24 le] = n_esc (9 bits, 1..256)
+            | width (3 bits, 0..7) << 9
+            | base_hi7 (7 bits, 0..127) << 12
+            | reserved (5 bits, must be zero)
+sign_bits[ceil(n_esc/8)]      // bit i = (bf16_i >> 15) & 1, LSB-first per byte
+hi7_delta_bits[ceil(n_esc*width/8)]  // LSB-first bitstream, width bits per escape
+low_bytes[n_esc]              // bf16_i & 0xff verbatim
+```
+
+For each escape `i`, `hi7_i = (bf16_i >> 8) & 0x7f`, `base_hi7 = min(hi7)`,
+`width = bit_length(max(hi7) - base_hi7)` (0 when constant), so
+`delta_i = hi7_i - base_hi7` fits `width` bits. Reconstruct
+`bf16_i = (sign_i << 15) | ((base_hi7 + delta_i) << 8) | low_i`. An empty pool
+(`n_esc == 0`) emits zero payload bytes. In q0 mode the pool always begins at
+`record_len_prefix = 256 - n_q0`, so the header's `n_esc` recovers
+`n_exc = n_esc - n_q0`; in bitmap mode `n_esc` must equal the bitmap popcount.
+Record lengths become `(256 - n_q0) + compact_pool_len(n_q0 + n_exc)` (q0) and
+`(288 - esc) + compact_pool_len(esc)` (bitmap, `0` payload when `esc == 0`).
+Validation rejects reserved header bits, `n_esc` outside `1..=256`, count
+mismatches against Q4 q0/bitmap, truncated/non-canonical payload lengths,
+`base_hi7 + delta > 127`, and any non-canonical empty payload.
+
+Measured on real slice `blk.0.ssm_beta_alpha.weight` (131,072 elems, 512
+blocks, 23,817 escapes, raw pool 47,634 B): compact pool 36,190 B
+(**-24.0% pool**), q0 record stream 154,907 → 143,463 B (-7.4%), whole sidecar
+157,216 → 145,768 B (**-7.3%**; -19.8% vs v2 181,832 B). Default v4 remains
+fully readable; bit-1 files are auto-detected from entry flags.
 
 `idx_width` is selected per tensor: **u32** when the tensor's record stream is
 ≤ 4 GiB, else **u64** (e.g. `per_layer_token_embd.weight`, 20.48 Gelem, ~22 GB
@@ -121,13 +159,17 @@ set. Target size: **~278 B/block** vs **332.4 B/block** for v2 (-16% record),
 plus index reduction 8→4 B/block on ordinary tensors (~-11% slot). v2 remains
 fully readable (`klsb_tool build --v2` / `convert --v2`, Python `--v2`);
 `klsb_tool build` and the Python encoder default to v4. Producers:
-`streaming_kaleidoscope.py klsb` (q0 mode, default; `--v2` legacy),
-`klsb_tool build` (q0 mode, default; `--v2`), `klsb_tool convert` (bitmap
-compact mode, default; `--v2` historical v1→v2 rewrite). Verified on v2:
+`streaming_kaleidoscope.py klsb` (q0 mode, default; `--v2` legacy;
+`--compact-pool` opt-in bit1), `klsb_tool build` (q0 mode, default; `--v2`;
+`--compact-pool`), `klsb_tool convert` (bitmap compact mode, default; `--v2`
+historical v1→v2 rewrite; `--compact-pool` opt-in bit1). Verified on v2:
 python `--exact` subset + C `klsb_bench --verify` full model (**all
 55,495,294,976 elems bit-exact**); v4 is covered by bit-exact Rust unit tests
 for all q values, q==0 escapes, non-q0 exception table, zero-escape blocks,
-partial blocks, u32/u64 index paths, and v2 dot parity.
+partial blocks, u32/u64 index paths, compact-pool q0/bitmap/u32/u64 paths,
+and v2 dot parity; real-slice Rust tool and Python compact outputs are
+byte-identical and cross-verified bit-exact, as are C and numpy compact
+encoders.
 
 ## 4. Decode
 
@@ -145,15 +187,22 @@ for each 256-block b:
             bf16 = lex_to_bf16(lw)
 ```
 
-v4 q0 mode derives `esc_bits` as `q0_mask | bits(exc_pos)`; `n_exc =
-(record_len - 256 - nq0)/2` is recovered from the record length, and non-escaped
-bytes are consumed from the compact `lo` stream in ascending element order.
-Escaped elements take absolute `u16` values from the pool in ascending escape
-order. v4 bitmap mode reads `bmp[32]` and uses the same compact-lo/pool tail.
-The CPU hot path reconstructs with the anchor-bit formula
+v4 q0 mode derives `esc_bits` as `q0_mask | bits(exc_pos)`; raw-pool
+`n_exc = (record_len - 256 - nq0)/2` is recovered from the record length, and
+non-escaped bytes are consumed from the compact `lo` stream in ascending
+element order. With flag bit1, the pool header at `256 - nq0` supplies
+`n_esc` (so `n_exc = n_esc - nq0`) and decodes the split sign/hi7/low payload
+into the same absolute `u16` escape sequence before element decode. Escaped
+elements take absolute `u16` values from the pool in ascending escape order.
+v4 bitmap mode reads `bmp[32]` and uses the same compact-lo/pool tail. The CPU
+hot path reconstructs with the anchor-bit formula
 `bits = anchor + ((delta ^ mask) - mask)`, `mask = anchor >> 15`, expanding
-compact `lo` via a 256-entry `pshufb` plan and skipping escape patching when a
-half/block has zero escapes.
+compact `lo` via a 256-entry `pshufb` plan and patching escapes with one-hot
+`vpblendvb` masks per set bitmap bit (no shuffle-plan density split/scalar
+fallback); provably-normal blocks (normal scales/pool values/activations) take
+a plain multiply/add fast path while subnormal/zero/NaN/Inf inputs keep the
+existing exact safe-accumulation path (verified bit-identical on both v2 and
+v4). Records/Q4/index are prefetched 32 blocks ahead.
 
 `ll` (and anchor bits) are recomputed from the paired Q4 GGUF (same
 `_klsb_bounds` math as the encoder). Every element is O(1) random-accessible:
@@ -185,7 +234,10 @@ Per 256-elem block: v2 `lo` 256 B + bitmap 32 B + pool ~44.4 B at the measured
 bitmap and the ~22.2 redundant `lo` bytes for q==0 escapes, leaving
 **~278 B/block** plus negligible sparse exception entries (-16% record); mixed
 u32/u64 index adds 4 B/block on ordinary tensors (-11% slot) and 8 B/block
-only for >4 GiB streams. v1 per 256-elem block: `lo` 256 B + bitmap 32 B +
+only for >4 GiB streams. Optional compact pool (flag bit1): measured on real
+slice `blk.0.ssm_beta_alpha.weight` pool 47,634 → 36,190 B (-24.0%), record
+154,907 → 143,463 B (-7.4%), sidecar 157,216 → 145,768 B (-7.3%; v2 slice
+181,832 B). v1 per 256-elem block: `lo` 256 B + bitmap 32 B +
 index 4 B + pool ≈ 46–58 B (2 B per escaped element, ~9–11 % escape rate)
 ≈ 338–350 B/block ≈ **1.32–1.37 B/elem**. Full-model sidecar as built:
 **72.9 GB for 55,495,294,976 elements (1.31 B/elem)**, of which the escape

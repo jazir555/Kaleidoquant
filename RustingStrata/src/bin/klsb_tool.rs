@@ -472,13 +472,17 @@ fn validate_compact_v4_record(
         let esc_count: usize = bmp.iter().map(|b| b.count_ones() as usize).sum();
         let lo_len = 256 - esc_count;
         let prefix = 32 + lo_len;
+        if rec.len() < prefix {
+            return Err(format!("record length {} < prefix {prefix}", rec.len()));
+        }
         if esc_count == 0 {
             if rec.len() != prefix {
                 return Err(format!("record length {} != {prefix} for zero escapes", rec.len()));
             }
             pool_vals.clear();
         } else {
-            decode_compact_pool(&rec[prefix..], Some(esc_count), pool_vals)?;
+            decode_compact_pool(&rec[prefix..], Some(esc_count), pool_vals)
+                .map_err(|e| e.to_string())?;
         }
         for local in real_in_block..256 {
             if (bmp[local >> 3] >> (7 - (local & 7))) & 1 != 0 {
@@ -521,12 +525,14 @@ fn validate_compact_v4_record(
             return Err(format!("compact pool record too short (len {}, q0 {q0_count})", rec.len()));
         }
         let hdr = [rec[pool_start], rec[pool_start + 1], rec[pool_start + 2]];
-        let (n_esc, _width, _base) = parse_compact_pool_header(hdr)?;
+        let (n_esc, _width, _base) = parse_compact_pool_header(hdr)
+            .map_err(|e| e.to_string())?;
         if n_esc < q0_count {
             return Err(format!("compact pool escapes {n_esc} < q0 escapes {q0_count}"));
         }
         let exc_count = n_esc - q0_count;
-        decode_compact_pool(&rec[pool_start..], Some(n_esc), pool_vals)?;
+        decode_compact_pool(&rec[pool_start..], Some(n_esc), pool_vals)
+            .map_err(|e| e.to_string())?;
         exc_count
     };
     let lo_len = 256 - q0_count - exc_count;

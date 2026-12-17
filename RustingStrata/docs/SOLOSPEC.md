@@ -15,19 +15,19 @@ re-run tests or modify source. Master tracker: [IMPLEMENTATION.md](IMPLEMENTATIO
 | Native core: best-first lattice tree builder | Implemented | `src/solospec.rs` (`TreeBuildConfig`, `build_best_first_tree`, `SoloSpecTree`) |
 | Native core: verifier carry / soft-carry embeddings | Implemented | `src/solospec.rs` (`CarryRow`, `VerifierCarry`, `soft_carry_embedding_*`) |
 | Native core: request-control eligibility validation | Implemented | `src/solospec.rs` (`RequestControlState`, `check_solospec_request`) |
-| Core tests | Recorded passing | `src/solospec.rs` lib tests **3** + `tests/solospec.rs` integration tests **21** (recorded by implementation work; not re-run in docs pass) |
-| Draft-lane LoRA via separate `--spec-adapter` (never baked; verifier untouched) | Queued | Integration phase |
-| GGUF weight binding and GPU scorer path | Queued | Integration phase |
-| `spec_tree` `DraftSource` / verification integration | Queued | Integration phase; see [SPECULATION.md](SPECULATION.md) |
-| `VerifierCarry` / serving loop integration | Queued | Integration phase |
-| Request validation before streaming | Queued | Integration phase |
-| CPU tree oracle | Queued | Verification phase |
-| CUDA tree attention + GDN tree/conv branching + tree KV gather/commit | Queued | Backend phase |
-| Decode CLI / serve / bench stats | Queued | Runtime phase |
-| KLSB exact tree guard (no lossy fallback; embedding hash required) | Queued | Exactness phase; see [KLSB.md](KLSB.md) |
-| Optional one-pass packed lane / sparse draft attention | Queued | Optional optimization |
-| Vulkan/HIP reject or fallback | Queued | Backend phase |
-| Benchmarks: greedy identity, KLSB exact, sampled distribution, AR vs chain vs tree | Queued | Benchmark phase |
+| Core tests | Recorded passing | `src/solospec.rs` lib tests **3** + `tests/solospec.rs` integration tests **21** (recorded by implementation work; not re-run in docs pass); Wave 3b `spec_tree` 25 / `ops` 12 / tree runtime suites reported separately |
+| Draft-lane LoRA via separate `--spec-adapter` (never baked; verifier untouched) | In progress (validated, fail-closed) | `--spec-adapter`/`--spec-head` validate artifacts through the core loaders then fail closed (`src/cpu_tree.rs::validate_solospec_draft_lane`); draft-lane LoRA/GPU scorer/head-driven k/carry not wired |
+| GGUF weight binding and GPU scorer path | Queued | Head-driven k/carry and GPU scorer path still queued |
+| `spec_tree` `DraftSource` / verification integration | Implemented (layout/DraftSource hooks); runtime scorer pending | `SoloSpecTree::to_draft_tree`/`to_layout`/`to_plan`, `SoloSpecTreeDraftSource`, `SoloSpecAdapterStub`; shared tree runtime in [SPECULATION.md](SPECULATION.md) |
+| `VerifierCarry` / serving loop integration | Pending / Queued | Core carry/soft-carry helpers exist; runtime serving integration pending |
+| Request validation before streaming | In progress | Tree/request eligibility wired before decode and serve returns structured `400` for ineligible tree requests; SoloSpec-specific `check_solospec_request` serving wiring still queued |
+| CPU tree oracle | Implemented | `src/model.rs` (`tree_layout_logits`, `tree_verify_greedy`, `tree_verify_sampled_target`, `tree_commit_layout_rows`, `tree_verify_self_test`); reported `tree_runtime` 6, `model` 58 |
+| CUDA tree attention + GDN tree/conv branching + tree KV gather/commit | Implemented (exact path replay; fused scan future) | CUDA `attn_tree` ancestor-masked kernels, `GpuModel::verify_tree_*`, `TreeVerifyOutput`; Delta/conv DFS branch-state exact FP32 kernels/path-replay commit, pure-attention KV gather/commit; mHC/Hadamard/PLE/QSA/LoRA/host-KV exact per-path fallback; reported GPU unit 5 / `tree_runtime` 6 |
+| Decode CLI / serve / bench stats | Implemented | `--spec-tree*` flags, `CpuRunner`/`GpuRunner::tree_spec_step`, structured serve `400` rejection, bench JSON tree fields (`src/main.rs`); reported bin tree 9 / bin spec 26 |
+| KLSB exact tree guard (no lossy fallback; embedding hash required) | Implemented | `GpuModel::check_tree_klsb_guard` rejects Q4_0 without sidecar/exact coverage; `--spec-klsb-exact` requires an attached sidecar; see [KLSB.md](KLSB.md) |
+| Optional one-pass packed lane / sparse draft attention | Queued | Optional optimization; not wired |
+| Vulkan/HIP reject or fallback | Implemented (explicit reject) | HIP/Vulkan report `supports_tree_verification=false` / `tree_verify_rows=0`; CLI fails closed with a clear message (CPU tree path available without `--gpu`) |
+| Benchmarks: greedy identity, KLSB exact, sampled distribution, AR vs chain vs tree | Queued / Partial | Synthetic CPU/GPU parity and distribution tests exist; real-model benchmark ladder pending |
 | Training / offline value training | N/A | Inference-only repository scope |
 | Porting SGLang/FlashInfer patch stacks | N/A | Replaced by native Rust/CUDA implementation |
 
@@ -100,30 +100,36 @@ cargo test --lib solospec
 cargo test --test solospec
 ```
 
-## Queued integration phases
+## Remaining runtime plan
 
-- **Draft-lane LoRA**: wire PEFT adapter loading into the speculative draft lane via a separate `--spec-adapter`
-  (and serve equivalent), never baked into base weights; verifier weights/state remain untouched.
+The tree/layout hooks and shared tree runtime are implemented (see status table and
+[SPECULATION.md](SPECULATION.md)). Remaining runtime work:
+
+- **Draft-lane LoRA**: `--spec-adapter`/`--spec-head` currently validate artifacts via the core loaders then fail
+  closed; the draft-lane LoRA/GPU scorer and head-driven `k`/carry are not wired yet. The adapter must stay a
+  runtime-only draft lane (never baked into base weights); verifier weights/state remain untouched.
 - **GGUF weight binding + GPU scorer path**: bind LiteTree head/embedding/projection weights to model tensors and
-  port the CPU scorer contract to CUDA for GPU decoding.
-- **`spec_tree` integration**: expose SoloSpec proposal/verification trees as `DraftTree`/`VerificationPlan`
-  `DraftSource`/layout rows and use shared greedy/sampled verification (see [SPECULATION.md](SPECULATION.md)).
-- **VerifierCarry / serving loop**: integrate carry rows/soft-carry embeddings and accepted-prefix shifting into the
-  decode and server loops.
-- **Request validation before streaming**: call request-control eligibility validation before opening streaming
-  responses; return structured rejection (field/reason) rather than mid-stream failure.
-- **CPU tree oracle**: deterministic CPU reference for tree attention/verification used by GPU parity tests.
-- **CUDA tree attention + GDN tree/conv branching + tree KV gather commit**: tree-masked attention kernels, GDN
-  (conv/recurrent) tree branching state handling, and tree KV gather/commit with rollback on rejected branches.
-- **Decode CLI / serve / bench stats**: CLI/serve flags, speculation counters, acceptance/drafted/verified stats,
-  and benchmark reporting.
-- **KLSB exact tree guard**: require exact BF16/embedding-hash artifacts for KLSB tree runs; reject or fall back
-  instead of silently using lossy Q4; no lossy fallback for sidecar-backed blocks ([KLSB.md](KLSB.md)).
-- **Optional one-pass packed lane / sparse draft attention**: evaluate the one-pass packed draft/verify lane only
-  after two-pass exactness and runtime integration are proven.
-- **Vulkan/HIP**: reject tree paths or use the explicit CPU exact fallback until backend tree kernels exist.
+  port the CPU scorer contract to CUDA for GPU decoding; head-driven `k`/carry integration.
+- **`VerifierCarry` / serving loop**: integrate carry rows/soft-carry embeddings and accepted-prefix shifting into
+  the decode and server loops.
+- **SoloSpec request-control serving wiring**: tree request eligibility is checked before decode and served
+  requests are rejected with structured `400`; the SoloSpec-specific request-control check still needs serving wiring.
+- **MTP/DFlash/DSpark adapters**: currently fail-closed `SoloSpecAdapterStub` stubs; existing runtime MTP/DFlash
+  paths use linear loops.
+- **Optional one-pass packed lane / sparse draft attention**: evaluate only after two-pass exactness and runtime
+  integration are proven.
 - **Benchmarks**: greedy identity (tree greedy output identical to autoregressive greedy), KLSB exact verification,
   sampled distribution checks, and AR vs linear chain vs tree latency/throughput on supported checkpoints.
+
+## Realized integration (Wave 3b tree runtime)
+
+- `SoloSpecTree` conversion to shared `DraftTree`/`VerificationPlan`/`TreeVerificationLayout` and
+  `SoloSpecTreeDraftSource`/`SoloSpecAdapterStub` (`src/solospec.rs`).
+- CPU tree oracle and runtime (`src/model.rs`, `src/cpu_tree.rs`); GPU tree verification runtime with CUDA
+  `attn_tree` kernels, `TreeVerifyOutput`, exact per-path fallback and Delta/conv branch-state handling
+  (`src/gpu_model.rs`, `src/cuda/kernels.cu`), KLSB exact guard, and HIP/Vulkan explicit reject.
+- CLI/serve/bench flags and stats (`src/main.rs`); reported tests include `solospec` 3, `spec_tree` 25, `ops` 12,
+  `tree_runtime` 6, GPU unit 5, `cpu_tree` 6, bin tree 9, bin spec 26, `model` 58.
 
 ## N/A
 

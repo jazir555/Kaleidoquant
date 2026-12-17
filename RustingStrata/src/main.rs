@@ -250,6 +250,53 @@ struct Engine {
     /// Dynamic lookup cache file loaded at startup and updated/saved across requests. Alias `-lcd`.
     #[arg(long, visible_alias = "lcd")]
     lookup_cache_dynamic: Option<PathBuf>,
+    /// Enable TreeGraft shared-tree speculative decoding on the CPU reference runner (default keeps the
+    /// existing linear chain behavior). Requires a compatible n-gram draft source (auto ngram-mod when none).
+    #[arg(long)]
+    spec_tree: bool,
+    /// Disable tree speculative decoding (for presets that opt in to `--spec-tree`).
+    #[arg(long)]
+    no_spec_tree: bool,
+    /// SoloSpec PEFT adapter directory (adapter_config.json + adapter_model.safetensors) for the draft lane;
+    /// validated via the SoloSpec core loaders, then fails closed until the draft-lane scorer is integrated.
+    #[arg(long, value_name = "PATH")]
+    spec_adapter: Option<PathBuf>,
+    /// SoloSpec LiteTree head directory (config.json + head.safetensors) or a file inside it; validated via
+    /// the SoloSpec core loaders, then fails closed until the draft-lane scorer is integrated.
+    #[arg(long, value_name = "PATH")]
+    spec_head: Option<PathBuf>,
+    /// Root-inclusive tree verification rows including the root row (default 32 = root + 31 drafts; clamped
+    /// by the CPU tree capacity and the request's remaining draft budget).
+    #[arg(long, default_value_t = rusting_strata::cpu_tree::DEFAULT_TREE_WIDTH)]
+    spec_tree_width: usize,
+    /// SoloSpec LiteTree K (default 20).
+    #[arg(long, default_value_t = rusting_strata::cpu_tree::DEFAULT_TREE_K)]
+    spec_tree_k: usize,
+    /// Maximum children attached/queried per expanded tree position (default: --spec-tree-top-m).
+    #[arg(long)]
+    spec_tree_branch_k: Option<usize>,
+    /// SoloSpec verifier carry top-k rows (default 8).
+    #[arg(long, default_value_t = rusting_strata::cpu_tree::DEFAULT_CARRY_TOPK)]
+    spec_carry_topk: usize,
+    /// Optional mask token id override for SoloSpec trees; must be inside the model vocabulary.
+    #[arg(long)]
+    spec_mask_token: Option<u32>,
+    /// Require exact KLSB reconstruction for tree verification; implied automatically when a KLSB sidecar is
+    /// attached, and rejected clearly when no sidecar is attached.
+    #[arg(long)]
+    spec_klsb_exact: bool,
+    /// TreeGraft Top-W expanded positions per tree step (default 8).
+    #[arg(long, default_value_t = rusting_strata::cpu_tree::DEFAULT_TREE_TOP_W)]
+    spec_tree_top_w: usize,
+    /// TreeGraft Top-M children attached per expanded position (default 4).
+    #[arg(long, default_value_t = rusting_strata::cpu_tree::DEFAULT_TREE_TOP_M)]
+    spec_tree_top_m: usize,
+    /// TreeGraft verification draft-row budget (default --spec-tree-width - 1, clamped to the tree width).
+    #[arg(long)]
+    spec_tree_verify_budget: Option<usize>,
+    /// OnlineScheduler weights JSON file for tree middle-drafter call/skip decisions (default built-in heuristic).
+    #[arg(long, value_name = "PATH")]
+    spec_tree_scheduler_weights: Option<PathBuf>,
     /// Persistent disk cache file or directory for KV and recurrent prefix states (Warm Start across requests,
     /// model switches and restarts). A directory stores one `<model>-<hash>.stratapc` file per model; a non-existent
     /// directory path must end with `/`.
@@ -331,6 +378,15 @@ struct Engine {
     /// Host-side exact PLE table row cache budget in MiB (0 disables; default 64, else `STRATA_PLE_CACHE_MB`).
     #[arg(long, value_name = "MB")]
     ple_cache_mb: Option<u64>,
+    /// Pinned/UVA hot-row PLE cache budget in MiB (0 disables; default 0, else `STRATA_PLE_PIN_MB`). Only the
+    /// bounded hot tile slab is pinned, never the whole table; falls back to the ordinary host cache when pinning
+    /// or allocation is unavailable.
+    #[arg(long, value_name = "MB")]
+    ple_pin_mb: Option<u64>,
+    /// PLE hot-row prewarm profile file: non-comment lines `row_id [count]` (whitespace/comma separated; blank lines
+    /// and `#` comments ignored). Hints only; rows are preloaded into the bounded host/pinned row cache at startup.
+    #[arg(long, value_name = "PATH")]
+    ple_prewarm: Option<PathBuf>,
     /// Deterministic prefetch of known prompt-chunk/candidate PLE table rows into the row cache. On by default;
     /// `--ple-prefetch false` or `STRATA_PLE_PREFETCH=0` turns it off. Hints never change model outputs.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
@@ -609,6 +665,35 @@ struct Hosting {
     slot_save_path: Option<PathBuf>,
 }
 
+/// CPU TreeGraft runtime state (resolved config + online scheduler + step counter).
+struct CpuTreeRuntime {
+    config: rusting_strata::cpu_tree::TreeRuntimeConfig,
+    scheduler: rusting_strata::spec_tree::OnlineScheduler,
+    step: u64,
+}
+
+/// SoloSpec runtime + verifier carry owned by a runner. The draft adapter/head are separate from the
+/// verifier model (never baked) so verifier bits are identical with or without them.
+struct SoloRuntimeState {
+    rt: rusting_strata::model::SoloSpecRuntime,
+    carry: rusting_strata::model::SoloSpecCarryState,
+}
+
+impl SoloRuntimeState {
+    fn new(rt: rusting_strata::model::SoloSpecRuntime) -> anyhow::Result<Self> {
+        let carry = rusting_strata::model::SoloSpecCarryState::new(rt.depth.max(1), rt.mask_token, rt.carry_topk)?;
+        Ok(SoloRuntimeState { rt, carry })
+    }
+    fn reset_carry(&mut self) { self.carry.reset(); }
+}
+
+/// GPU runner SoloSpec shadow: the CPU reference prefix state mirrors committed GPU tokens so the CPU draft
+/// lane can run without touching GPU/verifier state; carry aligns soft embeddings for the next draft block.
+struct GpuSoloState {
+    solo: SoloRuntimeState,
+    state: State,
+}
+
 /// CPU runner state: the reference model, its sequence state, and optional N-gram speculative drafting
 /// (`--spec-*` works on the CPU runner when the sampler is unconstrained; MTP/DFlash remain GPU-only).
 struct CpuRunner<'a> {
@@ -616,13 +701,29 @@ struct CpuRunner<'a> {
     st: State,
     ng: Option<rusting_strata::ngram::NgramDrafter>,
     drafts: (usize, usize),
+    tree: Option<CpuTreeRuntime>,
+    tree_stats: rusting_strata::cpu_tree::TreeStats,
+    solo: Option<SoloRuntimeState>,
+    eos: Vec<u32>,
 }
 
 impl CpuRunner<'_> {
-    /// Speculative N-gram step on the CPU. Greedy (`temp <= 0`) verifies with the same per-row sampler
-    /// `pick_mut`; sampled (`temp > 0`) uses exact speculative sampling via `accept_mut`. `max_draft` caps drafts by
-    /// the request's remaining token budget so a verify never overshoots `n`.
+    /// Speculative step on the CPU: TreeGraft tree path when enabled and supported, else the existing
+    /// linear n-gram chain path. `max_draft` caps drafts by the request's remaining token budget so a
+    /// verify never overshoots `n`.
     fn spec_step(&mut self, t: u32, smp: &mut Sampler, max_draft: usize) -> anyhow::Result<(Vec<u32>, u32)> {
+        if self.tree.is_some() {
+            if let Some(out) = self.tree_spec_step(t, smp, max_draft)? {
+                return Ok(out);
+            }
+            // No draft nodes fit (or tree layout unsupported): fall back to the established linear path.
+        }
+        self.linear_spec_step(t, smp, max_draft)
+    }
+
+    /// Linear N-gram speculative step (existing behavior). Greedy (`temp <= 0`) verifies with the same
+    /// per-row sampler `pick_mut`; sampled (`temp > 0`) uses exact speculative sampling via `accept_mut`.
+    fn linear_spec_step(&mut self, t: u32, smp: &mut Sampler, max_draft: usize) -> anyhow::Result<(Vec<u32>, u32)> {
         let draft = match self.ng.as_mut() {
             Some(ng) if max_draft > 0 => ng.draft(t, max_draft),
             _ => Vec::new(),
@@ -669,15 +770,535 @@ impl CpuRunner<'_> {
         if let Some(ng) = self.ng.as_mut() { ng.accept(&toks); }
         Ok((toks, next))
     }
+
+    /// One CPU TreeGraft step: build a fresh tree from the n-gram draft source, verify it with the
+    /// exact per-path CPU oracle (greedy or target-sampling-match), commit only the accepted path
+    /// (root token + accepted draft tokens, EOS/cap truncated), and update the n-gram history with
+    /// accepted tokens only. Returns `None` when no tree can be built (caller uses linear path).
+    fn tree_spec_step(&mut self, t: u32, smp: &mut Sampler, max_draft: usize) -> anyhow::Result<Option<(Vec<u32>, u32)>> {
+        if max_draft == 0 || self.tree.is_none() {
+            return Ok(None);
+        }
+        if self.solo.is_some() {
+            return self.solo_tree_spec_step(t, smp, max_draft).map(Some);
+        }
+        if self.ng.is_none() {
+            return Ok(None);
+        }
+        rusting_strata::cpu_tree::check_tree_request_eligible(smp, 0)
+            .map_err(|e| anyhow::anyhow!("--spec-tree request is ineligible: {e}"))?;
+        let proposal = {
+            let ng = self.ng.as_ref().expect("checked ngram source");
+            let tree = self.tree.as_ref().expect("checked tree runtime");
+            match rusting_strata::cpu_tree::build_ngram_tree_layout(
+                ng,
+                t,
+                &tree.config,
+                rusting_strata::cpu_tree::CPU_TREE_MAX_ROWS,
+                max_draft,
+            ) {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    say!("warning: CPU tree layout failed ({e}); falling back to linear speculative path");
+                    return Ok(None);
+                }
+            }
+        };
+        let proposed_nodes = proposal.proposed_nodes;
+        let layout = proposal.layout;
+        let scheduler_counts = {
+            let tree = self.tree.as_mut().expect("checked tree runtime");
+            let ctx = rusting_strata::spec_tree::RuntimeContext {
+                step: tree.step,
+                budget: tree.config.verify_budget.max(1),
+                middle_available: false,
+                ..Default::default()
+            };
+            let _decision = tree.scheduler.decide(&ctx, &proposal.signals);
+            tree.step = tree.step.wrapping_add(1);
+            (tree.scheduler.state().calls, tree.scheduler.state().skips)
+        };
+        let snap = self.st.snapshot_recurrent();
+        let start = self.st.pos;
+        let greedy = smp.temp <= 0.0;
+        let (accepted_tokens, bonus) = if greedy {
+            let (verified, _row_logits) = self.m.tree_verify_greedy(&mut self.st, &snap, start, &layout)?;
+            (verified.accepted_tokens, verified.next_token)
+        } else {
+            let mut rng_state = smp.rng;
+            let (verified, _row_logits) = {
+                let mut rng = || {
+                    rng_state ^= rng_state << 13;
+                    rng_state ^= rng_state >> 7;
+                    rng_state ^= rng_state << 17;
+                    ((rng_state >> 40) as f64) / ((1u64 << 24) as f64)
+                };
+                self.m.tree_verify_sampled_target(&mut self.st, &snap, start, &layout, smp, &mut rng)?
+            };
+            smp.rng = rng_state;
+            (verified.accepted_tokens, verified.next_token)
+        };
+        let emission = rusting_strata::cpu_tree::tree_step_emission(
+            t,
+            &accepted_tokens,
+            bonus,
+            &self.eos,
+            max_draft,
+        );
+        self.m.tree_commit_path(&mut self.st, &snap, start, &emission.path)?;
+        for &tok in &emission.path[1..] {
+            smp.note(tok as usize);
+        }
+        if let Some(next) = emission.bonus {
+            smp.note(next as usize);
+        }
+        if let Some(ng) = self.ng.as_mut() {
+            ng.accept(&emission.path);
+        }
+        if let Some(tree) = self.tree.as_mut() {
+            tree.scheduler.record_outcome(emission.accepted_drafts, proposed_nodes);
+        }
+        self.drafts.0 += proposed_nodes;
+        self.drafts.1 += emission.accepted_drafts;
+        self.tree_stats.record_round(proposed_nodes, emission.accepted_drafts, emission.bonus.is_some());
+        self.tree_stats.scheduler_calls = scheduler_counts.0;
+        self.tree_stats.scheduler_skips = scheduler_counts.1;
+        if let Some(tree) = self.tree.as_ref() {
+            self.tree_stats.klsb_exact_verify = tree.config.klsb_exact;
+        }
+        Ok(Some((emission.path, emission.bonus.unwrap_or(bonus))))
+    }
+
+    /// CPU SoloSpec two-pass tree step: draft-lane block forward + LiteTree scorer -> best-first tree ->
+    /// exact CPU tree verification/commit -> verifier carry update. Fails closed (no silent linear fallback)
+    /// when the draft lane was requested.
+    fn solo_tree_spec_step(&mut self, t: u32, smp: &mut Sampler, max_draft: usize) -> anyhow::Result<(Vec<u32>, u32)> {
+        rusting_strata::cpu_tree::check_tree_request_eligible(smp, 0)
+            .map_err(|e| anyhow::anyhow!("--spec-tree request is ineligible: {e}"))?;
+        let proposed_nodes;
+        let layout;
+        let scheduler_counts;
+        {
+            let CpuRunner { m, st, tree, solo, tree_stats, eos, .. } = self;
+            let tr = tree.as_ref().expect("checked tree runtime");
+            let so = solo.as_ref().expect("checked SoloSpec runtime");
+            let layout_opt = so.rt.build_tree_layout(
+                m, st, t, rusting_strata::cpu_tree::CPU_TREE_MAX_ROWS, max_draft,
+                &tr.config, eos, Some(&so.carry), tree_stats,
+            )?;
+            let Some(l) = layout_opt else {
+                anyhow::bail!("SoloSpec draft lane produced no tree layout (max_draft {max_draft})");
+            };
+            layout = l;
+        }
+        proposed_nodes = layout.len().saturating_sub(1);
+        {
+            let tr = self.tree.as_mut().expect("checked tree runtime");
+            let ctx = rusting_strata::spec_tree::RuntimeContext {
+                step: tr.step,
+                budget: tr.config.verify_budget.max(1),
+                middle_available: false,
+                ..Default::default()
+            };
+            let _decision = tr.scheduler.decide(&ctx, &rusting_strata::spec_tree::TreeSignals::default());
+            tr.step = tr.step.wrapping_add(1);
+            scheduler_counts = (tr.scheduler.state().calls, tr.scheduler.state().skips);
+        }
+        let snap = self.st.snapshot_recurrent();
+        let start = self.st.pos;
+        let greedy = smp.temp <= 0.0;
+        let (accepted_tokens, bonus, row_logits) = if greedy {
+            let (verified, row_logits) = self.m.tree_verify_greedy(&mut self.st, &snap, start, &layout)?;
+            (verified.accepted_tokens, verified.next_token, row_logits)
+        } else {
+            let mut rng_state = smp.rng;
+            let (verified, row_logits) = {
+                let mut rng = || {
+                    rng_state ^= rng_state << 13;
+                    rng_state ^= rng_state >> 7;
+                    rng_state ^= rng_state << 17;
+                    ((rng_state >> 40) as f64) / ((1u64 << 24) as f64)
+                };
+                self.m.tree_verify_sampled_target(&mut self.st, &snap, start, &layout, smp, &mut rng)?
+            };
+            smp.rng = rng_state;
+            (verified.accepted_tokens, verified.next_token, row_logits)
+        };
+        let emission = rusting_strata::cpu_tree::tree_step_emission(t, &accepted_tokens, bonus, &self.eos, max_draft);
+        self.m.tree_commit_path(&mut self.st, &snap, start, &emission.path)?;
+        let vocab = self.m.cfg.n_vocab;
+        // Build committed path rows (root + accepted draft rows) truncated to the emitted path.
+        let mut path_rows = vec![layout.root_row()];
+        let mut cur = layout.root_row();
+        for &tok in &accepted_tokens {
+            let child = layout.child_row_by_token(cur, tok)
+                .ok_or_else(|| anyhow::anyhow!("SoloSpec layout: accepted token {tok} has no child row"))?;
+            path_rows.push(child);
+            cur = child;
+        }
+        path_rows.truncate(emission.path.len().min(path_rows.len()));
+        {
+            let so = self.solo.as_mut().expect("checked SoloSpec runtime");
+            if emission.bonus.is_some() && !emission.stopped_on_eos && !path_rows.is_empty() {
+                let mut flat = Vec::with_capacity(path_rows.len() * vocab);
+                for &r in &path_rows {
+                    let row = row_logits.get(r).filter(|v| !v.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("SoloSpec layout: committed row {r} has no verifier logits"))?;
+                    anyhow::ensure!(row.len() == vocab, "SoloSpec verifier logits width {} does not match vocabulary {vocab}", row.len());
+                    flat.extend_from_slice(row);
+                }
+                let temp = if greedy { 0.0 } else { smp.temp };
+                so.carry.update_after_commit(&flat, path_rows.len(), vocab, temp, emission.bonus.unwrap())?;
+            } else {
+                so.carry.reset();
+            }
+        }
+        for &tok in &emission.path[1..] { smp.note(tok as usize); }
+        if let Some(next) = emission.bonus { smp.note(next as usize); }
+        if let Some(ng) = self.ng.as_mut() { ng.accept(&emission.path); }
+        if let Some(tree) = self.tree.as_mut() { tree.scheduler.record_outcome(emission.accepted_drafts, proposed_nodes); }
+        self.drafts.0 += proposed_nodes;
+        self.drafts.1 += emission.accepted_drafts;
+        self.tree_stats.record_round(proposed_nodes, emission.accepted_drafts, emission.bonus.is_some());
+        self.tree_stats.scheduler_calls = scheduler_counts.0;
+        self.tree_stats.scheduler_skips = scheduler_counts.1;
+        if let Some(tree) = self.tree.as_ref() { self.tree_stats.klsb_exact_verify = tree.config.klsb_exact; }
+        Ok((emission.path, emission.bonus.unwrap_or(bonus)))
+    }
+}
+
+/// GPU TreeGraft runtime state (resolved config, online scheduler, EOS list, step counter).
+struct GpuTreeRuntime {
+    config: rusting_strata::cpu_tree::TreeRuntimeConfig,
+    scheduler: rusting_strata::spec_tree::OnlineScheduler,
+    step: u64,
+    eos: Vec<u32>,
+}
+
+/// GPU runner: a `GpuModel` (via `Deref`) plus optional TreeGraft runtime/statistics.
+struct GpuRunner<'a> {
+    m: Box<GpuModel<'a>>,
+    tree: Option<GpuTreeRuntime>,
+    tree_stats: rusting_strata::cpu_tree::TreeStats,
+    solo: Option<GpuSoloState>,
+}
+
+impl<'a> std::ops::Deref for GpuRunner<'a> {
+    type Target = GpuModel<'a>;
+    fn deref(&self) -> &Self::Target { &self.m }
+}
+
+impl<'a> std::ops::DerefMut for GpuRunner<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.m }
+}
+
+/// Explicit GPU tree-verification backend capability check: CUDA exposes tree rows/kernels; HIP and Vulkan
+/// report unsupported and must fail closed rather than silently running causal linear decoding.
+fn check_tree_backend_support(backend: &str, supports: bool, capacity_rows: usize, model_parts: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(supports && capacity_rows >= 2,
+        "--spec-tree: backend {backend} does not support tree verification (CUDA tree kernels are required; \
+         HIP/Vulkan tree kernels are not implemented); run on the CPU without --gpu or disable --spec-tree");
+    anyhow::ensure!(model_parts <= 1,
+        "--spec-tree: GPU tree verification requires a single unsplit model part (got a {model_parts}-part pipeline split)");
+    Ok(())
+}
+
+/// Advance the sampler's xorshift state once and return it as the seed for one sampled tree-verification round.
+/// This mirrors the CPU tree path's deterministic use of `smp.rng` while handing the GPU API its seed parameter.
+fn next_tree_verify_seed(smp: &mut Sampler) -> u64 {
+    let mut r = smp.rng;
+    r ^= r << 13;
+    r ^= r >> 7;
+    r ^= r << 17;
+    if r == 0 { r = 1; }
+    smp.rng = r;
+    r
+}
+
+/// Decode-loop contract for a committed tree path: it starts with the pending root token, which is emitted once
+/// (skipped here when `first` already pushed it into `out`).
+fn tree_decode_tokens<'p>(first: bool, root: u32, path: &'p [u32]) -> anyhow::Result<&'p [u32]> {
+    anyhow::ensure!(path.first() == Some(&root),
+        "--spec-tree: tree path must start with the pending root token {root}, got {:?}", path.first());
+    Ok(&path[usize::from(first)..])
+}
+
+/// Apply one verified GPU tree step's emission contract: truncate at request cap/EOS, verify the committed path
+/// matches what will be emitted, update sampler notes/n-gram history (accepted path only), scheduler outcome,
+/// draft counters and JSON statistics. Returns `(path_including_root, next_bonus_token)`.
+#[allow(clippy::too_many_arguments)]
+fn apply_tree_step_outcome(
+    root_token: u32,
+    accepted_tokens: &[u32],
+    bonus: u32,
+    committed_tokens: &[u32],
+    max_draft: usize,
+    tree: &mut GpuTreeRuntime,
+    stats: &mut rusting_strata::cpu_tree::TreeStats,
+    drafts: &mut (usize, usize),
+    ng: &mut Option<rusting_strata::ngram::NgramDrafter>,
+    smp: &mut Sampler,
+    proposed_nodes: usize,
+) -> anyhow::Result<(Vec<u32>, u32)> {
+    let emission = rusting_strata::cpu_tree::tree_step_emission(
+        root_token,
+        accepted_tokens,
+        bonus,
+        &tree.eos,
+        max_draft,
+    );
+    anyhow::ensure!(
+        emission.path.as_slice() == committed_tokens,
+        "--spec-tree: GPU committed path mismatch (committed {} tokens, emitting {}; draft EOS filtering invariant)",
+        committed_tokens.len(),
+        emission.path.len()
+    );
+    for &tok in &emission.path[1..] {
+        smp.note(tok as usize);
+    }
+    if let Some(next) = emission.bonus {
+        smp.note(next as usize);
+    }
+    if let Some(ng) = ng.as_mut() {
+        ng.accept(&emission.path);
+    }
+    tree.scheduler.record_outcome(emission.accepted_drafts, proposed_nodes);
+    drafts.0 += proposed_nodes;
+    drafts.1 += emission.accepted_drafts;
+    stats.record_round(proposed_nodes, emission.accepted_drafts, emission.bonus.is_some());
+    stats.scheduler_calls = tree.scheduler.state().calls;
+    stats.scheduler_skips = tree.scheduler.state().skips;
+    stats.klsb_exact_verify = tree.config.klsb_exact;
+    let next = emission.bonus.unwrap_or(bonus);
+    Ok((emission.path, next))
+}
+
+impl GpuRunner<'_> {
+    fn tree_active(&self) -> bool { self.tree.is_some() }
+
+    /// Reset the CPU shadow state/carry for a fresh sequence.
+    fn solo_sync_reset(&mut self) -> anyhow::Result<()> {
+        if let Some(s) = self.solo.as_mut() {
+            s.state = State::new(&self.m.model().cfg);
+            s.solo.reset_carry();
+        }
+        Ok(())
+    }
+
+    /// Rebuild the CPU shadow prefix from a full prefill sequence (committed tokens) and reset carry.
+    fn solo_sync_prefill(&mut self, ts: &[u32]) -> anyhow::Result<()> {
+        let GpuRunner { m, solo, .. } = self;
+        if let Some(s) = solo.as_mut() {
+            let model = m.model();
+            let mut st = State::new(&model.cfg);
+            model.prefill(&mut st, ts, &mut |_| {});
+            s.state = st;
+            s.solo.reset_carry();
+        }
+        Ok(())
+    }
+
+    /// Advance the CPU shadow with tokens committed by the verifier/tree commit path.
+    fn solo_sync_committed(&mut self, toks: &[u32]) -> anyhow::Result<()> {
+        let GpuRunner { m, solo, .. } = self;
+        if let Some(s) = solo.as_mut() {
+            let model = m.model();
+            for &t in toks { let _ = model.step(&mut s.state, t); }
+        }
+        Ok(())
+    }
+
+    /// A non-tree/linear step fed a token directly: mirror it in the shadow and reset carry.
+    fn solo_sync_external(&mut self, toks: &[u32]) -> anyhow::Result<()> {
+        let GpuRunner { m, solo, .. } = self;
+        if let Some(s) = solo.as_mut() {
+            let model = m.model();
+            for &t in toks { let _ = model.step(&mut s.state, t); }
+            s.solo.reset_carry();
+        }
+        Ok(())
+    }
+
+    /// One GPU TreeGraft step: build an EOS-filtered n-gram draft layout rooted at pending token `t`, verify it
+    /// greedily or with target-sampling-match, apply the shared emission contract/stats, and return the committed
+    /// path (including root) plus the uncommitted bonus token. `None` means the caller should use the linear path.
+    fn tree_spec_step(&mut self, t: u32, smp: &mut Sampler, max_draft: usize) -> anyhow::Result<Option<(Vec<u32>, u32)>> {
+        if max_draft == 0 || self.tree.is_none() {
+            return Ok(None);
+        }
+        if self.solo.is_some() {
+            return self.solo_tree_spec_step(t, smp, max_draft).map(Some);
+        }
+        if self.m.ngram.is_none() {
+            return Ok(None);
+        }
+        rusting_strata::cpu_tree::check_tree_request_eligible(smp, 0)
+            .map_err(|e| anyhow::anyhow!("--spec-tree request is ineligible: {e}"))?;
+        let capacity = self.m.tree_capacity();
+        let proposal = {
+            let tree = self.tree.as_ref().expect("checked tree runtime");
+            let ng = self.m.ngram.as_ref().expect("checked ngram source");
+            match rusting_strata::cpu_tree::build_ngram_tree_layout_filtered(
+                ng,
+                t,
+                &tree.config,
+                capacity,
+                max_draft,
+                &tree.eos,
+            ) {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    say!("warning: GPU tree layout failed ({e}); falling back to linear speculative path");
+                    return Ok(None);
+                }
+            }
+        };
+        let proposed_nodes = proposal.proposed_nodes;
+        let signals = proposal.signals;
+        let layout = proposal.layout;
+        {
+            let tree = self.tree.as_mut().expect("checked tree runtime");
+            let ctx = rusting_strata::spec_tree::RuntimeContext {
+                step: tree.step,
+                budget: tree.config.verify_budget.max(1),
+                middle_available: false,
+                ..Default::default()
+            };
+            let _decision = tree.scheduler.decide(&ctx, &signals);
+            tree.step = tree.step.wrapping_add(1);
+        }
+        // Candidate token list hint: warm PLE rows for the TreeGraft layout before verification (hint only).
+        let _ = self.m.prefetch_ple_tree(&layout);
+        let greedy = smp.temp <= 0.0;
+        let seed = if greedy { 0 } else { next_tree_verify_seed(smp) };
+        let verified = if greedy {
+            self.m.verify_tree_greedy(&layout)?
+        } else {
+            self.m.verify_tree_sampled_target(&layout, smp, seed)?
+        };
+        let GpuRunner { m, tree, tree_stats } = self;
+        let gm: &mut GpuModel<'_> = &mut **m;
+        let tree = tree.as_mut().expect("checked tree runtime");
+        let (path, next) = apply_tree_step_outcome(
+            t,
+            &verified.accepted_tokens,
+            verified.next_token,
+            &verified.committed_tokens,
+            max_draft,
+            tree,
+            tree_stats,
+            &mut gm.drafts,
+            &mut gm.ngram,
+            smp,
+            proposed_nodes,
+        )?;
+        Ok(Some((path, next)))
+    }
+
+    /// GPU-decoded SoloSpec tree step: the draft lane + CPU LiteTree scorer build the layout from the CPU
+    /// shadow prefix, the GPU verifier commits/checks the tree, and the shadow/carry advance with the
+    /// committed path. Fail closed if the draft lane produces no layout.
+    fn solo_tree_spec_step(&mut self, t: u32, smp: &mut Sampler, max_draft: usize) -> anyhow::Result<(Vec<u32>, u32)> {
+        rusting_strata::cpu_tree::check_tree_request_eligible(smp, 0)
+            .map_err(|e| anyhow::anyhow!("--spec-tree request is ineligible: {e}"))?;
+        let capacity = self.m.tree_capacity();
+        let layout = {
+            let GpuRunner { m, tree, solo, tree_stats, .. } = self;
+            let tr = tree.as_ref().expect("checked tree runtime");
+            let so = solo.as_ref().expect("checked SoloSpec runtime");
+            let model = m.model();
+            so.solo.rt.build_tree_layout(
+                model, &so.state, t, capacity, max_draft, &tr.config, &tr.eos,
+                Some(&so.solo.carry), tree_stats,
+            )?
+        };
+        let Some(layout) = layout else {
+            anyhow::bail!("SoloSpec draft lane produced no GPU tree layout (capacity {capacity}, max_draft {max_draft})");
+        };
+        let proposed_nodes = layout.len().saturating_sub(1);
+        {
+            let tr = self.tree.as_mut().expect("checked tree runtime");
+            let ctx = rusting_strata::spec_tree::RuntimeContext {
+                step: tr.step,
+                budget: tr.config.verify_budget.max(1),
+                middle_available: false,
+                ..Default::default()
+            };
+            let _decision = tr.scheduler.decide(&ctx, &rusting_strata::spec_tree::TreeSignals::default());
+            tr.step = tr.step.wrapping_add(1);
+        }
+        let _ = self.m.prefetch_ple_tree(&layout);
+        let greedy = smp.temp <= 0.0;
+        let seed = if greedy { 0 } else { next_tree_verify_seed(smp) };
+        let verified = if greedy {
+            self.m.verify_tree_greedy(&layout)?
+        } else {
+            self.m.verify_tree_sampled_target(&layout, smp, seed)?
+        };
+        let emission = {
+            let tr = self.tree.as_ref().expect("checked tree runtime");
+            rusting_strata::cpu_tree::tree_step_emission(t, &verified.accepted_tokens, verified.next_token, &tr.eos, max_draft)
+        };
+        anyhow::ensure!(emission.path.as_slice() == verified.committed_tokens,
+            "--spec-tree: GPU committed path mismatch (committed {} tokens, emitting {}; SoloSpec EOS filter invariant)",
+            verified.committed_tokens.len(), emission.path.len());
+        let vocab = verified.n_vocab;
+        {
+            let so = self.solo.as_mut().expect("checked SoloSpec runtime");
+            if emission.bonus.is_some() && !emission.stopped_on_eos && !verified.committed_rows.is_empty() {
+                let mut flat = Vec::with_capacity(verified.committed_rows.len() * vocab);
+                for &row in &verified.committed_rows {
+                    anyhow::ensure!(row < verified.rows, "SoloSpec GPU committed row {row} out of range");
+                    flat.extend_from_slice(&verified.logits[row * vocab..(row + 1) * vocab]);
+                }
+                let temp = if greedy { 0.0 } else { smp.temp };
+                so.carry.update_after_commit(&flat, verified.committed_rows.len(), vocab, temp, emission.bonus.unwrap())?;
+            } else {
+                so.carry.reset();
+            }
+        }
+        for &tok in &emission.path[1..] { smp.note(tok as usize); }
+        if let Some(next) = emission.bonus { smp.note(next as usize); }
+        if let Some(ng) = self.m.ngram.as_mut() { ng.accept(&emission.path); }
+        {
+            let tr = self.tree.as_mut().expect("checked tree runtime");
+            tr.scheduler.record_outcome(emission.accepted_drafts, proposed_nodes);
+            self.tree_stats.scheduler_calls = tr.scheduler.state().calls;
+            self.tree_stats.scheduler_skips = tr.scheduler.state().skips;
+            self.tree_stats.klsb_exact_verify = tr.config.klsb_exact;
+        }
+        self.m.drafts.0 += proposed_nodes;
+        self.m.drafts.1 += emission.accepted_drafts;
+        self.tree_stats.record_round(proposed_nodes, emission.accepted_drafts, emission.bonus.is_some());
+        self.solo_sync_committed(&emission.path)?;
+        let next = emission.bonus.unwrap_or(verified.next_token);
+        Ok((emission.path, next))
+    }
 }
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
-enum Runner<'a> { Cpu(CpuRunner<'a>), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
+enum Runner<'a> { Cpu(CpuRunner<'a>), Gpu(GpuRunner<'a>), Slot(Client), Own(serve::Own<'a>) }
 
 impl Runner<'_> {
     fn drafts(&self) -> (usize, usize) {
-        match self { Runner::Cpu(c) => c.drafts, Runner::Gpu(g) => g.drafts, _ => (0, 0) }
+        match self { Runner::Cpu(c) => c.drafts, Runner::Gpu(g) => g.m.drafts, _ => (0, 0) }
+    }
+    fn tree_active(&self) -> bool {
+        match self {
+            Runner::Cpu(c) => c.tree.is_some(),
+            Runner::Gpu(g) => g.tree.is_some(),
+            _ => false,
+        }
+    }
+    fn tree_stats(&self) -> rusting_strata::cpu_tree::TreeStats {
+        match self {
+            Runner::Cpu(c) => c.tree_stats.clone(),
+            Runner::Gpu(g) => g.tree_stats.clone(),
+            _ => Default::default(),
+        }
     }
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
         match self { Runner::Cpu(c) => Ok(c.m.step(&mut c.st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
@@ -883,6 +1504,16 @@ fn runner_draft_info(r: &Runner) -> Option<(&'static str, (usize, usize))> {
     }
 }
 
+/// Structured 400 body for a tree-ineligible serve request.
+fn tree_ineligibility_json(err: &ops::TreeSamplingIneligibility) -> serde_json::Value {
+    json!({"error": {
+        "message": format!("--spec-tree request is ineligible: {}", err.message),
+        "type": "invalid_request_error",
+        "code": err.code(),
+        "field": err.field,
+    }})
+}
+
 /// Chunk variables an `own_calib` call set, with the value each had before it. `serve` loads several models in one
 /// process; without restoring them, a model with no calibration runs with the previous model's chunk.
 static CALIB_ENV: std::sync::Mutex<Vec<(&'static str, Option<std::ffi::OsString>)>> = std::sync::Mutex::new(Vec::new());
@@ -933,8 +1564,21 @@ impl Engine {
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
-        // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+        if (self.tree_requested() || self.spec_adapter.is_some() || self.spec_head.is_some() || self.spec_klsb_exact)
+            && let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str())
+            && rusting_strata::config::OWN_ARCHS.contains(&arch)
+        {
+            anyhow::bail!("--spec-tree/--spec-adapter/--spec-head/--spec-klsb-exact are not supported for '{arch}' models (their own forward has no CPU tree path)");
+        }
+        if self.tree_requested() {
+            anyhow::ensure!(self.parallel <= 1, "--spec-tree does not support --parallel {} (use --parallel 1)", self.parallel);
+            anyhow::ensure!(self.rpc.is_empty(), "--spec-tree does not support --rpc");
+            anyhow::ensure!(self.draft_model.is_none() && self.mtp_model.is_none() && self.mtp.unwrap_or(0) == 0,
+                "--spec-tree cannot be combined with --mtp/--mtp-model/--draft-model");
+        }
+        // A model without an MTP head takes the head file next to it, unless a draft file is given, `--mtp 0`, or
+        // `--spec-tree` is active (tree mode forbids draft heads and must not auto-attach one).
+        if self.gpu && !self.tree_requested() && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
@@ -1234,6 +1878,8 @@ impl Engine {
         }
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
+        let tree_requested = self.tree_requested();
+        let mut tree_cfg = self.resolve_tree_config(m, m.w.g.klsb().is_some(), tree_requested)?;
         if m.cfg.arch == "minicpm5_moe" {
             anyhow::ensure!(
                 self.mtp_model.is_none()
@@ -1266,6 +1912,10 @@ impl Engine {
                                    bk.is_none(), gpu_draft, mtp_without_ngram) {
             ngram_cfg.types = vec![rusting_strata::ngram::SpecType::NgramMod];
             say!("KLSB exact mode: ngram-mod speculative decoding enabled by default (--no-spec or STRATA_NO_SPEC=1 disables it)");
+        }
+        if tree_cfg.is_some() && ngram_cfg.types.is_empty() && !self.spec_opt_out() {
+            ngram_cfg.types = vec![rusting_strata::ngram::SpecType::NgramMod];
+            say!("--spec-tree: enabling ngram-mod draft source by default");
         }
         if let Some(df) = &m.cfg.dflash {
             if self.mtp.is_none() {
@@ -1308,18 +1958,39 @@ impl Engine {
             for n in notes { say!("{n}"); }
             self.mtp = Some(mtp);
             settings(self, 0, mtp);
+            let tok = Tokenizer::from_gguf(&m.w.g).ok();
+            let eos = tok.as_ref().map(|t| t.eos_ids()).unwrap_or_default();
             let ng = if ngram_cfg.is_enabled() && self.parallel <= 1 {
-                let tok = Tokenizer::from_gguf(&m.w.g).ok();
                 Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?)
             } else { None };
+            let tree = if let Some(cfg) = tree_cfg.take() {
+                let scheduler = rusting_strata::cpu_tree::load_tree_scheduler(self.spec_tree_scheduler_weights.as_deref())?;
+                if ng.is_some() {
+                    Some(CpuTreeRuntime { config: cfg, scheduler, step: 0 })
+                } else {
+                    say!("warning: --spec-tree has no n-gram draft source; falling back to non-speculative CPU decoding");
+                    None
+                }
+            } else { None };
+            let tree_stats = {
+                let mut stats = rusting_strata::cpu_tree::TreeStats::default();
+                stats.klsb_exact_verify = tree.as_ref().is_some_and(|t| t.config.klsb_exact);
+                stats
+            };
             if klsb_preload_enabled
                 && let Some(line) = rusting_strata::model::klsb_preload_profile(m, None)?
             {
                 say!("{line}");
             }
             mark_runner_started();
-            return Ok(Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0) }));
+            return Ok(Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0), tree, tree_stats, eos }));
         };
+        if tree_cfg.is_some() {
+            let name = bk[0].name();
+            let supports = bk.iter().all(|b| b.supports_tree_verification());
+            let capacity = bk.iter().map(|b| b.tree_verify_rows()).min().unwrap_or(0);
+            check_tree_backend_support(name, supports, capacity, 1)?;
+        }
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
         (self.parallel, self.mtp) = (parallel, Some(mtp));
@@ -1436,8 +2107,27 @@ impl Engine {
                 say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
         }
+        let tree = if let Some(cfg) = tree_cfg.take() {
+            check_tree_backend_support(g.gpu.name(), g.gpu.supports_tree_verification(), g.tree_capacity(), g.parts().count())?;
+            let scheduler = rusting_strata::cpu_tree::load_tree_scheduler(self.spec_tree_scheduler_weights.as_deref())?;
+            if g.ngram.is_none() {
+                say!("warning: --spec-tree has no n-gram draft source; falling back to non-speculative GPU decoding");
+                None
+            } else {
+                let native = g.tree_native_supported();
+                say!("--spec-tree: GPU tree verification enabled on {} (capacity {} rows, {}); tree mode takes precedence over linear n-gram speculation",
+                    g.gpu.name(), g.tree_capacity(), if native { "native tree forward" } else { "exact per-path fallback" });
+                let eos = Tokenizer::from_gguf(&m.w.g).ok().map(|t| t.eos_ids()).unwrap_or_default();
+                Some(GpuTreeRuntime { config: cfg, scheduler, step: 0, eos })
+            }
+        } else { None };
+        let tree_stats = {
+            let mut stats = rusting_strata::cpu_tree::TreeStats::default();
+            stats.klsb_exact_verify = tree.as_ref().is_some_and(|t| t.config.klsb_exact);
+            stats
+        };
         mark_runner_started();
-        Ok(Runner::Gpu(Box::new(g)))
+        Ok(Runner::Gpu(GpuRunner { m: Box::new(g), tree, tree_stats }))
     }
     /// Connect to the `--rpc` workers and load the first layers on them, split with the local devices `bk` by
     /// `--split` (workers first) or by free VRAM. Returns the workers with their rollback snapshots and draft length,
@@ -1476,6 +2166,44 @@ impl Engine {
 
     fn spec_opt_out(&self) -> bool {
         spec_opt_out_from(self.no_spec, std::env::var("STRATA_NO_SPEC").ok().as_deref(), std::env::var("STRATA_SPEC").ok().as_deref())
+    }
+    fn tree_requested(&self) -> bool {
+        self.spec_tree && !self.no_spec_tree && !self.spec_opt_out()
+    }
+    fn resolve_tree_config(&self, m: &Model, klsb_attached: bool, requested: bool) -> anyhow::Result<Option<rusting_strata::cpu_tree::TreeRuntimeConfig>> {
+        if !requested {
+            if self.spec_adapter.is_some() || self.spec_head.is_some() {
+                anyhow::bail!("--spec-adapter and --spec-head require --spec-tree (tree speculation is disabled)");
+            }
+            if self.spec_tree_scheduler_weights.is_some() {
+                anyhow::bail!("--spec-tree-scheduler-weights requires --spec-tree (tree speculation is disabled)");
+            }
+            if self.spec_klsb_exact && !klsb_attached {
+                anyhow::bail!("--spec-klsb-exact requires an attached KLSB sidecar (--klsb or KALEIDOSCOPE_KLSB); no KLSB sidecar is attached");
+            }
+            return Ok(None);
+        }
+        anyhow::ensure!(self.parallel <= 1, "--spec-tree does not support --parallel {} (use --parallel 1)", self.parallel);
+        anyhow::ensure!(self.rpc.is_empty(), "--spec-tree does not support --rpc");
+        anyhow::ensure!(self.draft_model.is_none(), "--spec-tree cannot be combined with --draft-model (use --spec-type n-gram drafting)");
+        anyhow::ensure!(self.mtp_model.is_none() && self.mtp.unwrap_or(0) == 0,
+            "--spec-tree cannot be combined with --mtp or --mtp-model (GPU draft heads)");
+        anyhow::ensure!(m.cfg.dflash.is_none() && m.cfg.eagle3.is_none() && m.draft_model.is_none(),
+            "--spec-tree cannot be combined with a DFlash/EAGLE3/standalone draft model");
+        let input = rusting_strata::cpu_tree::TreeOptionInput {
+            width: self.spec_tree_width,
+            k: self.spec_tree_k,
+            branch_k: self.spec_tree_branch_k,
+            carry_topk: self.spec_carry_topk,
+            mask_token: self.spec_mask_token,
+            klsb_exact: self.spec_klsb_exact,
+            top_w: self.spec_tree_top_w,
+            top_m: self.spec_tree_top_m,
+            verify_budget: self.spec_tree_verify_budget,
+        };
+        let config = rusting_strata::cpu_tree::resolve_tree_runtime_config(&input, m.cfg.n_vocab, klsb_attached)?;
+        rusting_strata::cpu_tree::validate_solospec_draft_lane(self.spec_adapter.as_deref(), self.spec_head.as_deref())?;
+        Ok(Some(config))
     }
     fn ngram_config(&self) -> anyhow::Result<rusting_strata::ngram::NgramConfig> {
         let mut types = rusting_strata::ngram::SpecType::parse_list(&self.spec_type)?;
@@ -2302,6 +3030,16 @@ impl Engine {
             let bytes = (mb as usize).checked_mul(1 << 20).context("--ple-cache-mb is too large")?;
             m.set_ple_cache_bytes(bytes);
         }
+        if let Some(mb) = self.ple_pin_mb {
+            let bytes = (mb as usize).checked_mul(1 << 20).context("--ple-pin-mb is too large")?;
+            m.set_ple_pin_bytes(bytes);
+        }
+        if let Some(p) = &self.ple_prewarm {
+            match m.prewarm_ple_profile(p) {
+                Ok(n) => if n > 0 { say!("PLE prewarm: {n} rows loaded from {}", p.display()); },
+                Err(e) => say!("warning: --ple-prewarm {} not used: {e:#}", p.display()),
+            }
+        }
         if let Some(on) = self.ple_prefetch { m.set_ple_prefetch(on); }
         if self.engram_diagnostics || self.engram_route_strata { m.set_engram_diagnostics(true); }
         if let Some(n) = self.engram_alpha_buckets { m.set_engram_alpha_buckets(n); }
@@ -2406,6 +3144,11 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
         "reps": meta.reps,
     });
     if let Some(b) = meta.backend_arg { v["backend_arg"] = json!(b); }
+    let tree = rusting_strata::cpu_tree::TreeStats::default().to_json();
+    for key in ["tree_rounds", "tree_nodes_proposed", "accepted_nodes", "bonus_tokens", "klsb_exact_verify", "scheduler_calls", "scheduler_skips"] {
+        v[key] = tree[key].clone();
+    }
+    v["tree"] = tree;
     let results: Vec<_> = results.iter().map(|r| {
         let mut o = json!({
             "pp": r.pp,
@@ -3511,6 +4254,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = r.drafts();
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
+                let tree = r.tree_stats().to_json();
+                for key in ["tree_rounds", "tree_nodes_proposed", "accepted_nodes", "bonus_tokens", "klsb_exact_verify", "scheduler_calls", "scheduler_skips"] {
+                    record[key] = tree[key].clone();
+                }
+                record["tree"] = tree;
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
@@ -3867,6 +4615,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
+            anyhow::ensure!(!(engine.tree_requested() && engine.parallel > 1),
+                "--spec-tree does not support --parallel {} (use --parallel 1)", engine.parallel);
             let dir = models_dir.unwrap_or_else(models_dir_default);
             // `--router`: find each model's file, downloading what is not on disk, before the server listens.
             let mut routed = Vec::new();
@@ -3875,6 +4625,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 for r in entries {
                     let mut e = r.engine.clone();
                     e.parallel = host.parallel;
+                    anyhow::ensure!(!(e.tree_requested() && e.parallel > 1),
+                        "{}: [{}]: --spec-tree does not support --parallel {} (use --parallel 1)", file.display(), r.alias, e.parallel);
                     let _ = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     let path = resolve_model(&r.model, file.parent().unwrap_or(Path::new("")), &dir).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     if let Some(o) = routed.iter().find(|o: &&Routed| same_file(&o.path, &path)) { anyhow::bail!("{}: [{}] and [{}] both load {}: one section per model file", file.display(), o.alias, r.alias, path.display()); }
@@ -5587,6 +6339,11 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
           think_cap: Option<(bool, usize, bool)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
+    if r.tree_active() {
+        if let Err(err) = rusting_strata::cpu_tree::check_tree_request_eligible(smp, 0) {
+            anyhow::bail!("--spec-tree request is ineligible: {err}");
+        }
+    }
     let eos = tok.eos_ids();
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
@@ -5639,7 +6396,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         // Near the token limit, whitespace after text may end the reply, and the next history trims it: save the
         // state before it, as the last `spec_step` may not reach back that far (`keep_reply`).
         // ponytail: a trailing run longer than 16 tokens still keeps the whole reply (the next turn misses).
-        if let Runner::Gpu(g) = r && n - out.len() <= 16 && !fed.is_empty()
+        if let Runner::Gpu(g) = r && !g.tree_active() && n - out.len() <= 16 && !fed.is_empty()
             && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty())
             && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
             g.mark_reply(fed.len(), row)?;
@@ -5651,6 +6408,21 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Cpu(c) if free && c.ng.is_some() && cpu_room > 0 => {
                 let (toks, nx) = c.spec_step(next, smp, cpu_room)?;
                 ahead = Some(nx);
+                toks
+            }
+            // TreeGraft takes precedence over the linear GPU speculation paths below when --spec-tree is active.
+            Runner::Gpu(g) if free && g.tree_active() => {
+                let toks = match g.tree_spec_step(next, smp, cpu_room)? {
+                    Some((toks, nx)) => { ahead = Some(nx); toks }
+                    None if g.ngram.is_some() => {
+                        let (toks, nx) = g.ngram_spec_step(next, smp)?;
+                        ahead = Some(nx);
+                        toks
+                    }
+                    None if smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
+                    None => { logits = g.step(next)?; vec![next] }
+                };
+                let _ = tree_decode_tokens(first, next, &toks)?;
                 toks
             }
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
@@ -5740,7 +6512,9 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         Runner::Cpu(c) => { if let Some(ng) = c.ng.as_mut() { let _ = ng.save_dynamic(); } }
         _ => {}
     }
-    if let Runner::Gpu(g) = r {
+    if let Runner::Gpu(g) = r && !g.tree_active() {
+        // Tree mode commits verified paths without the linear verify snapshots that keep_reply/mark_reply trim
+        // trailing whitespace with, so reply-cache retention is disabled there (next prompt reuses its prefix).
         let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
@@ -7279,6 +8053,18 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            if r.tree_active() {
+                let min_new_tokens = rusting_strata::cpu_tree::request_min_new_tokens(&body);
+                if let Err(err) = rusting_strata::cpu_tree::check_tree_request_eligible_with(
+                    &smp,
+                    min_new_tokens,
+                    Some(!req.logit_bias.is_empty()),
+                    Some(req.grammar.is_some()),
+                ) {
+                    say!("request {i}: tree request rejected: {}", err.message);
+                    return send(&mut w, "400 Bad Request", tree_ineligibility_json(&err));
+                }
+            }
             let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             let id = format!("chatcmpl-{i}");
@@ -9108,6 +9894,114 @@ mod spec_cli_tests {
         assert_eq!(super::resolve_chunk_arg(Some(ChunkArg::Fixed(512)), Some(64), true), (ChunkArg::Fixed(512), false));
         assert_eq!(super::resolve_chunk_arg(Some(ChunkArg::Dynamic), None, true), (ChunkArg::Dynamic, false));
     }
+
+    #[test]
+    fn tree_flags_parse_with_defaults_and_disable_switches() {
+        let e = parse_engine(&[]);
+        assert!(!e.spec_tree && !e.no_spec_tree && !e.tree_requested());
+        assert_eq!(
+            (e.spec_tree_width, e.spec_tree_k, e.spec_carry_topk, e.spec_tree_top_w, e.spec_tree_top_m),
+            (32, 20, 8, 8, 4)
+        );
+        assert!(e.spec_tree_branch_k.is_none() && e.spec_tree_verify_budget.is_none());
+        assert!(e.spec_adapter.is_none() && e.spec_head.is_none() && e.spec_mask_token.is_none());
+        assert!(!e.spec_klsb_exact && e.spec_tree_scheduler_weights.is_none());
+
+        let e = parse_engine(&[
+            "--spec-tree", "--spec-tree-width", "16", "--spec-tree-k", "7",
+            "--spec-tree-branch-k", "3", "--spec-carry-topk", "5", "--spec-mask-token", "4",
+            "--spec-klsb-exact", "--spec-tree-top-w", "6", "--spec-tree-top-m", "2",
+            "--spec-tree-verify-budget", "9", "--spec-tree-scheduler-weights", "/tmp/sched.json",
+            "--spec-adapter", "/tmp/adapter", "--spec-head", "/tmp/head",
+        ]);
+        assert!(e.spec_tree && e.tree_requested());
+        assert_eq!(
+            (e.spec_tree_width, e.spec_tree_k, e.spec_tree_branch_k, e.spec_carry_topk),
+            (16, 7, Some(3), 5)
+        );
+        assert_eq!((e.spec_mask_token, e.spec_klsb_exact, e.spec_tree_verify_budget), (Some(4), true, Some(9)));
+        assert_eq!((e.spec_tree_top_w, e.spec_tree_top_m), (6, 2));
+        assert_eq!(e.spec_tree_scheduler_weights.as_deref(), Some(Path::new("/tmp/sched.json")));
+        assert_eq!(e.spec_adapter.as_deref(), Some(Path::new("/tmp/adapter")));
+        assert_eq!(e.spec_head.as_deref(), Some(Path::new("/tmp/head")));
+
+        assert!(!parse_engine(&["--spec-tree", "--no-spec-tree"]).tree_requested());
+        assert!(!parse_engine(&["--spec-tree", "--no-spec"]).tree_requested());
+    }
+
+    #[test]
+    fn tree_resolution_validation_and_serve_rejection_body() {
+        use rusting_strata::cpu_tree::{resolve_tree_runtime_config, TreeOptionInput};
+        let raw = || TreeOptionInput {
+            width: 32, k: 20, branch_k: None, carry_topk: 8, mask_token: None,
+            klsb_exact: false, top_w: 8, top_m: 4, verify_budget: None,
+        };
+        let cfg = resolve_tree_runtime_config(&raw(), 8, false).unwrap();
+        assert_eq!((cfg.width, cfg.branch_k, cfg.verify_budget, cfg.max_depth), (32, 4, 31, 16));
+        assert_eq!(cfg.effective_rows(64, 5), 6, "clamped to root + remaining draft room");
+        assert_eq!(cfg.effective_rows(4, 31), 4, "clamped to runtime capacity");
+        let mut bad = raw();
+        bad.mask_token = Some(8);
+        assert!(resolve_tree_runtime_config(&bad, 8, false).unwrap_err().to_string().contains("--spec-mask-token"));
+        let mut exact = raw();
+        exact.klsb_exact = true;
+        assert!(resolve_tree_runtime_config(&exact, 8, false).unwrap_err().to_string().contains("--spec-klsb-exact"));
+        assert!(resolve_tree_runtime_config(&exact, 8, true).unwrap().klsb_exact);
+        assert!(resolve_tree_runtime_config(&raw(), 8, true).unwrap().klsb_exact);
+
+        // Serve pre-stream rejection: structured 400 fields for control and constraint violations.
+        let mut smp = Sampler::greedy();
+        smp.temp = 1.0;
+        smp.top_p = 0.0;
+        let err = rusting_strata::cpu_tree::check_tree_request_eligible(&smp, 0).unwrap_err();
+        let body = super::tree_ineligibility_json(&err);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["field"], "top_p");
+        assert_eq!(body["error"]["code"], "top_p");
+        assert!(body["error"]["message"].as_str().unwrap().contains("--spec-tree"));
+        smp = Sampler::greedy();
+        smp.dry_mult = 0.8;
+        assert_eq!(rusting_strata::cpu_tree::check_tree_request_eligible(&smp, 0).unwrap_err().field, "dry_multiplier");
+        smp = Sampler::greedy();
+        smp.presence = 0.5;
+        assert_eq!(rusting_strata::cpu_tree::check_tree_request_eligible(&smp, 0).unwrap_err().field, "presence_penalty");
+        smp = Sampler::greedy();
+        smp.frequency = 0.5;
+        assert_eq!(rusting_strata::cpu_tree::check_tree_request_eligible(&smp, 0).unwrap_err().field, "frequency_penalty");
+        smp = Sampler::greedy();
+        smp.repeat = 1.1;
+        assert_eq!(rusting_strata::cpu_tree::check_tree_request_eligible(&smp, 0).unwrap_err().field, "repetition_penalty");
+        smp = Sampler::greedy();
+        smp.temp = 1.0;
+        smp.min_p = 2.0;
+        assert_eq!(rusting_strata::cpu_tree::check_tree_request_eligible(&smp, 0).unwrap_err().field, "min_p");
+        assert_eq!(
+            rusting_strata::cpu_tree::check_tree_request_eligible_with(&Sampler::greedy(), 0, Some(true), None).unwrap_err().field,
+            "logit_bias"
+        );
+        assert_eq!(
+            rusting_strata::cpu_tree::check_tree_request_eligible_with(&Sampler::greedy(), 0, None, Some(true)).unwrap_err().field,
+            "grammar"
+        );
+        assert_eq!(
+            rusting_strata::cpu_tree::check_tree_request_eligible(&Sampler::greedy(), 3).unwrap_err().field,
+            "min_new_tokens"
+        );
+        assert_eq!(rusting_strata::cpu_tree::request_min_new_tokens(br#"{"min_new_tokens":3}"#), 3);
+
+        // Default bench JSON carries the tree fields (zeroed when tree speculation is off).
+        let meta = super::BenchMeta {
+            backend: "cpu", backend_arg: None, device: &[], model: Path::new("/m/m.gguf"),
+            ctx: 4096, chunk: 4096, kv: "f16", mtp: 0, tg: 32, reps: 1,
+        };
+        let record = super::bench_record(&meta, &[], None, 0);
+        assert_eq!(record["tree_rounds"], 0);
+        assert_eq!(record["accepted_nodes"], 0);
+        assert_eq!(record["bonus_tokens"], 0);
+        assert_eq!(record["klsb_exact_verify"], false);
+        assert_eq!(record["scheduler_calls"], 0);
+        assert_eq!(record["tree"]["tree_nodes_proposed"], 0);
+    }
 }
 
 #[cfg(test)]
@@ -9771,7 +10665,213 @@ mod cpu_spec_tests {
     }
 
     fn cpu_runner<'a>(m: &'a Model<'a>, ng: Option<NgramDrafter>) -> Runner<'a> {
-        Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0) })
+        Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() })
+    }
+
+    fn tree_cfg() -> rusting_strata::cpu_tree::TreeRuntimeConfig {
+        let input = rusting_strata::cpu_tree::TreeOptionInput {
+            width: 8,
+            k: 20,
+            branch_k: Some(2),
+            carry_topk: 8,
+            mask_token: None,
+            klsb_exact: false,
+            top_w: 4,
+            top_m: 2,
+            verify_budget: Some(6),
+        };
+        rusting_strata::cpu_tree::resolve_tree_runtime_config(&input, 8, false).unwrap()
+    }
+
+    fn tree_runner<'a>(m: &'a Model<'a>, st: State, ng: Option<NgramDrafter>) -> Runner<'a> {
+        Runner::Cpu(CpuRunner {
+            m,
+            st,
+            ng,
+            drafts: (0, 0),
+            tree: Some(CpuTreeRuntime {
+                config: tree_cfg(),
+                scheduler: rusting_strata::spec_tree::OnlineScheduler::heuristic(),
+                step: 0,
+            }),
+            tree_stats: Default::default(),
+            eos: Vec::new(),
+        })
+    }
+
+    fn same_logits(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    #[test]
+    fn cpu_tree_greedy_and_sampled_match_sequential() {
+        let path = std::env::temp_dir().join(format!("strata-cpu-tree-greedy-{}.gguf", std::process::id()));
+        make_tiny_qwen3_tok(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let prompt = [1u32, 2, 3, 4, 5, 6, 1, 2];
+        let n = 20usize;
+
+        let mut r_plain = cpu_runner(&m, None);
+        let mut smp_plain = Sampler::greedy();
+        let logits = r_plain.prefill(&prompt).unwrap();
+        let (plain, _) = decode(&mut r_plain, &tok, false, &mut smp_plain, logits, n, None, &mut |_| Ok(false)).unwrap();
+        assert!(plain.len() >= 6, "expected a continuation, got {}", plain.len());
+
+        let run_tree = |sampled: bool| -> (Vec<u32>, rusting_strata::cpu_tree::TreeStats, (usize, usize)) {
+            let mut st = State::new(&m.cfg);
+            let logits = m.prefill(&mut st, &prompt, &mut |_| {});
+            let mut ng = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
+            ng.history = vec![0, plain[0], plain[1], plain[2]];
+            let mut r = tree_runner(&m, st, Some(ng));
+            let mut smp = if sampled {
+                let mut s = Sampler::greedy();
+                s.temp = 1.0;
+                s.top_k = 1;
+                s
+            } else {
+                Sampler::greedy()
+            };
+            let (out, _) = decode(&mut r, &tok, false, &mut smp, logits, n, None, &mut |_| Ok(false)).unwrap();
+            let stats = r.tree_stats();
+            let drafts = r.drafts();
+            (out, stats, drafts)
+        };
+
+        let (tree_out, stats, drafts) = run_tree(false);
+        assert_eq!(tree_out, plain, "CPU tree greedy output differs from sequential");
+        assert!(stats.tree_rounds > 0, "tree path not taken: {stats:?}");
+        assert!(stats.tree_nodes_proposed > 0 && stats.accepted_nodes > 0, "{stats:?}");
+        assert!(stats.bonus_tokens > 0, "tree bonus token not counted: {stats:?}");
+        assert!(stats.scheduler_skips >= stats.tree_rounds, "scheduler skips not recorded: {stats:?}");
+        assert!(!stats.klsb_exact_verify);
+        assert!(drafts.0 > 0 && drafts.1 > 0, "tree drafts not reported: {drafts:?}");
+
+        let (sampled_out, sampled_stats, _) = run_tree(true);
+        assert_eq!(sampled_out, plain, "CPU tree sampled top-k=1 output differs from greedy");
+        assert!(sampled_stats.tree_rounds > 0, "sampled tree path not taken: {sampled_stats:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cpu_tree_forced_rejection_rolls_back_and_counts_bonus_once() {
+        let path = std::env::temp_dir().join(format!("strata-cpu-tree-reject-{}.gguf", std::process::id()));
+        make_tiny_qwen3_tok(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let prompt = [1u32, 2, 3, 4, 5, 6, 1, 2];
+        let mut st_ref = State::new(&m.cfg);
+        let mut lg = Vec::new();
+        for &t in &prompt { lg = m.step(&mut st_ref, t); }
+        let p0 = ops::argmax(&lg) as u32;
+        let mut st_seq = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut st_seq, t); }
+        let l1 = m.step(&mut st_seq, p0);
+        let p1 = ops::argmax(&l1) as u32;
+        let wrong = (0u32..8).find(|&t| t != p1).unwrap();
+        let mut ng = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
+        ng.history = vec![0, p0, wrong];
+        let mut st = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut st, t); }
+        let mut c = CpuRunner {
+            m: &m,
+            st,
+            ng: Some(ng),
+            drafts: (0, 0),
+            tree: Some(CpuTreeRuntime {
+                config: tree_cfg(),
+                scheduler: rusting_strata::spec_tree::OnlineScheduler::heuristic(),
+                step: 0,
+            }),
+            tree_stats: Default::default(),
+            eos: Vec::new(),
+        };
+        let mut smp = Sampler::greedy();
+        let (toks, nx) = c.spec_step(p0, &mut smp, 4).unwrap();
+        assert_eq!(toks, vec![p0], "rejected tree root must commit only the root token");
+        assert_eq!(nx, p1, "bonus replacement token differs from greedy");
+        assert_eq!(c.tree_stats.tree_rounds, 1);
+        assert!(c.tree_stats.tree_nodes_proposed >= 1, "proposed nodes: {:?}", c.tree_stats);
+        assert_eq!(c.tree_stats.accepted_nodes, 0);
+        assert_eq!(c.tree_stats.bonus_tokens, 1, "bonus token counted once");
+        let mut want = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut want, t); }
+        let _ = m.step(&mut want, p0);
+        assert_eq!((c.st.pos, c.st.rope_pos), (want.pos, want.rope_pos));
+        let a = m.step(&mut want, p1);
+        let b = m.step(&mut c.st, p1);
+        assert!(same_logits(&a, &b), "rejected tree state diverged from sequential prefix");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cpu_tree_eos_and_token_cap_commit_only_kept_path() {
+        let path = std::env::temp_dir().join(format!("strata-cpu-tree-eos-{}.gguf", std::process::id()));
+        make_tiny_qwen3_tok(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let prompt = [1u32, 2, 3, 4, 5, 6, 1, 2];
+        let mut st_ref = State::new(&m.cfg);
+        let mut lg = Vec::new();
+        for &t in &prompt { lg = m.step(&mut st_ref, t); }
+        let p0 = ops::argmax(&lg) as u32;
+        let mut st_seq = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut st_seq, t); }
+        let l1 = m.step(&mut st_seq, p0);
+        let p1 = ops::argmax(&l1) as u32;
+        let l2 = m.step(&mut st_seq, p1);
+        let p2 = ops::argmax(&l2) as u32;
+
+        let build = |eos: Vec<u32>| -> CpuRunner<'_> {
+            let mut st = State::new(&m.cfg);
+            for &t in &prompt { let _ = m.step(&mut st, t); }
+            let mut ng = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
+            ng.history = vec![0, p0, p1, p2];
+            CpuRunner {
+                m: &m,
+                st,
+                ng: Some(ng),
+                drafts: (0, 0),
+                tree: Some(CpuTreeRuntime {
+                    config: tree_cfg(),
+                    scheduler: rusting_strata::spec_tree::OnlineScheduler::heuristic(),
+                    step: 0,
+                }),
+                tree_stats: Default::default(),
+                eos,
+            }
+        };
+
+        let mut c_eos = build(vec![p1]);
+        let (toks, _) = c_eos.spec_step(p0, &mut Sampler::greedy(), 4).unwrap();
+        assert_eq!(toks, vec![p0, p1], "accepted path must stop at EOS");
+        assert_eq!(c_eos.tree_stats.accepted_nodes, 1);
+        assert_eq!(c_eos.tree_stats.bonus_tokens, 0, "no bonus after EOS in accepted path");
+        let mut want = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut want, t); }
+        for &t in &[p0, p1] { let _ = m.step(&mut want, t); }
+        assert_eq!((c_eos.st.pos, c_eos.st.rope_pos), (want.pos, want.rope_pos));
+        let a = m.step(&mut want, 5);
+        let b = m.step(&mut c_eos.st, 5);
+        assert!(same_logits(&a, &b), "EOS path state diverged from sequential prefix");
+
+        let mut c_cap = build(Vec::new());
+        let (toks, nx) = c_cap.spec_step(p0, &mut Sampler::greedy(), 1).unwrap();
+        assert_eq!(toks, vec![p0, p1], "token cap must keep at most one draft after the root");
+        assert_eq!(nx, p2, "bonus token at the capped leaf differs");
+        assert_eq!(c_cap.tree_stats.accepted_nodes, 1);
+        assert_eq!(c_cap.tree_stats.bonus_tokens, 1);
+        let mut want = State::new(&m.cfg);
+        for &t in &prompt { let _ = m.step(&mut want, t); }
+        for &t in &[p0, p1] { let _ = m.step(&mut want, t); }
+        assert_eq!((c_cap.st.pos, c_cap.st.rope_pos), (want.pos, want.rope_pos));
+        let a = m.step(&mut want, 5);
+        let b = m.step(&mut c_cap.st, 5);
+        assert!(same_logits(&a, &b), "capped path state diverged from sequential prefix");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -9796,7 +10896,7 @@ mod cpu_spec_tests {
         let logits = m.prefill(&mut st, &prompt, &mut |_| {});
         let mut ng = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
         ng.history = vec![0, plain[0], plain[1]];
-        let mut r_spec = Runner::Cpu(CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0) });
+        let mut r_spec = Runner::Cpu(CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() });
         let mut smp_spec = Sampler::greedy();
         let (spec, _) = decode(&mut r_spec, &tok, false, &mut smp_spec, logits, n, None, &mut |_| Ok(false)).unwrap();
         assert_eq!(spec, plain, "CPU speculative greedy output differs from non-spec");
@@ -9809,7 +10909,7 @@ mod cpu_spec_tests {
         let bad = (0u32..8).find(|&t| t != plain[1]).unwrap();
         let mut ng2 = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
         ng2.history = vec![0, plain[0], bad];
-        let mut r_bad = Runner::Cpu(CpuRunner { m: &m, st: st2, ng: Some(ng2), drafts: (0, 0) });
+        let mut r_bad = Runner::Cpu(CpuRunner { m: &m, st: st2, ng: Some(ng2), drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() });
         let mut smp_bad = Sampler::greedy();
         let (mismatch, _) = decode(&mut r_bad, &tok, false, &mut smp_bad, logits2, n, None, &mut |_| Ok(false)).unwrap();
         assert_eq!(mismatch, plain, "CPU speculative mismatch output differs from non-spec");
@@ -9840,7 +10940,7 @@ mod cpu_spec_tests {
         ng.history = vec![0, next, bad];
         let mut st = State::new(&m.cfg);
         for &t in &prompt { let _ = m.step(&mut st, t); }
-        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0) };
+        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() };
         let mut smp = Sampler::greedy();
         let (toks, nx) = c.spec_step(next, &mut smp, 4).unwrap();
         assert_eq!(toks, vec![next]);
@@ -9874,7 +10974,7 @@ mod cpu_spec_tests {
         ng.history = vec![0, next, g1];
         let mut st = State::new(&m.cfg);
         for &t in &prompt { let _ = m.step(&mut st, t); }
-        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0) };
+        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() };
         let mut smp = Sampler::greedy();
         smp.temp = 1.0;
         smp.top_k = 1;
@@ -9918,7 +11018,7 @@ mod cpu_spec_tests {
                 ng.begin(&prompt);
                 Some(ng)
             } else { None };
-            let mut r = Runner::Cpu(CpuRunner { m: &m, st, ng, drafts: (0, 0) });
+            let mut r = Runner::Cpu(CpuRunner { m: &m, st, ng, drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() });
             let mut smp = Sampler::greedy();
             let t0 = std::time::Instant::now();
             let (out, _) = decode(&mut r, &tok, false, &mut smp, logits, n, None, &mut |_| Ok(false)).unwrap();
@@ -9941,15 +11041,176 @@ mod cpu_spec_tests {
     }
 
     #[test]
+    fn gpu_tree_backend_capability_check_is_explicit() {
+        let mut smp = Sampler::greedy();
+        let seed_a = next_tree_verify_seed(&mut smp);
+        let seed_b = next_tree_verify_seed(&mut smp);
+        assert_ne!(seed_a, 0);
+        assert_ne!(seed_a, seed_b, "each sampled tree round gets a distinct deterministic seed");
+        assert_ne!(smp.rng, 1, "the sampler RNG advances across tree rounds");
+        assert!(check_tree_backend_support("cuda", true, 33, 1).is_ok());
+        for name in ["hip", "vulkan"] {
+            let e = check_tree_backend_support(name, false, 0, 1).unwrap_err().to_string();
+            assert!(e.contains("does not support tree verification") && e.contains(name), "{e}");
+        }
+        let e = check_tree_backend_support("cuda", false, 33, 1).unwrap_err().to_string();
+        assert!(e.contains("does not support tree verification"), "{e}");
+        let e = check_tree_backend_support("cuda", true, 1, 1).unwrap_err().to_string();
+        assert!(e.contains("does not support tree verification"), "{e}");
+        let e = check_tree_backend_support("cuda", true, 33, 2).unwrap_err().to_string();
+        assert!(e.contains("unsplit model part"), "{e}");
+    }
+
+    fn gpu_tree_runtime_for_test(eos: Vec<u32>, klsb_exact: bool) -> GpuTreeRuntime {
+        let mut config = tree_cfg();
+        config.klsb_exact = klsb_exact;
+        GpuTreeRuntime {
+            config,
+            scheduler: rusting_strata::spec_tree::OnlineScheduler::heuristic(),
+            step: 6,
+            eos,
+        }
+    }
+
+    #[test]
+    fn gpu_tree_step_emission_contract_counts_bonus_and_updates_only_accepted_history() {
+        let mut tree = gpu_tree_runtime_for_test(Vec::new(), true);
+        let mut stats = rusting_strata::cpu_tree::TreeStats::default();
+        let mut drafts = (7usize, 3usize);
+        let mut ng = NgramDrafter::new(ngram_cfg(), None).unwrap();
+        ng.history = vec![10, 11];
+        let mut ng = Some(ng);
+        let mut smp = Sampler::greedy();
+        smp.hist = vec![10]; // pending root token was already noted by its pick
+        let ctx = rusting_strata::spec_tree::RuntimeContext {
+            step: tree.step,
+            budget: tree.config.verify_budget.max(1),
+            middle_available: false,
+            ..Default::default()
+        };
+        let _ = tree.scheduler.decide(&ctx, &rusting_strata::spec_tree::TreeSignals::default());
+        let (path, next) = apply_tree_step_outcome(
+            10, &[20, 30], 99, &[10, 20, 30], 4, &mut tree, &mut stats, &mut drafts, &mut ng, &mut smp, 4,
+        ).unwrap();
+        assert_eq!(path, vec![10, 20, 30]);
+        assert_eq!(next, 99, "bonus token returned once as the next pending token");
+        assert_eq!(tree_decode_tokens(true, 10, &path).unwrap(), &[20u32, 30][..], "first root already emitted once");
+        assert_eq!(tree_decode_tokens(false, 10, &path).unwrap(), &[10u32, 20, 30][..], "root emitted once after pending");
+        assert!(tree_decode_tokens(false, 11, &path).is_err(), "pending root mismatch must fail closed");
+        assert_eq!(smp.hist, vec![10, 20, 30, 99], "root not noted twice; accepted drafts + bonus noted");
+        assert_eq!(ng.as_ref().unwrap().history, vec![10, 11, 10, 20, 30], "bonus not in history");
+        assert_eq!(drafts, (11, 5));
+        assert_eq!((stats.tree_rounds, stats.tree_nodes_proposed, stats.accepted_nodes, stats.bonus_tokens), (1, 4, 2, 1));
+        assert!(stats.klsb_exact_verify);
+        assert_eq!((stats.scheduler_calls, stats.scheduler_skips), (tree.scheduler.state().calls, tree.scheduler.state().skips));
+    }
+
+    #[test]
+    fn gpu_tree_step_emission_truncates_eos_and_cap_and_rejects_path_mismatch() {
+        // EOS in the accepted path: truncate inclusive of EOS and do not count/return a bonus.
+        let mut tree = gpu_tree_runtime_for_test(vec![30], false);
+        let mut stats = rusting_strata::cpu_tree::TreeStats::default();
+        let mut drafts = (0, 0);
+        let mut ng = Some(NgramDrafter::new(ngram_cfg(), None).unwrap());
+        ng.as_mut().unwrap().history = vec![1, 2];
+        let mut smp = Sampler::greedy();
+        smp.hist = vec![10];
+        let (path, next) = apply_tree_step_outcome(
+            10, &[20, 30, 40], 99, &[10, 20, 30], 4, &mut tree, &mut stats, &mut drafts, &mut ng, &mut smp, 5,
+        ).unwrap();
+        assert_eq!(path, vec![10, 20, 30]);
+        assert_eq!(next, 99, "bonus is not emitted after EOS path truncation");
+        assert_eq!(stats.accepted_nodes, 2);
+        assert_eq!(stats.bonus_tokens, 0);
+        assert_eq!(smp.hist, vec![10, 20, 30], "no bonus note after EOS truncation");
+        assert_eq!(ng.as_ref().unwrap().history, vec![1, 2, 10, 20, 30]);
+
+        // Request draft cap: keep at most max_draft drafts plus root, and count the bonus once.
+        let mut tree = gpu_tree_runtime_for_test(Vec::new(), false);
+        let mut stats = rusting_strata::cpu_tree::TreeStats::default();
+        let mut drafts = (0, 0);
+        let mut ng = Some(NgramDrafter::new(ngram_cfg(), None).unwrap());
+        let mut smp = Sampler::greedy();
+        let (path, next) = apply_tree_step_outcome(
+            10, &[20, 30, 40], 99, &[10, 20], 1, &mut tree, &mut stats, &mut drafts, &mut ng, &mut smp, 5,
+        ).unwrap();
+        assert_eq!(path, vec![10, 20]);
+        assert_eq!(next, 99);
+        assert_eq!(stats.accepted_nodes, 1);
+        assert_eq!(stats.bonus_tokens, 1);
+        assert_eq!(drafts, (5, 1));
+
+        // A runtime path mismatch (e.g. committed past the cap/EOS truncation) must fail closed rather than silently over-commit.
+        let mut tree = gpu_tree_runtime_for_test(vec![30], false);
+        let mut stats = rusting_strata::cpu_tree::TreeStats::default();
+        let mut drafts = (0, 0);
+        let mut ng = None;
+        let mut smp = Sampler::greedy();
+        let e = apply_tree_step_outcome(
+            10, &[20, 30], 99, &[10, 20, 30], 1, &mut tree, &mut stats, &mut drafts, &mut ng, &mut smp, 2,
+        ).unwrap_err().to_string();
+        assert!(e.contains("committed path mismatch"), "{e}");
+    }
+
+    /// Bounded end-to-end GPU smoke: tiny qwen3 fixture, real CUDA tree verification through the main binary's
+    /// GpuRunner hookup (one tree round only; skips cleanly without a CUDA device).
+    #[test]
+    fn gpu_tree_runtime_hookup_smoke_tiny_cuda() {
+        let path = std::env::temp_dir().join(format!("strata-gpu-tree-smoke-{}.gguf", std::process::id()));
+        make_tiny_qwen3_tok(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let gpu = match rusting_strata::cuda::Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) if e.chain().any(|c| c.to_string() == "CUDA init") => {
+                eprintln!("CUDA init: {e:#}; skipping GPU tree smoke");
+                let _ = std::fs::remove_file(&path);
+                return;
+            }
+            Err(e) => panic!("CUDA device 0: {e:#}"),
+        };
+        let mut gm = GpuModel::load(&m, Box::new(gpu), 64, 0, 0, 0).unwrap();
+        if !gm.gpu.supports_tree_verification() || gm.tree_capacity() < 2 {
+            eprintln!("SKIP: CUDA backend does not support tree verification");
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        gm.ngram = Some(NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap());
+        let prompt = [1u32, 2, 3, 4, 1, 2, 3];
+        let _ = gm.prefill(&prompt).unwrap();
+        let before_pos = gm.pos;
+        let mut runner = GpuRunner {
+            m: Box::new(gm),
+            tree: Some(gpu_tree_runtime_for_test(tok.eos_ids(), false)),
+            tree_stats: Default::default(),
+        };
+        let mut smp = Sampler::greedy();
+        let (tree_path, _next) = runner.tree_spec_step(4, &mut smp, 4).unwrap().expect("tiny ngram tree layout");
+        assert_eq!(tree_path.first(), Some(&4));
+        assert!(tree_path.len() <= 5, "request cap must bound committed tree path: {tree_path:?}");
+        assert_eq!(runner.m.pos, before_pos + tree_path.len(), "GPU tree committed exactly the emitted path");
+        assert_eq!(runner.tree_stats.tree_rounds, 1);
+        assert!(runner.tree_stats.tree_nodes_proposed >= 1, "{:?}", runner.tree_stats);
+        assert_eq!(runner.tree_stats.accepted_nodes as usize, tree_path.len() - 1);
+        assert_eq!(runner.tree_stats.bonus_tokens, 1);
+        assert!(runner.m.ngram.as_ref().unwrap().history.ends_with(&tree_path));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn qwen4_ple_and_engram_flags_parse() {
         use clap::Parser;
         let Some(Cmd::Perplexity { engine, .. }) = Cli::try_parse_from([
             "strata", "perplexity", "--model", "m.gguf", "--file", "f.txt",
-            "--ple-cache-mb", "128", "--ple-prefetch", "false",
+            "--ple-cache-mb", "128", "--ple-pin-mb", "32", "--ple-prewarm", "hot.rows",
+            "--ple-prefetch", "false",
             "--engram-diagnostics", "--engram-route-strata",
             "--engram-alpha-buckets", "7", "--engram-mphf", "guard.mphf",
         ]).unwrap().cmd else { panic!("expected perplexity") };
         assert_eq!(engine.ple_cache_mb, Some(128));
+        assert_eq!(engine.ple_pin_mb, Some(32));
+        assert_eq!(engine.ple_prewarm.as_deref(), Some(Path::new("hot.rows")));
         assert_eq!(engine.ple_prefetch, Some(false));
         assert!(engine.engram_diagnostics && engine.engram_route_strata);
         assert_eq!(engine.engram_alpha_buckets, Some(7));
@@ -9958,6 +11219,8 @@ mod cpu_spec_tests {
         let Some(Cmd::Chat { engine, .. }) = Cli::try_parse_from(["strata", "chat", "--model", "m.gguf"]).unwrap().cmd
             else { panic!("expected chat") };
         assert_eq!(engine.ple_cache_mb, None);
+        assert_eq!(engine.ple_pin_mb, None);
+        assert!(engine.ple_prewarm.is_none());
         assert_eq!(engine.ple_prefetch, None);
         assert!(!engine.engram_diagnostics && !engine.engram_route_strata);
         assert_eq!(engine.engram_alpha_buckets, None);
