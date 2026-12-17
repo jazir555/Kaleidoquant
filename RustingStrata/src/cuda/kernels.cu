@@ -3167,6 +3167,127 @@ extern "C" __global__ void topk_rows(const int2* part, int n, int k, int parts, 
     }
 }
 
+// SoloSpec compact draft top-K + log-softmax. Stage 1 matches `topk_part` but filters non-finite logits and
+// excludes the mask token plus the explicit EOS list; candidate order (f32 total_cmp descending, lower token index
+// on ties) matches the CPU draft candidate selection. Stage 2 merges partials and computes the full-vocabulary
+// log-sum-exp in a deterministic block reduction, writing token ids, log-probabilities and the row LSE.
+__device__ __forceinline__ bool solospec_excluded(int i, int mask_token, const int* eos, int n_eos) {
+    if (i == mask_token) return true;
+    if (eos) for (int e = 0; e < n_eos; e++) if (eos[e] == i) return true;
+    return false;
+}
+
+template<int K>
+__device__ __forceinline__ void solospec_topk_part_k(const float* __restrict__ xr, int n, int k, int mask_token,
+                                                      const int* __restrict__ eos, int n_eos, int2* __restrict__ part) {
+    unsigned int lk[K];
+    int li[K];
+    #pragma unroll
+    for (int m = 0; m < K; ++m) { lk[m] = 0u; li[m] = n; }
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        if (solospec_excluded(i, mask_token, eos, n_eos)) continue;
+        float v = xr[i];
+        if (!isfinite(v)) continue;
+        unsigned int vk = f32_total_key(v);
+        if (topk_better(vk, i, lk[K - 1], li[K - 1], n)) {
+            lk[K - 1] = vk;
+            li[K - 1] = i;
+            #pragma unroll
+            for (int m = K - 1; m > 0; --m) {
+                if (topk_better(lk[m], li[m], lk[m - 1], li[m - 1], n)) {
+                    unsigned int tk = lk[m - 1]; lk[m - 1] = lk[m]; lk[m] = tk;
+                    int ti = li[m - 1]; li[m - 1] = li[m]; li[m] = ti;
+                }
+            }
+        }
+    }
+    __shared__ int s_win;
+    for (int j = 0; j < k; ++j) {
+        unsigned int bk = lk[0];
+        int bi = li[0];
+        topk_reduce(bk, bi, n);
+        if (threadIdx.x == 0) {
+            part[(blockIdx.y * gridDim.x + blockIdx.x) * k + j] = make_int2((int)bk, bi);
+            s_win = bi;
+        }
+        __syncthreads();
+        if (s_win < n && li[0] == s_win) {
+            #pragma unroll
+            for (int m = 0; m < K - 1; ++m) { lk[m] = lk[m + 1]; li[m] = li[m + 1]; }
+            lk[K - 1] = 0u;
+            li[K - 1] = n;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void solospec_topk_part(const float* x, int n, int k, int mask_token,
+                                              const int* eos, int n_eos, int2* part) {
+    const float* xr = x + (size_t)blockIdx.y * n;
+    if (k <= 16) {
+        solospec_topk_part_k<16>(xr, n, k, mask_token, eos, n_eos, part);
+    } else {
+        solospec_topk_part_k<32>(xr, n, k, mask_token, eos, n_eos, part);
+    }
+}
+
+extern "C" __global__ void solospec_topk_finish(const float* x, int n, int k, int parts, const int2* part,
+                                                int* out_ids, float* out_lp, float* out_lse) {
+    const int row = blockIdx.x;
+    const float* xr = x + (size_t)row * n;
+    const int m_tot = parts * k;
+    const int2* row_p = part + (size_t)row * m_tot;
+    __shared__ unsigned int cand_k[1024];
+    __shared__ int cand_i[1024];
+    __shared__ int s_win;
+    for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+        int2 c = row_p[p];
+        cand_k[p] = (unsigned int)c.x;
+        cand_i[p] = c.y;
+    }
+    __syncthreads();
+    for (int j = 0; j < k; ++j) {
+        unsigned int bk = 0u;
+        int bi = n;
+        for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+            unsigned int vk = cand_k[p];
+            int idx = cand_i[p];
+            if (topk_better(vk, idx, bk, bi, n)) { bk = vk; bi = idx; }
+        }
+        topk_reduce(bk, bi, n);
+        if (threadIdx.x == 0) {
+            out_ids[row * k + j] = bi < n ? bi : -1;
+            s_win = bi;
+        }
+        __syncthreads();
+        if (s_win < n) {
+            for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+                if (cand_i[p] == s_win) { cand_k[p] = 0u; cand_i[p] = n; }
+            }
+        }
+        __syncthreads();
+    }
+    float mx = -__int_as_float(0x7f800000);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) mx = fmaxf(mx, xr[i]);
+    __shared__ float s_mx[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    mx = warp_max(mx);
+    if (lane == 0) s_mx[w] = mx;
+    __syncthreads();
+    mx = warp_max(lane < nw ? s_mx[lane] : -__int_as_float(0x7f800000));
+    float sm = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sm += expf(xr[i] - mx);
+    sm = block_sum(sm);
+    if (threadIdx.x == 0) {
+        float lse = mx + logf(sm);
+        out_lse[row] = lse;
+        for (int j = 0; j < k; ++j) {
+            int id = out_ids[row * k + j];
+            out_lp[row * k + j] = id >= 0 ? (xr[id] - lse) : 0.0f;
+        }
+    }
+}
+
 // grid = rows, in place. Row r is vector r % per of token r / per (tokens `stride` floats apart).
 extern "C" __global__ void l2_norm(float* x, int n, int per, int stride, float eps) {
     float* xr = x + (size_t)(blockIdx.x / per) * stride + (size_t)(blockIdx.x % per) * n;
@@ -4526,6 +4647,33 @@ extern "C" __global__ void conv_silu(const float* qkv, float* state, const float
     if (c < ch) y[c] = v;
 }
 
+// Fused tree conv + SiLU: one launch walks the tree rows in parent-before-child DFS order (`order`), reading the
+// parent's conv state from stack slot `depth` and writing the updated state to slot `depth + 1`. Each row sees the
+// same per-channel FP32 accumulation order as `conv_silu` (bit-exact), with the same optional 128-channel L2 norm
+// blocks for the first `nn` blocks. `state_floats = (kw - 1) * ch` is one slot's stride in the stack.
+extern "C" __global__ void conv_silu_tree(const float* qkv, float* stack, const float* w, float* y, int ch, int kw,
+                                          int nn, float eps, const int* order, const int* depths, int nrows, int state_floats) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int rr = 0; rr < nrows; rr++) {
+        int row = order[rr];
+        int d = depths[row];
+        const float* qrow = qkv + (size_t)row * ch;
+        const float* s_in = stack + (size_t)d * state_floats;
+        float* s_out = stack + (size_t)(d + 1) * state_floats;
+        float v = 0.0f;
+        if (c < ch) {
+            float acc = 0.0f;
+            for (int k = 0; k < kw - 1; k++) acc += s_in[k * ch + c] * w[c * kw + k];
+            acc += qrow[c] * w[c * kw + kw - 1];
+            v = silu(acc);
+            for (int k = 0; k < kw - 2; k++) s_out[k * ch + c] = s_in[(k + 1) * ch + c];
+            s_out[(kw - 2) * ch + c] = qrow[c];
+        }
+        if ((int)blockIdx.x < nn) v *= 1.0f / fmaxf(sqrtf(block_sum(v * v)), eps);
+        if (c < ch) y[(size_t)row * ch + c] = v;
+    }
+}
+
 // Parallel over tokens for a chunk: y[t] = silu(conv over inputs t-kw+1 .. t), inputs before the chunk from state.
 extern "C" __global__ void conv_seq(const float* qkv, const float* state, const float* w, float* y, int ch, int kw, int T) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4675,6 +4823,87 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
     if (!act) return;
 #pragma unroll
     for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+}
+
+// Fused tree DeltaNet scan: one launch walks the tree rows in parent-before-child DFS order (`order`), reading the
+// parent's FP32 state from stack slot `depth` and writing the row's state to slot `depth + 1`, producing the row's
+// output at `o + row * nv * dv`. The per-row register layout, shared staging, decay/update arithmetic and reduction
+// order are identical to `deltanet_seq` with T=1 (bit-exact FP32 recurrence, no SoloSpec BF16 rounding).
+extern "C" __global__ void solospec_deltanet_tree(const float* y, float* stack, const float* beta, const float* g,
+                                                  float* o, int nk, int nv, int ilv, int dk, int dv, float scale,
+                                                  int ych, int state_floats, const float* dtb, const float* ga,
+                                                  const int* order, const int* depths, int nrows) {
+    __shared__ __align__(16) float kq[DELTANET_KQ_FLOATS];
+    __shared__ float vs[512];
+    __shared__ float gb[64];
+    int L = dk >> 4, R = 32 / L, lane = threadIdx.x & 31, s = lane % L, vh = blockIdx.x, kh = ilv ? vh / (nv / nk) : vh % nk;
+    int jb = blockIdx.y * 8 * R, rb = 8 * R, j0 = jb + (threadIdx.x >> 5) * R, j = j0 + lane / L, h4 = dk >> 2;
+    bool act = j0 < dv;
+    size_t rowoff = ((size_t)vh * dv + (act ? j : 0)) * dk;
+    for (int rr = 0; rr < nrows; rr++) {
+        int row = order[rr];
+        int dep = depths[row];
+        float* S_in = stack + (size_t)dep * state_floats;
+        float* S_out = stack + (size_t)(dep + 1) * state_floats;
+        float r[16];
+        float4* row_in = (float4*)(S_in + rowoff);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float4 v = act ? row_in[s + L * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w;
+        }
+        __syncthreads();
+        const float* yt = y + (size_t)row * ych;
+        for (int i = threadIdx.x; i < 2 * h4; i += 256) {
+            int c = i;
+            ((float4*)kq)[i] = c < h4 ? ((const float4*)(yt + nk * dk + kh * dk))[c] : ((const float4*)(yt + kh * dk))[c - h4];
+        }
+        for (int i = threadIdx.x; i < rb; i += 256) {
+            vs[i] = jb + i < dv ? yt[2 * nk * dk + vh * dv + jb + i] : 0.0f;
+        }
+        if (threadIdx.x == 0) gb[0] = g[(size_t)row * nv + vh];
+        else if (threadIdx.x == 32) gb[32] = beta[(size_t)row * nv + vh];
+        __syncthreads();
+        if (act) {
+            const float4* k4 = (const float4*)kq + s;
+            const float4* q4 = k4 + h4;
+            float ng = gb[0], bt = gb[32], vt = vs[j - jb], sk = 0.0f, oq = 0.0f;
+            if (dtb) { ng = softplus(ng + dtb[vh]) * ga[vh]; bt = sigmoid(bt); }
+            float decay = expf(ng);
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float4 kv = k4[L * i];
+                r[4 * i] *= decay; sk += r[4 * i] * kv.x;
+                r[4 * i + 1] *= decay; sk += r[4 * i + 1] * kv.y;
+                r[4 * i + 2] *= decay; sk += r[4 * i + 2] * kv.z;
+                r[4 * i + 3] *= decay; sk += r[4 * i + 3] * kv.w;
+            }
+            for (int off = L >> 1; off; off >>= 1) sk += __shfl_xor_sync(0xffffffff, sk, off);
+            float d = bt * (vt - sk);
+            if (o) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float4 kv = k4[L * i], qv = q4[L * i];
+                    r[4 * i] += d * kv.x; oq += r[4 * i] * qv.x;
+                    r[4 * i + 1] += d * kv.y; oq += r[4 * i + 1] * qv.y;
+                    r[4 * i + 2] += d * kv.z; oq += r[4 * i + 2] * qv.z;
+                    r[4 * i + 3] += d * kv.w; oq += r[4 * i + 3] * qv.w;
+                }
+                for (int off = L >> 1; off; off >>= 1) oq += __shfl_xor_sync(0xffffffff, oq, off);
+                if (s == 0) o[(size_t)row * nv * dv + vh * dv + j] = oq * scale;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float4 kv = k4[L * i];
+                    r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
+                }
+            }
+            float4* row_out = (float4*)(S_out + rowoff);
+#pragma unroll
+            for (int i = 0; i < 4; i++) row_out[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+        }
+        __syncthreads();
+    }
 }
 
 // grid = heads: out = rmsnorm(o_h) * w * silu(z_h) (sigmoid(z_h) when sig), in place on o. xq not null: also quant_xq's layout of out (heads of
@@ -4935,6 +5164,20 @@ extern "C" __global__ void ple_gate(const float* key, const float* query, const 
     s = block_sum(s) / sqrtf((float)n);
     float gate = sigmoid((s > 0.0f ? 1.0f : s < 0.0f ? -1.0f : 0.0f) * sqrtf(fmaxf(fabsf(s), 1e-6f)));
     for (int i = threadIdx.x; i < n; i += blockDim.x) gated[b + i] = value[(size_t)blockIdx.y * n + i] * gate;
+}
+
+// Direct pinned/UVA PLE row gather: copies `n_rows` rows of `row_bytes` (multiple of 4) from the mapped host slab
+// at `src` using byte offsets `offs[r]` into contiguous device destination `dst`. Exact 32-bit bit copies (no
+// scaling/rounding), used on the side stream before the PLE consumer graph reads the slot.
+extern "C" __global__ void ple_gather_rows(const u8* src, const u64* offs, int n_rows, int row_bytes, u8* dst) {
+    int words = row_bytes >> 2;
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = n_rows * words;
+    if (idx >= total) return;
+    int r = idx / words, w = idx - r * words;
+    size_t off = (size_t)offs[r];
+    u32 v = *(const u32*)(src + off + (size_t)w * 4);
+    *(u32*)(dst + (size_t)idx * 4) = v;
 }
 
 // PLE causal conv of d channels (4 taps, dilation 3) for nt tokens at positions step[0] ..: the normalized rows of
@@ -9940,7 +10183,7 @@ extern "C" __global__ void klsb_bf16_moe_gemv_multi(const u8* __restrict__ w, lo
             if (ids[p] == slot) ps[m++] = p;
             p++;
         }
-        if (m == 0) break;
+        if (m == 0) continue;
         float acc[KLSB_BF16_RPW][KLSB_VERIFY_TILE];
 #pragma unroll
         for (int r = 0; r < KLSB_BF16_RPW; r++)
@@ -10123,4 +10366,322 @@ extern "C" __global__ void solospec_lora_b(const float* __restrict__ B, int rank
     float d = klsb_round_f32_to_bf16(scale * s);
     size_t yo = (size_t)t * (size_t)y_stride + (size_t)o;
     y[yo] = klsb_fadd(y[yo], d);
+}
+
+// SoloSpec LiteTree scorer (GPU-native). Mirrors `crate::solospec` CPU reference arithmetic:
+// - embedding rows are exact BF16 (decoded bit-exactly from u16), RMSNorm eps 1e-5 in f32, then
+//   unary/child/parent projections with BF16-rounded inputs/weights/outputs and sequential FP32 sums;
+//   the parent row then gets FP32 LayerNorm eps 1e-5;
+// - hidden-state RMSNorm eps 1e-5 stores normalized values BF16-rounded, Wh is BF16-rounded and the
+//   hidden projection output BF16-rounded, then f32 LayerNorm + M/Wm projections run in f32;
+// - remaining MLP/bilinear/LSE scoring runs in f32 with sequential loops matching the CPU order.
+__device__ __forceinline__ float solospec_bf16_u16(u16 h) { return __uint_as_float((u32)h << 16); }
+
+extern "C" __global__ void solospec_lt_proj(const u16* __restrict__ embed, const float* __restrict__ w,
+                                            const float* __restrict__ wv, const float* __restrict__ wu,
+                                            int n_tokens, int d_embed, int r,
+                                            float* __restrict__ unary, float* __restrict__ child,
+                                            float* __restrict__ parent_raw) {
+    size_t per = (size_t)r + 1;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)n_tokens * per;
+    if (idx >= total) return;
+    int t = (int)(idx / per);
+    int o = (int)(idx % per);
+    const u16* row = embed + (size_t)t * (size_t)d_embed;
+    float ms = 0.0f;
+    for (int i = 0; i < d_embed; i++) {
+        float v = solospec_bf16_u16(row[i]);
+        ms = klsb_fadd(klsb_fmul(v, v), ms);
+    }
+    ms = __fdiv_rn(ms, (float)d_embed);
+    float inv = __fdiv_rn(1.0f, sqrtf(klsb_fadd(ms, 1e-5f)));
+    if (o == 0) {
+        float acc = 0.0f;
+        for (int i = 0; i < d_embed; i++) {
+            float v = klsb_fmul(solospec_bf16_u16(row[i]), inv);
+            float xb = klsb_round_f32_to_bf16(v);
+            float wb = klsb_round_f32_to_bf16(w[i]);
+            acc = klsb_fadd(klsb_fmul(xb, wb), acc);
+        }
+        unary[t] = klsb_round_f32_to_bf16(acc);
+    } else {
+        int ro = o - 1;
+        const float* vrow = wv + (size_t)ro * (size_t)d_embed;
+        const float* urow = wu + (size_t)ro * (size_t)d_embed;
+        float acc_c = 0.0f, acc_p = 0.0f;
+        for (int i = 0; i < d_embed; i++) {
+            float v = klsb_fmul(solospec_bf16_u16(row[i]), inv);
+            float xb = klsb_round_f32_to_bf16(v);
+            float wvb = klsb_round_f32_to_bf16(vrow[i]);
+            float wub = klsb_round_f32_to_bf16(urow[i]);
+            acc_c = klsb_fadd(klsb_fmul(xb, wvb), acc_c);
+            acc_p = klsb_fadd(klsb_fmul(xb, wub), acc_p);
+        }
+        child[(size_t)t * (size_t)r + (size_t)ro] = klsb_round_f32_to_bf16(acc_c);
+        parent_raw[(size_t)t * (size_t)r + (size_t)ro] = klsb_round_f32_to_bf16(acc_p);
+    }
+}
+
+extern "C" __global__ void solospec_lt_parent_norm(const float* __restrict__ raw, float* __restrict__ parent,
+                                                   int n_tokens, int r) {
+    int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tokens) return;
+    const float* row = raw + (size_t)t * (size_t)r;
+    float* dst = parent + (size_t)t * (size_t)r;
+    float sum = 0.0f;
+    for (int i = 0; i < r; i++) sum = klsb_fadd(sum, row[i]);
+    float mean = __fdiv_rn(sum, (float)r);
+    float var = 0.0f;
+    for (int i = 0; i < r; i++) {
+        float d = klsb_fadd(row[i], -mean);
+        var = klsb_fadd(klsb_fmul(d, d), var);
+    }
+    var = __fdiv_rn(var, (float)r);
+    float inv = __fdiv_rn(1.0f, sqrtf(klsb_fadd(var, 1e-5f)));
+    for (int i = 0; i < r; i++) {
+        float d = klsb_fadd(row[i], -mean);
+        dst[i] = klsb_fmul(d, inv);
+    }
+}
+
+// Per-depth hidden RMSNorm (normalized values BF16-rounded into `hnorm`, d_h per depth).
+extern "C" __global__ void solospec_lt_hnorm(const float* __restrict__ hidden, float* __restrict__ hnorm,
+                                             int depth, int d_h) {
+    int j = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= depth) return;
+    const float* h = hidden + (size_t)j * (size_t)d_h;
+    float* dst = hnorm + (size_t)j * (size_t)d_h;
+    float ms = 0.0f;
+    for (int i = 0; i < d_h; i++) ms = klsb_fadd(klsb_fmul(h[i], h[i]), ms);
+    ms = __fdiv_rn(ms, (float)d_h);
+    float inv = __fdiv_rn(1.0f, sqrtf(klsb_fadd(ms, 1e-5f)));
+    for (int i = 0; i < d_h; i++) {
+        float v = klsb_round_f32_to_bf16(klsb_fmul(h[i], inv));
+        dst[i] = v;
+    }
+}
+
+// Hidden projection Wh: `raw[j,o] = bf16(sum_i hnorm[j,i] * bf16(wh[o,i]))`.
+extern "C" __global__ void solospec_lt_wh(const float* __restrict__ hnorm, const float* __restrict__ wh,
+                                          float* __restrict__ raw, int depth, int r, int d_h) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)depth * (size_t)r;
+    if (idx >= total) return;
+    int j = (int)(idx / (size_t)r);
+    int o = (int)(idx % (size_t)r);
+    const float* h = hnorm + (size_t)j * (size_t)d_h;
+    const float* w = wh + (size_t)o * (size_t)d_h;
+    float acc = 0.0f;
+    for (int i = 0; i < d_h; i++) {
+        float wv = klsb_round_f32_to_bf16(w[i]);
+        acc = klsb_fadd(klsb_fmul(h[i], wv), acc);
+    }
+    raw[idx] = klsb_round_f32_to_bf16(acc);
+}
+
+// Hidden projection LayerNorm (f32, no affine): raw -> projected_h.
+extern "C" __global__ void solospec_lt_ln(const float* __restrict__ raw, float* __restrict__ ph,
+                                          int depth, int r) {
+    int j = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= depth) return;
+    const float* row = raw + (size_t)j * (size_t)r;
+    float* dst = ph + (size_t)j * (size_t)r;
+    float sum = 0.0f;
+    for (int i = 0; i < r; i++) sum = klsb_fadd(sum, row[i]);
+    float mean = __fdiv_rn(sum, (float)r);
+    float var = 0.0f;
+    for (int i = 0; i < r; i++) {
+        float d = klsb_fadd(row[i], -mean);
+        var = klsb_fadd(klsb_fmul(d, d), var);
+    }
+    var = __fdiv_rn(var, (float)r);
+    float inv = __fdiv_rn(1.0f, sqrtf(klsb_fadd(var, 1e-5f)));
+    for (int i = 0; i < r; i++) {
+        float d = klsb_fadd(row[i], -mean);
+        dst[i] = klsb_fmul(d, inv);
+    }
+}
+
+// Per-depth tail none0 and query-rank features qcf.
+extern "C" __global__ void solospec_lt_none_qcf(const int* __restrict__ ids, const float* __restrict__ lp,
+                                                const float* __restrict__ q_next, const float* __restrict__ q_prev,
+                                                float* __restrict__ none0, float* __restrict__ qcf,
+                                                int depth, int k) {
+    int j = (int)blockIdx.x;
+    if (j >= depth) return;
+    if (threadIdx.x == 0) {
+        const float* row = lp + (size_t)j * (size_t)k;
+        float m = -__int_as_float(0x7f800000);
+        for (int c = 0; c < k; c++) m = fmaxf(m, row[c]);
+        if (fabsf(m) == __int_as_float(0x7f800000)) m = 0.0f;
+        float sum = 0.0f;
+        for (int c = 0; c < k; c++) sum = klsb_fadd(sum, expf(klsb_fadd(row[c], -m)));
+        float mass = fminf(klsb_fadd(logf(sum), m), 0.0f);
+        float missing = fmaxf(-expm1f(mass), 1e-6f);
+        none0[j] = logf(missing);
+    }
+    int c = (int)threadIdx.x - 1;
+    if (c >= 0 && c < k) {
+        const int* row_ids = ids + (size_t)j * (size_t)k;
+        int token = row_ids[c];
+        int rn = k, rp = k;
+        if (j + 1 < depth) {
+            const int* next = ids + (size_t)(j + 1) * (size_t)k;
+            for (int d = 0; d < k; d++) if (next[d] == token) { rn = d; break; }
+        }
+        if (j >= 1) {
+            const int* prev = ids + (size_t)(j - 1) * (size_t)k;
+            for (int d = 0; d < k; d++) if (prev[d] == token) { rp = d; break; }
+        }
+        qcf[(size_t)j * (size_t)k + (size_t)c] = klsb_fadd(q_next[rn], q_prev[rp]);
+    }
+}
+
+// Per-depth mixed M/Wm projections, gm/ghv, and base MLP feature a[h].
+extern "C" __global__ void solospec_lt_prep(const float* __restrict__ ph, const float* __restrict__ m,
+                                            const float* __restrict__ wm, const float* __restrict__ g,
+                                            const float* __restrict__ gh, const float* __restrict__ mlp0_w,
+                                            const float* __restrict__ mlp0_b, const float* __restrict__ lp,
+                                            const float* __restrict__ none0,
+                                            float* __restrict__ mixed, float* __restrict__ gm,
+                                            float* __restrict__ ghv, float* __restrict__ a,
+                                            int depth, int k, int r, int m_h, int hid, int feature_dim,
+                                            int hidden_feature_offset) {
+    int j = (int)blockIdx.x;
+    if (j >= depth) return;
+    const float* phj = ph + (size_t)j * (size_t)r;
+    float* mixj = mixed + (size_t)j * (size_t)(r + m_h);
+    for (int o = (int)threadIdx.x; o < r + m_h; o += (int)blockDim.x) {
+        float acc = 0.0f;
+        if (o < r) {
+            const float* row = m + (size_t)o * (size_t)r;
+            for (int i = 0; i < r; i++) acc = klsb_fadd(klsb_fmul(phj[i], row[i]), acc);
+        } else {
+            const float* row = wm + (size_t)(o - r) * (size_t)r;
+            for (int i = 0; i < r; i++) acc = klsb_fadd(klsb_fmul(phj[i], row[i]), acc);
+        }
+        mixj[o] = acc;
+    }
+    __syncthreads();
+    for (int i = (int)threadIdx.x; i < r; i += (int)blockDim.x) {
+        gm[(size_t)j * (size_t)r + (size_t)i] = klsb_fadd(g[(size_t)j * (size_t)r + (size_t)i], mixj[i]);
+        ghv[(size_t)j * (size_t)r + (size_t)i] = klsb_fmul(gh[(size_t)j * (size_t)r + (size_t)i], phj[i]);
+    }
+    const float* row_lp = lp + (size_t)j * (size_t)k;
+    const float* prev_lp = lp + (size_t)(j > 0 ? j - 1 : 0) * (size_t)k;
+    float n0 = none0[j];
+    for (int h = (int)threadIdx.x; h < hid; h += (int)blockDim.x) {
+        const float* wrow = mlp0_w + (size_t)h * (size_t)feature_dim;
+        float acc = klsb_fadd(mlp0_b[h], wrow[2 * k + 1 + j]);
+        for (int c = 0; c < k; c++) acc = klsb_fadd(klsb_fmul(row_lp[c], wrow[c]), acc);
+        if (j >= 1) {
+            for (int c = 0; c < k; c++) acc = klsb_fadd(klsb_fmul(prev_lp[c], wrow[k + c]), acc);
+        }
+        acc = klsb_fadd(klsb_fmul(n0, wrow[2 * k]), acc);
+        for (int im = 0; im < m_h; im++) {
+            acc = klsb_fadd(klsb_fmul(mixj[r + im], wrow[hidden_feature_offset + im]), acc);
+        }
+        a[(size_t)j * (size_t)hid + (size_t)h] = acc;
+    }
+}
+
+// Per-(depth, slot) scorer: MLP slot features, parent/child bilinear similarity, log-softmax over K+1.
+extern "C" __global__ void solospec_lt_slots(const int* __restrict__ ids, const float* __restrict__ lp,
+                                             const float* __restrict__ unary, const float* __restrict__ child,
+                                             const float* __restrict__ parent,
+                                             const float* __restrict__ mlp0_w, const float* __restrict__ mlp2_w,
+                                             const float* __restrict__ mlp2_b, const float* __restrict__ gm,
+                                             const float* __restrict__ ghv, const float* __restrict__ a,
+                                             const float* __restrict__ none0, const float* __restrict__ qcf,
+                                             const float* __restrict__ log_a, const float* __restrict__ t_lat,
+                                             const float* __restrict__ eq, const float* __restrict__ bn,
+                                             float* __restrict__ out, int depth, int k, int slots, int r, int hid,
+                                             int m_h, int feature_dim, int context_dim, int root_compact) {
+    int j = (int)blockIdx.x;
+    int s = (int)blockIdx.y;
+    if (j >= depth || s >= slots) return;
+    extern __shared__ float sm[];
+    float* s_act = sm;
+    float* s_acc = s_act + hid;
+    float* s_z = s_acc + (k + 2);
+    float* s_aux = s_z + k;           // [0]=plp, [1]=temp, [2]=zn, [3]=lse
+    int* s_i = (int*)(s_aux + 4);     // [0]=pin, [1]=ptok
+    const int* row_ids = ids + (size_t)j * (size_t)k;
+    const float* row_lp = lp + (size_t)j * (size_t)k;
+    if (threadIdx.x == 0) {
+        int has_parent = j >= 1 && s < k;
+        int ptok = has_parent ? ids[(size_t)(j - 1) * (size_t)k + (size_t)s] : root_compact;
+        float plp = has_parent ? lp[(size_t)(j - 1) * (size_t)k + (size_t)s] : 0.0f;
+        int pin = k;
+        for (int c = 0; c < k; c++) if (row_ids[c] == ptok) { pin = c; break; }
+        s_i[0] = pin;
+        s_i[1] = ptok;
+        s_aux[0] = plp;
+    }
+    __syncthreads();
+    int pin = s_i[0];
+    int ptok = s_i[1];
+    float plp = s_aux[0];
+    int slot_feature_col = context_dim + s;
+    int parent_logp_col = context_dim + slots;
+    int parent_rank_col = context_dim + slots + 1;
+    const float* aj = a + (size_t)j * (size_t)hid;
+    for (int h = (int)threadIdx.x; h < hid; h += (int)blockDim.x) {
+        const float* wrow = mlp0_w + (size_t)h * (size_t)feature_dim;
+        float pre = klsb_fadd(aj[h], wrow[slot_feature_col]);
+        pre = klsb_fadd(klsb_fmul(plp, wrow[parent_logp_col]), pre);
+        pre = klsb_fadd(wrow[parent_rank_col + pin], pre);
+        s_act[h] = __fdiv_rn(pre, klsb_fadd(1.0f, expf(-pre)));
+    }
+    __syncthreads();
+    for (int o = (int)threadIdx.x; o < k + 2; o += (int)blockDim.x) {
+        const float* wrow = mlp2_w + (size_t)o * (size_t)hid;
+        float acc = mlp2_b[o];
+        for (int h = 0; h < hid; h++) acc = klsb_fadd(klsb_fmul(s_act[h], wrow[h]), acc);
+        s_acc[o] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        s_aux[1] = expf(klsb_fadd(log_a[j], s_acc[k + 1]));
+        s_aux[2] = klsb_fadd(klsb_fadd(none0[j], bn[j]), s_acc[k]);
+    }
+    __syncthreads();
+    float temp = s_aux[1], zn = s_aux[2];
+    const float* parent_row = parent + (size_t)ptok * (size_t)r;
+    const float* gmj = gm + (size_t)j * (size_t)r;
+    const float* ghvj = ghv + (size_t)j * (size_t)r;
+    float inv_sqrt_r = __fdiv_rn(1.0f, sqrtf((float)r));
+    for (int c = (int)threadIdx.x; c < k; c += (int)blockDim.x) {
+        int token = row_ids[c];
+        const float* child_row = child + (size_t)token * (size_t)r;
+        float dot = 0.0f;
+        for (int i = 0; i < r; i++) {
+            float query = klsb_fadd(klsb_fmul(parent_row[i], gmj[i]), ghvj[i]);
+            dot = klsb_fadd(klsb_fmul(query, child_row[i]), dot);
+        }
+        float similarity = klsb_fmul(dot, inv_sqrt_r);
+        float z = klsb_fmul(temp, row_lp[c]);
+        z = klsb_fadd(z, s_acc[c]);
+        z = klsb_fadd(z, t_lat[((size_t)j * (size_t)slots + (size_t)s) * (size_t)k + (size_t)c]);
+        z = klsb_fadd(z, unary[token]);
+        z = klsb_fadd(z, qcf[(size_t)j * (size_t)k + (size_t)c]);
+        if (token == ptok) z = klsb_fadd(z, eq[j]);
+        z = klsb_fadd(z, similarity);
+        s_z[c] = z;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float max_v = zn;
+        for (int c = 0; c < k; c++) max_v = fmaxf(max_v, s_z[c]);
+        float sum = expf(klsb_fadd(zn, -max_v));
+        for (int c = 0; c < k; c++) sum = klsb_fadd(sum, expf(klsb_fadd(s_z[c], -max_v)));
+        s_aux[3] = klsb_fadd(max_v, logf(sum));
+    }
+    __syncthreads();
+    float lse = s_aux[3];
+    size_t base = ((size_t)j * (size_t)slots + (size_t)s) * (size_t)k;
+    for (int c = (int)threadIdx.x; c < k; c += (int)blockDim.x) {
+        out[base + (size_t)c] = klsb_fadd(s_z[c], -lse);
+    }
 }

@@ -687,11 +687,16 @@ impl SoloRuntimeState {
     fn reset_carry(&mut self) { self.carry.reset(); }
 }
 
-/// GPU runner SoloSpec shadow: the CPU reference prefix state mirrors committed GPU tokens so the CPU draft
-/// lane can run without touching GPU/verifier state; carry aligns soft embeddings for the next draft block.
+/// GPU runner SoloSpec state. The GPU-native path (`gpu_native`) runs the draft block on the verifier device from
+/// the committed GPU KV/recurrent state (draft rows only touch uncommitted cache rows and cloned scratch state) and
+/// scores with the uploaded device LiteTree scorer, with no CPU shadow prefix. Otherwise (`STRATA_SOLOSPEC_CPU_DRAFT=1`
+/// or an unsupported backend/config) the CPU reference draft lane runs on the shadow prefix `state`.
 struct GpuSoloState {
     solo: SoloRuntimeState,
     state: State,
+    gpu_lora: Option<std::sync::Arc<rusting_strata::gpu_model::DraftLoraGpu>>,
+    gpu_scorer: Option<rusting_strata::solospec::GpuLiteTreeScorer>,
+    gpu_native: bool,
 }
 
 /// CPU runner state: the reference model, its sequence state, and optional N-gram speculative drafting
@@ -940,7 +945,7 @@ impl CpuRunner<'_> {
         path_rows.truncate(emission.path.len().min(path_rows.len()));
         {
             let so = self.solo.as_mut().expect("checked SoloSpec runtime");
-            if emission.bonus.is_some() && !emission.stopped_on_eos && !path_rows.is_empty() {
+            if emission.bonus.is_some() && !path_rows.is_empty() {
                 let mut flat = Vec::with_capacity(path_rows.len() * vocab);
                 for &r in &path_rows {
                     let row = row_logits.get(r).filter(|v| !v.is_empty())
@@ -949,7 +954,7 @@ impl CpuRunner<'_> {
                     flat.extend_from_slice(row);
                 }
                 let temp = if greedy { 0.0 } else { smp.temp };
-                so.carry.update_after_commit(&flat, path_rows.len(), vocab, temp, emission.bonus.unwrap())?;
+                so.carry.finish_round(&flat, path_rows.len(), vocab, temp, emission.bonus, &self.eos, emission.stopped_on_eos)?;
             } else {
                 so.carry.reset();
             }
@@ -1077,10 +1082,10 @@ fn apply_tree_step_outcome(
 impl GpuRunner<'_> {
     fn tree_active(&self) -> bool { self.tree.is_some() }
 
-    /// Reset the CPU shadow state/carry for a fresh sequence.
+    /// Reset the CPU shadow state/carry for a fresh sequence (GPU-native path needs no shadow state).
     fn solo_sync_reset(&mut self) -> anyhow::Result<()> {
         if let Some(s) = self.solo.as_mut() {
-            s.state = State::new(&self.m.model().cfg);
+            if !s.gpu_native { s.state = State::new(&self.m.model().cfg); }
             s.solo.reset_carry();
         }
         Ok(())
@@ -1090,10 +1095,12 @@ impl GpuRunner<'_> {
     fn solo_sync_prefill(&mut self, ts: &[u32]) -> anyhow::Result<()> {
         let GpuRunner { m, solo, .. } = self;
         if let Some(s) = solo.as_mut() {
-            let model = m.model();
-            let mut st = State::new(&model.cfg);
-            model.prefill(&mut st, ts, &mut |_| {});
-            s.state = st;
+            if !s.gpu_native {
+                let model = m.model();
+                let mut st = State::new(&model.cfg);
+                model.prefill(&mut st, ts, &mut |_| {});
+                s.state = st;
+            }
             s.solo.reset_carry();
         }
         Ok(())
@@ -1103,8 +1110,10 @@ impl GpuRunner<'_> {
     fn solo_sync_committed(&mut self, toks: &[u32]) -> anyhow::Result<()> {
         let GpuRunner { m, solo, .. } = self;
         if let Some(s) = solo.as_mut() {
-            let model = m.model();
-            for &t in toks { let _ = model.step(&mut s.state, t); }
+            if !s.gpu_native {
+                let model = m.model();
+                for &t in toks { let _ = model.step(&mut s.state, t); }
+            }
         }
         Ok(())
     }
@@ -1113,8 +1122,10 @@ impl GpuRunner<'_> {
     fn solo_sync_external(&mut self, toks: &[u32]) -> anyhow::Result<()> {
         let GpuRunner { m, solo, .. } = self;
         if let Some(s) = solo.as_mut() {
-            let model = m.model();
-            for &t in toks { let _ = model.step(&mut s.state, t); }
+            if !s.gpu_native {
+                let model = m.model();
+                for &t in toks { let _ = model.step(&mut s.state, t); }
+            }
             s.solo.reset_carry();
         }
         Ok(())
@@ -1178,7 +1189,7 @@ impl GpuRunner<'_> {
         } else {
             self.m.verify_tree_sampled_target(&layout, smp, seed)?
         };
-        let GpuRunner { m, tree, tree_stats } = self;
+        let GpuRunner { m, tree, tree_stats, .. } = self;
         let gm: &mut GpuModel<'_> = &mut **m;
         let tree = tree.as_mut().expect("checked tree runtime");
         let (path, next) = apply_tree_step_outcome(
@@ -1208,11 +1219,42 @@ impl GpuRunner<'_> {
             let GpuRunner { m, tree, solo, tree_stats, .. } = self;
             let tr = tree.as_ref().expect("checked tree runtime");
             let so = solo.as_ref().expect("checked SoloSpec runtime");
-            let model = m.model();
-            so.solo.rt.build_tree_layout(
-                model, &so.state, t, capacity, max_draft, &tr.config, &tr.eos,
-                Some(&so.solo.carry), tree_stats,
-            )?
+            if so.gpu_native {
+                let rows = tr.config.effective_rows(capacity, max_draft);
+                if rows <= 1 || max_draft == 0 || capacity <= 1 {
+                    None
+                } else {
+                    let width = so.solo.rt.depth.min(rows.saturating_sub(1)).max(1);
+                    let (masked, carry_hits) = so.solo.rt.masked_draft_embeddings(m.model(), Some(&so.solo.carry), width)?;
+                    tree_stats.solo_draft_calls = tree_stats.solo_draft_calls.saturating_add(1);
+                    tree_stats.solo_carry_hits = tree_stats.solo_carry_hits.saturating_add(carry_hits as u64);
+                    let gsc = so.gpu_scorer.as_ref();
+                    if m.gpu.supports_solospec_topk() && so.solo.rt.k <= 32 && tr.eos.len() <= 64 {
+                        let out = m.solospec_draft_forward_gpu_compact(
+                            so.gpu_lora.as_ref(), t, width,
+                            if width > 1 { Some(&masked) } else { None }, so.solo.rt.mask_token,
+                            so.solo.rt.k, &tr.eos)?;
+                        so.solo.rt.tree_layout_from_draft_candidates(
+                            &out, t, capacity, rows, &tr.eos, tree_stats,
+                            gsc.map(|g| (m.gpu.as_ref(), g)),
+                        )?
+                    } else {
+                        let out = m.solospec_draft_forward_gpu(
+                            so.gpu_lora.as_ref(), t, width,
+                            if width > 1 { Some(&masked) } else { None }, so.solo.rt.mask_token)?;
+                        so.solo.rt.tree_layout_from_draft_output(
+                            &out, t, capacity, rows, &tr.eos, tree_stats,
+                            gsc.map(|g| (m.gpu.as_ref(), g)),
+                        )?
+                    }
+                }
+            } else {
+                let model = m.model();
+                so.solo.rt.build_tree_layout(
+                    model, &so.state, t, capacity, max_draft, &tr.config, &tr.eos,
+                    Some(&so.solo.carry), tree_stats,
+                )?
+            }
         };
         let Some(layout) = layout else {
             anyhow::bail!("SoloSpec draft lane produced no GPU tree layout (capacity {capacity}, max_draft {max_draft})");
@@ -1247,16 +1289,18 @@ impl GpuRunner<'_> {
         let vocab = verified.n_vocab;
         {
             let so = self.solo.as_mut().expect("checked SoloSpec runtime");
-            if emission.bonus.is_some() && !emission.stopped_on_eos && !verified.committed_rows.is_empty() {
+            if emission.bonus.is_some() && !verified.committed_rows.is_empty() {
                 let mut flat = Vec::with_capacity(verified.committed_rows.len() * vocab);
                 for &row in &verified.committed_rows {
                     anyhow::ensure!(row < verified.rows, "SoloSpec GPU committed row {row} out of range");
                     flat.extend_from_slice(&verified.logits[row * vocab..(row + 1) * vocab]);
                 }
                 let temp = if greedy { 0.0 } else { smp.temp };
-                so.carry.update_after_commit(&flat, verified.committed_rows.len(), vocab, temp, emission.bonus.unwrap())?;
+                let eos_empty = Vec::new();
+                let eos = self.tree.as_ref().map_or(&eos_empty[..], |tr| tr.eos.as_slice());
+                so.solo.carry.finish_round(&flat, verified.committed_rows.len(), vocab, temp, emission.bonus, eos, emission.stopped_on_eos)?;
             } else {
-                so.carry.reset();
+                so.solo.carry.reset();
             }
         }
         for &tok in &emission.path[1..] { smp.note(tok as usize); }
@@ -1293,6 +1337,35 @@ impl Runner<'_> {
             _ => false,
         }
     }
+    fn solo_active(&self) -> bool {
+        match self {
+            Runner::Cpu(c) => c.solo.is_some(),
+            Runner::Gpu(g) => g.solo.is_some(),
+            _ => false,
+        }
+    }
+    fn reset_solo_carry(&mut self) {
+        match self {
+            Runner::Cpu(c) => if let Some(s) = c.solo.as_mut() { s.reset_carry(); },
+            Runner::Gpu(g) => if let Some(s) = g.solo.as_mut() { s.solo.reset_carry(); },
+            _ => {}
+        }
+    }
+    fn vocab(&self) -> Option<usize> {
+        match self {
+            Runner::Cpu(c) => Some(c.m.cfg.n_vocab),
+            Runner::Gpu(g) => Some(g.model().cfg.n_vocab),
+            _ => None,
+        }
+    }
+    fn solo_stats_line(&self) -> Option<String> {
+        if !self.solo_active() { return None; }
+        let t = self.tree_stats();
+        Some(format!(
+            "SoloSpec draft_calls={} carry_hits={} scorer_ms={:.3} tree_nodes={} accepted={} bonus={} klsb_exact={}",
+            t.solo_draft_calls, t.solo_carry_hits, t.solo_scorer_us as f64 / 1000.0,
+            t.tree_nodes_proposed, t.accepted_nodes, t.bonus_tokens, t.klsb_exact_verify))
+    }
     fn tree_stats(&self) -> rusting_strata::cpu_tree::TreeStats {
         match self {
             Runner::Cpu(c) => c.tree_stats.clone(),
@@ -1301,7 +1374,20 @@ impl Runner<'_> {
         }
     }
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Cpu(c) => Ok(c.m.step(&mut c.st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self {
+            Runner::Cpu(c) => {
+                let logits = c.m.step(&mut c.st, t);
+                if let Some(s) = c.solo.as_mut() { s.reset_carry(); }
+                Ok(logits)
+            }
+            Runner::Gpu(g) => {
+                let logits = g.step(t)?;
+                g.solo_sync_external(&[t])?;
+                Ok(logits)
+            }
+            Runner::Slot(c) => Ok(c.step(t, true)?.1),
+            Runner::Own(_) => anyhow::bail!("step on a model outside the main engine"),
+        }
     }
     /// Keep the CPU N-gram drafter's history in sync when a token is fed outside speculation.
     fn note_cpu_ngram(&mut self, ts: &[u32]) {
@@ -1311,11 +1397,16 @@ impl Runner<'_> {
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
         match self {
             Runner::Cpu(c) => {
+                if let Some(s) = c.solo.as_mut() { s.reset_carry(); }
                 let logits = c.m.prefill(&mut c.st, ts, &mut term::prefilled);
                 if let Some(ng) = c.ng.as_mut() { ng.begin(ts); }
                 Ok(logits)
             }
-            Runner::Gpu(g) => g.prefill(ts),
+            Runner::Gpu(g) => {
+                let logits = g.prefill(ts)?;
+                g.solo_sync_prefill(ts)?;
+                Ok(logits)
+            }
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
         }
     }
@@ -1336,7 +1427,11 @@ impl Runner<'_> {
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
-            Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
+            Runner::Gpu(g) => {
+                let (logits, reused) = g.prefill_cached(&ids, sys, keep)?;
+                g.solo_sync_prefill(&ids)?;
+                (logits, reused)
+            }
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
             _ => { self.reset()?; (self.prefill(&ids)?, 0) }
         };
@@ -1353,11 +1448,15 @@ impl Runner<'_> {
             Runner::Cpu(c) => {
                 c.st = State::new(&c.m.cfg);
                 if let Some(ng) = c.ng.as_mut() { ng.reset(); }
+                if let Some(s) = c.solo.as_mut() { s.reset_carry(); }
                 let logits = vision::feed_prompt(c.m, &mut c.st, p, embs)?;
                 if let Some(ng) = c.ng.as_mut() { ng.begin(&p.ids); }
                 Ok((logits, 0))
             }
-            Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
+            Runner::Gpu(g) => {
+                anyhow::ensure!(g.solo.is_none(), "SoloSpec draft lane does not support image/vision input (fail closed)");
+                g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(()))
+            }
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }?;
@@ -1381,8 +1480,17 @@ impl Runner<'_> {
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
         match self {
-            Runner::Cpu(c) => { c.st = State::new(&c.m.cfg); if let Some(ng) = c.ng.as_mut() { ng.reset(); } Ok(()) }
-            Runner::Gpu(g) => g.reset(),
+            Runner::Cpu(c) => {
+                c.st = State::new(&c.m.cfg);
+                if let Some(ng) = c.ng.as_mut() { ng.reset(); }
+                if let Some(s) = c.solo.as_mut() { s.reset_carry(); }
+                Ok(())
+            }
+            Runner::Gpu(g) => {
+                g.reset()?;
+                g.solo_sync_reset()?;
+                Ok(())
+            }
             Runner::Slot(_) | Runner::Own(_) => Ok(()),
         }
     }
@@ -1463,6 +1571,7 @@ impl Runner<'_> {
             }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
+        if let Some(line) = self.solo_stats_line() { say!("{line}"); }
         if let Runner::Cpu(c) = self {
             if let Some(ng) = c.ng.as_mut() { let _ = ng.save_dynamic(); }
             if c.drafts.0 > 0 {
@@ -1512,6 +1621,98 @@ fn tree_ineligibility_json(err: &ops::TreeSamplingIneligibility) -> serde_json::
         "code": err.code(),
         "field": err.field,
     }})
+}
+
+/// Structured 400 body for a SoloSpec-ineligible serve request.
+fn solospec_ineligibility_json(err: &rusting_strata::solospec::RequestIneligibility) -> serde_json::Value {
+    json!({"error": {
+        "message": format!("--spec-adapter/--spec-head request is ineligible: {}", err.message),
+        "type": "invalid_request_error",
+        "code": err.reason.code(),
+        "field": err.field,
+    }})
+}
+
+/// Build the SoloSpec request-control state from a live sampler plus explicit request constraints
+/// (sampler `limit` covers grammar/logit_bias constraints that the serve handler also parses precisely).
+fn solospec_state_from_sampler(
+    smp: &Sampler,
+    vocab: Option<usize>,
+    constrained: bool,
+) -> rusting_strata::solospec::RequestControlState {
+    use rusting_strata::solospec::RequestControlState;
+    let mut st = RequestControlState {
+        top_k: (smp.top_k > 0).then_some(smp.top_k as i64),
+        top_p: (smp.top_p != 1.0).then_some(smp.top_p as f64),
+        min_p: (smp.min_p != 0.0).then_some(smp.min_p as f64),
+        temperature: smp.temp as f64,
+        presence_penalty: smp.presence as f64,
+        frequency_penalty: smp.frequency as f64,
+        repetition_penalty: smp.repeat as f64,
+        dry_multiplier: smp.dry_mult as f64,
+        vocab_size: vocab,
+        ..Default::default()
+    };
+    if constrained { st.ebnf = Some("sampler constraint (grammar/logit_bias)".into()); }
+    st
+}
+
+/// Build the SoloSpec request-control state from a serve request body + parsed ChatRequest + sampler.
+fn solospec_state_from_body(
+    body: &[u8],
+    req: &serve::ChatRequest,
+    smp: &Sampler,
+    vocab: usize,
+) -> rusting_strata::solospec::RequestControlState {
+    use rusting_strata::solospec::{RequestControlState, ResponseFormat, ToolChoice};
+    let mut st = RequestControlState::default();
+    st.vocab_size = Some(vocab);
+    st.top_k = (smp.top_k > 0).then_some(smp.top_k as i64);
+    st.top_p = (smp.top_p != 1.0).then_some(smp.top_p as f64);
+    st.min_p = (smp.min_p != 0.0).then_some(smp.min_p as f64);
+    st.temperature = smp.temp as f64;
+    st.presence_penalty = req.presence_penalty.unwrap_or(0.0) as f64;
+    st.frequency_penalty = req.frequency_penalty.unwrap_or(0.0) as f64;
+    st.repetition_penalty = req.repeat_penalty.unwrap_or(1.0) as f64;
+    st.dry_multiplier = req.dry_multiplier.unwrap_or(0.0) as f64;
+    if !req.logit_bias.is_empty() {
+        st.logit_bias.insert("*".into(), 0.0);
+    }
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+    if let Some(n) = v.get("min_new_tokens").and_then(|x| x.as_i64()) { st.min_new_tokens = n; }
+    if let Some(n) = v.get("min_tokens").and_then(|x| x.as_i64()) { st.min_tokens = n; }
+    if let Some(s) = v.get("grammar").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+        st.ebnf = Some(s.to_string());
+    }
+    if let Some(s) = v.get("regex").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        st.regex = Some(s.to_string());
+    }
+    if let Some(s) = v.get("structural_tag").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        st.structural_tag = Some(s.to_string());
+    }
+    if let Some(rf) = v.get("response_format").filter(|x| !x.is_null()) {
+        let ty = rf.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        match ty {
+            "" | "text" => {}
+            "json_object" => st.response_format = ResponseFormat::JsonObject,
+            "json_schema" => {
+                st.response_format = ResponseFormat::JsonSchema;
+                if let Some(js) = rf.get("json_schema") {
+                    st.json_schema = Some(serde_json::to_string(js).unwrap_or_default());
+                }
+            }
+            _ => st.response_format = ResponseFormat::JsonSchema,
+        }
+    }
+    match v.get("tool_choice") {
+        Some(serde_json::Value::String(s)) if s == "required" => st.tool_choice = ToolChoice::Required,
+        Some(serde_json::Value::String(s)) if s == "none" => st.tool_choice = ToolChoice::None,
+        Some(serde_json::Value::String(_)) => st.tool_choice = ToolChoice::Auto,
+        Some(serde_json::Value::Object(_)) => st.tool_choice = ToolChoice::Specific,
+        _ => {}
+    }
+    let _ = req.tool_calls;
+    st
 }
 
 /// Chunk variables an `own_calib` call set, with the value each had before it. `serve` loads several models in one
@@ -1880,6 +2081,20 @@ impl Engine {
         ngram_cfg.n_vocab = m.cfg.n_vocab;
         let tree_requested = self.tree_requested();
         let mut tree_cfg = self.resolve_tree_config(m, m.w.g.klsb().is_some(), tree_requested)?;
+        if tree_cfg.as_ref().is_some_and(|c| c.klsb_exact) {
+            // Every Q4_0 verifier row on the tree path must have exact KLSB sidecar coverage (CPU and GPU paths);
+            // --spec-klsb-exact with no attached sidecar already failed in resolve_tree_config.
+            m.check_solospec_klsb_exact()?;
+        }
+        let mut solo_rt = if self.spec_adapter.is_some() || self.spec_head.is_some() {
+            let cfg = tree_cfg.as_ref().context("--spec-adapter/--spec-head require --spec-tree")?;
+            let rt = rusting_strata::model::SoloSpecRuntime::load(
+                m, self.spec_adapter.as_deref(), self.spec_head.as_deref(), cfg)?;
+            say!("--spec-tree SoloSpec draft lane: {} non-baked LoRA factors, LiteTree depth {} K {}, {} carry top-{} (GPU-native draft+scorer on CUDA when supported, else CPU reference fallback; host {} embedding {}, mask token {})",
+                rt.draft.len(), rt.depth, rt.k, if rt.embedding.exact_from_klsb { "KLSB-exact BF16" } else { "BF16" }, cfg.carry_topk,
+                if rt.embedding.exact_from_klsb { "KLSB-exact BF16" } else { "BF16" }, rt.embedding.sha256_hex, rt.mask_token);
+            Some(rt)
+        } else { None };
         if m.cfg.arch == "minicpm5_moe" {
             anyhow::ensure!(
                 self.mtp_model.is_none()
@@ -1913,7 +2128,7 @@ impl Engine {
             ngram_cfg.types = vec![rusting_strata::ngram::SpecType::NgramMod];
             say!("KLSB exact mode: ngram-mod speculative decoding enabled by default (--no-spec or STRATA_NO_SPEC=1 disables it)");
         }
-        if tree_cfg.is_some() && ngram_cfg.types.is_empty() && !self.spec_opt_out() {
+        if tree_cfg.is_some() && ngram_cfg.types.is_empty() && !self.spec_opt_out() && solo_rt.is_none() {
             ngram_cfg.types = vec![rusting_strata::ngram::SpecType::NgramMod];
             say!("--spec-tree: enabling ngram-mod draft source by default");
         }
@@ -1963,9 +2178,13 @@ impl Engine {
             let ng = if ngram_cfg.is_enabled() && self.parallel <= 1 {
                 Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?)
             } else { None };
+            let solo = match solo_rt.take() {
+                Some(rt) => Some(SoloRuntimeState::new(rt)?),
+                None => None,
+            };
             let tree = if let Some(cfg) = tree_cfg.take() {
                 let scheduler = rusting_strata::cpu_tree::load_tree_scheduler(self.spec_tree_scheduler_weights.as_deref())?;
-                if ng.is_some() {
+                if ng.is_some() || solo.is_some() {
                     Some(CpuTreeRuntime { config: cfg, scheduler, step: 0 })
                 } else {
                     say!("warning: --spec-tree has no n-gram draft source; falling back to non-speculative CPU decoding");
@@ -1983,7 +2202,7 @@ impl Engine {
                 say!("{line}");
             }
             mark_runner_started();
-            return Ok(Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0), tree, tree_stats, eos }));
+            return Ok(Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0), tree, tree_stats, solo, eos }));
         };
         if tree_cfg.is_some() {
             let name = bk[0].name();
@@ -2107,16 +2326,60 @@ impl Engine {
                 say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
         }
+        let solo = match solo_rt.take() {
+            Some(rt) => {
+                let state = SoloRuntimeState::new(rt)?;
+                let force_cpu = std::env::var_os("STRATA_SOLOSPEC_CPU_DRAFT").is_some_and(|v| v != "0");
+                let mut gpu_lora = None;
+                let mut gpu_scorer = None;
+                let mut gpu_native = false;
+                if !force_cpu && g.solospec_gpu_draft_supported() && g.gpu.supports_litetree_scorer() {
+                    let shape = [state.rt.embedding.vocab, state.rt.embedding.dim];
+                    let lora = g.upload_solospec_draft_lora(&state.rt.draft);
+                    let scorer = rusting_strata::solospec::GpuLiteTreeScorer::from_head_and_embedding_bf16(
+                        g.gpu.as_ref(), &state.rt.head, &state.rt.embedding.bytes, &shape, None);
+                    match (lora, scorer) {
+                        (Ok(l), Ok(s)) => {
+                            gpu_lora = Some(std::sync::Arc::new(l));
+                            gpu_scorer = Some(s);
+                            gpu_native = true;
+                        }
+                        (Err(e), _) => {
+                            say!("warning: SoloSpec GPU-native draft/scorer unavailable ({e:#}); falling back to the CPU reference draft lane");
+                        }
+                        (_, Err(e)) => {
+                            say!("warning: SoloSpec GPU-native draft/scorer unavailable ({e}); falling back to the CPU reference draft lane");
+                        }
+                    }
+                } else if !force_cpu {
+                    say!("note: SoloSpec GPU-native draft/scorer not supported on this model/backend; using CPU reference draft lane");
+                } else {
+                    say!("note: STRATA_SOLOSPEC_CPU_DRAFT set; using CPU reference draft lane on the GPU runner");
+                }
+                Some(GpuSoloState {
+                    solo: state,
+                    state: State::new(&m.cfg),
+                    gpu_lora, gpu_scorer, gpu_native,
+                })
+            }
+            None => None,
+        };
         let tree = if let Some(cfg) = tree_cfg.take() {
             check_tree_backend_support(g.gpu.name(), g.gpu.supports_tree_verification(), g.tree_capacity(), g.parts().count())?;
             let scheduler = rusting_strata::cpu_tree::load_tree_scheduler(self.spec_tree_scheduler_weights.as_deref())?;
-            if g.ngram.is_none() {
+            if g.ngram.is_none() && solo.is_none() {
                 say!("warning: --spec-tree has no n-gram draft source; falling back to non-speculative GPU decoding");
                 None
             } else {
                 let native = g.tree_native_supported();
-                say!("--spec-tree: GPU tree verification enabled on {} (capacity {} rows, {}); tree mode takes precedence over linear n-gram speculation",
-                    g.gpu.name(), g.tree_capacity(), if native { "native tree forward" } else { "exact per-path fallback" });
+                if let Some(so) = solo.as_ref() {
+                    say!("--spec-tree: SoloSpec GPU tree verification on {} (capacity {} rows, {}); {} draft lane + LiteTree scorer, carry top-k enabled",
+                        g.gpu.name(), g.tree_capacity(), if native { "native tree forward" } else { "exact per-path fallback" },
+                        if so.gpu_native { "GPU-native" } else { "CPU reference" });
+                } else {
+                    say!("--spec-tree: GPU tree verification enabled on {} (capacity {} rows, {}); tree mode takes precedence over linear n-gram speculation",
+                        g.gpu.name(), g.tree_capacity(), if native { "native tree forward" } else { "exact per-path fallback" });
+                }
                 let eos = Tokenizer::from_gguf(&m.w.g).ok().map(|t| t.eos_ids()).unwrap_or_default();
                 Some(GpuTreeRuntime { config: cfg, scheduler, step: 0, eos })
             }
@@ -2127,7 +2390,7 @@ impl Engine {
             stats
         };
         mark_runner_started();
-        Ok(Runner::Gpu(GpuRunner { m: Box::new(g), tree, tree_stats }))
+        Ok(Runner::Gpu(GpuRunner { m: Box::new(g), tree, tree_stats, solo }))
     }
     /// Connect to the `--rpc` workers and load the first layers on them, split with the local devices `bk` by
     /// `--split` (workers first) or by free VRAM. Returns the workers with their rollback snapshots and draft length,
@@ -2190,6 +2453,10 @@ impl Engine {
             "--spec-tree cannot be combined with --mtp or --mtp-model (GPU draft heads)");
         anyhow::ensure!(m.cfg.dflash.is_none() && m.cfg.eagle3.is_none() && m.draft_model.is_none(),
             "--spec-tree cannot be combined with a DFlash/EAGLE3/standalone draft model");
+        if self.spec_adapter.is_some() || self.spec_head.is_some() {
+            anyhow::ensure!(self.lora.is_empty(),
+                "--spec-adapter/--spec-head use a separate non-baked SoloSpec draft lane and cannot be combined with --lora (remove --lora)");
+        }
         let input = rusting_strata::cpu_tree::TreeOptionInput {
             width: self.spec_tree_width,
             k: self.spec_tree_k,
@@ -3145,7 +3412,8 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
     });
     if let Some(b) = meta.backend_arg { v["backend_arg"] = json!(b); }
     let tree = rusting_strata::cpu_tree::TreeStats::default().to_json();
-    for key in ["tree_rounds", "tree_nodes_proposed", "accepted_nodes", "bonus_tokens", "klsb_exact_verify", "scheduler_calls", "scheduler_skips"] {
+    for key in ["tree_rounds", "tree_nodes_proposed", "accepted_nodes", "bonus_tokens", "klsb_exact_verify", "scheduler_calls", "scheduler_skips",
+                "solo_draft_calls", "solo_carry_hits", "solo_scorer_us", "solo_scorer_ms"] {
         v[key] = tree[key].clone();
     }
     v["tree"] = tree;
@@ -6344,6 +6612,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             anyhow::bail!("--spec-tree request is ineligible: {err}");
         }
     }
+    if r.solo_active() {
+        let state = solospec_state_from_sampler(smp, None, smp.limit.is_some());
+        if let Err(err) = rusting_strata::solospec::check_solospec_request(&state) {
+            anyhow::bail!("--spec-adapter/--spec-head request is ineligible: {err}");
+        }
+    }
     let eos = tok.eos_ids();
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
@@ -6405,7 +6679,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         // be emitted from `toks[0]`.
         let cpu_room = n.saturating_sub(out.len() + usize::from(!first));
         let toks = match r {
-            Runner::Cpu(c) if free && c.ng.is_some() && cpu_room > 0 => {
+            Runner::Cpu(c) if free && (c.ng.is_some() || c.solo.is_some()) && cpu_room > 0 => {
                 let (toks, nx) = c.spec_step(next, smp, cpu_room)?;
                 ahead = Some(nx);
                 toks
@@ -6414,6 +6688,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Gpu(g) if free && g.tree_active() => {
                 let toks = match g.tree_spec_step(next, smp, cpu_room)? {
                     Some((toks, nx)) => { ahead = Some(nx); toks }
+                    None if g.solo.is_some() => {
+                        let toks = if smp.temp <= 0.0 { ahead = Some(g.step_greedy(next)?); vec![next] }
+                            else { logits = g.step(next)?; vec![next] };
+                        g.solo_sync_external(&[next])?;
+                        toks
+                    }
                     None if g.ngram.is_some() => {
                         let (toks, nx) = g.ngram_spec_step(next, smp)?;
                         ahead = Some(nx);
@@ -6484,7 +6764,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 if let Some(c) = smp.limit.as_mut() { for &ct in &close_ids { if !c.waiting() { break; } c.accept(ct); } }
                 ahead = None;
                 match r {
-                    Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
+                    Runner::Gpu(g) => {
+                        logits = g.force_tokens(&close_ids, &mut row)?;
+                        if g.solo.is_some() { g.solo_sync_external(&close_ids)?; }
+                        fed.extend_from_slice(&close_ids);
+                    }
                     Runner::Cpu(_) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                         r.note_cpu_ngram(&close_ids);
@@ -6523,6 +6807,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     // Phase temperatures are scoped to this decode: a sampler reused for a continuation, tool-call round or retry
     // must start again from the request/server temperature, not the last phase temperature.
     smp.temp = base_temp;
+    // EOS/cap/end of reply: the verifier carry prefix is no longer aligned to a future draft block.
+    if r.solo_active() { r.reset_solo_carry(); }
     result
 }
 
@@ -8065,6 +8351,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return send(&mut w, "400 Bad Request", tree_ineligibility_json(&err));
                 }
             }
+            if r.solo_active() {
+                let state = solospec_state_from_body(&body, &req, &smp, r.vocab().unwrap_or(0));
+                if let Err(err) = rusting_strata::solospec::check_solospec_request(&state) {
+                    say!("request {i}: SoloSpec request rejected: {}", err.message);
+                    return send(&mut w, "400 Bad Request", solospec_ineligibility_json(&err));
+                }
+            }
             let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             let id = format!("chatcmpl-{i}");
@@ -8235,6 +8528,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
             let timings = llama_timings(&last);
             log(&last, &experts, &drafts);
+            if let Some(line) = r.solo_stats_line() { say!("request {i}: {line}"); }
             s.stats.lock().unwrap().record(last);
             let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
                 let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
@@ -10001,6 +10295,63 @@ mod spec_cli_tests {
         assert_eq!(record["klsb_exact_verify"], false);
         assert_eq!(record["scheduler_calls"], 0);
         assert_eq!(record["tree"]["tree_nodes_proposed"], 0);
+        for k in ["solo_draft_calls", "solo_carry_hits", "solo_scorer_us", "solo_scorer_ms"] {
+            assert_eq!(record[k].as_f64(), Some(0.0), "bench JSON key {k}");
+            assert_eq!(record["tree"][k].as_f64(), Some(0.0), "bench tree JSON key {k}");
+        }
+    }
+
+    #[test]
+    fn solospec_request_control_serve_rejection_structured_before_streaming() {
+        let smp = Sampler::greedy();
+        let check = |body: &[u8], field: &str, code: &str| {
+            let req = rusting_strata::serve::chat_request(body).unwrap();
+            let state = super::solospec_state_from_body(body, &req, &smp, 64);
+            let err = rusting_strata::solospec::check_solospec_request(&state).unwrap_err();
+            assert_eq!(err.field, field);
+            let j = super::solospec_ineligibility_json(&err);
+            assert_eq!(j["error"]["type"], "invalid_request_error");
+            assert_eq!(j["error"]["field"], field);
+            assert_eq!(j["error"]["code"], code);
+            assert!(j["error"]["message"].as_str().unwrap().contains("SoloSpec does not support"));
+        };
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"min_new_tokens":2}"#, "min_new_tokens", "min_new_tokens");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"min_tokens":3}"#, "min_tokens", "min_tokens");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"logit_bias":{"1":2}}"#, "logit_bias", "logit_bias");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"grammar":"root ::= \"a\""}"#, "ebnf", "ebnf");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#, "response_format", "response_format");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#, "tool_choice", "tool_choice");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"presence_penalty":0.5}"#, "presence_penalty", "presence_penalty");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"frequency_penalty":0.5}"#, "frequency_penalty", "frequency_penalty");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"repeat_penalty":1.1}"#, "repetition_penalty", "repetition_penalty");
+        check(br#"{"messages":[{"role":"user","content":"hi"}],"dry_multiplier":0.5}"#, "dry_multiplier", "dry");
+        // Valid default request/Sampler state passes.
+        let body = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = rusting_strata::serve::chat_request(body).unwrap();
+        let state = super::solospec_state_from_body(body, &req, &smp, 64);
+        assert!(rusting_strata::solospec::check_solospec_request(&state).is_ok());
+        // Sampler-side top_k min_p and constraint flags are rejected by the same control.
+        let mut s = Sampler::greedy();
+        s.temp = 0.7;
+        s.top_k = 65;
+        let st = super::solospec_state_from_sampler(&s, Some(64), false);
+        assert_eq!(rusting_strata::solospec::check_solospec_request(&st).unwrap_err().field, "top_k");
+        s = Sampler::greedy();
+        s.temp = 0.7;
+        s.min_p = 0.05;
+        let st = super::solospec_state_from_sampler(&s, Some(64), false);
+        assert_eq!(rusting_strata::solospec::check_solospec_request(&st).unwrap_err().field, "min_p");
+        let st = super::solospec_state_from_sampler(&Sampler::greedy(), Some(64), true);
+        assert_eq!(rusting_strata::solospec::check_solospec_request(&st).unwrap_err().field, "ebnf");
+    }
+
+    #[test]
+    fn solospec_draft_artifact_pair_required() {
+        assert!(rusting_strata::cpu_tree::validate_solospec_draft_lane(None, None).is_ok());
+        let e = rusting_strata::cpu_tree::validate_solospec_draft_lane(Some(Path::new("does-not-exist")), None).unwrap_err().to_string();
+        assert!(e.contains("together"), "{e}");
+        let e = rusting_strata::cpu_tree::validate_solospec_draft_lane(None, Some(Path::new("does-not-exist"))).unwrap_err().to_string();
+        assert!(e.contains("together"), "{e}");
     }
 }
 
@@ -10665,7 +11016,7 @@ mod cpu_spec_tests {
     }
 
     fn cpu_runner<'a>(m: &'a Model<'a>, ng: Option<NgramDrafter>) -> Runner<'a> {
-        Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() })
+        Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0), tree: None, tree_stats: Default::default(), solo: None, eos: Vec::new() })
     }
 
     fn tree_cfg() -> rusting_strata::cpu_tree::TreeRuntimeConfig {
@@ -10694,7 +11045,7 @@ mod cpu_spec_tests {
                 scheduler: rusting_strata::spec_tree::OnlineScheduler::heuristic(),
                 step: 0,
             }),
-            tree_stats: Default::default(),
+            tree_stats: Default::default(), solo: None,
             eos: Vec::new(),
         })
     }
@@ -10785,7 +11136,7 @@ mod cpu_spec_tests {
                 scheduler: rusting_strata::spec_tree::OnlineScheduler::heuristic(),
                 step: 0,
             }),
-            tree_stats: Default::default(),
+            tree_stats: Default::default(), solo: None,
             eos: Vec::new(),
         };
         let mut smp = Sampler::greedy();
@@ -10840,7 +11191,7 @@ mod cpu_spec_tests {
                     scheduler: rusting_strata::spec_tree::OnlineScheduler::heuristic(),
                     step: 0,
                 }),
-                tree_stats: Default::default(),
+                tree_stats: Default::default(), solo: None,
                 eos,
             }
         };
@@ -10896,7 +11247,7 @@ mod cpu_spec_tests {
         let logits = m.prefill(&mut st, &prompt, &mut |_| {});
         let mut ng = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
         ng.history = vec![0, plain[0], plain[1]];
-        let mut r_spec = Runner::Cpu(CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() });
+        let mut r_spec = Runner::Cpu(CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), solo: None, eos: Vec::new() });
         let mut smp_spec = Sampler::greedy();
         let (spec, _) = decode(&mut r_spec, &tok, false, &mut smp_spec, logits, n, None, &mut |_| Ok(false)).unwrap();
         assert_eq!(spec, plain, "CPU speculative greedy output differs from non-spec");
@@ -10909,7 +11260,7 @@ mod cpu_spec_tests {
         let bad = (0u32..8).find(|&t| t != plain[1]).unwrap();
         let mut ng2 = NgramDrafter::new(ngram_cfg(), Some(&tok)).unwrap();
         ng2.history = vec![0, plain[0], bad];
-        let mut r_bad = Runner::Cpu(CpuRunner { m: &m, st: st2, ng: Some(ng2), drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() });
+        let mut r_bad = Runner::Cpu(CpuRunner { m: &m, st: st2, ng: Some(ng2), drafts: (0, 0), tree: None, tree_stats: Default::default(), solo: None, eos: Vec::new() });
         let mut smp_bad = Sampler::greedy();
         let (mismatch, _) = decode(&mut r_bad, &tok, false, &mut smp_bad, logits2, n, None, &mut |_| Ok(false)).unwrap();
         assert_eq!(mismatch, plain, "CPU speculative mismatch output differs from non-spec");
@@ -10940,7 +11291,7 @@ mod cpu_spec_tests {
         ng.history = vec![0, next, bad];
         let mut st = State::new(&m.cfg);
         for &t in &prompt { let _ = m.step(&mut st, t); }
-        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() };
+        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), solo: None, eos: Vec::new() };
         let mut smp = Sampler::greedy();
         let (toks, nx) = c.spec_step(next, &mut smp, 4).unwrap();
         assert_eq!(toks, vec![next]);
@@ -10974,7 +11325,7 @@ mod cpu_spec_tests {
         ng.history = vec![0, next, g1];
         let mut st = State::new(&m.cfg);
         for &t in &prompt { let _ = m.step(&mut st, t); }
-        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() };
+        let mut c = CpuRunner { m: &m, st, ng: Some(ng), drafts: (0, 0), tree: None, tree_stats: Default::default(), solo: None, eos: Vec::new() };
         let mut smp = Sampler::greedy();
         smp.temp = 1.0;
         smp.top_k = 1;
@@ -11018,7 +11369,7 @@ mod cpu_spec_tests {
                 ng.begin(&prompt);
                 Some(ng)
             } else { None };
-            let mut r = Runner::Cpu(CpuRunner { m: &m, st, ng, drafts: (0, 0), tree: None, tree_stats: Default::default(), eos: Vec::new() });
+            let mut r = Runner::Cpu(CpuRunner { m: &m, st, ng, drafts: (0, 0), tree: None, tree_stats: Default::default(), solo: None, eos: Vec::new() });
             let mut smp = Sampler::greedy();
             let t0 = std::time::Instant::now();
             let (out, _) = decode(&mut r, &tok, false, &mut smp, logits, n, None, &mut |_| Ok(false)).unwrap();
@@ -11183,7 +11534,7 @@ mod cpu_spec_tests {
         let mut runner = GpuRunner {
             m: Box::new(gm),
             tree: Some(gpu_tree_runtime_for_test(tok.eos_ids(), false)),
-            tree_stats: Default::default(),
+            tree_stats: Default::default(), solo: None,
         };
         let mut smp = Sampler::greedy();
         let (tree_path, _next) = runner.tree_spec_step(4, &mut smp, 4).unwrap().expect("tiny ngram tree layout");

@@ -184,7 +184,7 @@ pub fn build_ngram_tree_layout(
     let mut source = NgramDraftSource::new(ng)
         .with_anchor(root_token)
         .with_max_candidates(config.branch_k.max(1));
-    build_ngram_tree_layout_from_source(&mut source, root_token, config, capacity_rows, max_draft)
+    build_ngram_tree_layout_from_source(&mut source, None, root_token, config, capacity_rows, max_draft)
 }
 
 /// Wrapper around a [`DraftSource`] that drops EOS candidate tokens before tree attachment.
@@ -226,11 +226,32 @@ pub fn build_ngram_tree_layout_filtered(
         .with_anchor(root_token)
         .with_max_candidates(config.branch_k.max(1));
     let mut source = EosFilteredSource { inner, eos };
-    build_ngram_tree_layout_from_source(&mut source, root_token, config, capacity_rows, max_draft)
+    build_ngram_tree_layout_from_source(&mut source, None, root_token, config, capacity_rows, max_draft)
+}
+
+/// Like [`build_ngram_tree_layout_filtered`], then grafts live middle-drafter candidates registered per tree-node
+/// prefix (MTP/DFlash/DSpark [`crate::solospec::SoloSpecMiddleAdapter`] tables) into the shared TreeGraft tree before
+/// flattening the verification layout. Existing small-drafter branches are preserved; grafted children carry the
+/// `Middle` source kind and newly attached nodes are revisited by later graft steps when their prefixes have entries.
+pub fn build_ngram_tree_layout_with_middle(
+    ng: &NgramDrafter,
+    root_token: u32,
+    config: &TreeRuntimeConfig,
+    capacity_rows: usize,
+    max_draft: usize,
+    eos: &[u32],
+    middle: &mut crate::solospec::SoloSpecMiddleAdapter,
+) -> Result<Option<CpuTreeProposal>, TreeError> {
+    let inner = NgramDraftSource::new(ng)
+        .with_anchor(root_token)
+        .with_max_candidates(config.branch_k.max(1));
+    let mut source = EosFilteredSource { inner, eos };
+    build_ngram_tree_layout_from_source(&mut source, Some(middle), root_token, config, capacity_rows, max_draft)
 }
 
 fn build_ngram_tree_layout_from_source<S: DraftSource>(
     source: &mut S,
+    middle: Option<&mut crate::solospec::SoloSpecMiddleAdapter>,
     root_token: u32,
     config: &TreeRuntimeConfig,
     capacity_rows: usize,
@@ -250,6 +271,17 @@ fn build_ngram_tree_layout_from_source<S: DraftSource>(
         let out = session.step_small(source);
         if out.added.is_empty() {
             break;
+        }
+    }
+    if let Some(mid) = middle {
+        for _ in 0..cfg.max_depth.saturating_add(1).max(1) {
+            if mid.is_empty() || session.tree.len() >= cfg.max_nodes {
+                break;
+            }
+            let out = session.step_graft(mid);
+            if out.added.is_empty() {
+                break;
+            }
         }
     }
     if session.tree.len() <= 1 {

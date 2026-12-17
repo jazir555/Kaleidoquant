@@ -16,10 +16,11 @@
 //   runs deterministically in f32, matching the fused head kernel's arithmetic up to
 //   tf32 matmul precision.
 
+use crate::backend::{Backend, Buf, LiteTreeScoreParams};
 use half::bf16;
 use serde_json::Value;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fmt;
 use std::path::Path;
 
@@ -2359,6 +2360,244 @@ impl LiteTreeScorer {
     }
 }
 
+/// GPU-native LiteTree scorer (CUDA): uploaded head weights, compact projection buffers and per-depth scratch.
+/// Validates the exact BF16 embedding source/hash at construction like the CPU scorer, projects only the unique
+/// candidate tokens appearing in `ids`/`root` through `litetree_project`, then runs the full head math on device
+/// through `litetree_score`. The host reads back only the `[depth, K+1, K]` score tensor.
+pub struct GpuLiteTreeScorer {
+    config: LiteTreeHeadConfig,
+    vocab: usize,
+    max_tokens: usize,
+    w: Buf, wv: Buf, wu: Buf, wh: Buf, m: Buf, wm: Buf, g: Buf, gh: Buf,
+    mlp0_w: Buf, mlp0_b: Buf, mlp2_w: Buf, mlp2_b: Buf,
+    q_next: Buf, q_prev: Buf, log_a: Buf, t_lat: Buf, eq: Buf, bn: Buf,
+    embed_buf: Buf, ids_buf: Buf, lp_buf: Buf, hidden_buf: Buf,
+    unary_buf: Buf, child_buf: Buf, parent_buf: Buf, parent_raw_buf: Buf, out_buf: Buf,
+    s_hnorm: Buf, s_raw: Buf, s_ph: Buf, s_mixed: Buf, s_gm: Buf, s_ghv: Buf,
+    s_a: Buf, s_none0: Buf, s_qcf: Buf,
+}
+
+impl GpuLiteTreeScorer {
+    fn gpu_err(e: anyhow::Error) -> SoloSpecError {
+        SoloSpecError::InvalidInput(format!("GPU LiteTree scorer: {e:#}"))
+    }
+
+    fn upload_f32(backend: &dyn Backend, data: &[f32]) -> SoloSpecResult<Buf> {
+        let bytes = data.len().checked_mul(4).ok_or_else(|| SoloSpecError::InvalidHead("LiteTree weight size overflow".into()))?;
+        let buf = backend.alloc(bytes.max(4)).map_err(Self::gpu_err)?;
+        if bytes > 0 {
+            let raw = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), bytes) };
+            backend.htod(raw, &buf, 0).map_err(Self::gpu_err)?;
+        }
+        Ok(buf)
+    }
+
+    fn alloc_f32(backend: &dyn Backend, n: usize) -> SoloSpecResult<Buf> {
+        backend.alloc(n.max(1).checked_mul(4).ok_or_else(|| SoloSpecError::InvalidHead("LiteTree scratch size overflow".into()))?)
+            .map_err(Self::gpu_err)
+    }
+
+    /// Construct from a validated LiteTree head and exact BF16 embedding bytes (`[vocab, d_embed]`). Fails closed
+    /// when the backend has no LiteTree scorer kernels, when the embedding is not exact BF16 / fails the pinned hash,
+    /// or when the head weight buffers are inconsistent with the config.
+    pub fn from_head_and_embedding_bf16(
+        backend: &dyn Backend,
+        head: &LiteTreeHead,
+        embedding_bytes: &[u8],
+        shape: &[usize],
+        expected_sha256: Option<&str>,
+    ) -> SoloSpecResult<Self> {
+        if !backend.supports_litetree_scorer() {
+            return Err(SoloSpecError::InvalidInput(format!(
+                "GPU LiteTree scorer is not supported on backend {} (CPU scorer fallback)", backend.name())));
+        }
+        let config = head.config().clone();
+        config.validate()?;
+        let vocab = shape.first().copied().unwrap_or(0);
+        check_embedding_bf16(embedding_bytes, SafeDtype::BF16, shape, vocab, config.d_embed, expected_sha256)?;
+        let weights = LiteTreeWeights::from_head(head)?;
+        let slots = config.slots()?;
+        let depth = config.depth;
+        let k = config.k;
+        let r = config.r;
+        let d_h = config.d_h;
+        let hid = config.hid;
+        let m_h = config.m_h;
+        let feature_dim = config.mlp1_out_dim()?;
+        if weights.w.len() != config.d_embed
+            || weights.wv.len() != r * config.d_embed
+            || weights.wu.len() != r * config.d_embed
+            || weights.wh.len() != r * d_h
+            || weights.m.len() != r * r
+            || weights.wm.len() != m_h * r
+            || weights.g.len() != depth * r
+            || weights.gh.len() != depth * r
+            || weights.mlp0_w.len() != hid * feature_dim
+            || weights.mlp0_b.len() != hid
+            || weights.mlp2_w.len() != (k + 2) * hid
+            || weights.mlp2_b.len() != k + 2
+            || weights.q_next.len() != slots
+            || weights.q_prev.len() != slots
+            || weights.log_a.len() != depth
+            || weights.t_lat.len() != depth * slots * k
+            || weights.eq.len() != depth
+            || weights.bn.len() != depth
+        {
+            return Err(SoloSpecError::InvalidInput("LiteTree weight buffer sizes do not match config".into()));
+        }
+        let max_tokens = depth.checked_mul(k).and_then(|n| n.checked_add(1))
+            .ok_or_else(|| SoloSpecError::InvalidHead("LiteTree token budget overflow".into()))?;
+        let embed_bytes = max_tokens.checked_mul(config.d_embed).and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| SoloSpecError::InvalidHead("LiteTree embedding buffer overflow".into()))?;
+        let up = |d: &[f32]| Self::upload_f32(backend, d);
+        let al = |n: usize| Self::alloc_f32(backend, n);
+        Ok(GpuLiteTreeScorer {
+            config: config.clone(),
+            vocab,
+            max_tokens,
+            w: up(&weights.w)?, wv: up(&weights.wv)?, wu: up(&weights.wu)?, wh: up(&weights.wh)?,
+            m: up(&weights.m)?, wm: up(&weights.wm)?, g: up(&weights.g)?, gh: up(&weights.gh)?,
+            mlp0_w: up(&weights.mlp0_w)?, mlp0_b: up(&weights.mlp0_b)?,
+            mlp2_w: up(&weights.mlp2_w)?, mlp2_b: up(&weights.mlp2_b)?,
+            q_next: up(&weights.q_next)?, q_prev: up(&weights.q_prev)?,
+            log_a: up(&weights.log_a)?, t_lat: up(&weights.t_lat)?, eq: up(&weights.eq)?, bn: up(&weights.bn)?,
+            embed_buf: backend.alloc(embed_bytes.max(2)).map_err(Self::gpu_err)?,
+            ids_buf: backend.alloc(depth.checked_mul(k).and_then(|n| n.checked_mul(4)).unwrap_or(4).max(4)).map_err(Self::gpu_err)?,
+            lp_buf: al(depth * k)?,
+            hidden_buf: al(depth * d_h)?,
+            unary_buf: al(max_tokens)?,
+            child_buf: al(max_tokens * r)?,
+            parent_buf: al(max_tokens * r)?,
+            parent_raw_buf: al(max_tokens * r)?,
+            out_buf: al(depth * slots * k)?,
+            s_hnorm: al(depth * d_h)?,
+            s_raw: al(depth * r)?,
+            s_ph: al(depth * r)?,
+            s_mixed: al(depth * (r + m_h))?,
+            s_gm: al(depth * r)?,
+            s_ghv: al(depth * r)?,
+            s_a: al(depth * hid)?,
+            s_none0: al(depth)?,
+            s_qcf: al(depth * k)?,
+        })
+    }
+
+    pub fn config(&self) -> &LiteTreeHeadConfig { &self.config }
+    pub fn vocab(&self) -> usize { self.vocab }
+
+    /// Score `depth` aligned draft rows on device, matching [`LiteTreeScorer::scores`]. `embedding_bf16` is the exact
+    /// BF16 `[vocab, d_embed]` source validated at construction. Returns the `[depth, K+1, K]` scores on host.
+    pub fn scores(&self, backend: &dyn Backend, embedding_bf16: &[u8], ids: &[u32], lp: &[f32],
+                  root: u32, hidden: &[f32]) -> SoloSpecResult<Vec<f32>> {
+        let cfg = &self.config;
+        let depth = cfg.depth;
+        let k = cfg.k;
+        let slots = cfg.slots()?;
+        let d_h = cfg.d_h;
+        let r = cfg.r;
+        let hid = cfg.hid;
+        let m_h = cfg.m_h;
+        let feature_dim = cfg.mlp1_out_dim()?;
+        let context_dim = cfg.context_dim()?;
+        let vocab = self.vocab;
+        if ids.len() != depth * k {
+            return Err(SoloSpecError::InvalidInput(format!("ids must have {} entries (depth * K), got {}", depth * k, ids.len())));
+        }
+        if lp.len() != depth * k {
+            return Err(SoloSpecError::InvalidInput(format!("lp must have {} entries (depth * K), got {}", depth * k, lp.len())));
+        }
+        if hidden.len() != depth * d_h {
+            return Err(SoloSpecError::InvalidInput(format!("hidden must have {} entries (depth * d_h), got {}", depth * d_h, hidden.len())));
+        }
+        if root as usize >= vocab {
+            return Err(SoloSpecError::InvalidInput(format!("root token {root} is outside vocabulary {vocab}")));
+        }
+        let need = vocab.checked_mul(cfg.d_embed).and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| SoloSpecError::InvalidEmbedding("embedding size overflow".into()))?;
+        if embedding_bf16.len() != need {
+            return Err(SoloSpecError::InvalidEmbedding(format!(
+                "BF16 embedding has {} bytes, expected {need} ({vocab} x {})", embedding_bf16.len(), cfg.d_embed)));
+        }
+        for &id in ids {
+            if id as usize >= vocab {
+                return Err(SoloSpecError::InvalidInput(format!("candidate token {id} is outside vocabulary {vocab}")));
+            }
+        }
+        for &v in lp {
+            if v.is_nan() || v == f32::INFINITY {
+                return Err(SoloSpecError::InvalidInput(format!("lp contains NaN or +infinity: {v}")));
+            }
+        }
+        for &v in hidden {
+            if !v.is_finite() {
+                return Err(SoloSpecError::InvalidInput("hidden contains a non-finite value".into()));
+            }
+        }
+        let mut map: HashMap<u32, i32> = HashMap::new();
+        let mut unique: Vec<u32> = Vec::new();
+        let mut comp_ids: Vec<i32> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let idx = match map.get(&id) {
+                Some(&i) => i,
+                None => {
+                    let i = unique.len() as i32;
+                    map.insert(id, i);
+                    unique.push(id);
+                    i
+                }
+            };
+            comp_ids.push(idx);
+        }
+        let root_compact = match map.get(&root) {
+            Some(&i) => i,
+            None => {
+                let i = unique.len() as i32;
+                map.insert(root, i);
+                unique.push(root);
+                i
+            }
+        };
+        if unique.len() > self.max_tokens {
+            return Err(SoloSpecError::InvalidInput(format!("unique candidate tokens {} exceed budget {}", unique.len(), self.max_tokens)));
+        }
+        let n_tokens = unique.len();
+        let d_embed = cfg.d_embed;
+        let mut embed_compact = vec![0u8; n_tokens * d_embed * 2];
+        for (i, &tok) in unique.iter().enumerate() {
+            let src = tok as usize * d_embed * 2;
+            embed_compact[i * d_embed * 2..(i + 1) * d_embed * 2]
+                .copy_from_slice(&embedding_bf16[src..src + d_embed * 2]);
+        }
+        backend.htod(&embed_compact, &self.embed_buf, 0).map_err(Self::gpu_err)?;
+        let ids_i32: Vec<i32> = comp_ids;
+        backend.htod(unsafe { std::slice::from_raw_parts(ids_i32.as_ptr().cast::<u8>(), ids_i32.len() * 4) }, &self.ids_buf, 0).map_err(Self::gpu_err)?;
+        backend.htod(unsafe { std::slice::from_raw_parts(lp.as_ptr().cast::<u8>(), lp.len() * 4) }, &self.lp_buf, 0).map_err(Self::gpu_err)?;
+        backend.htod(unsafe { std::slice::from_raw_parts(hidden.as_ptr().cast::<u8>(), hidden.len() * 4) }, &self.hidden_buf, 0).map_err(Self::gpu_err)?;
+        backend.litetree_project(self.embed_buf.addr(), n_tokens, d_embed, r,
+            self.w.addr(), self.wv.addr(), self.wu.addr(),
+            self.unary_buf.addr(), self.child_buf.addr(), self.parent_buf.addr(), self.parent_raw_buf.addr())
+            .map_err(Self::gpu_err)?;
+        let p = LiteTreeScoreParams {
+            depth, k, slots, r, d_h, hid, m_h, feature_dim, context_dim, n_tokens,
+            ids: self.ids_buf.addr(), lp: self.lp_buf.addr(), hidden: self.hidden_buf.addr(),
+            root_compact,
+            unary: self.unary_buf.addr(), child: self.child_buf.addr(), parent: self.parent_buf.addr(),
+            w_wh: self.wh.addr(), w_m: self.m.addr(), w_wm: self.wm.addr(), w_g: self.g.addr(), w_gh: self.gh.addr(),
+            mlp0_w: self.mlp0_w.addr(), mlp0_b: self.mlp0_b.addr(),
+            mlp2_w: self.mlp2_w.addr(), mlp2_b: self.mlp2_b.addr(),
+            q_next: self.q_next.addr(), q_prev: self.q_prev.addr(),
+            log_a: self.log_a.addr(), t_lat: self.t_lat.addr(), eq: self.eq.addr(), bn: self.bn.addr(),
+            out: self.out_buf.addr(),
+            s_hnorm: self.s_hnorm.addr(), s_raw: self.s_raw.addr(), s_ph: self.s_ph.addr(),
+            s_mixed: self.s_mixed.addr(), s_gm: self.s_gm.addr(), s_ghv: self.s_ghv.addr(),
+            s_a: self.s_a.addr(), s_none0: self.s_none0.addr(), s_qcf: self.s_qcf.addr(),
+        };
+        backend.litetree_score(&p).map_err(Self::gpu_err)?;
+        backend.sync().map_err(Self::gpu_err)?;
+        backend.get::<f32>(&self.out_buf, 0, depth * slots * k).map_err(Self::gpu_err)
+    }
+}
+
 fn tail_none0(row: &[f32]) -> f32 {
     let mut m = f32::NEG_INFINITY;
     for &v in row {
@@ -2733,6 +2972,270 @@ impl crate::spec_tree::DraftSource for SoloSpecAdapterStub {
     fn kind(&self) -> crate::spec_tree::DraftSourceKind { self.kind }
     fn candidates(&mut self, _ctx: &crate::spec_tree::DraftContext<'_>) -> Vec<crate::spec_tree::Candidate> {
         Vec::new()
+    }
+}
+
+/// Scored candidate table keyed by the token prefix from the tree root, shared by the functional MTP/DFlash/DSpark
+/// middle-drafter adapters. Candidates are sanitized (finite positive probabilities, duplicate tokens keep the
+/// highest probability, descending probability then ascending token tie-break) so TreeGraft grafting is deterministic.
+#[derive(Clone, Debug, Default)]
+pub struct SoloSpecCandidateTable {
+    map: BTreeMap<Vec<u32>, Vec<(u32, f32)>>,
+}
+
+impl SoloSpecCandidateTable {
+    pub fn new() -> Self { SoloSpecCandidateTable { map: BTreeMap::new() } }
+
+    pub fn insert(&mut self, prefix: &[u32], raw: &[(u32, f32)]) {
+        let mut by_token: BTreeMap<u32, f32> = BTreeMap::new();
+        for &(token, prob) in raw {
+            if !prob.is_finite() || prob <= 0.0 { continue; }
+            match by_token.get(&token) {
+                Some(&old) if old >= prob => {}
+                _ => { by_token.insert(token, prob); }
+            }
+        }
+        let mut list: Vec<(u32, f32)> = by_token.into_iter().collect();
+        list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if list.is_empty() { self.map.remove(prefix); } else { self.map.insert(prefix.to_vec(), list); }
+    }
+
+    /// Softmax the finite non-mask/non-EOS vocabulary entries of `logits` (+ optional per-token bias) and keep the
+    /// top-`k` candidates at `prefix`. Shared hook for MTP/EAGLE3 logits, DFlash proposal logits and DSpark Markov
+    /// corrected logits.
+    pub fn insert_logits_with_bias(
+        &mut self,
+        prefix: &[u32],
+        logits: &[f32],
+        bias: Option<&[f32]>,
+        top_k: usize,
+        mask_token: Option<u32>,
+        eos: &[u32],
+    ) -> SoloSpecResult<usize> {
+        if top_k == 0 {
+            return Err(SoloSpecError::InvalidInput("adapter candidate top_k must be positive".into()));
+        }
+        if logits.is_empty() {
+            return Err(SoloSpecError::InvalidInput("adapter logits must not be empty".into()));
+        }
+        if let Some(b) = bias {
+            if b.len() != logits.len() {
+                return Err(SoloSpecError::InvalidInput(format!(
+                    "adapter bias has {} entries for {} logits", b.len(), logits.len())));
+            }
+        }
+        let mut allowed = vec![false; logits.len()];
+        let mut max = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            let z = v + bias.map_or(0.0, |b| b[i]);
+            if !z.is_finite() { continue; }
+            if mask_token == Some(i as u32) || eos.contains(&(i as u32)) { continue; }
+            allowed[i] = true;
+            if z > max { max = z; }
+        }
+        if !max.is_finite() {
+            self.map.remove(prefix);
+            return Ok(0);
+        }
+        let mut sum = 0f32;
+        for (i, &ok) in allowed.iter().enumerate() {
+            if ok {
+                let z = logits[i] + bias.map_or(0.0, |b| b[i]);
+                sum += (z - max).exp();
+            }
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err(SoloSpecError::InvalidInput("adapter logits logsumexp is non-finite".into()));
+        }
+        let mut order: Vec<(u32, f32)> = allowed.iter().enumerate()
+            .filter_map(|(i, &ok)| {
+                if !ok { return None; }
+                let z = logits[i] + bias.map_or(0.0, |b| b[i]);
+                let p = ((z - max).exp() / sum).clamp(f32::MIN_POSITIVE, 1.0);
+                Some((i as u32, p))
+            })
+            .collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        order.truncate(top_k.min(order.len()));
+        let len = order.len();
+        self.insert(prefix, &order);
+        Ok(len)
+    }
+
+    pub fn insert_logits(&mut self, prefix: &[u32], logits: &[f32], top_k: usize,
+                         mask_token: Option<u32>, eos: &[u32]) -> SoloSpecResult<usize> {
+        self.insert_logits_with_bias(prefix, logits, None, top_k, mask_token, eos)
+    }
+
+    /// Insert an autoregressive/block proposal chain: one candidate per position conditioned on the growing prefix
+    /// (`token_probs` are proposal probabilities, missing/zero entries use equal mass 1.0).
+    pub fn insert_chain(&mut self, prefix: &[u32], tokens: &[u32], token_probs: &[f32]) -> usize {
+        let mut cur = prefix.to_vec();
+        let mut inserted = 0usize;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let p = token_probs.get(i).copied().filter(|p| p.is_finite() && *p > 0.0).unwrap_or(1.0);
+            self.insert(&cur, &[(tok, p)]);
+            cur.push(tok);
+            inserted += 1;
+        }
+        inserted
+    }
+
+    pub fn get(&self, prefix: &[u32]) -> Option<&[(u32, f32)]> { self.map.get(prefix).map(Vec::as_slice) }
+    pub fn prefixes(&self) -> impl Iterator<Item = &[u32]> { self.map.keys().map(Vec::as_slice) }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn clear(&mut self) { self.map.clear(); }
+}
+
+#[derive(Clone, Debug)]
+struct ScoredTableSource {
+    id: crate::spec_tree::SourceId,
+    kind: crate::spec_tree::DraftSourceKind,
+    max_candidates: usize,
+    table: SoloSpecCandidateTable,
+}
+
+impl ScoredTableSource {
+    fn new(id: crate::spec_tree::SourceId, kind: crate::spec_tree::DraftSourceKind) -> Self {
+        ScoredTableSource { id, kind, max_candidates: usize::MAX, table: SoloSpecCandidateTable::new() }
+    }
+    fn candidates(&mut self, ctx: &crate::spec_tree::DraftContext<'_>) -> Vec<crate::spec_tree::Candidate> {
+        let Some(list) = self.table.get(ctx.prefix) else { return Vec::new() };
+        list.iter().take(self.max_candidates)
+            .map(|&(token, prob)| crate::spec_tree::Candidate { token, prob, source: self.id })
+            .collect()
+    }
+}
+
+macro_rules! middle_adapter {
+    ($name:ident, $kind:expr) => {
+        #[derive(Clone, Debug)]
+        pub struct $name {
+            inner: ScoredTableSource,
+        }
+        impl $name {
+            pub fn new(id: crate::spec_tree::SourceId) -> Self {
+                Self { inner: ScoredTableSource::new(id, crate::spec_tree::DraftSourceKind::Middle) }
+            }
+            pub fn with_max_candidates(mut self, max: usize) -> Self {
+                self.inner.max_candidates = max;
+                self
+            }
+            pub fn adapter_kind(&self) -> SoloSpecAdapterKind { $kind }
+            pub fn table(&self) -> &SoloSpecCandidateTable { &self.inner.table }
+            pub fn table_mut(&mut self) -> &mut SoloSpecCandidateTable { &mut self.inner.table }
+            pub fn insert(&mut self, prefix: &[u32], raw: &[(u32, f32)]) { self.inner.table.insert(prefix, raw); }
+            pub fn insert_logits(&mut self, prefix: &[u32], logits: &[f32], top_k: usize,
+                                 mask_token: Option<u32>, eos: &[u32]) -> SoloSpecResult<usize> {
+                self.inner.table.insert_logits(prefix, logits, top_k, mask_token, eos)
+            }
+            pub fn insert_logits_with_bias(&mut self, prefix: &[u32], logits: &[f32], bias: Option<&[f32]>,
+                                           top_k: usize, mask_token: Option<u32>, eos: &[u32]) -> SoloSpecResult<usize> {
+                self.inner.table.insert_logits_with_bias(prefix, logits, bias, top_k, mask_token, eos)
+            }
+            pub fn insert_chain(&mut self, prefix: &[u32], tokens: &[u32], probs: &[f32]) -> usize {
+                self.inner.table.insert_chain(prefix, tokens, probs)
+            }
+            pub fn clear(&mut self) { self.inner.table.clear(); }
+            pub fn is_empty(&self) -> bool { self.inner.table.is_empty() }
+        }
+        impl crate::spec_tree::DraftSource for $name {
+            fn id(&self) -> crate::spec_tree::SourceId { self.inner.id }
+            fn kind(&self) -> crate::spec_tree::DraftSourceKind { self.inner.kind }
+            fn candidates(&mut self, ctx: &crate::spec_tree::DraftContext<'_>) -> Vec<crate::spec_tree::Candidate> {
+                self.inner.candidates(ctx)
+            }
+        }
+    };
+}
+
+middle_adapter!(SoloSpecMtpAdapter, SoloSpecAdapterKind::Mtp);
+middle_adapter!(SoloSpecDFlashAdapter, SoloSpecAdapterKind::DFlash);
+middle_adapter!(SoloSpecDSparkAdapter, SoloSpecAdapterKind::DSpark);
+
+/// Unified middle-drafter adapter for TreeGraft `step_graft` integration. Model-side hooks fill the scored candidate
+/// table from the existing MTP/EAGLE3 head logits (`SoloSpecMtpAdapter::insert_logits`), DFlash block-diffusion
+/// proposal chain (`SoloSpecDFlashAdapter::insert_chain`) or DSpark Markov-corrected logits
+/// (`SoloSpecDSparkAdapter::insert_logits_with_bias`); the adapter then implements `DraftSource` for grafting.
+#[derive(Clone, Debug)]
+pub enum SoloSpecMiddleAdapter {
+    Mtp(SoloSpecMtpAdapter),
+    DFlash(SoloSpecDFlashAdapter),
+    DSpark(SoloSpecDSparkAdapter),
+}
+
+impl SoloSpecMiddleAdapter {
+    /// Build a middle adapter for MTP/EAGLE3, DFlash or DSpark; `None` for non-middle kinds.
+    pub fn new(id: crate::spec_tree::SourceId, kind: SoloSpecAdapterKind) -> Option<Self> {
+        match kind {
+            SoloSpecAdapterKind::Mtp => Some(SoloSpecMiddleAdapter::Mtp(SoloSpecMtpAdapter::new(id))),
+            SoloSpecAdapterKind::DFlash => Some(SoloSpecMiddleAdapter::DFlash(SoloSpecDFlashAdapter::new(id))),
+            SoloSpecAdapterKind::DSpark => Some(SoloSpecMiddleAdapter::DSpark(SoloSpecDSparkAdapter::new(id))),
+            _ => None,
+        }
+    }
+    pub fn adapter_kind(&self) -> SoloSpecAdapterKind {
+        match self {
+            SoloSpecMiddleAdapter::Mtp(a) => a.adapter_kind(),
+            SoloSpecMiddleAdapter::DFlash(a) => a.adapter_kind(),
+            SoloSpecMiddleAdapter::DSpark(a) => a.adapter_kind(),
+        }
+    }
+    pub fn insert_chain(&mut self, prefix: &[u32], tokens: &[u32], probs: &[f32]) -> usize {
+        match self {
+            SoloSpecMiddleAdapter::Mtp(a) => a.insert_chain(prefix, tokens, probs),
+            SoloSpecMiddleAdapter::DFlash(a) => a.insert_chain(prefix, tokens, probs),
+            SoloSpecMiddleAdapter::DSpark(a) => a.insert_chain(prefix, tokens, probs),
+        }
+    }
+    pub fn insert_logits(&mut self, prefix: &[u32], logits: &[f32], bias: Option<&[f32]>,
+                         top_k: usize, mask_token: Option<u32>, eos: &[u32]) -> SoloSpecResult<usize> {
+        match self {
+            SoloSpecMiddleAdapter::Mtp(a) => a.insert_logits_with_bias(prefix, logits, bias, top_k, mask_token, eos),
+            SoloSpecMiddleAdapter::DFlash(a) => a.insert_logits_with_bias(prefix, logits, bias, top_k, mask_token, eos),
+            SoloSpecMiddleAdapter::DSpark(a) => a.insert_logits_with_bias(prefix, logits, bias, top_k, mask_token, eos),
+        }
+    }
+    /// Register plain top-k logits (no bias) for one tree-node prefix.
+    pub fn insert_node_logits(&mut self, prefix: &[u32], logits: &[f32], top_k: usize,
+                              mask_token: Option<u32>, eos: &[u32]) -> SoloSpecResult<usize> {
+        self.insert_logits(prefix, logits, None, top_k, mask_token, eos)
+    }
+    pub fn insert_node_chain(&mut self, prefix: &[u32], tokens: &[u32], probs: &[f32]) -> usize {
+        self.insert_chain(prefix, tokens, probs)
+    }
+    pub fn clear(&mut self) {
+        match self {
+            SoloSpecMiddleAdapter::Mtp(a) => a.clear(),
+            SoloSpecMiddleAdapter::DFlash(a) => a.clear(),
+            SoloSpecMiddleAdapter::DSpark(a) => a.clear(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        match self {
+            SoloSpecMiddleAdapter::Mtp(a) => a.is_empty(),
+            SoloSpecMiddleAdapter::DFlash(a) => a.is_empty(),
+            SoloSpecMiddleAdapter::DSpark(a) => a.is_empty(),
+        }
+    }
+}
+
+impl crate::spec_tree::DraftSource for SoloSpecMiddleAdapter {
+    fn id(&self) -> crate::spec_tree::SourceId {
+        match self {
+            SoloSpecMiddleAdapter::Mtp(a) => crate::spec_tree::DraftSource::id(a),
+            SoloSpecMiddleAdapter::DFlash(a) => crate::spec_tree::DraftSource::id(a),
+            SoloSpecMiddleAdapter::DSpark(a) => crate::spec_tree::DraftSource::id(a),
+        }
+    }
+    fn kind(&self) -> crate::spec_tree::DraftSourceKind { crate::spec_tree::DraftSourceKind::Middle }
+    fn candidates(&mut self, ctx: &crate::spec_tree::DraftContext<'_>) -> Vec<crate::spec_tree::Candidate> {
+        match self {
+            SoloSpecMiddleAdapter::Mtp(a) => crate::spec_tree::DraftSource::candidates(a, ctx),
+            SoloSpecMiddleAdapter::DFlash(a) => crate::spec_tree::DraftSource::candidates(a, ctx),
+            SoloSpecMiddleAdapter::DSpark(a) => crate::spec_tree::DraftSource::candidates(a, ctx),
+        }
     }
 }
 

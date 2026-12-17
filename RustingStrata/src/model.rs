@@ -649,7 +649,49 @@ pub mod ple_pin {
         /// Device address of the pinned slab (for the optional GPU gather path); None when unavailable.
         #[allow(dead_code)]
         pub fn device_addr(&self) -> Option<u64> { self.slab.as_ref().map(|s| s.device_addr) }
+
+        /// Whether every row in `rows` is resident in the pinned slab.
+        pub fn all_cached(&self, table: usize, rows: &[u64]) -> bool {
+            self.slab.as_ref().is_some_and(|s| rows.iter().all(|&r| s.entries.contains_key(&(table, r))))
+        }
+
+        /// Look up exact byte offsets for every row in the pinned slab, touching LRU order and counting hits.
+        /// Returns `(slab_device_addr, offsets)` only when all rows are resident; otherwise `None` with no stats change.
+        pub fn gather_offsets(&mut self, table: usize, rows: &[u64]) -> Option<(u64, Vec<u64>)> {
+            let row_bytes = self.row_bytes;
+            let slab = self.slab.as_mut()?;
+            if row_bytes == 0 || rows.is_empty() || rows.iter().any(|&r| !slab.entries.contains_key(&(table, r))) {
+                return None;
+            }
+            let device_addr = slab.device_addr;
+            let mut offsets = Vec::with_capacity(rows.len());
+            for &r in rows {
+                let key = (table, r);
+                let (slot, old) = {
+                    let e = slab.entries.get(&key)?;
+                    (e.slot, e.stamp)
+                };
+                slab.order.remove(&old);
+                slab.clock += 1;
+                let stamp = slab.clock;
+                if let Some(e) = slab.entries.get_mut(&key) { e.stamp = stamp; }
+                slab.order.insert(stamp, key);
+                offsets.push((slot * row_bytes) as u64);
+                self.stats.hits += 1;
+            }
+            Some((device_addr, offsets))
+        }
     }
+}
+
+/// Direct pinned/UVA PLE gather plan: byte offsets of each requested table row inside the mapped pinned slab.
+#[derive(Clone, Debug)]
+pub struct PlePinnedGather {
+    pub slab_addr: u64,
+    pub offsets: Vec<u64>,
+    pub row_bytes: usize,
+    /// Table row ids in request order (used only if the backend cannot gather and the host fallback must read them).
+    pub rows: Vec<u64>,
 }
 
 /// Result of validating an opt-in Engram-Nine MPHF artifact for the Qwen4Exp host path. PLE row lookup remains on
@@ -2928,6 +2970,73 @@ impl<'a> Model<'a> {
         self.ple_read_inner(&table, klsb.as_ref(), rows, out, true);
     }
 
+    /// Execute the PLE gather path when all rows are resident in the bounded pinned/UVA cache: returns a compact
+    /// byte-offset plan for `PleOffload::gather_pinned_to_slot` without materializing host values. Otherwise falls
+    /// back to the exact existing host `ple_batch` path (preserving diagnostics, prefetch knobs and bit parity).
+    pub fn ple_batch_gather(&self, prev: &mut [i64; 2], tokens: &[u32]) -> (Option<PlePinnedGather>, Vec<f32>) {
+        if self.ple.is_none() || tokens.is_empty() || !self.ple_pin_ready.load(Ordering::Relaxed) {
+            return (None, self.ple_batch(prev, tokens));
+        }
+        let row_bytes = self.cfg.n_embd_ple.saturating_mul(4);
+        if row_bytes == 0 { return (None, self.ple_batch(prev, tokens)); }
+        let mut p = *prev;
+        let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(&mut p, t)).collect();
+        if rows.is_empty() {
+            *prev = p;
+            return (None, Vec::new());
+        }
+        let table = match self.w.get("per_layer_token_embd.weight") {
+            Ok(t) => t,
+            Err(_) => return (None, self.ple_batch(prev, tokens)),
+        };
+        let key = table.data.as_ptr() as usize;
+        let all_cached = {
+            let pin = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+            pin.all_cached(key, &rows)
+        };
+        if !all_cached {
+            // Load any missing rows through the existing exact path into the bounded caches, then retry the plan.
+            let unique = {
+                let mut seen = std::collections::HashSet::new();
+                let mut count = 0usize;
+                for &r in &rows { if seen.insert(r) { count += 1; } }
+                count
+            };
+            let cap = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner()).capacity_rows();
+            if unique <= cap {
+                let klsb = self.klsb_slice(&table);
+                let _ = self.prefetch_ple_rows_with(&table, klsb.as_ref(), &rows);
+            }
+        }
+        let plan = {
+            let mut pin = self.ple_pin.lock().unwrap_or_else(|e| e.into_inner());
+            pin.gather_offsets(key, &rows)
+        };
+        if let Some((slab_addr, offsets)) = plan {
+            *prev = p;
+            return (Some(PlePinnedGather { slab_addr, offsets, row_bytes, rows }), Vec::new());
+        }
+        (None, self.ple_batch(prev, tokens))
+    }
+
+    /// Exact host values for specific PLE table rows (fallback when a pinned gather plan could not be queued by the
+    /// backend). Reads through the same exact row cache/load path as `ple_batch`.
+    pub fn ple_values_for_rows(&self, rows: &[u64]) -> Vec<f32> {
+        use rayon::prelude::*;
+        let d = self.cfg.n_embd_ple;
+        if rows.is_empty() || d == 0 { return Vec::new(); }
+        let table = match self.w.get("per_layer_token_embd.weight") {
+            Ok(t) => t,
+            Err(_) => return Vec::new(),
+        };
+        let klsb = self.klsb_slice(&table);
+        let mut pe = vec![0f32; rows.len() * d];
+        let group = 4usize.min(rows.len()).max(1);
+        pe.par_chunks_mut(group * d).zip(rows.par_chunks(group))
+            .for_each(|(o, rs)| self.ple_read_inner(&table, klsb.as_ref(), rs, o, false));
+        pe
+    }
+
     /// Load one PLE table row exactly: KLSB reconstructs exact BF16-widened values then applies `table.scale`;
     /// otherwise `DirectRows::read` + `Tensor::row_of` (falling back to the mapped tensor). Shared by cold cache
     /// reads and row prefetch so cached values are bit-identical to the synchronous path.
@@ -3902,32 +4011,32 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         if !matches!(c.arch.as_str(), "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen3next") {
             anyhow::bail!(
-                "SoloSpec draft lane: unsupported architecture '{}' (supported: qwen3, qwen3moe, qwen35, qwen35moe, qwen3next)",
+                "SoloSpec draft lane: unsupported architecture '{}' (supported dense Qwen-family: qwen3, qwen3moe, qwen35, qwen35moe, qwen3next; Qwen4Exp-family PLE/QSA/mHC/HC/Hadamard architectures and other families fail closed)",
                 c.arch);
         }
         if c.hc_n > 0 || c.mhc_streams > 0 {
-            anyhow::bail!("SoloSpec draft lane: hyper-connection/mHC architectures are unsupported (arch '{}')", c.arch);
+            anyhow::bail!("SoloSpec draft lane: hyper-connection/mHC architectures are unsupported (arch '{}'; Qwen4Exp-family mHC/HC needs a multi-stream draft lane)", c.arch);
         }
         if c.hadamard.is_some() {
-            anyhow::bail!("SoloSpec draft lane: Hadamard-rotated weights are unsupported (arch '{}')", c.arch);
+            anyhow::bail!("SoloSpec draft lane: Hadamard-rotated weights are unsupported (arch '{}'; rotated projections are gated)", c.arch);
         }
         if c.n_embd_ple > 0 || c.idx_top_k > 0 || c.idx_n_head > 0 || c.idx_head_dim > 0 {
-            anyhow::bail!("SoloSpec draft lane: PLE/QSA indexer layers are unsupported (arch '{}')", c.arch);
+            anyhow::bail!("SoloSpec draft lane: PLE/Engram embedding and QSA sparse indexer layers are unsupported (arch '{}')", c.arch);
         }
         if c.attn_sinks {
-            anyhow::bail!("SoloSpec draft lane: attention sinks are unsupported (arch '{}')", c.arch);
+            anyhow::bail!("SoloSpec draft lane: attention sinks are unsupported (arch '{}'; draft attention uses plain softmax)", c.arch);
         }
         if c.n_swa > 0 || c.swa.iter().any(|&x| x) {
-            anyhow::bail!("SoloSpec draft lane: sliding-window attention is unsupported (arch '{}')", c.arch);
+            anyhow::bail!("SoloSpec draft lane: sliding-window attention is unsupported (arch '{}'; draft prefix attention is full causal)", c.arch);
         }
         if c.mrope_sections.is_some() {
-            anyhow::bail!("SoloSpec draft lane: M-RoPE is unsupported (arch '{}')", c.arch);
+            anyhow::bail!("SoloSpec draft lane: M-RoPE is unsupported (arch '{}'; draft rows use scalar positions)", c.arch);
         }
         if !c.rope_layer.is_empty() && c.rope_layer.len() != c.n_layer {
             anyhow::bail!("SoloSpec draft lane: malformed rope_layer flags");
         }
         for il in 0..c.n_layer {
-            if self.w.layer(il, "attn_norm.weight").is_err() || self.w.layer(il, "ffn_norm.weight").is_err() {
+            if self.w.layer(il, "attn_norm.weight").is_err() || self.w.layer(il, "post_attention_norm.weight").is_err() {
                 anyhow::bail!("SoloSpec draft lane: layer {il} lacks attn_norm/ffn_norm (unsupported layout)");
             }
             match c.layers[il] {
@@ -3965,7 +4074,6 @@ impl<'a> Model<'a> {
         if self.w.get("output_norm.weight").is_err() || self.w.get("token_embd.weight").is_err() {
             anyhow::bail!("SoloSpec draft lane: missing output_norm/token_embd");
         }
-        let _ = self.solospec_embedding()?;
         Ok(())
     }
 
@@ -4192,7 +4300,7 @@ impl<'a> Model<'a> {
                 for (a, b) in x.iter_mut().zip(m) { *a += b; }
             }
             let mut fhs = Vec::with_capacity(width);
-            let ffn_norm = self.t(il, "ffn_norm.weight").to_f32();
+            let ffn_norm = self.t(il, "post_attention_norm.weight").to_f32();
             for x in &xs {
                 let mut h = vec![0f32; n];
                 ops::rms_norm(x, &ffn_norm, c.eps, &mut h);
@@ -4233,6 +4341,21 @@ pub struct DraftBlockOutput {
     pub hidden: Vec<Vec<f32>>,
     /// Per-row vocabulary logits, `width x n_vocab`.
     pub logits: Vec<Vec<f32>>,
+}
+
+/// Compact GPU-native draft output: per draft row only the top-K candidate token ids, their log-probabilities
+/// (full-vocabulary log-softmax), the row log-sum-exp, and pre-output-norm last-layer hidden rows. Produced by
+/// the fused device top-K/log-softmax kernel without copying the full vocabulary logits to the host.
+#[derive(Clone, Debug)]
+pub struct DraftCandidateRows {
+    /// Pre-output-norm last-layer hidden rows, `width x n_embd`.
+    pub hidden: Vec<Vec<f32>>,
+    /// Top-K token ids, `width x k` (mask/EOS excluded, descending logit, lower token id on ties).
+    pub ids: Vec<Vec<u32>>,
+    /// Log-probabilities of the selected ids, `width x k`.
+    pub logprobs: Vec<Vec<f32>>,
+    /// Full-vocabulary log-sum-exp per row, `width`.
+    pub lse: Vec<f32>,
 }
 
 /// Verifier carry state for the serving/decode loop. Rows store top-k verifier target probabilities per
@@ -4309,6 +4432,35 @@ impl SoloSpecCarryState {
         }
         self.carry = Some(VerifierCarry::from_rows(rows).map_err(|e| anyhow::anyhow!("SoloSpec verifier carry: {e}"))?);
         Ok(())
+    }
+
+    /// Apply one verified round's carry transition: update from committed verifier logits only when the
+    /// range ends with a non-EOS bonus token; EOS/cap stops and an empty bonus reset the carry so stale
+    /// prefixes never feed the next draft block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_round(
+        &mut self,
+        committed_logits: &[f32],
+        committed_count: usize,
+        vocab: usize,
+        temperature: f32,
+        bonus: Option<u32>,
+        eos: &[u32],
+        stopped_on_eos: bool,
+    ) -> anyhow::Result<()> {
+        if stopped_on_eos {
+            self.reset();
+            return Ok(());
+        }
+        let Some(bonus) = bonus else {
+            self.reset();
+            return Ok(());
+        };
+        if eos.contains(&bonus) {
+            self.reset();
+            return Ok(());
+        }
+        self.update_after_commit(committed_logits, committed_count, vocab, temperature, bonus)
     }
 
     /// Soft-carry embedding rows for masked draft rows `1..=count` (Bf16 accumulator contract). Returns one
@@ -4460,26 +4612,14 @@ impl SoloSpecRuntime {
         })
     }
 
-    /// Run the draft lane, score its hidden/candidate rows with the CPU LiteTree scorer, build the best-first
-    /// SoloSpecTree and convert it to a root-inclusive verification layout clamped to `capacity_rows`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_tree_layout(
+    /// Soft-carry masked embeddings for draft rows `1..=width` (len `width - 1`): carry rows where available, else
+    /// the model's mask embedding. Returns `(rows, carry_hits)`.
+    pub fn masked_draft_embeddings(
         &self,
         m: &Model<'_>,
-        base: &State,
-        root: u32,
-        capacity_rows: usize,
-        max_draft: usize,
-        tree_cfg: &crate::cpu_tree::TreeRuntimeConfig,
-        eos: &[u32],
         carry: Option<&SoloSpecCarryState>,
-        stats: &mut crate::cpu_tree::TreeStats,
-    ) -> anyhow::Result<Option<crate::spec_tree::TreeVerificationLayout>> {
-        let rows = tree_cfg.effective_rows(capacity_rows, max_draft);
-        if rows <= 1 || max_draft == 0 || capacity_rows <= 1 { return Ok(None); }
-        let run_depth = self.depth.min(rows.saturating_sub(1)).max(1);
-        let width = run_depth;
-        // Masked draft rows 1..width receive soft verifier carry embeddings where available, else mask embed.
+        width: usize,
+    ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
         let mut masked = Vec::with_capacity(width.saturating_sub(1));
         let mut carry_hits = 0usize;
         if width > 1 {
@@ -4493,10 +4633,27 @@ impl SoloSpecRuntime {
                 for _ in 1..width { masked.push(m.embed(self.mask_token)); }
             }
         }
-        stats.solo_draft_calls = stats.solo_draft_calls.saturating_add(1);
-        stats.solo_carry_hits = stats.solo_carry_hits.saturating_add(carry_hits as u64);
-        let out = m.draft_block_forward(Some(&self.draft), base, root, width,
-            if width > 1 { Some(&masked) } else { None }, self.mask_token)?;
+        Ok((masked, carry_hits))
+    }
+
+    /// Score a draft-block output (CPU reference or GPU-native)`out` with the CPU LiteTree scorer or an optional
+    /// GPU scorer, build the best-first SoloSpecTree, and convert it to a root-inclusive layout clamped to
+    /// `capacity_rows`. `rows` is the effective row budget (`TreeRuntimeConfig::effective_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tree_layout_from_draft_output(
+        &self,
+        out: &DraftBlockOutput,
+        root: u32,
+        capacity_rows: usize,
+        rows: usize,
+        eos: &[u32],
+        stats: &mut crate::cpu_tree::TreeStats,
+        gpu_scorer: Option<(&dyn crate::backend::Backend, &crate::solospec::GpuLiteTreeScorer)>,
+    ) -> anyhow::Result<Option<crate::spec_tree::TreeVerificationLayout>> {
+        if rows <= 1 || capacity_rows <= 1 { return Ok(None); }
+        let run_depth = self.depth.min(rows.saturating_sub(1)).max(1);
+        anyhow::ensure!(out.logits.len() >= run_depth && out.hidden.len() >= run_depth,
+            "SoloSpec draft output has {} logits/{} hidden rows, need {run_depth}", out.logits.len(), out.hidden.len());
         let vocab = self.embedding.vocab;
         let d_h = self.head.config().d_h;
         let mut ids = vec![self.mask_token; self.depth.saturating_mul(self.k)];
@@ -4525,9 +4682,78 @@ impl SoloSpecRuntime {
                 lp[j * self.k + rank] = logits[token as usize] - lse;
             }
         }
+        self.finish_tree_layout(ids, lp, hidden_flat, root, capacity_rows, rows, stats, gpu_scorer)
+    }
+
+    /// Score compact GPU-native draft candidates (`ids`/`logprobs`/`lse`/`hidden`) without full-vocabulary logits.
+    /// Candidate ids/log-probabilities use the same `[depth, K]` row-major layout as the CPU path (rows past the
+    /// run depth are unused); `hidden` is flattened `[depth, d_h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tree_layout_from_draft_candidates(
+        &self,
+        out: &DraftCandidateRows,
+        root: u32,
+        capacity_rows: usize,
+        rows: usize,
+        eos: &[u32],
+        stats: &mut crate::cpu_tree::TreeStats,
+        gpu_scorer: Option<(&dyn crate::backend::Backend, &crate::solospec::GpuLiteTreeScorer)>,
+    ) -> anyhow::Result<Option<crate::spec_tree::TreeVerificationLayout>> {
+        if rows <= 1 || capacity_rows <= 1 { return Ok(None); }
+        let run_depth = self.depth.min(rows.saturating_sub(1)).max(1);
+        anyhow::ensure!(out.ids.len() >= run_depth && out.logprobs.len() >= run_depth && out.hidden.len() >= run_depth,
+            "SoloSpec compact draft output has {} ids/{} lp/{} hidden rows, need {run_depth}",
+            out.ids.len(), out.logprobs.len(), out.hidden.len());
+        let vocab = self.embedding.vocab;
+        let d_h = self.head.config().d_h;
+        let k = self.k;
+        let mut ids = vec![self.mask_token; self.depth.saturating_mul(k)];
+        let mut lp = vec![0.0f32; self.depth.saturating_mul(k)];
+        let mut hidden_flat = vec![0.0f32; self.depth.saturating_mul(d_h)];
+        for j in 0..run_depth {
+            anyhow::ensure!(out.ids[j].len() == k, "SoloSpec compact draft ids row width {} != head K {k}", out.ids[j].len());
+            anyhow::ensure!(out.logprobs[j].len() == k, "SoloSpec compact draft logprob row width {} != head K {k}", out.logprobs[j].len());
+            anyhow::ensure!(out.hidden[j].len() == d_h, "SoloSpec draft hidden width {} does not match head d_h {d_h}", out.hidden[j].len());
+            anyhow::ensure!(out.hidden[j].iter().all(|v| v.is_finite()), "SoloSpec draft hidden state is non-finite");
+            hidden_flat[j * d_h..(j + 1) * d_h].copy_from_slice(&out.hidden[j]);
+            for rank in 0..k {
+                let token = out.ids[j][rank];
+                let p = out.logprobs[j][rank];
+                anyhow::ensure!((token as usize) < vocab, "SoloSpec compact draft token {token} outside vocabulary {vocab}");
+                anyhow::ensure!(token != self.mask_token && !eos.contains(&token),
+                    "SoloSpec compact draft candidate {token} is mask/EOS (kernel invariant violated)");
+                anyhow::ensure!(!p.is_nan() && p != f32::INFINITY, "SoloSpec compact draft logprob is non-finite: {p}");
+                ids[j * k + rank] = token;
+                lp[j * k + rank] = p;
+            }
+        }
+        anyhow::ensure!(out.lse.len() >= run_depth
+            && out.lse[..run_depth].iter().all(|v| v.is_finite() || *v == f32::NEG_INFINITY),
+            "SoloSpec compact draft logsumexp is missing/non-finite");
+        self.finish_tree_layout(ids, lp, hidden_flat, root, capacity_rows, rows, stats, gpu_scorer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_tree_layout(
+        &self,
+        ids: Vec<u32>,
+        lp: Vec<f32>,
+        hidden_flat: Vec<f32>,
+        root: u32,
+        capacity_rows: usize,
+        rows: usize,
+        stats: &mut crate::cpu_tree::TreeStats,
+        gpu_scorer: Option<(&dyn crate::backend::Backend, &crate::solospec::GpuLiteTreeScorer)>,
+    ) -> anyhow::Result<Option<crate::spec_tree::TreeVerificationLayout>> {
+        let run_depth = self.depth.min(rows.saturating_sub(1)).max(1);
         let t0 = std::time::Instant::now();
-        let scores = self.scorer.scores(&ids, &lp, root, &hidden_flat)
-            .map_err(|e| anyhow::anyhow!("SoloSpec LiteTree scorer failed: {e}"))?;
+        let scores: Vec<f32> = match gpu_scorer {
+            Some((backend, gsc)) => gsc.scores(backend, &self.embedding.bytes, &ids, &lp, root, &hidden_flat)
+                .map_err(|e| anyhow::anyhow!("SoloSpec GPU LiteTree scorer failed: {e}"))?,
+            None => self.scorer.scores(&ids, &lp, root, &hidden_flat)
+                .map_err(|e| anyhow::anyhow!("SoloSpec LiteTree scorer failed: {e}"))?
+                .as_slice().to_vec(),
+        };
         let scorer_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
         stats.solo_scorer_us = stats.solo_scorer_us.saturating_add(scorer_us);
         let build_cfg = crate::solospec::TreeBuildConfig::new(self.depth, self.k, rows);
@@ -4537,6 +4763,33 @@ impl SoloSpecRuntime {
             .map_err(|e| anyhow::anyhow!("SoloSpec tree layout failed: {e}"))?;
         if layout.len() <= 1 { return Ok(None); }
         Ok(Some(layout))
+    }
+
+    /// Run the CPU reference draft lane, score its hidden/candidate rows with the CPU LiteTree scorer, build the
+    /// best-first SoloSpecTree and convert it to a root-inclusive verification layout clamped to `capacity_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_tree_layout(
+        &self,
+        m: &Model<'_>,
+        base: &State,
+        root: u32,
+        capacity_rows: usize,
+        max_draft: usize,
+        tree_cfg: &crate::cpu_tree::TreeRuntimeConfig,
+        eos: &[u32],
+        carry: Option<&SoloSpecCarryState>,
+        stats: &mut crate::cpu_tree::TreeStats,
+    ) -> anyhow::Result<Option<crate::spec_tree::TreeVerificationLayout>> {
+        let rows = tree_cfg.effective_rows(capacity_rows, max_draft);
+        if rows <= 1 || max_draft == 0 || capacity_rows <= 1 { return Ok(None); }
+        let run_depth = self.depth.min(rows.saturating_sub(1)).max(1);
+        let width = run_depth;
+        let (masked, carry_hits) = self.masked_draft_embeddings(m, carry, width)?;
+        stats.solo_draft_calls = stats.solo_draft_calls.saturating_add(1);
+        stats.solo_carry_hits = stats.solo_carry_hits.saturating_add(carry_hits as u64);
+        let out = m.draft_block_forward(Some(&self.draft), base, root, width,
+            if width > 1 { Some(&masked) } else { None }, self.mask_token)?;
+        self.tree_layout_from_draft_output(&out, root, capacity_rows, rows, eos, stats, None)
     }
 }
 
@@ -4592,6 +4845,160 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
 pub(crate) mod tests {
     use super::*;
     use crate::testutil::make_qwen3;
+
+
+/// Write a tiny dense `qwen3` (1 block, 64 wide, 1 head, vocab 8) whose `token_embd.weight` is stored as
+/// exact BF16 (ggml type 30), for SoloSpec LiteTree embedding/hash validation tests. Other tensors are F32.
+fn make_qwen3_bf16_embedding(path: &Path, seed_off: usize) {
+    let mut kvs = Vec::new();
+    let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+    let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+    let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+    s(&mut kvs, "general.architecture", "qwen3");
+    w_kv(&mut kvs, "qwen3.block_count", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.embedding_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.feed_forward_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.head_count", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.head_count_kv", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.key_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+
+    let mut hdr = Vec::new();
+    let mut body = Vec::new();
+    let mut seed = 1 + seed_off;
+    let mut add_t = |name: &str, dims: &[u64], scale: f32, ty: u32| {
+        w_s(&mut hdr, name);
+        hdr.extend((dims.len() as u32).to_le_bytes());
+        for &d in dims { hdr.extend(d.to_le_bytes()); }
+        hdr.extend(ty.to_le_bytes());
+        hdr.extend((body.len() as u64).to_le_bytes());
+        let n: usize = dims.iter().product::<u64>() as usize;
+        for i in 0..n {
+            let v = if scale == 0.0 { 1.0f32 } else { (((seed * 29 + i * 13 + 3) % 89) as f32 - 44.0) * scale };
+            if ty == 30 {
+                body.extend_from_slice(&half::bf16::from_f32(v).to_bits().to_le_bytes());
+            } else {
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        seed += 1;
+        while body.len() % 32 != 0 { body.push(0); }
+    };
+    add_t("token_embd.weight", &[64, 8], 0.02, 30);
+    add_t("output_norm.weight", &[64], 0.0, 0);
+    add_t("output.weight", &[64, 8], 0.02, 0);
+    add_t("blk.0.attn_norm.weight", &[64], 0.0, 0);
+    add_t("blk.0.ffn_norm.weight", &[64], 0.0, 0);
+    add_t("blk.0.attn_q_norm.weight", &[64], 0.0, 0);
+    add_t("blk.0.attn_k_norm.weight", &[64], 0.0, 0);
+    add_t("blk.0.attn_q.weight", &[64, 64], 0.01, 0);
+    add_t("blk.0.attn_k.weight", &[64, 64], 0.01, 0);
+    add_t("blk.0.attn_v.weight", &[64, 64], 0.01, 0);
+    add_t("blk.0.attn_output.weight", &[64, 64], 0.01, 0);
+    add_t("blk.0.ffn_gate.weight", &[64, 64], 0.01, 0);
+    add_t("blk.0.ffn_up.weight", &[64, 64], 0.01, 0);
+    add_t("blk.0.ffn_down.weight", &[64, 64], 0.01, 0);
+    let mut gg = Vec::new();
+    gg.extend(b"GGUF");
+    gg.extend(3u32.to_le_bytes());
+    gg.extend(13u64.to_le_bytes());
+    gg.extend(8u64.to_le_bytes());
+    gg.extend(kvs);
+    gg.extend(hdr);
+    while gg.len() % 32 != 0 { gg.push(0); }
+    gg.extend(body);
+    std::fs::write(path, &gg).unwrap();
+}
+
+/// Write a tiny hybrid `qwen35` (2 blocks: DeltaNet at 0, gated attention at 1, 64 wide, 1 head, vocab 8)
+/// for SoloSpec draft-lane recurrent/attention tests.
+fn make_qwen35_tiny(path: &Path, seed_off: usize) {
+    let mut kvs = Vec::new();
+    let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+    let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+    let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+    s(&mut kvs, "general.architecture", "qwen35");
+    w_kv(&mut kvs, "qwen35.block_count", 4, &2u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.embedding_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.feed_forward_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.attention.head_count", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.attention.head_count_kv", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.attention.key_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.attention.recurrent_layers", 9, &{
+        let mut p = Vec::new();
+        p.extend(7u32.to_le_bytes());
+        p.extend(2u64.to_le_bytes());
+        p.extend([1u8, 0]);
+        p
+    });
+    w_kv(&mut kvs, "qwen35.ssm.inner_size", 4, &8u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.ssm.state_size", 4, &4u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.ssm.group_count", 4, &1u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.ssm.time_step_rank", 4, &2u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen35.ssm.conv_kernel", 4, &3u32.to_le_bytes());
+
+    let mut hdr = Vec::new();
+    let mut body = Vec::new();
+    let mut seed = 3 + seed_off;
+    let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+        w_s(&mut hdr, name);
+        hdr.extend((dims.len() as u32).to_le_bytes());
+        for &d in dims { hdr.extend(d.to_le_bytes()); }
+        hdr.extend(0u32.to_le_bytes());
+        hdr.extend((body.len() as u64).to_le_bytes());
+        let n: usize = dims.iter().product::<u64>() as usize;
+        for i in 0..n {
+            let v = if scale == 0.0 { 1.0f32 } else { (((seed * 31 + i * 17 + 5) % 89) as f32 - 44.0) * scale };
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        seed += 1;
+        while body.len() % 32 != 0 { body.push(0); }
+    };
+    add_t("token_embd.weight", &[64, 8], 0.02);
+    add_t("output_norm.weight", &[64], 0.0);
+    add_t("output.weight", &[64, 8], 0.02);
+    // DeltaNet layer 0: ssm_channels = 8 + 2*1*4 = 16, dt_rank = 2, dv = 4
+    add_t("blk.0.attn_norm.weight", &[64], 0.0);
+    add_t("blk.0.post_attention_norm.weight", &[64], 0.0);
+    add_t("blk.0.attn_qkv.weight", &[64, 16], 0.01);
+    add_t("blk.0.attn_gate.weight", &[64, 8], 0.01);
+    add_t("blk.0.ssm_beta.weight", &[64, 2], 0.01);
+    add_t("blk.0.ssm_alpha.weight", &[64, 2], 0.01);
+    add_t("blk.0.ssm_dt.bias", &[2], 0.01);
+    add_t("blk.0.ssm_a", &[2], 0.01);
+    add_t("blk.0.ssm_conv1d.weight", &[3, 16], 0.01);
+    add_t("blk.0.ssm_norm.weight", &[4], 0.0);
+    add_t("blk.0.ssm_out.weight", &[8, 64], 0.01);
+    add_t("blk.0.ffn_gate.weight", &[64, 64], 0.01);
+    add_t("blk.0.ffn_up.weight", &[64, 64], 0.01);
+    add_t("blk.0.ffn_down.weight", &[64, 64], 0.01);
+    // Attention layer 1 (q_gate: attn_q out = 2*head_dim = 128)
+    add_t("blk.1.attn_norm.weight", &[64], 0.0);
+    add_t("blk.1.post_attention_norm.weight", &[64], 0.0);
+    add_t("blk.1.attn_q_norm.weight", &[64], 0.0);
+    add_t("blk.1.attn_k_norm.weight", &[64], 0.0);
+    add_t("blk.1.attn_q.weight", &[64, 128], 0.01);
+    add_t("blk.1.attn_k.weight", &[64, 64], 0.01);
+    add_t("blk.1.attn_v.weight", &[64, 64], 0.01);
+    add_t("blk.1.attn_output.weight", &[64, 64], 0.01);
+    add_t("blk.1.ffn_gate.weight", &[64, 64], 0.01);
+    add_t("blk.1.ffn_up.weight", &[64, 64], 0.01);
+    add_t("blk.1.ffn_down.weight", &[64, 64], 0.01);
+    let mut gg = Vec::new();
+    gg.extend(b"GGUF");
+    gg.extend(3u32.to_le_bytes());
+    let n_tensors = 28u64;
+    gg.extend(n_tensors.to_le_bytes());
+    let n_kv = 14u64;
+    gg.extend(n_kv.to_le_bytes());
+    gg.extend(kvs);
+    gg.extend(hdr);
+    while gg.len() % 32 != 0 { gg.push(0); }
+    gg.extend(body);
+    std::fs::write(path, &gg).unwrap();
+}
+
 
     #[test]
     fn minicpm5_selection_bias_does_not_change_expert_weights() {
@@ -7024,6 +7431,200 @@ pub(crate) mod tests {
             }
             let _ = row_bytes;
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tiny_draft_lora() -> crate::solospec::DraftLora {
+        make_draft_lora(&[(0, "attn_q", 64, 64, 2)])
+    }
+
+    fn make_draft_lora(specs: &[(usize, &str, usize, usize, usize)]) -> crate::solospec::DraftLora {
+        let mut factors = Vec::new();
+        for &(layer, module, in_dim, out_dim, rank) in specs {
+            let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+            let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
+            factors.push(crate::solospec::DraftLoraFactor {
+                layer, gguf_module: module.into(), gguf_tensor: format!("blk.{layer}.{module}.weight"),
+                rank, in_dim, out_dim, scale: 0.5, a, b,
+            });
+        }
+        crate::solospec::DraftLora { factors }
+    }
+
+    #[test]
+    fn solospec_draft_lane_lora_only_and_verifier_bits_unchanged() {
+        let dir = std::env::temp_dir().join(format!("strata_solo_draft_attn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qwen3.gguf");
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let mut st = State::new(&m.cfg);
+        for t in [1u32, 2] { let _ = m.step(&mut st, t); }
+        let before = st.clone();
+        let snap = st.snapshot_recurrent();
+        let start = st.pos;
+        let mut draft_tree = crate::spec_tree::DraftTree::new();
+        let n1 = draft_tree.add_child(crate::spec_tree::ROOT, 4, 0.9, 1, crate::spec_tree::DraftSourceKind::Small, 0).unwrap();
+        draft_tree.add_child(n1, 5, 0.9, 2, crate::spec_tree::DraftSourceKind::Small, 1).unwrap();
+        let layout = crate::spec_tree::TreeVerificationLayout::from_tree_with_capacity(&draft_tree, 3, draft_tree.len(), 8).unwrap();
+        let (_, bits_before) = m.tree_verify_greedy(&mut st, &snap, start, &layout).unwrap();
+        assert_eq!(st.pos, start);
+
+        let draft = tiny_draft_lora();
+        let out_none = m.draft_block_forward(None, &st, 3, 3, None, 7).unwrap();
+        let out_some = m.draft_block_forward(Some(&draft), &st, 3, 3, None, 7).unwrap();
+        assert_eq!(out_none.logits.len(), 3);
+        assert_eq!(out_some.logits.len(), 3);
+        assert_eq!(out_some.hidden.len(), 3);
+        assert!(out_some.logits[0].iter().zip(&out_none.logits[0]).any(|(a, b)| a.to_bits() != b.to_bits()),
+            "draft adapter delta did not change draft logits");
+        // Base state (prefix KV and positions) is untouched by the cloned read-only draft lane.
+        assert_eq!(st.pos, before.pos);
+        assert_eq!(st.rope_pos, before.rope_pos);
+        assert_eq!(st.snapshot_recurrent(), before.snapshot_recurrent());
+        for (a, b) in st.layers.iter().zip(&before.layers) {
+            match (a, b) {
+                (LayerState::Attn { k: k1, v: v1, ik: i1 }, LayerState::Attn { k: k2, v: v2, ik: i2 }) => {
+                    assert_eq!(k1, k2); assert_eq!(v1, v2); assert_eq!(i1, i2);
+                }
+                (LayerState::Recurrent { conv: c1, s: s1 }, LayerState::Recurrent { conv: c2, s: s2 }) => {
+                    assert_eq!(c1, c2); assert_eq!(s1, s2);
+                }
+                _ => panic!("state layer kind changed"),
+            }
+        }
+        // Verifier logits stay bit-identical after binding/running the draft adapter.
+        let (_, bits_after) = m.tree_verify_greedy(&mut st, &snap, start, &layout).unwrap();
+        assert_eq!(bits_before.len(), bits_after.len());
+        for (ra, rb) in bits_before.iter().zip(&bits_after) {
+            assert_eq!(ra.len(), rb.len());
+            for (a, b) in ra.iter().zip(rb) { assert_eq!(a.to_bits(), b.to_bits(), "verifier logits changed with SoloSpec adapter load"); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solospec_draft_qwen35_recurrent_read_only_and_dense_gate_lora() {
+        let dir = std::env::temp_dir().join(format!("strata_solo_draft_qwen35_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qwen35.gguf");
+        make_qwen35_tiny(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert_eq!(m.cfg.layers, [LayerKind::Delta, LayerKind::Attn]);
+        let mut st = State::new(&m.cfg);
+        let _ = m.step(&mut st, 1);
+        let before = st.clone();
+        let draft = make_draft_lora(&[(0, "attn_qkv", 64, 16, 2), (1, "attn_q", 64, 128, 2)]);
+        let out_plain = m.draft_block_forward(None, &st, 2, 2, None, 7).unwrap();
+        let out_lora = m.draft_block_forward(Some(&draft), &st, 2, 2, None, 7).unwrap();
+        assert_eq!(out_lora.logits.len(), 2);
+        assert!(out_lora.logits.iter().all(|r| r.len() == m.cfg.n_vocab && r.iter().all(|v| v.is_finite())));
+        assert!(out_lora.hidden.iter().all(|r| r.len() == m.cfg.n_embd));
+        assert!(out_lora.logits[0].iter().zip(&out_plain.logits[0]).any(|(a, b)| a.to_bits() != b.to_bits()));
+        // Recurrent DeltaNet state (conv/s) and attention prefix KV remain exactly the committed prefix.
+        assert_eq!(st.pos, before.pos);
+        assert_eq!(st.snapshot_recurrent(), before.snapshot_recurrent());
+        for (a, b) in st.layers.iter().zip(&before.layers) {
+            if let (LayerState::Attn { k: k1, v: v1, .. }, LayerState::Attn { k: k2, v: v2, .. }) = (a, b) {
+                assert_eq!(k1, k2);
+                assert_eq!(v1, v2);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solospec_embedding_exact_bf16_and_lossy_reject() {
+        let dir = std::env::temp_dir().join(format!("strata_solo_embed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bf = dir.join("bf16.gguf");
+        make_qwen3_bf16_embedding(&bf, 0);
+        let gb = Gguf::open(&bf).unwrap();
+        let mb = Model::load(&gb).unwrap();
+        let emb = mb.solospec_embedding().unwrap();
+        assert_eq!((emb.vocab, emb.dim, emb.exact_from_klsb), (8, 64, false));
+        assert_eq!(emb.bytes.len(), 8 * 64 * 2);
+        assert_eq!(emb.values.len(), 8 * 64);
+        assert_eq!(emb.sha256_hex, crate::solospec::sha256_hex(&emb.bytes));
+        for (i, v) in emb.values.iter().enumerate() {
+            let lo = emb.bytes[2 * i];
+            let hi = emb.bytes[2 * i + 1];
+            assert_eq!(v.to_bits(), half::bf16::from_bits(u16::from_le_bytes([lo, hi])).to_f32().to_bits());
+        }
+        let f32_path = dir.join("f32.gguf");
+        crate::testutil::make_qwen3(&f32_path, 0);
+        let gf = Gguf::open(&f32_path).unwrap();
+        let mf = Model::load(&gf).unwrap();
+        let err = mf.solospec_embedding().unwrap_err().to_string();
+        assert!(err.contains("exact BF16") && err.contains("Q4"), "{err}");
+        assert!(mf.solospec_draft_support().is_ok(), "draft LoRA lane itself must not require the LiteTree BF16 head embedding");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solospec_carry_alignment_mask_soft_embedding_and_reset() {
+        let (vocab, dim) = (8usize, 4usize);
+        let mut carry = SoloSpecCarryState::new(4, 7, 2).unwrap();
+        // 3 committed positions: each row's top-2 includes the mask token on row 0 to exercise mask exclusion.
+        let rows = [
+            [100.0f32, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, 50.0],
+            [-5.0, -4.0, 3.0, 2.0, 0.0, -1.0, -2.0, -9.0],
+            [1.0, 0.0, -1.0, -2.0, 4.0, 3.5, -3.0, 6.0],
+        ];
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        carry.update_after_commit(&flat, 3, vocab, 0.0, 6).unwrap();
+        let c = carry.carry().expect("carry stored");
+        assert_eq!(c.rows().len(), 4);
+        assert_eq!(c.row(0).unwrap().tokens[0], 6, "row 0 anchors the bonus token");
+        assert!((c.row(0).unwrap().probs[0] - 1.0).abs() < 1e-6);
+        // Row 0's distribution zeroed mask token 7 and renormalized the non-mask mass to 1.
+        let r1 = c.row(1).unwrap();
+        assert!(r1.tokens.contains(&0));
+        assert!(r1.has_non_mask_mass(7));
+        if let Some(mi) = r1.tokens.iter().position(|&t| t == 7) { assert_eq!(r1.probs[mi], 0.0); }
+        let mass: f32 = r1.tokens.iter().zip(&r1.probs).filter(|(t, _)| **t != 7).map(|(_, p)| *p).sum();
+        assert!((mass - 1.0).abs() < 1e-5, "carry non-mask mass {mass}");
+        let emb: Vec<f32> = (0..vocab * dim).map(|i| i as f32 * 0.25).collect();
+        let (soft, hits) = carry.masked_embeddings(&emb, vocab, dim, 7, 3).unwrap();
+        assert!(hits > 0, "soft carry should hit at least one masked draft row");
+        assert_eq!(soft.len(), 3);
+        for (i, row) in soft.iter().enumerate() {
+            match row {
+                Some(e) => assert!(e.len() == dim && e.iter().all(|v| v.is_finite()) && e.iter().any(|v| *v != 0.0), "row {i}"),
+                None => {}
+            }
+        }
+        // EOS/cap stops reset carry; a reset carry yields no hits and no stale embeddings.
+        carry.finish_round(&flat, 3, vocab, 0.0, Some(0), &[0], true).unwrap();
+        assert!(carry.carry().is_none());
+        let (soft, hits) = carry.masked_embeddings(&emb, vocab, dim, 7, 3).unwrap();
+        assert_eq!(hits, 0);
+        assert!(soft.iter().all(Option::is_none));
+        // Positive-mass updates survive a normal non-EOS round and reset explicitly.
+        carry.finish_round(&flat, 3, vocab, 0.0, Some(2), &[0], false).unwrap();
+        assert!(carry.carry().is_some());
+        carry.reset();
+        assert!(carry.carry().is_none());
+    }
+
+    #[test]
+    fn solospec_draft_lane_fails_closed_for_unsupported_arch_and_features() {
+        let dir = std::env::temp_dir().join(format!("strata_solo_unsupported_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qwen4exp.gguf");
+        make_qwen4exp_fixture(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert!(matches!(m.cfg.arch.as_str(), "qwen4exp" | "qwen3" | "qwen35") || !m.cfg.arch.is_empty());
+        let err = m.solospec_draft_support().unwrap_err().to_string();
+        assert!(err.contains("SoloSpec draft lane") && (err.contains("unsupported") || err.contains("Qwen4Exp")),
+            "unsupported Qwen4Exp-family must fail closed with a clear message: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

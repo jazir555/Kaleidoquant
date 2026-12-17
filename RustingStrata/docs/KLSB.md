@@ -71,11 +71,12 @@ on the development machine; it is not run by default.
   row once across tokens without a row-buffer round trip.
 - CUDA/HIP/Vulkan (`src/cuda/kernels.cu`, `cuda/mod.rs`, `hip/mod.rs`,
   `vulkan/mod.rs`, `vulkan/shaders/klsb*.comp`, `expert_cache.rs`,
-  `gpu_model.rs`, `gpu_model/prefill.rs`): `klsb_matvec` (dense GEMV/GEMM and
+  `gpu_model.rs`, `gpu_model/prefill.rs`):   `klsb_matvec` (dense GEMV/GEMM and
   `act` 0/1/2), `klsb_gemv_rows` (indexed/shortlist rows), `klsb_moe_gemv`
-  (expert decode, slot-addressed with per-slot sidecar index and record
-  sections in the expert pools), `klsb_gemm_grouped` (exact grouped MoE
-  prefill), `klsb_dequant`. Dense sidecar buffers are uploaded per tensor
+  (compressed expert decode with per-slot sidecar index/record sections in the
+  expert pools; on CUDA, decoded BF16 slots are the default and use the
+  `klsb_bf16_moe_gemv`/`klsb_bf16_moe_gemv_multi` exact kernels),
+  `klsb_gemm_grouped` (exact grouped MoE prefill), `klsb_dequant`. Dense sidecar buffers are uploaded per tensor
   (mapped host fallback if VRAM/margin refuses them); unaligned v4 q0 dense
   uploads carry a block-aligned Q4_0 auxiliary buffer. Sidecar-backed dense
   SwiGLU writes f32 activations instead of quantized ones. `STRATA_MAP_EXPERTS`
@@ -130,7 +131,10 @@ on the development machine; it is not run by default.
   `STRATA_NO_SPEC=1` / `STRATA_SPEC=0`) opts out. Explicit `--spec-type`,
   `--spec-default` and `--spec-ngram-*` flags still override it, and
   MTP/DFlash behavior is unchanged. Greedy and sampled token distributions
-  remain exact.
+  remain exact. The default corresponds to the q12h-derived parent default;
+  on a novel prompt it can be slower than `--no-spec` (see the final
+  real-model measurements below), so `--no-spec` or prompt-specific tuning is
+  recommended when output does not repeat the context.
 - `Model::verify_tokens` returns per-token logits and advances state exactly as
   sequential `step`. For `qwen4exp` models with multiple PLE layers the shared
   `ple_hist` ring taps are push-offset based (`id-9/id-6/id-3`), giving exact
@@ -181,8 +185,10 @@ Once conversion completes, it releases the Q4 and record/index buffers for
 that tensor. A dedicated kernel still handles activation rounding, separate
 multiply/add, the reduction tree and final scaling. If the temporary
 allocation fails, the compressed exact path remains active. Set
-`STRATA_KLSB_DENSE=0` to keep all dense tensors compressed. Expert slots on
-the GPU retain their compressed representation.
+`STRATA_KLSB_DENSE=0` to keep all dense tensors compressed. CUDA exact expert
+slots also decode to BF16 by default (see the GPU exact path section below);
+compressed exact slots remain available with `STRATA_KLSB_EXPERT_BF16=0` and as
+the fallback for mixed/subset sidecar models.
 
 For CPU expert work, the CLI can cache decoded BF16 matrices. Each decoded
 matrix still validates the records, and cached weights are reused across
@@ -265,9 +271,14 @@ room after model allocations and `--cache-ram`.
 
 ## Latest exact-path optimizations and knobs
 
-Status snapshot for the CPU/GPU exact-path work in the working tree. Test
-numbers quoted below are **reported from the implementation work** (RTX 4070
-SUPER, isolated copy) and were not re-run by this documentation sync.
+Status snapshot for the CPU/GPU exact-path work in the working tree. Earlier
+test numbers in the notes below are implementation-pass records; final
+merged-tree verification on the same RTX 4070 SUPER observed `cargo test --lib
+klsb` **55 passed / 3 ignored**, `cpu_moe` **19 passed / 2 ignored**,
+`expert_cache` **15**, `--test backend` **20 passed / 1 ignored** (CUDA +
+Vulkan including `spirv_is_fresh`), `weights` **17**, and a clean
+`cargo check --lib --bin rustingstrata`. The final measurements are in the next
+section.
 
 ### CPU exact path (Wave 2a + CPU fallback)
 
@@ -314,8 +325,9 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
   uses a row/block-level plain `mul_ps`/`add_ps` fast path when values are
   ordinary (subnormal/tiny/zero-scale/NaN cases keep the exact safe
   accumulator), and adds a runtime-gated AVX-512 v4 dot (same per-lane order
-  as AVX2; AVX-512 NaN-payload caveat applies). Reported `klsb` tests:
-  **60 pass / 3 ignored**.
+  as AVX2; AVX-512 NaN-payload caveat applies). Earlier CPU-follow-up record:
+  `klsb` **60 pass / 3 ignored**; final merged tree observed **55 pass / 3
+  ignored** (and `cpu_moe` 19/2 ignored, `expert_cache` 15, `weights` 17).
 - **GPU-ready v4 host helpers**: `validated_block_range*`
   (`validated_block_range_q4` for q0-mode records), span/record geometry
   helpers, and rebased `u32`/`u64` index emission prepare v2/v4 ranges for
@@ -427,8 +439,9 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
 - **Status**: v4 core, the Wave 2c CPU follow-up (q12h hot-loop parity,
   GPU-ready host helpers, exact compact pool) and Wave 2c-GPU-v4
   (CUDA/HIP/Vulkan v4 kernels, Vulkan SPIR-V regenerated) are implemented.
-  Real-model post-change benchmarks remain pending final integration (see
-  [BENCHMARKS.md](BENCHMARKS.md)). Format details:
+  Final post-change real-model measurements are recorded above and in
+  [BENCHMARKS.md](BENCHMARKS.md); paired compact-pool decode A/B and
+  PLE-offload/tree-v4 benchmarks were not separately measured. Format details:
   [KLSB_FORMAT.md](KLSB_FORMAT.md).
 
 ### Comparing with Unsloth
@@ -453,7 +466,102 @@ reference quant is lossy and can produce different continuations. A change
 in available VRAM can also change the CPU/GPU expert split and hence
 the order in which their contributions are added.
 
+## Final real-model measurements (2026-12-17)
+
+Machine: RTX 4070 SUPER 12 GB, i7-12700KF, 32 GB RAM. Build: native release,
+`RUSTFLAGS="-C target-cpu=native"`. Files: `Qwen4-35B-A3B-Q4_0.gguf` (31.3 GB)
++ `Qwen4-35B-A3B-engram.v2.klsb` (73.8 GB). Decoding was greedy (`--temp 0`);
+timings are from these recorded runs. Unless noted, each row is one run
+under the stated conditions; page-cache and thermal variance was not swept.
+
+| run | prompt | gen |
+|---|---:|---:|
+| GPU exact KLSB, `--gpu --klsb --prompt "The capital of France is" -n 64 --temp 0 --no-spec` | 5 tok, 2.64 tok/s | 64 tok, **3.38 tok/s** |
+| GPU exact KLSB, same prompt, default auto `ngram-mod` speculation (no `--no-spec`) | 8.39 tok/s | 64 tok, **2.90 tok/s** |
+| GPU lossy Q4 baseline (no `--klsb`), greedy 64 | 24.53 tok/s | 64 tok, **34.05 tok/s** |
+| CPU exact KLSB, no `--gpu`, `--no-spec`, `-n 16` | 5 tok, 0.53 tok/s | **1.07 tok/s** |
+| Long prompt GPU exact KLSB, `--no-spec`, 32-token sky prompt, `-n 4` | 32 tok, **1.75 tok/s** | 2.94 tok/s |
+| GPU TreeGraft n-gram, `--spec-tree -n 8 --temp 0` (same model/device) | 2.90 tok/s | 8 tok, **3.57 tok/s** |
+
+### GPU exact KLSB (`--no-spec`)
+
+- **3.38 tok/s** generate for 64 tokens; prompt 5 tokens at 2.64 tok/s.
+- 880 experts resident in 5280 MB (decoded BF16 slots, ~6 MiB/slot); expert hit
+  rate 59.2% (9008 misses), 75 swaps; CPU experts accounted for 83.0% of
+  generate time.
+- Output begins: `" Paris. The capital of France is not London. Therefore, the
+  capital of France is not London. This argument is an example of which type of
+  reasoning?..."`
+
+### Default auto n-gram speculation
+
+- Same command without `--no-spec`: prompt 8.39 tok/s, generate **2.90 tok/s**,
+  slower than `--no-spec` (3.38 tok/s) on this novel prompt. 720 experts in
+  4320 MB; hit rate 56.9% (9512 misses), 80 swaps; expert CPU time 84.2% of
+  generate time. The automatic default corresponds to the q12h-derived parent
+  default; use `--no-spec` or tune `--spec-ngram-mod-*` for novel prompts.
+- CPU exact profile from that run: wall 22680.6 ms, busy 19097.7 ms, wait
+  3582.9 ms, CPU exact share 81.0% from timers; cache budget 1024 MiB, hits
+  3216 / misses 40479 / preloads 510 / evictions 3588 / deferred 30744 /
+  rejected 6145; fill 4100 matrices (4.10 GB); dot 18380.9 ms; reconstruct
+  77899.4 ms (multi-position/repeated); fill 5275.8 ms. Sidecar upload
+  6.504 GB.
+- The speculative output matched the `--no-spec` output through character 123,
+  then diverged at a near tie from batched verification (the documented
+  near-tie caveat; not a KLSB reconstruction error).
+
+### GPU lossy Q4 baseline and gap
+
+- Lossy Q4 (no `--klsb`) greedy 64: prompt 24.53 tok/s, generate **34.05 tok/s**,
+  hit rate 96.9% (691 misses), CPU experts 51.4% of time. An earlier run
+  measured 27.35 tok/s; the difference is attributed to run variance / warm
+  cache (not a code comparison).
+- Exact-vs-lossy gap is now about **10x** (34.05 vs 3.38 tok/s), down from
+  **13.3x** at the earlier baseline (27.35 vs 2.05 tok/s). The CPU exact
+  fallback still dominates exact generation (~83-84% of time); lookups and
+  misses are driven by the sidecar plus the 32 GB RAM / 73.8 GB sidecar
+  working set.
+
+### CPU exact KLSB (`--no-gpu --no-spec`)
+
+- `-n 16`: prompt 5 tokens at 0.53 tok/s, generate **1.07 tok/s**. This is a
+  cold-ish short sample similar to the earlier 1.10 tok/s and is not
+  representative of a long large run.
+
+### Long-prompt GPU exact KLSB
+
+- `--no-spec`, 32-token sky prompt, `-n 4`: prompt **1.75 tok/s** (was 1.37
+  tok/s at baseline, about +28%), generate 2.94 tok/s.
+- Sidecar upload 10.58 GB (was 16.38 GB). `prefill_klsb_gpu_layers=40`,
+  `gpu_experts=2825`, `gpu_missed=832`, `cpu_layers=40`, `cpu_experts=1463`:
+  the miss split, cached experts and smaller chunk reduced uploads.
+
+### GPU TreeGraft n-gram
+
+- `--spec-tree -n 8 --temp 0`: prompt 2.90 tok/s, generate **3.57 tok/s**;
+  capacity 33 rows; output `" Paris. The capital of France is not"` matches the
+  greedy prefix. Native/per-path fallback was logged. Real-model SoloSpec draft
+  lane, PLE-offload and tree-v4 benchmarks were not measured.
+
+### Final integration smoke fixes
+
+- GPU decoded BF16 slots initially crashed the real model with a CUDA illegal
+  address: `moe_down_combine_klsb_mode` was called with the original `Q4_0`
+  `Mat.ty` even when slots decoded to BF16, launching compressed
+  `klsb_moe_gemv` with `rec/index=0`. Fixed by passing `GgmlType::BF16` when
+  `dec_d`; also added a stream sync after decoded expert `klsb_unpack_into`
+  before transient buffers drop.
+- `klsb_bf16_moe_gemv_multi` chunk scan `if (m == 0) break;` changed to
+  `continue;` so expert positions beyond the first chunk are not skipped.
+- The NVRTC truncated KLSB test failed on `INFINITY` in the new
+  `solospec_lt_none_qcf` kernel (macro defined outside the truncated section);
+  replaced with `__int_as_float(0x7f800000)`.
+
 ## Earlier RustingStrata real-model measurements
+
+These are historical **pre-change** measurements from before the Wave
+2a/2b/2c, v4 and Wave 3a-gpu work; see the final measurements above for the
+current binary.
 
 Machine: i7-12700KF (20 threads), 32 GB RAM, RTX 4070 SUPER 12 GB, release
 binary built with `RUSTFLAGS="-C target-cpu=native"` (a generic release build
@@ -501,15 +609,25 @@ cargo test --lib gpu_model::host_share::tests
 cargo test --test backend
 ```
 
-Reported Wave 2b/CPU implementation results (RTX 4070 SUPER, isolated copy;
-**not re-run in this documentation sync**): `klsb` 46 passed / 3 ignored,
-`expert_cache` 13, `prefill` 13, `backend` 17 passed / 1 ignored,
-`gpu_model` 23, `host_share` 3. Wave 2c follow-up reported `klsb` 60 passed /
-3 ignored; tool/Python/C byte parity and `verify` reported 0 mismatches for
-v4/compact-pool. Reported Wave 2c-GPU-v4 results: `backend` **20 passed / 1
-ignored** (CUDA + Vulkan, including `spirv_is_fresh`), `klsb` **54 passed / 3
-ignored**, `expert_cache` **14**, `prefill` **14**. A transient CUDA WIP state
-can make CUDA-filtered KLSB tests fail; re-verify after CUDA edits settle.
+Earlier implementation-pass results (RTX 4070 SUPER): Wave 2b/CPU `klsb` 46
+passed / 3 ignored, `expert_cache` 13, `prefill` 13, `backend` 17 passed / 1
+ignored, `gpu_model` 23, `host_share` 3; Wave 2c follow-up `klsb` 60 passed / 3
+ignored; tool/Python/C byte parity and `verify` reported 0 mismatches for
+v4/compact-pool; Wave 2c-GPU-v4 `backend` 20 passed / 1 ignored, `klsb` 54
+passed / 3 ignored, `expert_cache` 14, `prefill` 14.
+
+Final merged-tree verification observed: `cargo test --lib klsb` **55 passed /
+3 ignored**, `cpu_moe` **19 passed / 2 ignored**, `expert_cache` **15**,
+`--test backend` **20 passed / 1 ignored** (CUDA + Vulkan including
+`spirv_is_fresh`), `tree_runtime` 6, `solospec_runtime` 11, `spec_tree` 25,
+`solospec` 9, tests/solospec 21, bin `tree` 9, bin `spec` 28 passed / 1
+ignored, `weights` 17, and `cargo check --lib --bin rustingstrata` clean.
+Limitations remain: HIP runtime unvalidated (no ROCm device), Vulkan
+host-share unavailable, and lavapipe ICD not present on the current machine.
+The full model test run may be added separately; the pre-existing full bin
+suite has an unrelated environment-specific
+`answers_become_the_arguments_of_the_command` failure because `C:\no\such`
+exists on this machine (filtered suites above pass).
 
 Vulkan exact-path checks:
 
@@ -580,9 +698,9 @@ if feature detection is false.)
   BF16 activation rounding, 32-block prefetch over Q4/record/index) with scalar
   fallbacks, and a runtime-gated AVX-512 path including the v4 dot
   (AVX2/AVX-512 bit-parity exercised under Intel SDE on this non-AVX-512
-  host; existing NaN-payload caveat applies). Other targets use scalar. No
-  RustingStrata speed numbers are claimed here; parent C/llama.cpp
-  measurements are attributed in [KLSB_FORMAT.md](KLSB_FORMAT.md) §6.
+  host; existing NaN-payload caveat applies). Other targets use scalar. See
+  the final real-model measurements above; parent C/llama.cpp measurements are
+  attributed in [KLSB_FORMAT.md](KLSB_FORMAT.md) §6.
 - KLSB routed-expert prefill runs on GPU with the exact grouped kernel when
   `supports_klsb_grouped()` holds (CUDA/HIP/Vulkan); mixed sidecar layers,
   grouped backends not supporting it, or low-VRAM cases fall back to the CPU

@@ -689,18 +689,69 @@ Caveats: two runs a cell. The first run of a cell includes warm-up, which gives 
 
 ## KLSB runtime defaults, tuning probes and optimization knobs
 
-**Benchmark status:** the real-model exact-KLSB numbers in [KLSB.md](KLSB.md) (GPU exact 2.05 tok/s, CPU exact
-1.10 tok/s, grouped-prefill counters) are **pre-change** measurements from before the Wave 2a/2b/2c, v4 and
-Wave 2c-GPU-v4 work. Real-model post-change benchmarks are **pending final integration** (including GPU v4, the
-Wave 2c q12h CPU hot-loop/compact-pool changes, and Wave 3a-gpu PLE offload/pin/prewarm/prefetch); no new tok/s
-numbers are claimed here. The only new measurements below are sidecar-size numbers from the v4 compact-pool real
-slice. Reported test status: Wave 2c-GPU-v4 `backend` 20 pass / 1 ignored (CUDA + Vulkan incl. `spirv_is_fresh`),
-`klsb` 54 pass / 3 ignored, `expert_cache` 14, `prefill` 14 (CUDA/HIP/Vulkan v4 kernels complete; limitations: HIP
-runtime unvalidated with no ROCm device, Vulkan host-share unavailable, lavapipe ICD not present on the current
-machine). Wave 3a-gpu PLE: `model` 62 pass / 2 ignored, `prefill` 14, CUDA `ple_offload` test, `kernel_names`
-606/582, CLI parse 1; pinned budget defaults to 0 and no real Qwen4 PLE benchmark exists yet. These counts were
-reported by the implementation work (RTX 4070 SUPER, isolated copy) and were not re-run in this docs sync; see
-[KLSB.md](KLSB.md) and [IMPLEMENTATION.md](IMPLEMENTATION.md).
+**Benchmark status:** final real-model measurements are available (2026-12-17) on RTX 4070 SUPER 12 GB,
+i7-12700KF, 32 GB RAM, native release `RUSTFLAGS="-C target-cpu=native"`, `Qwen4-35B-A3B-Q4_0.gguf` (31.3 GB) +
+`Qwen4-35B-A3B-engram.v2.klsb` (73.8 GB), greedy (`--temp 0`). Headline results: GPU exact KLSB `--no-spec`
+**3.38 tok/s** generate (2.64 tok/s prompt), default auto `ngram-mod` **2.90 tok/s** (slower on the novel prompt),
+GPU lossy Q4 **34.05 tok/s**, CPU exact `--no-spec` `-n 16` **1.07 tok/s**, long-prompt GPU exact prefill
+**1.75 tok/s** (was 1.37), and GPU TreeGraft n-gram **3.57 tok/s** generate. The earlier 2.05 / 1.10 / 27.35
+tok/s numbers in [KLSB.md](KLSB.md) are historical pre-change measurements from before Wave 2a/2b/2c, v4 and
+Wave 2c-GPU-v4. Details, outputs and profiling counters are below and in [KLSB.md](KLSB.md).
+
+Final merged-tree test observations: lib `klsb` **55 pass / 3 ignored**, `cpu_moe` 19 pass / 2 ignored,
+`expert_cache` 15, `spec_tree` 25, `solospec` 9, `--test backend` 20 pass / 1 ignored (CUDA + Vulkan incl.
+`spirv_is_fresh`), `tree_runtime` 6, `solospec_runtime` 11, `tests/solospec` 21, bin `tree` 9, bin `spec` 28 pass /
+1 ignored, `weights` 17, `cargo check --lib --bin rustingstrata` clean. A full model test run may be added
+separately. The pre-existing full bin suite has an unrelated environment-specific
+`answers_become_the_arguments_of_the_command` failure because `C:\no\such` exists on this machine. Limitations:
+HIP runtime unvalidated (no ROCm device), Vulkan host-share unavailable. Real-model SoloSpec draft lane,
+PLE-offload/pinned and tree-v4 benchmarks were not measured.
+
+### Final real-model measurements (GPU/CPU exact, lossy, long prompt, TreeGraft)
+
+Conditions unless noted: RTX 4070 SUPER 12 GB, i7-12700KF, 32 GB RAM, native release
+(`RUSTFLAGS="-C target-cpu=native"`), `Qwen4-35B-A3B-Q4_0.gguf` + `Qwen4-35B-A3B-engram.v2.klsb`, greedy
+`--temp 0`, timings recorded per run. Single runs under these conditions; page-cache/thermal variance was not
+swept.
+
+| run | prompt | gen |
+|---|---:|---:|
+| GPU exact KLSB, `generate --gpu --klsb --prompt "The capital of France is" -n 64 --temp 0 --no-spec` | 5 tok, 2.64 tok/s | 64 tok, **3.38 tok/s** |
+| Same, default auto n-gram speculation (no `--no-spec`) | 8.39 tok/s | 64 tok, **2.90 tok/s** |
+| GPU lossy Q4 baseline (no `--klsb`), greedy 64 | 24.53 tok/s | 64 tok, **34.05 tok/s** |
+| CPU exact KLSB, no `--gpu`, `--no-spec`, `-n 16` | 5 tok, 0.53 tok/s | **1.07 tok/s** |
+| Long prompt GPU exact KLSB, `--no-spec`, 32-token sky prompt, `-n 4` | 32 tok, **1.75 tok/s** | 2.94 tok/s |
+| GPU TreeGraft n-gram, `--spec-tree -n 8 --temp 0` | 2.90 tok/s | 8 tok, **3.57 tok/s** |
+
+- **GPU exact KLSB (`--no-spec`)**: 880 experts resident in 5280 MB (decoded BF16 slots, ~6 MiB/slot); hit 59.2%
+  (9008 misses), 75 swaps; CPU experts 83.0% of generate time. Output begins `" Paris. The capital of France is
+  not London. Therefore, the capital of France is not London. This argument is an example of which type of
+  reasoning?..."`.
+- **Default auto n-gram speculation**: 720 experts in 4320 MB; hit 56.9% (9512 misses), 80 swaps; expert CPU
+  84.2%. CPU exact profile: wall 22680.6 ms, busy 19097.7 ms, wait 3582.9 ms, CPU exact share 81.0% from timers;
+  cache budget 1024 MiB; hits 3216 / misses 40479 / preloads 510 / evictions 3588 / deferred 30744 / rejected 6145;
+  fill 4100 matrices / 4.10 GB; dot 18380.9 ms; reconstruct 77899.4 ms (multi-position/repeated); fill 5275.8 ms;
+  sidecar upload 6.504 GB. Output matched `--no-spec` through character 123, then diverged at a near tie from
+  batched verification (documented caveat). The default corresponds to the q12h-derived parent default;
+  `--no-spec` or tuning `--spec-ngram-mod-*` is recommended for novel prompts.
+- **GPU lossy Q4 baseline**: hit 96.9% (691 misses), CPU experts 51.4% of time; an earlier measurement was 27.35
+  tok/s (variance/warm cache noted). Exact-vs-lossy gap is now ~**10x** (was 13.3x at 2.05 vs 27.35). CPU exact
+  fallback still dominates exact generation (~83-84% of time); lookups/misses come from the sidecar plus the
+  32 GB RAM / 73.8 GB sidecar working set.
+- **CPU exact KLSB**: `-n 16` cold-ish short sample, similar to the earlier 1.10 tok/s; not representative of a
+  large run.
+- **Long-prompt GPU exact KLSB**: prompt 1.75 tok/s (was 1.37, ~+28%); sidecar upload 10.58 GB (was 16.38 GB);
+  `prefill_klsb_gpu_layers=40`, `gpu_experts=2825`, `gpu_missed=832`, `cpu_layers=40`, `cpu_experts=1463` — miss
+  split, cached experts and smaller chunk reduced uploads.
+- **GPU TreeGraft n-gram**: capacity 33 rows; output `" Paris. The capital of France is not"` matches the greedy
+  prefix; native/per-path fallback was logged.
+
+Final integration smoke fixes recorded with these runs: GPU decoded BF16 slots passed `Q4_0` instead of
+`GgmlType::BF16` to `moe_down_combine_klsb_mode` (causing an illegal address via compressed `klsb_moe_gemv` with
+`rec/index=0`), fixed plus a stream sync after decoded `klsb_unpack_into`; `klsb_bf16_moe_gemv_multi` now
+`continue`s instead of breaking on `m == 0` in the chunk scan; NVRTC truncated KLSB test uses
+`__int_as_float(0x7f800000)` instead of `INFINITY` in `solospec_lt_none_qcf` (then `cargo test --lib klsb` 55
+pass / 3 ignored).
 
 The exact KLSB path (Q4_0 GGUF + KLSB sidecar) keeps conservative runtime defaults so RAM and VRAM go to the
 working set rather than competing caches. Use the probes below to measure changes on a specific machine; record
@@ -724,11 +775,11 @@ actual generated token counts.
 | CPU-exact prefill miss split | Enabled by default for sidecar models on the exact grouped GPU path; adaptive `cpu_frac` seeded at 0.5 | `STRATA_KLSB_PREFILL_CPU=0` disables; `STRATA_KLSB_PREFILL_CPU_FRAC=0..1` seeds the fraction | Splits missed experts between GPU staging and the CPU exact worker instead of staging every sidecar stream over PCIe; CPU-cached experts route CPU first. |
 | KLSB host-share | Off unless `--host-share`/`STRATA_KLSB_HOST_SHARE` threshold (>=2) is set; sidecar staging budget 512 MiB | `--host-share N`, `STRATA_KLSB_HOST_SHARE=N` (0 disables KLSB share), `STRATA_KLSB_HOST_SHARE_MB=MB` | Copies host-shared layers' sidecar record/index slices into pinned registered staging and runs exact `klsb_moe_gemv_host` over PCIe; unstaged/budget-exhausted layers stay on the CPU exact worker. Needs pinned arena/anonymous spans; v2 8-byte index only. |
 | Adaptive cache swap thresholds | `ratio=1.2`, `bias=1.0`; swapped-slot L2 prefetch on | `STRATA_ADAPT_RATIO`, `STRATA_ADAPT_BIAS`, `STRATA_ADAPT_PREFETCH=0`; `STRATA_ADAPT_EVERY` (8; serve 16), `STRATA_ADAPT_SWAPS` (64; serve 16) | Lower ratio/bias promotes routing-heat changes sooner (more churn); `ADAPT_PREFETCH=0` disables the performance-only L2 hint for swapped-in slots. |
-| KLSB v4 sidecar / compact pool | `klsb_tool build`/`convert` default v4 q0 compact records; raw v4 pool by default | `--v2` legacy; `--compact-pool` encodes exact compressed v4 escape pool (flag bit1; offline format option) | Real-slice sidecar: raw v4 157,216 B -> compact-pool 145,768 B (-7.3%); pool -24.0%, q0 records -7.4%; v2 181,832 B. Tool/Python/C byte parity/verify reported 0 mismatches. CPU hot loop (Wave 2c) and GPU kernels (Wave 2c-GPU-v4: CUDA/HIP/Vulkan q0/bitmap/raw+compact pool/u32+u64 index) read both bit-identically; reported tests `backend` 20 pass / 1 ignored, `klsb` 54/3 ignored, `expert_cache` 14, `prefill` 14. Limitations: HIP runtime unvalidated, Vulkan host-share unavailable, lavapipe ICD not present. |
-| PLE pinned host cache (`--ple-pin-mb`) | Off (`0`); `--ple-pin-mb MB` or `STRATA_PLE_PIN_MB` enables a bounded LRU pinned exact-f32 row cache (default 0) | `--ple-pin-mb 0` disables; `STRATA_PLE_PIN_MB=N` | Migrates exact rows from the pageable PLE cache and keeps exact f32 bits (KLSB v2/v4 exact row decode); CUDA uses `cuMemHostAlloc(DEVICEMAP\|PORTABLE)`. No real Qwen4 benchmark yet. |
+| KLSB v4 sidecar / compact pool | `klsb_tool build`/`convert` default v4 q0 compact records; raw v4 pool by default | `--v2` legacy; `--compact-pool` encodes exact compressed v4 escape pool (flag bit1; offline format option) | Real-slice sidecar: raw v4 157,216 B -> compact-pool 145,768 B (-7.3%); pool -24.0%, q0 records -7.4%; v2 181,832 B. Tool/Python/C byte parity/verify reported 0 mismatches. CPU hot loop (Wave 2c) and GPU kernels (Wave 2c-GPU-v4: CUDA/HIP/Vulkan q0/bitmap/raw+compact pool/u32+u64 index) read both bit-identically; final observed tests `backend` 20 pass / 1 ignored, `klsb` 55/3 ignored, `expert_cache` 15, `weights` 17 (earlier Wave 2c-GPU-v4 run 54/3, 14, `prefill` 14). Limitations: HIP runtime unvalidated, Vulkan host-share unavailable, lavapipe ICD not present. |
+| PLE pinned host cache (`--ple-pin-mb`) | Off (`0`); `--ple-pin-mb MB` or `STRATA_PLE_PIN_MB` enables a bounded LRU pinned exact-f32 row cache (default 0) | `--ple-pin-mb 0` disables; `STRATA_PLE_PIN_MB=N` | Migrates exact rows from the pageable PLE cache and keeps exact f32 bits (KLSB v2/v4 exact row decode); CUDA uses `cuMemHostAlloc(DEVICEMAP\|PORTABLE)`. Real Qwen4 PLE-offload/pinned benchmark not measured yet. |
 | PLE prewarm (`--ple-prewarm`) | Off; optional profile file loaded at startup | `--ple-prewarm <path>`, `STRATA_PLE_PREWARM`; text format one `row_id [count]` per non-comment line | Loads the hottest listed rows into the exact PLE row cache before generation; observation-only, outputs unchanged. |
 | PLE prefetch (`--ple-prefetch`) | On when a PLE row cache is active | `--ple-prefetch false`, `STRATA_PLE_PREFETCH=0` | Hint-only prefetch on decode/verify candidates, MTP/DFlash/external/ngram/hybrid drafts and TreeGraft layouts; never changes model outputs. |
-| PLE GPU offload staging (`STRATA_PLE_GPU_OFFLOAD`) | On (CUDA `PleOffload` fixed decode slots/parity-keyed graphs/fixed double prefill slots) | `STRATA_PLE_GPU_OFFLOAD=0` uses the legacy synchronous `put_embed` path | Side-stream htod into fixed slots with event fencing; no direct GPU gather kernel from pinned/UVA yet. HIP/Vulkan use the legacy path. |
+| PLE GPU offload staging (`STRATA_PLE_GPU_OFFLOAD`) | On (CUDA `PleOffload` fixed decode slots/parity-keyed graphs/fixed double prefill slots) | `STRATA_PLE_GPU_OFFLOAD=0` uses the legacy synchronous `put_embed` path | Side-stream staging into fixed slots with event fencing; decode/verify hot rows also gather directly from the pinned/UVA slab with the `ple_gather_rows` kernel (`PleOffload::gather_pinned_to_slot`), while prefill chunks use host value staging. HIP/Vulkan remain legacy; no real Qwen4 PLE-offload benchmark yet. |
 | PLE stats (`STRATA_PLE_STATS`) | Off | `STRATA_PLE_STATS=1` | Prints the one-line `ple_pin_summary` (pinned capacity/rows/hits/misses/evictions/migration) for PLE cache diagnostics. |
 | Profiling | Off | `STRATA_KLSB_PROF=1` | Prints `klsb_prof` (dense/matmul/MoE/reconstruct, fill, dot/reconstruct times, cache hits/misses/evictions/admissions/preloads/bypass/resident/pinned, sidecar/cache budget, CPU busy/wait) and `klsb_gpu_prof` (uploads, exact launches/elems, prefill GPU/CPU expert counts). |
 
@@ -754,8 +805,8 @@ Run each pair on the same machine, profile files and page-cache conditions; keep
 | `upload_cache` | `STRATA_KLSB_UPLOAD_CACHE_MB=0` vs 64 vs larger | Repeated prefill/slot churn | Prefill time, validation/staging CPU time, upload bytes |
 | `host_share` | `--host-share N` / `STRATA_KLSB_HOST_SHARE=N` with `STRATA_KLSB_HOST_SHARE_MB` and `--arena` | CPU exact misses without host-share | Decode tok/s, staged sidecar MiB, fallback layer count |
 | `adapt` | `STRATA_ADAPT_RATIO`/`BIAS`, `STRATA_ADAPT_PREFETCH=0`, `STRATA_ADAPT_EVERY/SWAPS` | Defaults (1.2/1.0, prefetch on, 8/64) | Hit rate over a reply, swaps, tok/s |
-| `compact_pool` | `klsb_tool build/convert --compact-pool` vs raw v4 vs v2 | Same slice/tensors | Sidecar records/pool bytes, `klsb_tool verify` mismatch count (0), later post-change decode tok/s once real-model runs land (still pending final integration; reported GPU v4 tests `backend` 20/1 ignored, `klsb` 54/3 ignored, `expert_cache` 14, `prefill` 14) |
-| `ple_pin` | `--ple-pin-mb 32` (or `STRATA_PLE_PIN_MB`) vs pinned off (`--ple-pin-mb 0`) on Qwen4Exp | Same prompt/profile; record `STRATA_PLE_STATS=1` summary | PLE cache hits/misses/evictions/migrated, pinned MiB/rows, decode/prefill tok/s, RAM behavior (no real Qwen4 benchmark yet; pending final integration) |
+| `compact_pool` | `klsb_tool build/convert --compact-pool` vs raw v4 vs v2 | Same slice/tensors | Sidecar records/pool bytes, `klsb_tool verify` mismatch count (0); paired real-model decode A/B not run (final KLSB numbers above are raw v2 sidecar runs; final GPU v4 tests: `backend` 20/1 ignored, `klsb` 55/3 ignored, `expert_cache` 15) |
+| `ple_pin` | `--ple-pin-mb 32` (or `STRATA_PLE_PIN_MB`) vs pinned off (`--ple-pin-mb 0`) on Qwen4Exp | Same prompt/profile; record `STRATA_PLE_STATS=1` summary | PLE cache hits/misses/evictions/migrated, pinned MiB/rows, decode/prefill tok/s, RAM behavior (real Qwen4 PLE-offload/pinned benchmark not measured yet) |
 | `ple_prewarm` | `--ple-prewarm profile.txt` with `row_id [count]` lines vs no prewarm | Same profile/prompt; `STRATA_PLE_STATS=1` | Rows loaded, startup time, first-token latency, decode tok/s; outputs must be identical |
 | `ple_prefetch` | Default prefetch vs `--ple-prefetch false` (or `STRATA_PLE_PREFETCH=0`) | Same profile and speculation mode (chain/MTP/DFlash/TreeGraft) | PLE prefetch counts, decode tok/s; token-identical outputs |
 | `ple_gpu_offload` | `STRATA_PLE_GPU_OFFLOAD=0` legacy synchronous `put_embed` vs default CUDA side-stream fixed slots | Same prompt/profile/graph mode | Decode/verify tok/s, graph replay parity, outputs identical; HIP/Vulkan remain legacy |
@@ -784,6 +835,9 @@ STRATA_KLSB_PREFILL_CPU=0 STRATA_KLSB_PROF=1 \
 
 - Qwen3-Next against llama.cpp in one table.
 - Speculative/MTP for Qwen3.8-Flash-Next: neither RustingStrata nor llama.cpp has an MTP head for this file.
+- Real-model SoloSpec draft-lane, PLE-offload/pinned and tree-v4 benchmarks.
+- Paired A/B probes from the matrix above beyond the final runs recorded here (e.g. `--chunk` sweep, `dense0`,
+  `expert_bf16_off`, `host_share`, pinned/PLE prewarm/prefetch) and a full model test run (may be added separately).
 - Other GPUs: see [V100-results.md](V100-results.md) and [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
 
 ## Adding an entry

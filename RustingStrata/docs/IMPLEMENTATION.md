@@ -1,9 +1,11 @@
 # Implementation tracker
 
 Master status for the Q4/KLSB, TreeGraft, Engram/PLE and SoloSpec workstreams as of **2026-12-17**.
-This is a documentation-only snapshot of the working tree; it does not modify source. Test counts named below are
-**recorded results from the completed implementation work**; this docs sync did not re-run the full suites. Statuses
-are based on code inspection, existing docs and the tests present in the tree.
+This is the final documentation sync of the completed source work: documentation-only edits, no source changes and no
+commit. Final real-model measurements, final merged-tree test observations and remaining gaps are recorded below and
+in [KLSB.md](KLSB.md), [BENCHMARKS.md](BENCHMARKS.md), [SPECULATION.md](SPECULATION.md), [ENGRAM.md](ENGRAM.md),
+[SOLOSPEC.md](SOLOSPEC.md) and [USAGE.md](USAGE.md). Older implementation-pass counts are identified as such; the
+final observations were recorded during integration verification and were not re-run by this docs pass.
 
 Status legend:
 
@@ -17,39 +19,42 @@ Related docs: [KLSB.md](KLSB.md), [KLSB_FORMAT.md](KLSB_FORMAT.md), [USAGE.md](U
 [BENCHMARKS.md](BENCHMARKS.md), [SPECULATION.md](SPECULATION.md), [ENGRAM.md](ENGRAM.md),
 [SOLOSPEC.md](SOLOSPEC.md).
 
-Working-tree caveat: other agents are actively editing `src/model.rs`, `src/main.rs`, GPU/CUDA files and the
-docs `ENGRAM.md`, `USAGE.md`, `KLSB_FORMAT.md`. This sync updates `docs/KLSB.md`, `docs/BENCHMARKS.md`,
-`docs/IMPLEMENTATION.md`, `docs/SPECULATION.md`, `docs/SOLOSPEC.md` and `docs/README.md`; it leaves `USAGE.md`,
-`ENGRAM.md` and `KLSB_FORMAT.md` to the other agents. Untracked new files include `src/spec_tree.rs`,
-`src/solospec.rs`, `src/deepseek/engram.rs`, `src/deepseek/engram_mphf.rs`, `src/cpu_tree.rs`,
-`tests/solospec.rs`, `tests/tree_runtime.rs`, `tests/engram_deepseek.rs`, `tests/engram_hy4.rs` and the new docs.
-Commit `f776986` (`WIPcommit`) also contains prior WIP changes and still needs an audit/split; see
-[Verification and measurement plan](#verification-and-measurement-plan). Recorded Wave 2b GPU test counts and the
-Wave 3b tree/KLSB Wave 2c test counts in this tracker are implementation-reported (RTX 4070 SUPER, isolated copy
-for GPU work) and were not re-run by this docs sync; a transient CUDA WIP state can still affect CUDA-filtered tests.
+Final-tree caveat: the working tree contains uncommitted source and doc edits plus untracked files (including
+`src/spec_tree.rs`, `src/solospec.rs`, `src/deepseek/engram.rs`, `src/deepseek/engram_mphf.rs`, `src/cpu_tree.rs`,
+`tests/solospec.rs`, `tests/tree_runtime.rs`, `tests/solospec_runtime.rs`, `tests/engram_deepseek.rs`,
+`tests/engram_hy4.rs`); do not assume it equals `f776986` (`WIPcommit`), which still needs an audit/split. Nothing
+was committed or changed in source by this documentation pass. Final merged-tree verification observed: lib `klsb`
+**55 pass / 3 ignored**, `cpu_moe` **19 pass / 2 ignored**, `expert_cache` **15**, `spec_tree` **25**, `solospec`
+**9**, `--test backend` **20 pass / 1 ignored** (CUDA + Vulkan incl. `spirv_is_fresh`), `tree_runtime` **6**,
+`solospec_runtime` **11**, `tests/solospec` **21**, bin `tree` **9**, bin `spec` **28 pass / 1 ignored**, `weights`
+**17**, and `cargo check --lib --bin rustingstrata` clean. A full model test run may be added separately. The
+pre-existing full bin suite has an unrelated environment-specific
+`answers_become_the_arguments_of_the_command` failure because `C:\no\such` exists on this machine. Limitations
+remain: HIP runtime unvalidated (no ROCm device), Vulkan host-share unavailable; real-model SoloSpec/PLE-offload/
+tree-v4 benchmarks were not measured.
 
 ## Status table
 
 | Workstream | Status | Landed evidence | Remaining / notes |
 |---|---|---|---|
-| CPU exact KLSB fallback: sidecar record/index prefetch ranges, Windows background prefetch, fused on-pool work-claim dispatch | Implemented | `src/klsb/experts.rs` (`expert_sidecar_ranges`, `prefetch_records`, `fill_missing`), `src/cpu_worker.rs:130-269`, `src/cpu_moe.rs:4762-5200`, `src/weights.rs:524-579` | Benchmarks and stress runs pending |
-| CPU exact BF16 cache (Wave 2a): profile-aware default budget/preload, pinning, conservative budget, deferred admission, direct u16 cached reconstruct, Windows P-core affinity, cache stats | Implemented (Wave 2a, done) | `src/klsb/experts.rs` (`CacheStats`, `Cache`, `preload_from_profile`, `new_pinned`, probation/deferred admission, bypass paths, direct `u16` cached reconstruct), `src/main.rs:51-116,1155-1185,1292,1372,1652-1719`, `src/model.rs:120-197`, `src/cpu_worker.rs` Windows P-core affinity | Reported tests: 7 experts / 19 cpu_moe / 42 model / 10 cpu_worker (not re-run in this docs sync). Post-change cold-cache tuning/real-model benchmarks pending final integration |
+| CPU exact KLSB fallback: sidecar record/index prefetch ranges, Windows background prefetch, fused on-pool work-claim dispatch | Implemented | `src/klsb/experts.rs` (`expert_sidecar_ranges`, `prefetch_records`, `fill_missing`), `src/cpu_worker.rs:130-269`, `src/cpu_moe.rs:4762-5200`, `src/weights.rs:524-579` | Final measurements exercise CPU exact fallback (83.0-84.2% of GPU exact generate time; CPU-only n16 1.07 tok/s); stress runs not separately reported |
+| CPU exact BF16 cache (Wave 2a): profile-aware default budget/preload, pinning, conservative budget, deferred admission, direct u16 cached reconstruct, Windows P-core affinity, cache stats | Implemented (Wave 2a, done) | `src/klsb/experts.rs` (`CacheStats`, `Cache`, `preload_from_profile`, `new_pinned`, probation/deferred admission, bypass paths, direct `u16` cached reconstruct), `src/main.rs:51-116,1155-1185,1292,1372,1652-1719`, `src/model.rs:120-197`, `src/cpu_worker.rs` Windows P-core affinity | Final merged-tree tests: `cpu_moe` 19 pass / 2 ignored, `expert_cache` 15, `weights` 17; earlier implementation pass recorded 7 experts / 42 model / 10 cpu_worker. Final real-model profile: GPU exact runs put CPU expert work at 83.0-84.2% of generate time; CPU exact `--no-spec` n16 1.07 tok/s (cold-ish sample) |
 | CPU exact profiler (`STRATA_KLSB_PROF=1`) | Implemented | `src/model.rs:18-197`, `src/main.rs:798-811` | Cache hit/miss/eviction/preload/fill/bypass/resident/pinned stats wired via `klsb_cache_stats`; tests present |
-| CLI/runtime defaults: chunk 64, auto ngram-mod, `--no-spec`, thread topology | Implemented | `src/main.rs:57-112,1185-1244,1652-1719`, `src/ngram.rs` | Documented in [KLSB.md](KLSB.md) / [BENCHMARKS.md](BENCHMARKS.md); `USAGE.md` retrosync still pending; tests present |
-| GPU exact BF16 decode kernels, expert BF16 slots, paired kernels, grouped prefill | Implemented (Wave 2a/2b) | `src/cuda/kernels.cu:8985-9690`, `src/cuda/mod.rs:1395-1460,2118-2290`, `src/expert_cache.rs:120-270,450-760`, `src/gpu_model/prefill.rs:91-170,870-1690` | CUDA implemented and reported tested on RTX 4070 SUPER; HIP runtime unvalidated (no ROCm device); Vulkan validated bit-exactly on NVIDIA (earlier also lavapipe; lavapipe ICD not present on current machine); GPU v4 completed in Wave 2c-GPU-v4 |
-| GPU exact Wave 2b follow-up (decoded BF16 slots default, dense BF16 kernels, paired gemvq2/gemvq2_silu, verify reuse, swiglu2/down+combine, upload-validation cache, CPU-exact miss split, host-share staging, adaptive thresholds, slot logs) | Implemented (Wave 2b GPU follow-up) | `src/cuda/kernels.cu` (`klsb_bf16`, `klsb_bf16_pair`, `klsb_bf16_moe_gemv_multi`, `swiglu2`, `klsb_bf16_down_combine`, `klsb_moe_gemv_host`), `src/cuda/mod.rs:2130-2290,2510-3016`; `src/expert_cache.rs:120-270,486-499,611-767`; `src/gpu_model/host_share.rs`; `src/gpu_model/prefill.rs:44-80,384-401,900-960,1340-1690`; `src/gpu_model.rs:1989-2025,5595-5780`; `src/backend.rs:8-60` | Reported tests on RTX 4070 SUPER (isolated copy; not re-run here): `klsb` 46 pass/3 ignored, `expert_cache` 13, `prefill` 13, `backend` 17 pass/1 ignored, `gpu_model` 23, `host_share` 3. GPU v4 landed in Wave 2c-GPU-v4; HIP runtime unvalidated (no ROCm device); Vulkan host-share unavailable; post-change real-model benchmarks pending |
-| KLSB v4 core (q==0-aware compact records, bitmap mode, compact lo, exceptions, mixed u32/u64 index, BF16 decode, mmap accounting; Wave 2c q12h/host-helper/compact-pool follow-up) | Implemented (Wave 2c follow-up landed) | `src/klsb.rs` (v4 codec/decoders, `validated_block_range*`, plain fast path + subnormal-safe fallback, AVX-512 v4 dot, `compact_pool`); `src/bin/klsb_tool.rs:41-50,463-535,645-835,901-1128,1762-1950`; `src/weights.rs:558-616` | Core and Wave 2c CPU follow-up done: tool build/convert default v4 (`--v2` legacy, `--compact-pool` flag bit1), mixed u32/u64 index, q12h parity (branchless one-hot `vpblendvb` escape patch, 32-block prefetch over Q4/record/index, plain fast path with subnormal-safe fallback, AVX-512 v4 dot), GPU-ready host helpers (`validated_block_range*`, spans/record geometry, rebased u32/u64 index). Compact pool measured real slice: pool -24.0%, q0 records -7.4%, sidecar 145,768 B vs raw v4 157,216 B vs v2 181,832 B; tool/Python/C byte parity/verify 0 mismatches. Reported `klsb` tests 54 pass / 3 ignored in the Wave 2c-GPU-v4 pass (60/3 quoted for the earlier CPU follow-up) |
-| Wave 2c-GPU-v4: CUDA/HIP/Vulkan v4 q0/bitmap/raw+compact-pool + u32/u64 index | Completed | `src/cuda/kernels.cu`, `src/cuda/mod.rs`, `src/hip/mod.rs`, `src/vulkan/mod.rs`, `src/vulkan/shaders/klsb*.comp` (+ regenerated `.spv`), `src/backend.rs` (`klsb_kernel_flags`), `src/expert_cache.rs` (`validated_block_range_with(Some(q4))`, q4 aux buffer), `src/gpu_model/host_share.rs`, `src/gpu_model/prefill.rs` | Kernels updated across unpack/matvec/MoE/gemv_rows/dequant/grouped prefill/host-share; Vulkan GLSL/shared shader/push constants + pinned-glslc SPIR-V; host upload validation sentinel index/native index widths; dense unaligned Q4 aux. Reported tests: `backend` 20 pass / 1 ignored (CUDA + Vulkan incl. `spirv_is_fresh`), `klsb` 54 / 3 ignored, `expert_cache` 14, `prefill` 14. Limitations: HIP runtime unvalidated (no ROCm device), Vulkan host-share unavailable, lavapipe ICD not present; `STRATA_MAP_EXPERTS` still needs a sidecar-mapping registration API |
-| q12h-derived CPU hot-loop parity, verify tuning, ceilings | Implemented (CPU hot-loop parity + Wave 2c host helpers) | Branchless one-hot `vpblendvb` escape patch, 32-block prefetch over Q4/record/index, plain fast path with subnormal-safe fallback, AVX-512 v4 dot (`src/klsb.rs`); paired paths (`src/cpu_moe.rs:4698`, `src/cuda/kernels.cu:9150-9205`); host helpers (`validated_block_range*`) | CPU q12h parity and compact-pool follow-up landed; GPU v4 completed; cold-cache tiling and full ceiling comparison still pending |
-| Weights `DirectRows::read_many` / batch PLE reads | In progress | `src/weights.rs:898-1190,1946-2074` (`ReadRange`, `read_many`, `read_many_contig`, scratch reuse, EOF/shape validation); `src/model.rs:2289-2449` PLE direct batch read wiring | Helpers and PLE host batch-read path are in the tree; full host-integration wiring/verification still in progress |
+| CLI/runtime defaults: chunk 64, auto ngram-mod, `--no-spec`, thread topology | Implemented | `src/main.rs:57-112,1185-1244,1652-1719`, `src/ngram.rs` | Documented in [KLSB.md](KLSB.md), [BENCHMARKS.md](BENCHMARKS.md) and [USAGE.md](USAGE.md). Final measurement: default auto `ngram-mod` corresponds to the q12h-derived default and was slower than `--no-spec` on a novel prompt (2.90 vs 3.38 tok/s GPU exact); recommend `--no-spec`/tuning for novel prompts; tests present |
+| GPU exact BF16 decode kernels, expert BF16 slots, paired kernels, grouped prefill | Implemented (Wave 2a/2b; final measured) | `src/cuda/kernels.cu:8985-9690`, `src/cuda/mod.rs:1395-1460,2118-2290`, `src/expert_cache.rs:120-270,450-760`, `src/gpu_model/prefill.rs:91-170,870-1690` | Final real-model GPU exact KLSB: `--no-spec` **3.38 tok/s** generate (prompt 2.64 tok/s; 880 experts/5280 MB decoded BF16, hit 59.2%, CPU experts 83.0%); default auto ngram **2.90 tok/s** (hit 56.9%, CPU experts 84.2%); lossy Q4 baseline **34.05 tok/s** (exact-vs-lossy ~10x); long prompt **1.75 tok/s** prompt (+28%) / 2.94 gen, upload 10.58 GB. Final tests: `backend` 20/1 ignored, `klsb` 55/3 ignored, `expert_cache` 15. HIP runtime unvalidated; Vulkan host-share unavailable; GPU v4 completed |
+| GPU exact Wave 2b follow-up (decoded BF16 slots default, dense BF16 kernels, paired gemvq2/gemvq2_silu, verify reuse, swiglu2/down+combine, upload-validation cache, CPU-exact miss split, host-share staging, adaptive thresholds, slot logs) | Implemented (Wave 2b GPU follow-up; final smoke fixes applied) | `src/cuda/kernels.cu` (`klsb_bf16`, `klsb_bf16_pair`, `klsb_bf16_moe_gemv_multi`, `swiglu2`, `klsb_bf16_down_combine`, `klsb_moe_gemv_host`), `src/cuda/mod.rs:2130-2290,2510-3016`; `src/expert_cache.rs:120-270,486-499,611-767`; `src/gpu_model/host_share.rs`; `src/gpu_model/prefill.rs:44-80,384-401,900-960,1340-1690`; `src/gpu_model.rs:1989-2025,5595-5780`; `src/backend.rs:8-60` | Final integration fixes: `moe_down_combine_klsb_mode` now receives `GgmlType::BF16` when decoded slots are active (was `Q4_0`, causing illegal address via `klsb_moe_gemv` with `rec/index=0`) plus stream sync after decoded `klsb_unpack_into`; `klsb_bf16_moe_gemv_multi` chunk scan uses `continue` on `m == 0` so positions beyond the first chunk are not skipped. Earlier pass tests `klsb` 46/3, `expert_cache` 13, `prefill` 13, `backend` 17/1, `gpu_model` 23, `host_share` 3; final observed `klsb` 55/3 ignored, `expert_cache` 15, `backend` 20/1 ignored. Final real-model measurements recorded in [KLSB.md](KLSB.md)/[BENCHMARKS.md](BENCHMARKS.md); HIP runtime unvalidated; Vulkan host-share unavailable |
+| KLSB v4 core (q==0-aware compact records, bitmap mode, compact lo, exceptions, mixed u32/u64 index, BF16 decode, mmap accounting; Wave 2c q12h/host-helper/compact-pool follow-up) | Implemented (Wave 2c follow-up landed) | `src/klsb.rs` (v4 codec/decoders, `validated_block_range*`, plain fast path + subnormal-safe fallback, AVX-512 v4 dot, `compact_pool`); `src/bin/klsb_tool.rs:41-50,463-535,645-835,901-1128,1762-1950`; `src/weights.rs:558-616` | Core and Wave 2c CPU follow-up done: tool build/convert default v4 (`--v2` legacy, `--compact-pool` flag bit1), mixed u32/u64 index, q12h parity (branchless one-hot `vpblendvb` escape patch, 32-block prefetch over Q4/record/index, plain fast path with subnormal-safe fallback, AVX-512 v4 dot), GPU-ready host helpers (`validated_block_range*`, spans/record geometry, rebased u32/u64 index). Compact pool measured real slice: pool -24.0%, q0 records -7.4%, sidecar 145,768 B vs raw v4 157,216 B vs v2 181,832 B; tool/Python/C byte parity/verify 0 mismatches. Earlier Wave 2c-GPU-v4 pass recorded `klsb` 54 pass / 3 ignored (60/3 in the earlier CPU follow-up); final merged-tree `klsb` **55 pass / 3 ignored**, `expert_cache` **15**, `weights` **17** |
+| Wave 2c-GPU-v4: CUDA/HIP/Vulkan v4 q0/bitmap/raw+compact-pool + u32/u64 index | Completed | `src/cuda/kernels.cu`, `src/cuda/mod.rs`, `src/hip/mod.rs`, `src/vulkan/mod.rs`, `src/vulkan/shaders/klsb*.comp` (+ regenerated `.spv`), `src/backend.rs` (`klsb_kernel_flags`), `src/expert_cache.rs` (`validated_block_range_with(Some(q4))`, q4 aux buffer), `src/gpu_model/host_share.rs`, `src/gpu_model/prefill.rs` | Kernels updated across unpack/matvec/MoE/gemv_rows/dequant/grouped prefill/host-share; Vulkan GLSL/shared shader/push constants + pinned-glslc SPIR-V; host upload validation sentinel index/native index widths; dense unaligned Q4 aux. Earlier tests: `backend` 20 pass / 1 ignored (CUDA + Vulkan incl. `spirv_is_fresh`), `klsb` 54 / 3 ignored, `expert_cache` 14, `prefill` 14; final merged-tree observed `backend` 20 pass / 1 ignored, `klsb` 55 pass / 3 ignored, `expert_cache` 15. Limitations: HIP runtime unvalidated (no ROCm device), Vulkan host-share unavailable, lavapipe ICD not present; `STRATA_MAP_EXPERTS` still needs a sidecar-mapping registration API |
+| q12h-derived CPU hot-loop parity, verify tuning, ceilings | Implemented (CPU hot-loop parity + Wave 2c host helpers; final measured) | Branchless one-hot `vpblendvb` escape patch, 32-block prefetch over Q4/record/index, plain fast path with subnormal-safe fallback, AVX-512 v4 dot (`src/klsb.rs`); paired paths (`src/cpu_moe.rs:4698`, `src/cuda/kernels.cu:9150-9205`); host helpers (`validated_block_range*`) | CPU q12h parity, compact-pool follow-up and GPU v4 completed. Final CPU exact `--no-spec` n16 1.07 tok/s; default auto ngram-mod corresponds to the q12h-derived default and was slower than `--no-spec` on the novel prompt (2.90 vs 3.38 tok/s GPU exact). Cold-cache tiling and full ceiling comparison still not separately measured |
+| Weights `DirectRows::read_many` / batch PLE reads | Implemented (host side) | `src/weights.rs:898-1190,1946-2074` (`ReadRange`, `read_many`, `read_many_contig`, scratch reuse, EOF/shape validation); `src/model.rs:2289-2449` PLE direct batch read wiring | Helpers and PLE host batch-read path are wired; `weights` final observed 17 tests; see [ENGRAM.md](ENGRAM.md) |
 | TreeGraft core (`src/spec_tree.rs`, `src/ops.rs`) | Implemented | Draft tree, expansion, grafting, budgeted verification plan, greedy/sampled verify, root-aware `TreeVerificationLayout`, target-sampling-match/eligibility helpers, `OnlineScheduler`; ngram adapter; CPU/SoloSpec layout hooks; reported tests spec_tree 25, ops 12, solospec 3 (plus ngram suite) | [SPECULATION.md](SPECULATION.md) |
-| TreeGraft runtime (GPU Wave 3b + CPU/CLI) | Implemented (GPU tree runtime + CPU/CLI tree runtime); remaining adapters/tuning queued | CUDA `attn_tree` ancestor-masked kernels, `STRATA_TREE_ROWS` default 33 (chain `TMAX` 17), `GpuModel::verify_tree_greedy`/`verify_tree_sampled_target`, `TreeVerifyOutput` contract, native attention + exact per-path fallback, Delta/conv DFS branch-state exact FP32 path replay commit, pure-attention KV gather commit, KLSB exact guard, `SoloSpecTree` layout/DraftSource hooks, HIP/Vulkan explicit reject; CPU `src/cpu_tree.rs` config/EOS-filtered layout/stats/eligibility/scheduler, `model.rs` CPU tree oracle/commit/self-test, `main.rs` tree flags, `CpuRunner`/`GpuRunner::tree_spec_step`, serve 400 rejection, bench JSON tree fields. Reported tests: `tree_runtime` 6, GPU unit 5, `cpu_tree` 6, bin tree 9, bin spec 26, `model` 58, `spec_tree` 25, `ops` 12, `solospec` 3 | MTP/DFlash/DSpark adapters; SoloSpec draft-lane LoRA/GPU scorer/head-driven k/carry, `VerifierCarry`, one-pass packed lane/sparse draft attention, fused tree scan; end-to-end distribution/real-model benchmarks |
+| TreeGraft runtime (GPU Wave 3b + CPU/CLI + Wave 3e) | Implemented (GPU tree runtime + CPU/CLI tree runtime; fused tree scan implemented) | CUDA `attn_tree` ancestor-masked kernels, `STRATA_TREE_ROWS` default 33 (chain `TMAX` 17), `GpuModel::verify_tree_greedy`/`verify_tree_sampled_target`, `TreeVerifyOutput` contract, native attention + exact per-path fallback, fused CUDA tree conv/DeltaNet scan (`conv_silu_tree`/`solospec_deltanet_tree`) plus exact FP32 per-path fallback, pure-attention KV gather commit, KLSB exact guard, `SoloSpecTree` layout/DraftSource hooks, functional middle-drafter adapters/per-node graft hook, HIP/Vulkan explicit reject; CPU `src/cpu_tree.rs` config/EOS-filtered layout/stats/eligibility/scheduler, `model.rs` CPU tree oracle/commit/self-test, `main.rs` tree flags, `CpuRunner`/`GpuRunner::tree_spec_step`, serve 400 rejection, bench JSON tree fields. Final observed tests: `tree_runtime` 6, `spec_tree` 25, `solospec_runtime` 11, `solospec` 9, bin tree 9, bin spec 28/1 ignored, `--test backend` 20/1 ignored; earlier GPU unit 5, `cpu_tree` 6, `model` 58 recorded in Wave 3b. Final real-model GPU TreeGraft n-gram (`--spec-tree -n 8 --temp 0`): prompt 2.90 tok/s, gen **3.57 tok/s**, capacity 33 rows, output matches greedy prefix. `cargo test --lib klsb` 55/3 ignored; `cpu_moe` 19/2 ignored; `expert_cache` 15; `weights` 17; `check` clean | Remaining: live CLI middle-drafter combination of `--spec-tree` with `--mtp`/`--draft-model` still rejected (adapters/registration exist); tree verification topology dynamic/not graph-captured (draft forward+topK captured); Qwen4Exp-family SoloSpec draft lane not wired; one-pass packed 64-row lane/sparse draft attention designed not implemented; HIP runtime unvalidated; Vulkan host-share unavailable; real-model SoloSpec/PLE-offload/tree-v4 benchmarks not measured |
 | Engram/PLE Wave 3a/3c core: shared helpers, tokenizer compression, DeepSeek host-only fix, diagnostics, MPHF | Implemented (Wave 3a/3c core) | `src/tokenizer.rs:62-166,300-332`, `src/deepseek/engram.rs`, `src/deepseek/engram_mphf.rs`, `src/deepseek/forward.rs`, `src/hy4/forward.rs`, `tests/engram_deepseek.rs`, `tests/engram_hy4.rs` | Reported tests: tokenizer 5 / deepseek 35 / hy4 2 / engram_deepseek 1 / deepseek_synthetic 1 / hy4_forward 2 (not re-run here). Default colliding multi-head hash preserved; [ENGRAM.md](ENGRAM.md) |
 | Engram-Nine experimental MPHF hot tier | Implemented, experimental/off by default | `src/deepseek/engram_mphf.rs`, opt-in `STRATA_ENGRAM_MPHF`; 7 unit tests present | Findings: no consistent validation-loss benefit, ~11-12% throughput cost |
-| Qwen4Exp PLE host integration | In progress | `src/model.rs` PLE row cache (`ple_cache`, `STRATA_PLE_CACHE_MB`, `STRATA_PLE_PREFETCH`), token compression map, diagnostics, MPHF flag validation and shared-helper wiring actively landing | Existing PLE path remains the baseline until full host integration is wired/verified; weights `read_many` and direct-batch PLE read wiring are part of the in-progress work |
-| Wave 3a-gpu PLE offload (pinned host cache, GPU input slots, prewarm/prefetch, KLSB row cache) | Completed (Wave 3a-gpu) | `src/backend.rs` (`PinnedHost`, `PleOffload`, `PLE_OFFLOAD_SLOTS`, `copy_pinned_to_slot`, `Backend::ple_offload`); `src/cuda/mod.rs` (`PleOffloadCuda`: `cuMemHostAlloc` `DEVICEMAP\|PORTABLE`, side stream/events/fencing/cleanup); `src/gpu_model.rs` (`PleGpu` fixed decode slots, parity-keyed graphs, fixed double prefill slots with overlapped copy/waits, candidate/tree prefetch wired into MTP/DFlash/external/ngram/hybrid/TreeGraft, `STRATA_PLE_GPU_OFFLOAD=0` legacy fallback); `src/model.rs` (`model::ple_pin` bounded LRU pinned exact f32 bits + migration/stats, KLSB v2/v4 exact row cache via `reconstruct_row_f32`, prewarm profile text `row_id [count]`); `src/main.rs` (`--ple-pin-mb`, `--ple-prewarm`, `--ple-prefetch`, env `STRATA_PLE_PIN_MB`/`STRATA_PLE_PREWARM`/`STRATA_PLE_STATS`) | Reported tests: `model` 62 pass / 2 ignored, `prefill` 14, CUDA `ple_offload_cuda_pinned_and_slot_event_ordering`, `kernel_names` 606/582, CLI parse 1. Limitations: no direct GPU gather kernel from pinned/UVA yet (staged side-stream htod to fixed slots via `copy_pinned_to_slot` hook), pinned budget defaults to 0 (off), HIP/Vulkan use the legacy path, no real Qwen4 benchmark yet; [ENGRAM.md](ENGRAM.md) |
-| SoloSpec integration | Survey complete; native core implemented; tree/layout hooks landed; runtime draft-lane integration in progress | `src/solospec.rs`, `tests/solospec.rs`, `src/cpu_tree.rs` (`validate_solospec_draft_lane`), `src/spec_tree.rs`; core tests reported: solospec 3; [SOLOSPEC.md](SOLOSPEC.md) | Runtime integration now in progress; `--spec-adapter`/`--spec-head` validate artifacts then fail closed; draft-lane LoRA/GPU scorer/head-driven k/carry, MTP/DFlash/DSpark adapters, one-pass packed lane/sparse draft attention, `VerifierCarry`, SoloSpec request-control wiring, benchmarks pending |
-| Verification and real-model benchmarks | Pending / partial docs retrosync | Probe/suite/benchmark matrix in [BENCHMARKS.md](BENCHMARKS.md) and below; pre-change numbers in [KLSB.md](KLSB.md); reported Wave 2a/2b/2c, Wave 2c-GPU-v4, Wave 3a-gpu and Wave 3b test counts above | This sync updated `KLSB.md`, `BENCHMARKS.md`, `IMPLEMENTATION.md` and `README.md`; `USAGE.md`, `ENGRAM.md`, `SOLOSPEC.md` and `KLSB_FORMAT.md` are being edited by other agents. No new probes/benchmarks or full suites were run in this docs sync; real-model post-change benchmarks (incl. Qwen4 PLE and GPU v4) remain pending final integration and SoloSpec runtime work is in progress |
+| Qwen4Exp PLE host integration | Implemented | `src/model.rs` PLE row cache (`ple_cache`, `STRATA_PLE_CACHE_MB`, `STRATA_PLE_PREFETCH`), token compression map, diagnostics, MPHF flag validation and shared-helper wiring; direct-batch PLE reads via `DirectRows::read_rows_with_scratch` | Host integration and exact row cache/prefetch/diagnostics are wired; weights `read_many`/batch PLE reads host side implemented; real-model PLE-offload/pinned benchmark not measured |
+| Wave 3a-gpu/3e PLE offload (pinned host cache, GPU input slots, prewarm/prefetch, KLSB row cache, direct pinned/UVA gather) | Implemented (Wave 3a-gpu + Wave 3e gather) | `src/backend.rs` (`PinnedHost`, `PleOffload`, `PLE_OFFLOAD_SLOTS`, `gather_pinned_to_slot`, `copy_pinned_to_slot`, `Backend::ple_offload`); `src/cuda/mod.rs` (`PleOffloadCuda`: `cuMemHostAlloc` `DEVICEMAP\|PORTABLE`, side stream/events/fencing/cleanup); `src/cuda/kernels.cu` (`ple_gather_rows`); `src/gpu_model.rs` (`PleGpu` fixed decode slots, parity-keyed graphs, fixed double prefill slots with overlapped copy/waits, `upload_decode_ple_gather`, candidate/tree prefetch wired into MTP/DFlash/external/ngram/hybrid/TreeGraft, `STRATA_PLE_GPU_OFFLOAD=0` legacy fallback); `src/model.rs` (`model::ple_pin` bounded LRU pinned exact f32 bits + migration/stats, KLSB v2/v4 exact row cache via `reconstruct_row_f32`, `ple_batch_gather`, prewarm profile text `row_id [count]`); `src/main.rs` (`--ple-pin-mb`, `--ple-prewarm`, `--ple-prefetch`, env `STRATA_PLE_PIN_MB`/`STRATA_PLE_PREWARM`/`STRATA_PLE_STATS`) | Direct pinned/UVA row gather now wired for decode/verify fixed slots (up to 8192 rows/call) with exact row bits, side-stream event ordering and fixed per-slot offset scratch; `copy_pinned_to_slot` uses pinned decode staging. Prefill chunks still use host value staging on the side stream. Earlier tests: `model` 62/2 ignored, `prefill` 14, CUDA `ple_offload_cuda_pinned_and_slot_event_ordering`, `kernel_names` 606/582, CLI parse 1; final observed `--test backend` 20/1 ignored, `check` clean. Pinned budget defaults to 0 (off), HIP/Vulkan use the legacy path, real Qwen4 PLE-offload/pinned benchmark not measured; [ENGRAM.md](ENGRAM.md) |
+| SoloSpec integration | Implemented (native core + Wave 3d/3e two-pass GPU-native runtime; explicit design gaps remain) | `src/solospec.rs`, `tests/solospec.rs`, `tests/solospec_runtime.rs`, `src/cpu_tree.rs` (`validate_solospec_draft_lane`, `build_ngram_tree_layout_with_middle`), `src/spec_tree.rs`, `src/gpu_model.rs` (`solospec_draft_forward_gpu`/`_compact`, `solospec_draft_run`, `GpuLiteTreeScorer`, `register_tree_mtp_candidates`), `src/cuda/kernels.cu` (`solospec_topk_*`, `solospec_lt_*`, `solospec_lora_*`, `conv_silu_tree`, `solospec_deltanet_tree`); final observed tests: lib `solospec` 9, `tests/solospec` 21, `solospec_runtime` 11, `spec_tree` 25, `tree_runtime` 6, bin tree 9, bin spec 28/1 ignored, `check` clean | Non-baked draft-lane LoRA, GPU-native draft forward + fused compact top-K/log-softmax + graph-captured draft subgraph, device LiteTree scorer with CPU fallback, `VerifierCarry`, request-control rejection, functional MTP/DFlash/DSpark/middle adapters and per-node registration/graft hook are wired; NVRTC truncated KLSB test `INFINITY` fixed to `__int_as_float(0x7f800000)` in `solospec_lt_none_qcf` (`klsb` 55/3 ignored). Not wired: Qwen4Exp-family draft lane (PLE/QSA/mHC/HC/Hadamard/sinks/SWA/M-RoPE/routed-expert LoRA), one-pass packed 64-row lane and sparse draft attention (designed only), live CLI combination of `--spec-tree` with `--mtp`/`--draft-model` remains rejected (adapters/registration exist), tree verification topology dynamic/not graph-captured (draft forward+topK captured), HIP runtime unvalidated, Vulkan host-share unavailable, real-model SoloSpec/PLE-offload/tree-v4 benchmarks not measured; [SOLOSPEC.md](SOLOSPEC.md) |
+| Verification and real-model benchmarks | Final sync recorded (labeled conditions; gaps remain) | Final real-model measurements in [KLSB.md](KLSB.md) and [BENCHMARKS.md](BENCHMARKS.md): GPU exact KLSB 3.38 tok/s (`--no-spec`) / 2.90 default auto ngram; lossy Q4 34.05 tok/s; CPU exact n16 1.07 tok/s; long-prompt GPU exact prefill 1.75 tok/s; GPU TreeGraft ngram gen 3.57 tok/s. Final merged-tree test observations in the caveat above and [SPECULATION.md](SPECULATION.md)/[SOLOSPEC.md](SOLOSPEC.md)/[ENGRAM.md](ENGRAM.md). Final smoke fixes: BF16 slot type/stream sync, multi-chunk scan `continue`, NVRTC `INFINITY` replacement | Explicit gaps: real-model SoloSpec draft lane, PLE-offload/pinned and tree-v4 benchmarks not measured; full model test run may be added separately; pre-existing full bin suite `answers_become_the_arguments_of_the_command` fails on this machine because `C:\no\such` exists; HIP runtime unvalidated; Vulkan host-share unavailable; paired probe matrix entries not all run. All docs updated in this final docs-only pass; no source changes or commit |
 
 ## 1. KLSB / Q4 exact performance
 
@@ -91,12 +96,14 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
   - Wave 2c q12h CPU hot-loop parity landed: branchless one-hot `vpblendvb` escape patch, 32-block prefetch over
     Q4/record/index, plain fast path with subnormal-safe fallback, AVX-512 v4 dot, and GPU-ready host helpers; see
     §1.4/§1.5. Cold cache-bypass row tiling/ceiling comparison remains pending.
-- **CPU BF16 cache (Wave 2a)** — **Implemented (Wave 2a, done; tuning/benchmarks pending final integration)**.
+- **CPU BF16 cache (Wave 2a)** — **Implemented (Wave 2a, done; final real-model profile measured)**.
   - On-demand cache of exact BF16 expert matrices keyed by `(q4 ptr, elem_base, len)`, storing unscaled bits,
     second-chance eviction, and a batch cannot evict in-flight weights. Wave 2a lands `CacheStats`, admission/
     probation/pinned-preload bookkeeping, `Matrix::new_pinned`, conservative default budget, deferred admission,
-    bypass counters, direct `u16` cached reconstruct and cache-hit/miss tracking (`src/klsb/experts.rs`). Tuning and
-    real-model benchmarks are still pending.
+    bypass counters, direct `u16` cached reconstruct and cache-hit/miss tracking (`src/klsb/experts.rs`). Final
+    real-model profiling (`STRATA_KLSB_PROF=1`, default auto ngram on GPU exact) showed cache budget 1024 MiB, hits
+    3216 / misses 40479 / preloads 510 / evictions 3588 / deferred 30744 / rejected 6145, fill 4100 matrices
+    (4.10 GB), CPU exact share 81.0% from timers; see [KLSB.md](KLSB.md).
   - Budget default: without a saved routing profile it is **off** (`KLSB_CACHE_DEFAULT_MB = 0`). With a saved routing
     profile and no explicit flag/env, the default is a conservative profile-aware budget
     `min(available_mb / 8, 1024)` MiB, only when at least 4 GiB is available, and never above remaining room after
@@ -111,12 +118,12 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
   - `klsb_prof` reports cache hits/misses/evictions/admissions, admission deferred/rejected, preloads/MiB,
     matrix fills/MiB, bypass rows/calls, resident MiB, pinned matrices/MiB and capacity MiB
     (`src/model.rs:120-197`). `klsb_cache_stats()`/`klsb_cache_stats_reset()` expose the counters.
-  - Reported Wave 2a tests: **7** `src/klsb/experts.rs` / **19** `cpu_moe` / **42** `model` / **10** `cpu_worker`
-    (passing per implementation work; not re-run in this docs sync). Note: transient CUDA WIP KLSB test failures
-    should be re-verified after the active CUDA edits settle.
-  - **Weights `read_many` (in progress)**: `DirectRows` exposes `read_many` / `read_many_contig` with scratch
-    reuse and EOF/overflow/shape validation (`src/weights.rs:898-1190,1946-2074`), wired into PLE direct batch
-    reads (`src/model.rs:2289-2449`); full Qwen4 PLE host integration is still landing.
+  - Earlier Wave 2a tests: **7** `src/klsb/experts.rs` / **19** `cpu_moe` / **42** `model` / **10** `cpu_worker`
+    (implementation pass records). Final merged-tree observed `cpu_moe` **19 pass / 2 ignored**, `expert_cache`
+    **15**, `weights` **17**.
+  - **Weights `read_many` (implemented, host side)**: `DirectRows` exposes `read_many` / `read_many_contig` with
+    scratch reuse and EOF/overflow/shape validation (`src/weights.rs:898-1190,1946-2074`), wired into PLE direct
+    batch reads (`src/model.rs:2289-2449`); see [ENGRAM.md](ENGRAM.md).
   - Memory note: exact BF16 experts are ~6.29 MB each versus ~5.95 MB Q4+sidecar, so a large anonymous cache competes
     with the OS page cache on models that exceed RAM. See [KLSB.md](KLSB.md).
 - **Windows hybrid P-core default + worker affinity/priority** — **Implemented (Wave 2a, done)**.
@@ -183,8 +190,8 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
     (`src/gpu_model/prefill.rs:91-151`).
   - HIP mirrors the exact dispatch (`src/hip/mod.rs:1212-1741`); Vulkan has dedicated shaders/SPIR-V
     (`src/vulkan/shaders/klsb*.comp`, `src/vulkan/mod.rs`) validated on NVIDIA and lavapipe per [KLSB.md](KLSB.md).
-- **Wave 2b GPU follow-up** — **Implemented** (reported tested on RTX 4070 SUPER in an isolated copy; not re-run
-  during this docs sync):
+- **Wave 2b GPU follow-up** — **Implemented** (final smoke fixes and real-model measurements recorded in
+  [KLSB.md](KLSB.md) / [BENCHMARKS.md](BENCHMARKS.md)):
   - **Decoded BF16 CUDA expert slots by default** (`src/expert_cache.rs:611-698`): slots hold the three BF16
     matrices with no per-slot sidecar sections; `STRATA_KLSB_EXPERT_BF16=0` opts out; mixed/subset sidecar layers
     stay compressed.
@@ -222,15 +229,19 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
     separate sidecar record/index mmap, which is not exposed as registerable ranges; supporting it needs a
     sidecar-mapping registration API (`src/expert_cache.rs:719-729`). KLSB logs that the setting is ignored.
   - **Known remaining**: GPU v4 support landed in Wave 2c-GPU-v4 (see §1.4); HIP runtime unvalidated (no ROCm
-    device); Vulkan host-share unavailable; lavapipe ICD not present on the current machine; post-change real-model
-    benchmarks pending final integration.
+    device); Vulkan host-share unavailable; lavapipe ICD not present on the current machine. Final real-model
+    measurements are now recorded: GPU exact KLSB `--no-spec` 3.38 tok/s (2.64 prompt), default auto ngram 2.90
+    tok/s, lossy Q4 34.05 tok/s, long prompt 1.75 tok/s prompt / 2.94 gen; fixed GPU decoded BF16 slot type/stream
+    sync and multi-chunk scan `continue`.
   - Knobs in this area: `STRATA_KLSB_EXPERT_BF16=0`, `STRATA_KLSB_DENSE=0`, `STRATA_KLSB_UPLOAD_CACHE_MB`,
     `STRATA_KLSB_PREFILL_CPU=0`, `STRATA_KLSB_PREFILL_CPU_FRAC`, `STRATA_PF_ADAPT`, `STRATA_KLSB_HOST_SHARE`,
     `STRATA_KLSB_HOST_SHARE_MB`, `STRATA_ADAPT_RATIO`, `STRATA_ADAPT_BIAS`, `STRATA_ADAPT_PREFETCH`;
     `klsb_gpu_prof` reports sidecar upload bytes, mapped-host fallbacks, exact launches/elems and prefill GPU/CPU
     expert counts (`src/backend.rs:8-60`).
-  - Reported tests on RTX 4070 SUPER, isolated copy: **klsb 46 pass / 3 ignored**, **expert_cache 13**,
-    **prefill 13**, **backend 17 pass / 1 ignored**, **gpu_model 23**, **host_share 3** (not re-run here).
+  - Earlier pass tests on RTX 4070 SUPER: **klsb 46 pass / 3 ignored**, **expert_cache 13**, **prefill 13**,
+    **backend 17 pass / 1 ignored**, **gpu_model 23**, **host_share 3**. Final merged-tree observed: **klsb 55
+    pass / 3 ignored**, **expert_cache 15**, **--test backend 20 pass / 1 ignored**, **weights 17**, `cargo check
+    --lib --bin rustingstrata` clean.
 
 ### 1.4 KLSB v4 and core format work
 
@@ -280,12 +291,13 @@ GPU v4 status are also in [KLSB.md](KLSB.md).
     and an AVX-512 v4 dot (runtime-gated, bit-parity with AVX2/scalar; AVX-512 has the existing NaN-payload caveat).
   - **GPU-ready v4 host helpers**: `validated_block_range*` (including `validated_block_range_q4`), spans/record
     geometry helpers, and rebased `u32`/`u64` index emission (`Some(4)` accepted for v4, `u64` for v2); validation
-    rejects malformed framing/ranges with context before any device copy. These are host-side preparation; device
-    kernels are not yet v4 consumers.
+    rejects malformed framing/ranges with context before any device copy. These are host-side preparation; at that
+    stage device kernels were not yet v4 consumers (later completed in Wave 2c-GPU-v4 below).
   - **Exact compact pool (`--compact-pool`, v4 flag bit1)**: optional lossless escape-pool compression in
     `klsb_tool build`/`convert` and all CPU decoders/verifier/info paths; default v4 stays raw. Measured real
     slice: pool -24.0%, q0 records -7.4%, sidecar 145,768 vs 157,216 (raw v4) vs 181,832 (v2); tool/Python/C
-    byte parity and `verify` reported 0 mismatches. Reported tests: `klsb` 60 pass / 3 ignored.
+    byte parity and `verify` reported 0 mismatches. Earlier test record: `klsb` 60 pass / 3 ignored; final merged-tree
+  `klsb` 55 pass / 3 ignored.
 - **Wave 2c-GPU-v4 (completed)**:
   - **CUDA/HIP kernels**: v4 q0-aware compact records, explicit-bitmap records, raw and compact escape pools, and
     per-tensor `u32`/`u64` index widths across `klsb_unpack`, `klsb_matvec`, `klsb_moe_gemv`, `klsb_gemv_rows`,
@@ -297,9 +309,10 @@ GPU v4 status are also in [KLSB.md](KLSB.md).
   - **Host upload validation**: uploads use `validated_block_range_with(Some(q4))` with the q0 sentinel and native
     index width before device copy (`src/expert_cache.rs`, `src/gpu_model/host_share.rs`, `src/gpu_model/prefill.rs`);
     unaligned dense v4 q0 uploads carry a block-aligned Q4_0 auxiliary buffer.
-  - **Reported tests** (RTX 4070 SUPER, isolated copy; not re-run in this docs sync): `backend` **20 pass / 1 ignored**
-    (CUDA + Vulkan, including `spirv_is_fresh`), `klsb` **54 pass / 3 ignored**, `expert_cache` **14**,
-    `prefill` **14**.
+  - **Earlier tests** (RTX 4070 SUPER): `backend` **20 pass / 1 ignored** (CUDA + Vulkan, including
+    `spirv_is_fresh`), `klsb` **54 pass / 3 ignored**, `expert_cache` **14**, `prefill` **14**. Final merged-tree
+    observed: `backend` **20 pass / 1 ignored**, `klsb` **55 pass / 3 ignored**, `expert_cache` **15**, `weights`
+    **17**, `check` clean.
   - **Limitations**: HIP runtime is unvalidated (no ROCm device on the development machine); KLSB host-share is
     unavailable on Vulkan; the lavapipe ICD is not present on the current machine (earlier lavapipe validation is
     historical); `STRATA_MAP_EXPERTS` still needs a sidecar-mapping registration API.
@@ -314,9 +327,9 @@ tree.
 | CPU hot-loop parity (full q12h parity) | Implemented (CPU Wave 2c) | Branchless one-hot `vpblendvb` escape patch, 32-block prefetch over Q4/record/index, plain fast path with subnormal-safe fallback, AVX-512 v4 dot, GPU-ready v4 host helpers (`validated_block_range*`, spans/record geometry, rebased u32/u64 index), exact `--compact-pool` (`src/klsb.rs`, `src/bin/klsb_tool.rs`); reported `klsb` 60 pass / 3 ignored |
 | Remove safe-masking fast path | Implemented as plain fast path + safe fallback | Row/block-level plain precondition (`pool_plain_ok_avx2`, `block_dot_plain_ok_avx2`) skips per-group safe masking for ordinary values, while tiny/subnormal/zero-scale/NaN paths keep `accum8_safe_avx2`/`group_needs_safe_avx2` for bit-exact behavior |
 | Default routing-profile preload / CPU BF16 cache | Implemented (Wave 2a, done) | Profile-aware default cache `min(RAM/8, 1 GiB)`/preload/pinning/deferred admission/stats in `src/main.rs:51-116,1155-1185,1292,1372` and `src/klsb/experts.rs`; `klsb_preload_profile` in `src/model.rs:194-200`; opt out with `STRATA_KLSB_PRELOAD=0` or cache `0`; older `expert_cache.rs` preload path still present |
-| Speculative verify tuning | In progress (linear done; tree runtime implemented) | CPU speculative verify and batched verify are wired in `src/model.rs` / `src/main.rs`; auto `ngram-mod` in exact KLSB and multi-position CUDA verify reuse implemented; TreeGraft tree runtime/CLI wiring implemented (see [SPECULATION.md](SPECULATION.md)); real-model tuning/benchmarks pending |
+| Speculative verify tuning | Implemented (linear + tree runtime; final measured on novel prompt) | CPU speculative verify and batched verify are wired in `src/model.rs` / `src/main.rs`; auto `ngram-mod` in exact KLSB and multi-position CUDA verify reuse implemented; TreeGraft tree runtime/CLI wiring implemented and final GPU TreeGraft n-gram measured (gen 3.57 tok/s, prompt 2.90 tok/s, 33 rows). Final caveat: default auto `ngram-mod` was slower than `--no-spec` on the novel prompt (2.90 vs 3.38 tok/s GPU exact); recommend `--no-spec`/tuning for novel prompts. See [SPECULATION.md](SPECULATION.md) |
 | KLSB gate+up pair | Implemented (CPU/CUDA pair paths) | CPU grouped/pair helper `src/cpu_moe.rs:4698`; CUDA `klsb_bf16_pair` for `gemvq2`/`gemvq2_silu` (`src/cuda/kernels.cu:9150-9205`) |
-| Exact ceiling analysis / reference comparison | Pending | Pre-change measurements and reference-order parity recorded in [KLSB.md](KLSB.md) and [KLSB_FORMAT.md](KLSB_FORMAT.md); fresh real-model post-change probes are pending final integration (GPU v4 is completed) and listed in [BENCHMARKS.md](BENCHMARKS.md) and the verification plan below |
+| Exact ceiling analysis / reference comparison | Partial / final measurements recorded | Pre-change measurements and reference-order parity in [KLSB.md](KLSB.md) and [KLSB_FORMAT.md](KLSB_FORMAT.md); final post-change real-model runs recorded in [KLSB.md](KLSB.md) / [BENCHMARKS.md](BENCHMARKS.md) (GPU exact 3.38, default auto ngram 2.90, lossy Q4 34.05, CPU exact n16 1.07, long prompt 1.75 tok/s, GPU TreeGraft ngram gen 3.57). Paired probes (chunk sweep, host-share, PLE-offload/tree-v4) and full ceiling comparison remain unmeasured |
 
 Exactness invariants for all KLSB items:
 
@@ -357,13 +370,15 @@ Detailed module/API status is in [SPECULATION.md](SPECULATION.md). Summary:
     uncommitted bonus, and KV/Delta/conv/pos state is committed to the accepted path; rejected sibling branches
     are not rolled back individually (state commit is prefix/path replay or pure-attention KV gather).
   - Native attention path plus exact per-path fallback for mHC/Hadamard/PLE/QSA/LoRA/host-KV (and unsupported
-    attention gates/windows); Delta/conv use DFS branch-state stacks with exact FP32 kernels and path-replay commit
-    (a fused CUDA tree-scan kernel remains a future optimization); pure attention commits via KV gather.
+    attention gates/windows); Delta/conv branch-state exact FP32 path replay plus fused one-launch CUDA tree scan
+    (`conv_silu_tree`/`solospec_deltanet_tree`, bit-exact branched-tree test); pure attention commits via KV gather.
   - KLSB exact tree guard (refuses lossy verifier rows when a sidecar is attached without exact coverage, or Q4_0
     without sidecar); `SoloSpecTree` layout/`DraftSource` hooks; HIP and Vulkan explicitly reject tree verification
     (`supports_tree_verification=false`, `tree_verify_rows=0`).
-  - Reported Wave 3b tests: `tree_runtime` **6**, GPU tree unit tests **5**, `spec_tree` **25**, `ops` **12**,
-    `solospec` **3**.
+  - Earlier Wave 3b tests: `tree_runtime` **6**, GPU tree unit tests **5**, `spec_tree` **25**, `ops` **12**,
+    `solospec` **3**. Final merged-tree observed: `tree_runtime` 6, `spec_tree` 25, `solospec` 9,
+    `solospec_runtime` 11, tests/solospec 21, bin tree 9, bin spec 28 pass / 1 ignored, `--test backend` 20 pass /
+    1 ignored, `check` clean.
 - **Implemented CPU/CLI tree runtime** (`src/cpu_tree.rs`, `src/model.rs`, `src/main.rs`):
   - `src/cpu_tree.rs`: `TreeRuntimeConfig` resolution/validation, root-inclusive layout builder, EOS-filtered draft
     layout, `TreeStats`, request eligibility, SoloSpec draft-lane validation/fail-closed, scheduler weights loader.
@@ -375,10 +390,18 @@ Detailed module/API status is in [SPECULATION.md](SPECULATION.md). Summary:
     `GpuRunner` Deref with `tree_spec_step`, deterministic sampler seed, tree precedence over linear speculation,
     capacity/budget clamping, duplicate-root prevention, GPU reply-trimming disabled in tree mode, structured serve
     `400` rejection for ineligible requests, bench JSON tree fields; HIP/Vulkan/SoloSpec draft-lane fail closed.
-  - Reported tests: `cpu_tree` **6**, bin tree **9**, bin spec **26**, `model` **58**.
-- **Remaining**: MTP/DFlash/DSpark adapters; SoloSpec draft-lane LoRA/GPU scorer/head-driven k/carry, `VerifierCarry`
-  integration, one-pass packed lane/sparse draft attention; fused CUDA tree scan; end-to-end distribution tests and
-  real-model benchmarks.
+  - Earlier tests: `cpu_tree` **6**, bin tree **9**, bin spec **26**, `model` **58**; final observed bin tree 9,
+    bin spec 28 pass / 1 ignored.
+- **Final additions (Wave 3d/3e)**: functional MTP/DFlash/DSpark/middle adapters and per-node registration/graft
+  helpers; GPU-native two-pass SoloSpec draft forward + fused compact top-K/log-softmax + graph-captured draft
+  subgraph + device LiteTree scorer with CPU fallback; verifier carry and request-control rejection; fused CUDA tree
+  conv/DeltaNet scan (implemented and wired); direct pinned/UVA PLE gather; GPU TreeGraft n-gram real-model
+  measurement (gen **3.57 tok/s**, prompt 2.90 tok/s, 33 rows, output matches greedy prefix).
+- **Remaining**: live CLI combination of `--spec-tree` with `--mtp`/`--mtp-model`/`--draft-model` still rejected
+  (adapters/registration exist); live model-side DFlash/DSpark block capture and per-node hidden maintenance;
+  Qwen4Exp-family SoloSpec draft lane not wired; one-pass packed 64-row lane/sparse draft attention designed but not
+  implemented; tree verification topology dynamic/not graph-captured (draft forward+topK captured); HIP runtime
+  unvalidated; Vulkan host-share unavailable; real-model SoloSpec/PLE-offload/tree-v4 benchmarks not measured.
 - **N/A**: offline value-system training (no training stack; scheduler weights are loaded from external JSON), DP and
   multi-GPU scheduler work.
 - Note: existing runtime speculation (ngram-mod default in KLSB mode, MTP/DFlash) uses linear draft/verify paths;
@@ -398,10 +421,10 @@ Detailed status, gaps, API and invariants are in [ENGRAM.md](ENGRAM.md). Summary
   membership + fail-safe cold fallback (default colliding multi-head hash preserved; opt-in `STRATA_ENGRAM_MPHF`,
   default off). Findings cited in `src/deepseek/engram_mphf.rs`: no consistent validation loss benefit, collisions may
   act as implicit regularization, ~11-12% throughput cost.
-- **In progress**: Qwen4Exp PLE host integration for shared helpers/token compression/row cache/prefetch/diagnostics
+- **Implemented**: Qwen4Exp PLE host integration for shared helpers/token compression/row cache/prefetch/diagnostics
   and MPHF flag (`src/model.rs` has `ple_cache`/`STRATA_PLE_CACHE_MB`/`STRATA_PLE_PREFETCH`, token map and
-  diagnostics wiring landing); weights `DirectRows::read_many` batch reads are also in progress. Existing `model.rs`
-  PLE path remains the baseline until wiring/testing completes.
+  diagnostics wiring); weights `DirectRows::read_many`/batch PLE reads are implemented on the host side. See
+  [ENGRAM.md](ENGRAM.md).
 - **Completed Wave 3a-gpu PLE offload**:
   - **Backend hooks**: `src/backend.rs` defines `PinnedHost` (host-side pinned allocation abstraction) and `PleOffload`
     (pinned host alloc, `copy_pinned_to_slot`, `copy_host_to_slot`, event wait/mark slots, `PLE_OFFLOAD_SLOTS = 4`,
@@ -425,19 +448,25 @@ Detailed status, gaps, API and invariants are in [ENGRAM.md](ENGRAM.md). Summary
     (`Model::prewarm_ple_profile`). Candidate/tree PLE prefetch (`prefetch_ple_candidates`,
     `prefetch_ple_sequence_candidates`, `prefetch_ple_tree`) is wired into MTP, DFlash, external drafts, ngram,
     hybrid and TreeGraft verify paths; hints are observation-only and never change outputs.
-  - **Reported tests** (implementation work; not re-run in this docs sync): `model` **62 pass / 2 ignored**,
-    `prefill` **14**, CUDA `ple_offload_cuda_pinned_and_slot_event_ordering`, `kernel_names` **606/582**, CLI parse
-    **1**.
-  - **Limitations**: no direct GPU gather kernel from pinned/UVA yet (staged side-stream htod to fixed slots with the
-    `copy_pinned_to_slot` hook); pinned budget defaults to 0 (off); HIP and Vulkan remain on the legacy path; no real
-    Qwen4 benchmark yet.
+  - **Wave 3e direct pinned/UVA gather**: `PleOffload::gather_pinned_to_slot` (`src/backend.rs`) + CUDA
+    `ple_gather_rows` (`src/cuda/kernels.cu`) copy exact row bits by device byte offsets from the mapped pinned slab
+    into fixed decode/verify PLE slots on the side stream with fixed per-slot offset scratch and graph-safe event
+    ordering; `Model::ple_batch_gather`/`GpuModel::upload_decode_ple_gather` wire the decode/verify path; pinned
+    `copy_pinned_to_slot` staging is wired for host-computed values. Prefill chunks still use host value staging.
+  - **Earlier tests**: `model` **62 pass / 2 ignored**, `prefill` **14**, CUDA
+    `ple_offload_cuda_pinned_and_slot_event_ordering`, `kernel_names` **606/582**, CLI parse **1**. Final merged-tree
+    observed: `--test backend` 20 pass / 1 ignored, `cargo check --lib --bin rustingstrata` clean; final real-model
+    `klsb` 55 pass / 3 ignored. Full model suite may be added separately.
+  - **Limitations**: gather plan covers decode/verify fixed slots (up to 8192 rows/call); larger prefill chunks still
+    use host value staging; pinned budget defaults to 0 (off); HIP and Vulkan remain on the legacy path; real-model
+    PLE-offload/pinned benchmark not measured.
 - **Queued**: deterministic host index precompute, `preadv`/disk offload, multi-rank speculative PLE prefetch beyond
   the wired candidate/tree hooks.
 - **N/A**: DP/TP sharding, whole-table pinning, training-time experiments.
-- Reported tests: tokenizer 5 / deepseek 35 / hy4 2 / engram_deepseek 1 / deepseek_synthetic 1 / hy4_forward 2
-  (passing per implementation work; not re-run in this docs sync). Module definitions: 8 in `src/deepseek/engram.rs`,
-  7 in `src/deepseek/engram_mphf.rs`, 5 in `src/tokenizer.rs`, integration `tests/engram_deepseek.rs` and
-  `tests/engram_hy4.rs`. Docs retrosync for [ENGRAM.md](ENGRAM.md) is still pending.
+- Earlier recorded tests: tokenizer 5 / deepseek 35 / hy4 2 / engram_deepseek 1 / deepseek_synthetic 1 /
+  hy4_forward 2. Module definitions: 8 in `src/deepseek/engram.rs`, 7 in `src/deepseek/engram_mphf.rs`, 5 in
+  `src/tokenizer.rs`, integration `tests/engram_deepseek.rs` and `tests/engram_hy4.rs`. Final merged-tree check
+  clean; full model test run may be added separately. [ENGRAM.md](ENGRAM.md) is synced in this final pass.
 
 ## 4. SoloSpec
 
@@ -446,26 +475,36 @@ core is **Implemented** in `src/solospec.rs` + `tests/solospec.rs`: PEFT adapter
 loader, GGUF module mapping and optional pinned SHA-256 checks; LiteTree head config/tensor validation; BF16
 embedding shape/hash checks; CPU LiteTree scorer, projection tables and log-softmax; best-first lattice tree builder
 with deterministic tie-break/FP64 cumulative scores/32-node budget; verifier carry and soft-carry embeddings; and
-request-control eligibility validation. Recorded tests: **3** lib + **21** integration pass (per implementation work;
-not re-run in this docs pass).
+request-control eligibility validation. Final merged-tree observed tests: lib `solospec` **9**, `tests/solospec`
+**21**, `solospec_runtime` **11** (core lib had 3 core tests earlier; see [SOLOSPEC.md](SOLOSPEC.md)).
 
 SoloSpec is a nested PyTorch/Triton research and serving patch suite with huge pinned SGLang/FlashInfer/vLLM patches
 (MIT/Apache attribution in upstream `THIRD-PARTY.txt`), model-specific GB200/NVFP4/head constraints, and no linkable
 library boundary; the adaptation is a native Rust/CUDA port, not patch porting. **Implemented tree/layout hooks**:
 `SoloSpecTree` conversion to shared `DraftTree`/`TreeVerificationLayout` and `SoloSpecTreeDraftSource`
 (`src/solospec.rs`), plus CPU/GPU tree runtime, KLSB exact guard, HIP/Vulkan reject and CLI/serve stats above.
-**Runtime integration is now in progress**: `--spec-adapter`/`--spec-head` currently validate via the core loaders then fail closed;
-draft-lane LoRA/GPU scorer/head-driven k/carry are not wired; MTP/DFlash/DSpark adapters are stubs; `VerifierCarry`
-integration, SoloSpec request-control wiring, optional one-pass packed lane/sparse draft attention and benchmarks
-(greedy identity, KLSB exact, sampled distribution, AR vs chain vs tree) remain queued. **N/A**: training/offline
-value training, SGLang/FlashInfer patch porting. Full survey and plan: [SOLOSPEC.md](SOLOSPEC.md).
+**Wave 3d/3e runtime integration is implemented**: non-baked draft-lane LoRA (`--spec-adapter`) and exact BF16
+LiteTree head validation (`--spec-head`), GPU-native two-pass draft forward + fused compact top-K/log-softmax +
+CUDA-graph-captured stable draft subgraph, device `GpuLiteTreeScorer` with CPU fallback, `VerifierCarry` serving
+wiring, SoloSpec request-control structured rejection, functional MTP/DFlash/DSpark/middle adapters and per-node
+grafting (`build_ngram_tree_layout_with_middle`, live `register_tree_mtp_candidates` hook), fused CUDA tree
+conv/DeltaNet scan, and solo bench/serve stats. Final real-model GPU TreeGraft n-gram measurement: gen **3.57
+tok/s**, prompt 2.90 tok/s, capacity 33 rows, output matches greedy prefix. Explicit gaps: Qwen4Exp-family SoloSpec
+draft lane (PLE/QSA/mHC/HC/Hadamard/sinks/SWA/M-RoPE/routed-expert LoRA) not wired and fails closed; one-pass packed
+64-row lane/sparse draft attention designed but not implemented; live CLI still rejects `--spec-tree` with
+`--mtp`/`--draft-model`; tree verification topology dynamic/not graph-captured (draft forward+topK captured); HIP
+runtime unvalidated; Vulkan host-share unavailable; real-model SoloSpec/PLE-offload/tree-v4 benchmarks not measured.
+**N/A**: training/offline value training, SGLang/FlashInfer patch porting. Full survey and plan:
+[SOLOSPEC.md](SOLOSPEC.md).
 
 ## 5. Verification and measurement plan
 
-No new probes, full suites or benchmarks were run in this documentation sync; recorded test counts elsewhere in this
-tracker are quoted from the completed implementation work. Record actual commands, dates, build flags
-(`RUSTFLAGS="-C target-cpu=native"` for release CPU work), device, model files and results before promoting any item
-to a verified release claim.
+This final documentation sync ran no new probes, full suites or benchmarks; it records the final measurements and
+final merged-tree test observations from integration verification, with earlier implementation-pass results labeled
+as such. Record actual commands, dates, build flags (`RUSTFLAGS="-C target-cpu=native"` for release CPU work),
+device, model files and results before promoting any item to a verified release claim. Remaining gaps: full model
+test run may be added separately; real-model SoloSpec draft lane, PLE-offload/pinned and tree-v4 benchmarks not
+measured; paired probe matrix entries not all run; HIP runtime unvalidated; Vulkan host-share unavailable.
 
 ### 5.1 Probe matrix
 
@@ -481,28 +520,36 @@ to a verified release claim.
 
 ### 5.2 Synthetic test suites
 
-All commands below are targets to run from `RustingStrata/`. No suites were re-run by this docs sync; counts marked
-"reported" come from the implementation work with the context given. Avoid unfiltered `cargo test --lib`
-(pre-existing GPU/NVRTC tests are slow).
+All commands below are targets to run from `RustingStrata/`. Final merged-tree observed filtered results:
+`klsb` 55 pass / 3 ignored; `cpu_moe` 19 pass / 2 ignored; `expert_cache` 15; `spec_tree` 25; `solospec` 9;
+`--test backend` 20 pass / 1 ignored (CUDA + Vulkan incl. `spirv_is_fresh`); `tree_runtime` 6; `solospec_runtime`
+11; `tests/solospec` 21; bin `tree` 9; bin `spec` 28 pass / 1 ignored; `weights` 17; `cargo check --lib --bin
+rustingstrata` clean. Counts marked earlier below are implementation-pass records. A full model test run may be
+added separately; the pre-existing full bin suite has an unrelated environment-specific
+`answers_become_the_arguments_of_the_command` failure because `C:\no\such` exists on this machine. Avoid unfiltered
+`cargo test --lib` (pre-existing GPU/NVRTC tests are slow).
 
 - **KLSB v4 / CPU exact**:
   - `cargo test --lib klsb` (format, v2/v4 decode, exact dot, fused CPU kernels, v4 round-trip/validation)
   - `cargo test --lib cpu_moe::tests` (exact CPU MoE wrappers, mixed sidecar paths, fused dispatch)
   - `cargo test --lib expert_cache` (slot layout, preload/upload validation, sidecar capacity checks)
   - `cargo test --lib model::tests::klsb` (dense/matmul/verify exactness, prefetch/worker checks)
-- **Wave 2c-GPU-v4 / Wave 3a-gpu** (reported per implementation work; not re-run in this docs sync):
-  Wave 2c-GPU-v4: `backend` 20 pass / 1 ignored (CUDA + Vulkan incl. `spirv_is_fresh`), `klsb` 54 pass / 3 ignored,
-  `expert_cache` 14, `prefill` 14. Wave 3a-gpu: `model` 62 pass / 2 ignored, `prefill` 14, CUDA
-  `ple_offload_cuda_pinned_and_slot_event_ordering`, `kernel_names` 606/582, CLI parse 1.
+- **Wave 2c-GPU-v4 / Wave 3a-gpu**: earlier Wave 2c-GPU-v4 results were `backend` 20 pass / 1 ignored (CUDA +
+  Vulkan incl. `spirv_is_fresh`), `klsb` 54 pass / 3 ignored, `expert_cache` 14, `prefill` 14; earlier Wave 3a-gpu
+  results were `model` 62 pass / 2 ignored, `prefill` 14, CUDA
+  `ple_offload_cuda_pinned_and_slot_event_ordering`, `kernel_names` 606/582, CLI parse 1. Final merged-tree:
+  `backend` 20 pass / 1 ignored, `klsb` 55 pass / 3 ignored, `expert_cache` 15, `weights` 17, `check` clean.
   Limitations: HIP runtime unvalidated (no ROCm device), Vulkan host-share unavailable, lavapipe ICD not present;
-  no direct GPU gather kernel from pinned/UVA yet (staged side-stream htod to fixed slots), pinned budget default 0,
-  HIP/Vulkan PLE offload legacy, no real Qwen4 PLE benchmark yet.
-- **CUDA exact / Wave 2b**: reported on RTX 4070 SUPER in an isolated copy (not re-run in this docs sync):
-  `klsb` 46 pass / 3 ignored, `expert_cache` 13, `prefill` 13, `backend` 17 pass / 1 ignored, `gpu_model` 23,
-  `host_share` 3. Commands include `cargo test --lib klsb`, `cargo test --lib expert_cache`,
-  `cargo test --lib gpu_model::prefill::tests`, `cargo test --lib gpu_model::host_share::tests`,
-  `cargo test --test backend`; `cargo test --lib cuda::tests::klsb` covers unpack/decoded BF16, `klsb_bf16`, pair,
-  MoE verify reuse, fused down+combine/host GEMV and grouped prefill (synthetic fixtures; requires CUDA/NVRTC).
+  direct pinned/UVA gather now implemented for decode/verify slots, prefill chunks still host staging, pinned
+  budget default 0, HIP/Vulkan PLE offload legacy, no real Qwen4 PLE-offload/pinned benchmark yet.
+- **CUDA exact / Wave 2b**: earlier pass on RTX 4070 SUPER: `klsb` 46 pass / 3 ignored, `expert_cache` 13,
+  `prefill` 13, `backend` 17 pass / 1 ignored, `gpu_model` 23, `host_share` 3. Final merged-tree observed `klsb`
+  55 pass / 3 ignored, `expert_cache` 15, `backend` 20 pass / 1 ignored. Commands include `cargo test --lib klsb`,
+  `cargo test --lib expert_cache`, `cargo test --lib gpu_model::prefill::tests`,
+  `cargo test --lib gpu_model::host_share::tests`, `cargo test --test backend`; `cargo test --lib cuda::tests::klsb`
+  covers unpack/decoded BF16, `klsb_bf16`, pair, MoE verify reuse, fused down+combine/host GEMV and grouped prefill
+  (synthetic fixtures; requires CUDA/NVRTC). Final smoke fixes: decoded BF16 slot type + stream sync; multi-chunk
+  scan `continue`.
 - **HIP exact**: `cargo test --lib hip::tests::klsb` (`klsb_host_side_rebases_records_and_index`,
   `klsb_attach_and_exact_dispatch_match_cpu`, `klsb_grouped_exact_prefill_matches_cpu`; needs a ROCm device).
 - **Vulkan exact**: see [KLSB.md](KLSB.md): `cargo test --test backend spirv_is_fresh`,
@@ -514,15 +561,12 @@ All commands below are targets to run from `RustingStrata/`. No suites were re-r
   `cargo test --lib deepseek::engram`, `cargo test --lib deepseek::engram_mphf`,
   `cargo test --test engram_deepseek --test engram_hy4` (diagnostics observation-only, DeepSeek host-only table,
   bit-identical Hy4 logits).
-- **TreeGraft / tree runtime**: `cargo test --lib spec_tree` (reported 25), `cargo test --lib ops` (reported 12),
-  `cargo test --lib cpu_tree` (reported 6), `cargo test --test tree_runtime` (reported 6; CUDA parity, skips without
-  a device), `cargo test --lib gpu_model::tests::tree` (reported 5 GPU unit tests), plus bin tree/spec and `model`
-  filtered suites reported at 9/26/58.
-- **SoloSpec**: `cargo test --lib solospec` (reported 3) and `cargo test --test solospec` (reported 21).
-- **Wave 2a CPU cache/affinity (done)**: `cargo test --lib experts` (reported 7), `cargo test --lib cpu_moe`
-  (reported 19), `cargo test --lib model` (reported 42), `cargo test --lib cpu_worker` (reported 10). Re-verify
-  CUDA-filtered KLSB tests after the transient CUDA WIP settles. Wave 2b GPU results are listed in the CUDA
-  exact / Wave 2b bullet above.
+- **TreeGraft / tree runtime**: final observed `cargo test --lib spec_tree` 25, `cargo test --test tree_runtime`
+  6, bin tree 9, bin spec 28 pass / 1 ignored; earlier pass `ops` 12, `cpu_tree` 6, GPU tree unit 5, `model` 58.
+- **SoloSpec**: final observed `cargo test --lib solospec` 9, `cargo test --test solospec` 21, `cargo test
+  --test solospec_runtime` 11.
+- **Wave 2a CPU cache/affinity (done)**: earlier `experts` 7, `cpu_moe` 19, `model` 42, `cpu_worker` 10; final
+  observed `cpu_moe` 19 pass / 2 ignored, `expert_cache` 15, `weights` 17.
 
 ### 5.3 Real-model benchmarks and probes
 
@@ -540,20 +584,40 @@ Use the tools already in `tools/` and existing docs:
     DeepSeek/Hy4 synthetic and real prompts with `STRATA_ENGRAM_DIAG` on/off (diagnostics must be observation-only).
   - Type-perf probes: `dense0`, `cache12g`, `preload`, `threads8`, `kprof` as in §5.1; keep profiles/caches identical
     per pair and report actual generated token counts as well as tok/s.
-- Prior pre-change measurements are in [KLSB.md](KLSB.md) (GPU exact 2.05 tok/s, CPU exact 1.10 tok/s, GPU lossy Q4
-  baseline 27.35 tok/s on the 4070 SUPER survey; grouped prefill CPU-miss counters) and [BENCHMARKS.md](BENCHMARKS.md).
-  Those are historical pre-change evidence, not results from this pass; real-model post-change (Wave 2a/2b + v4 +
-  Wave 3a-gpu PLE) benchmarks are pending final integration. The tuning/probe matrix (including PLE flags/env probes)
-  is in [BENCHMARKS.md](BENCHMARKS.md).
+- Final post-change real-model measurements are recorded in [KLSB.md](KLSB.md) and [BENCHMARKS.md](BENCHMARKS.md):
+  RTX 4070 SUPER 12 GB, i7-12700KF, 32 GB RAM, native release `RUSTFLAGS="-C target-cpu=native"`,
+  `Qwen4-35B-A3B-Q4_0.gguf` (31.3 GB) + `Qwen4-35B-A3B-engram.v2.klsb` (73.8 GB), greedy `--temp 0`:
+  - GPU exact KLSB `--no-spec` n64: prompt 5 tok 2.64 tok/s, gen **3.38 tok/s**; 880 experts/5280 MB, hit 59.2%
+    (9008 misses), 75 swaps, CPU experts 83.0%.
+  - Same default auto ngram-mod: prompt 8.39 tok/s, gen **2.90 tok/s** (slower on this novel prompt); 720
+    experts/4320 MB, hit 56.9% (9512 misses), 80 swaps, expert CPU 84.2%; CPU exact profile (wall 22680.6 ms, busy
+    19097.7 ms, wait 3582.9 ms, exact share 81.0%, budget 1024 MiB, hits 3216/misses 40479/preloads 510/evictions
+    3588/deferred 30744/rejected 6145, fill 4100 matrices/4.10 GB, dot 18380.9 ms, reconstruct 77899.4 ms, fill
+    5275.8 ms), sidecar upload 6.504 GB. Output matched `--no-spec` through char 123 then diverged at a near tie
+    (batched verify caveat). Default corresponds to q12h-derived default; recommend `--no-spec`/tuning for novel
+    prompts.
+  - GPU lossy Q4 (no `--klsb`) greedy 64: prompt 24.53 tok/s, gen **34.05 tok/s**, hit 96.9% (691 misses), CPU
+    experts 51.4% (earlier 27.35 tok/s; variance/warm cache noted). Exact-vs-lossy gap ~10x (was 13.3x at baseline
+    2.05 vs 27.35); CPU exact fallback dominates (~83-84% time).
+  - CPU exact KLSB `--no-spec` n16: prompt 5 tok 0.53 tok/s, gen **1.07 tok/s** (cold-ish sample; earlier 1.10).
+  - Long prompt GPU exact KLSB `--no-spec` (32-token sky prompt, n4): prompt 32 tok **1.75 tok/s** (was 1.37, ~+28%),
+    gen 2.94 tok/s; sidecar upload 10.58 GB (was 16.38 GB); prefill GPU layers 40/experts 2825/missed 832, CPU
+    layers 40/experts 1463.
+  - GPU TreeGraft ngram `--spec-tree -n 8 --temp 0`: prompt 2.90 tok/s, gen **3.57 tok/s**, capacity 33 rows,
+    output matches greedy prefix; native/per-path fallback logged.
+- Historical pre-change measurements (GPU exact 2.05, CPU exact 1.10, lossy 27.35 tok/s) remain in
+  [KLSB.md](KLSB.md) as historical evidence. Real-model SoloSpec draft lane, PLE-offload/pinned and tree-v4
+  benchmarks were not measured. The tuning/probe matrix (including PLE flags/env probes) is in
+  [BENCHMARKS.md](BENCHMARKS.md).
 
 ### 5.4 Stray commit / worktree audit
 
 - Commit `f776986` (`WIPcommit`) mixes KLSB/CPU/CUDA/expert-cache work with docs updates and should be audited and
   split before release claims. Verify each file belongs with the intended change set.
 - Working tree currently has additional uncommitted source/doc edits and untracked new files (`spec_tree`,
-  `solospec`, `engram`, tests and new docs). Do not assume the current tree equals `f776986`. Do not commit from this
-  documentation task.
-- `USAGE.md`, `ENGRAM.md` and `KLSB_FORMAT.md` are being edited by other agents; this sync did not touch them.
-  This sync updated `KLSB.md` (q12h parity, compact-pool measurements, v4/GPU-v4 status), `BENCHMARKS.md`
-  (compact-pool probe and pending-benchmark status), `IMPLEMENTATION.md`, `SPECULATION.md`, `SOLOSPEC.md` and the
-  `README.md` links, and cross-links them.
+  `solospec`, `engram`, `tests/solospec_runtime.rs`, tests and new docs). Do not assume the current tree equals
+  `f776986`. Nothing was committed or changed in source by this documentation task.
+- Final docs-only sync updated `KLSB.md`, `BENCHMARKS.md`, `IMPLEMENTATION.md`, `SPECULATION.md`, `ENGRAM.md`,
+  `SOLOSPEC.md`, `USAGE.md` and `README.md`, and cross-linked final measurements, final merged-tree tests and the
+  explicit remaining gaps. `KLSB_FORMAT.md` was not changed in this pass. Pre-existing full bin suite failure
+  `answers_become_the_arguments_of_the_command` is environment-specific (`C:\no\such` exists on this machine).

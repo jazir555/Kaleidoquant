@@ -242,6 +242,8 @@ struct PleGpu {
     pf_slots: Vec<Buf>,
     pf_active: usize,
     pf_next: usize,
+    /// Page-locked host staging for the decode/verify PLE value upload (`PleOffload::copy_pinned_to_slot` hook).
+    stage: Option<Box<dyn crate::backend::PinnedHost>>,
 }
 
 /// Event slot ids in `PleOffload`: decode double buffer uses 0..2, prefill chunks use 2..4.
@@ -842,6 +844,7 @@ struct TreeRun {
     base_logical: usize,
     row_depths: Vec<u32>,
     depths_addr: u64,
+    order_addr: u64,
     masks_addr: u64,
     /// Preorder traversal of layout rows (parent before child) for branch-state conv/DeltaNet scans.
     dfs_order: Vec<usize>,
@@ -850,6 +853,47 @@ struct TreeRun {
     s_stack: Option<Buf>,
     s_work: Option<Buf>,
     _meta: Vec<Buf>,
+}
+
+/// Persistent scratch for GPU-native SoloSpec draft-block forwards (allocated once outside any graph capture and
+/// reused across draft calls; tree verification keeps its own per-call scratch).
+#[derive(Clone)]
+struct DraftScratch {
+    slots: usize,
+    conv_bytes: usize,
+    s_bytes: usize,
+    depths: Buf,
+    order: Buf,
+    masks: Buf,
+    eos: Buf,
+    topk_part: Buf,
+    topk_ids: Buf,
+    topk_lp: Buf,
+    topk_lse: Buf,
+    conv_stack: Option<Buf>,
+    conv_work: Option<Buf>,
+    s_stack: Option<Buf>,
+    s_work: Option<Buf>,
+}
+
+/// One uploaded SoloSpec draft-lane LoRA factor (`A`: rank x in_dim, `B`: out_dim x rank, FP32 device buffers).
+#[derive(Clone)]
+pub(crate) struct DraftLoraDevFactor {
+    pub layer: usize,
+    pub module: String,
+    pub rank: usize,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub scale: f32,
+    pub a: Buf,
+    pub b: Buf,
+}
+
+/// GPU-resident SoloSpec draft-lane LoRA adapter. Uploaded once from the bound [`crate::solospec::DraftLora`] and
+/// read only by the draft forward (`GpuModel::solospec_draft_forward_gpu`); the verifier never sees these buffers.
+#[derive(Clone)]
+pub struct DraftLoraGpu {
+    pub(crate) factors: Vec<DraftLoraDevFactor>,
 }
 
 /// Result of one GPU/CPU tree verification step (native tree forward or exact per-path fallback).
@@ -913,8 +957,14 @@ pub struct GpuModel<'a> {
     row_cap: usize,
     /// Active native tree verification forward metadata (None outside `tree_forward`).
     tree_run: std::cell::RefCell<Option<TreeRun>>,
+    /// Active SoloSpec draft-lane LoRA factors during `solospec_draft_forward_gpu` (cloned Arc per layer).
+    draft_lora_run: std::cell::RefCell<Option<std::sync::Arc<DraftLoraGpu>>>,
+    /// Persistent scratch for GPU-native SoloSpec draft-block forwards (None until first use).
+    draft_scratch: Option<DraftScratch>,
     /// Test hook: force the exact per-path fallback even when the native tree forward is supported.
     tree_force_fallback: std::cell::Cell<bool>,
+    /// Test hook: run the SoloSpec draft forward uncaptured (parity check against CUDA graph replay).
+    draft_force_uncaptured: std::cell::Cell<bool>,
     x: Buf,
     worker: Option<CpuWorker>,
     logits: Buf,
@@ -1987,7 +2037,8 @@ impl<'a> GpuModel<'a> {
                     ],
                     _ => Vec::new(),
                 };
-                Some(PleGpu { offload: off.clone(), slots, active: 0, next_slot: 0, pf_slots, pf_active: 0, pf_next: 0 })
+                let stage = off.alloc_pinned((row_cap * c.n_embd).saturating_mul(4).max(4)).ok().flatten();
+                Some(PleGpu { offload: off.clone(), slots, active: 0, next_slot: 0, pf_slots, pf_active: 0, pf_next: 0, stage })
             }
             _ => None,
         };
@@ -2123,7 +2174,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), tree_force_fallback: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0,
@@ -3084,6 +3135,10 @@ impl<'a> GpuModel<'a> {
         nx.pass(nt)
     }
 
+    /// Test hook: run the SoloSpec GPU draft forward uncaptured (CUDA graph replay parity).
+    #[cfg(test)]
+    pub(crate) fn set_draft_uncaptured_for_test(&self, on: bool) { self.draft_force_uncaptured.set(on); }
+
     /// Test hook: force the legacy synchronous PLE upload path on an already loaded model.
     #[cfg(test)]
     pub(crate) fn clear_ple_offload_for_test(&mut self) {
@@ -3128,11 +3183,42 @@ impl<'a> GpuModel<'a> {
         let (offload, dst, evslot) = (pg.offload.clone(), pg.slots[idx].clone(), idx % PLE_DECODE_SLOTS);
         anyhow::ensure!(pe.len().saturating_mul(4) <= dst.len(), "decode PLE input {} values exceeds {}-byte slot", pe.len(), dst.len());
         let bytes = unsafe { std::slice::from_raw_parts(pe.as_ptr().cast::<u8>(), std::mem::size_of_val(pe)) };
-        if !self.gpu.capturing() && offload.copy_host_to_slot(bytes, &dst, 0, evslot)? {
+        let capturing = self.gpu.capturing();
+        if let Some(stage) = pg.stage.as_mut() {
+            if bytes.len() <= stage.len() {
+                stage.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+                if !capturing && offload.copy_pinned_to_slot(stage.as_ref(), 0, bytes.len(), &dst, 0, evslot)? {
+                    offload.wait_slot(evslot)?;
+                    return Ok(());
+                }
+            }
+        }
+        if !capturing && offload.copy_host_to_slot(bytes, &dst, 0, evslot)? {
             offload.wait_slot(evslot)?;
             return Ok(());
         }
         self.gpu.put(pe, &dst, 0)
+    }
+
+    /// Queue a direct pinned/UVA row gather into the next fixed PLE input slot on the side stream, waiting on the
+    /// main queue before the forward graph reads it. Returns false when the backend cannot gather or we are inside
+    /// graph capture (caller falls back to the exact host value upload path).
+    fn upload_decode_ple_gather(&mut self, plan: &crate::model::PlePinnedGather) -> anyhow::Result<bool> {
+        if self.gpu.capturing() { return Ok(false); }
+        let Some(pg) = self.ple_gpu.as_mut() else { return Ok(false); };
+        let n = pg.slots.len().max(1);
+        let idx = pg.next_slot % n;
+        let evslot = idx % PLE_DECODE_SLOTS;
+        let (offload, dst) = (pg.offload.clone(), pg.slots[idx].clone());
+        let bytes = plan.offsets.len().saturating_mul(plan.row_bytes);
+        if bytes == 0 || bytes > dst.len() { return Ok(false); }
+        if !offload.gather_pinned_to_slot(plan.slab_addr, &plan.offsets, plan.row_bytes, &dst, 0, evslot)? {
+            return Ok(false);
+        }
+        offload.wait_slot(evslot)?;
+        pg.next_slot = (idx + 1) % n;
+        pg.active = idx;
+        Ok(true)
     }
 
     /// Record the main-stream consumer point for the active decode/verify PLE slot after its forward is enqueued.
@@ -3204,11 +3290,18 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&self.host_emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             // Row indices for the whole chunk are hashed from token ids before the forward; the deterministic
-            // prefetch hint warms the bounded host/pinned row cache before ple_batch reads them.
+            // prefetch hint warms the bounded host/pinned row cache before the gather/host read.
             if self.ple_prefetch_on() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, tokens); }
             self.ple_undo = (self.ple_prev, tokens.to_vec());
-            let pe = self.m.ple_batch(&mut self.ple_prev, tokens);
-            self.upload_decode_ple_host(&pe)?;
+            let (gather, pe) = self.m.ple_batch_gather(&mut self.ple_prev, tokens);
+            if let Some(plan) = gather {
+                if !self.upload_decode_ple_gather(&plan)? {
+                    let pe = self.m.ple_values_for_rows(&plan.rows);
+                    self.upload_decode_ple_host(&pe)?;
+                }
+            } else {
+                self.upload_decode_ple_host(&pe)?;
+            }
         }
         self.note_short_tokens(tokens);
         Ok(())
@@ -3275,6 +3368,296 @@ impl<'a> GpuModel<'a> {
 
     /// Shared CPU reference model borrowed by the SoloSpec draft lane / shadow state.
     pub fn model(&self) -> &'a Model<'a> { self.m }
+
+    /// Whether this model/backend can run the GPU-native SoloSpec draft-block forward (requires native tree kernels
+    /// for block-bidirectional attention + cloned recurrent-state scan, and the CPU draft-lane architecture gate).
+    pub fn solospec_gpu_draft_supported(&self) -> bool {
+        self.tree_native_support().is_ok() && self.m.solospec_draft_support().is_ok()
+    }
+
+    /// Upload the bound SoloSpec draft-lane LoRA adapter once into device buffers (CUDA `lora_delta` kernels).
+    /// Fails closed on a backend without `lora_delta` or malformed factor shapes.
+    pub fn upload_solospec_draft_lora(&self, draft: &crate::solospec::DraftLora) -> anyhow::Result<DraftLoraGpu> {
+        ensure!(self.gpu.supports_lora_delta(),
+            "SoloSpec GPU draft lane: backend {} has no lora_delta kernel (CPU draft reference fallback)", self.gpu.name());
+        let upload = |v: &[f32]| -> anyhow::Result<Buf> {
+            let bytes = v.len().checked_mul(4).context("SoloSpec draft LoRA factor size overflow")?;
+            let b = self.gpu.alloc(bytes.max(4))?;
+            if bytes > 0 {
+                let raw = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), bytes) };
+                self.gpu.htod(raw, &b, 0)?;
+            }
+            Ok(b)
+        };
+        let mut factors = Vec::with_capacity(draft.factors.len());
+        for f in &draft.factors {
+            ensure!(f.rank > 0 && f.in_dim > 0 && f.out_dim > 0 && f.scale.is_finite(),
+                "SoloSpec draft LoRA: invalid factor layer {} module {}", f.layer, f.gguf_module);
+            ensure!(f.a.len() == f.rank * f.in_dim && f.b.len() == f.out_dim * f.rank,
+                "SoloSpec draft LoRA: malformed factor buffers for layer {} module {}", f.layer, f.gguf_module);
+            factors.push(DraftLoraDevFactor {
+                layer: f.layer, module: f.gguf_module.clone(), rank: f.rank, in_dim: f.in_dim,
+                out_dim: f.out_dim, scale: f.scale, a: upload(&f.a)?, b: upload(&f.b)?,
+            });
+        }
+        Ok(DraftLoraGpu { factors })
+    }
+
+    fn ensure_draft_scratch(&mut self, nt: usize) -> anyhow::Result<()> {
+        let mut conv_bytes = 0usize;
+        let mut s_bytes = 0usize;
+        for l in &self.layers {
+            if let Mixer::Delta { conv, s, .. } = &l.mixer {
+                conv_bytes = conv_bytes.max(conv[self.cur].len());
+                s_bytes = s_bytes.max(s[self.cur].len());
+            }
+        }
+        let slots = nt + 1;
+        if let Some(d) = &self.draft_scratch {
+            if d.slots >= slots && d.conv_bytes == conv_bytes && d.s_bytes == s_bytes { return Ok(()); }
+            // The captured draft graph holds addresses of the old scratch buffers: drop recorded graphs first.
+            self.gpu.graph_clear()?;
+        }
+        let alloc = |bytes: usize| -> anyhow::Result<Buf> { self.gpu.zeros::<f32>(bytes.div_ceil(4).max(1)) };
+        let (conv_stack, conv_work, s_stack, s_work) = if conv_bytes > 0 || s_bytes > 0 {
+            (Some(alloc(slots * conv_bytes.max(4))?), Some(alloc(conv_bytes.max(4))?),
+             Some(alloc(slots * s_bytes.max(4))?), Some(alloc(s_bytes.max(4))?))
+        } else { (None, None, None, None) };
+        self.draft_scratch = Some(DraftScratch {
+            slots, conv_bytes, s_bytes,
+            depths: self.gpu.zeros::<i32>(64)?,
+            order: self.gpu.zeros::<i32>(64)?,
+            masks: self.gpu.zeros::<u64>(64)?,
+            eos: self.gpu.zeros::<i32>(64)?,
+            topk_part: self.gpu.zeros::<i32>(64 * 32 * 32 * 2)?,
+            topk_ids: self.gpu.zeros::<i32>(64 * 32)?,
+            topk_lp: self.gpu.zeros::<f32>(64 * 32)?,
+            topk_lse: self.gpu.zeros::<f32>(64)?,
+            conv_stack, conv_work, s_stack, s_work,
+        });
+        Ok(())
+    }
+
+    fn solospec_draft_begin(
+        &mut self,
+        draft: Option<&std::sync::Arc<DraftLoraGpu>>,
+        root: u32,
+        width: usize,
+        masked_embeddings: Option<&[Vec<f32>]>,
+        mask_token: u32,
+    ) -> anyhow::Result<()> {
+        self.tree_native_support()?;
+        self.m.solospec_draft_support()?;
+        let c = &self.m.cfg;
+        let ne = c.n_embd;
+        ensure!(width > 0 && width <= 64 && width <= self.row_cap,
+            "SoloSpec GPU draft block width {width} is invalid (row capacity {})", self.row_cap);
+        ensure!(self.pos + width <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
+        ensure!(!self.windowed(self.cur), "SoloSpec GPU draft block: sliding K/V window unsupported");
+        let drop = self.kv_drop.get(self.cur).copied().unwrap_or(0);
+        ensure!(drop == 0, "SoloSpec GPU draft block: dropped-cache-window slot unsupported");
+        ensure!(self.rows.is_empty(), "SoloSpec GPU draft block cannot run while step_rows is active");
+        if let Some(embs) = masked_embeddings {
+            ensure!(embs.len() == width.saturating_sub(1),
+                "SoloSpec GPU draft block: {} masked embeddings for {} draft rows", embs.len(), width);
+            ensure!(embs.iter().all(|e| e.len() == ne), "SoloSpec GPU draft block: masked embedding width mismatch");
+        }
+        self.kv_room(width)?;
+        let prefix_rows = self.pos - drop;
+        // Build draft input rows on host (root embedding, then mask or soft-carry embeddings) and upload once.
+        self.host_emb.clear();
+        self.host_emb.resize(width * ne, 0.0);
+        self.m.embed_into(root, &mut self.host_emb[0..ne]);
+        for i in 1..width {
+            let dst = &mut self.host_emb[i * ne..(i + 1) * ne];
+            match masked_embeddings {
+                Some(embs) => dst.copy_from_slice(&embs[i - 1]),
+                None => self.m.embed_into(mask_token, dst),
+            }
+        }
+        ensure!(self.host_emb.iter().all(|v| v.is_finite()), "SoloSpec GPU draft block: non-finite input embedding");
+        self.gpu.put(&self.host_emb, &self.x, 0)?;
+        let pos0 = self.pos;
+        let seq = self.begin_seq();
+        self.fill_steps_rope(width, seq, |i| (prefix_rows + i) as i32, |i| (pos0 + i) as i32);
+        self.flush_steps_rope()?;
+        self.ensure_draft_scratch(width)?;
+        let scratch = self.draft_scratch.as_ref().unwrap().clone();
+        let depths: Vec<i32> = (0..width as i32).collect();
+        self.gpu.put(&depths, &scratch.depths, 0)?;
+        self.gpu.put(&depths, &scratch.order, 0)?;
+        let all_mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+        let masks: Vec<u64> = vec![all_mask; width];
+        self.gpu.put(&masks, &scratch.masks, 0)?;
+        let tr = TreeRun {
+            prefix_rows,
+            tree_base: prefix_rows,
+            prefix_logical_start: self.pos - prefix_rows,
+            base_logical: self.pos,
+            row_depths: (0..width as u32).collect(),
+            depths_addr: scratch.depths.addr(),
+            order_addr: scratch.order.addr(),
+            masks_addr: scratch.masks.addr(),
+            dfs_order: (0..width).collect(),
+            conv_stack: scratch.conv_stack.clone(),
+            conv_work: scratch.conv_work.clone(),
+            s_stack: scratch.s_stack.clone(),
+            s_work: scratch.s_work.clone(),
+            _meta: Vec::new(),
+        };
+        self.tree_run.replace(Some(tr));
+        self.draft_lora_run.replace(draft.cloned());
+        Ok(())
+    }
+
+    fn solospec_draft_end(&mut self) {
+        self.tree_run.replace(None);
+        self.draft_lora_run.replace(None);
+    }
+
+    /// Run the stable draft forward subgraph (fixed topology: draft scratch metadata, cloned recurrent state stacks,
+    /// optional draft LoRA and, when supplied, the fused compact top-K kernel) as a recorded CUDA graph keyed by
+    /// width/gq/topology/LoRA/scratch addresses. Host-side embedding/metadata uploads happen before this call; the
+    /// graph contains no host copies, allocations or syncs. `finish` (rare stalled-MoE resume) runs outside the graph.
+    fn solospec_draft_run(&mut self, width: usize, topk: Option<&crate::backend::SolospecTopkParams>) -> anyhow::Result<()> {
+        let gq = gq_min(self.pos, width);
+        let topk = topk.copied();
+        let lora_tag = self.draft_lora_run.borrow().as_ref().map_or(0u64, |l| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            l.factors.len().hash(&mut h);
+            for f in &l.factors {
+                (f.layer, f.module.as_str(), f.rank, f.in_dim, f.out_dim, f.scale.to_bits(), f.a.addr(), f.b.addr())
+                    .hash(&mut h);
+            }
+            h.finish()
+        });
+        let scratch_tag = self.draft_scratch.as_ref().map_or(0u64, |s| {
+            s.depths.addr() ^ s.order.addr().rotate_left(11) ^ s.masks.addr().rotate_left(23)
+                ^ s.topk_ids.addr().rotate_left(31) ^ s.conv_stack.as_ref().map_or(0, |b| b.addr()).rotate_left(7)
+                ^ s.s_stack.as_ref().map_or(0, |b| b.addr()).rotate_left(19)
+        });
+        let rope = if self.mrope { 2u64 } else { (self.rope_offset != 0) as u64 | (self.windowed(self.cur) as u64) << 2 };
+        let key = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (width, gq as u32, self.cur, rope, lora_tag, scratch_tag, topk.is_some(),
+             topk.map_or(0u64, |p| p.logits ^ p.out_ids.rotate_left(13) ^ p.out_lp.rotate_left(29) ^ p.k as u64
+                ^ (p.mask_token as u32 as u64) << 32 ^ (p.eos_count as u64) << 40 ^ p.vocab as u64))
+                .hash(&mut h);
+            (h.finish() & 0x00FF_FFFF_FFFF_FFFF) | (0x05u64 << 56)
+        };
+        let capture = !self.lora_host && !self.gpu.capturing() && !self.draft_force_uncaptured.get();
+        let run = |s: &Self| -> anyhow::Result<()> {
+            s.forward(width, gq, None)?;
+            if let Some(p) = &topk { s.gpu.solospec_topk(p)?; }
+            Ok(())
+        };
+        if capture {
+            self.gpu.graph(key, &mut || run(self))?;
+        } else {
+            run(self)?;
+        }
+        let again = self.finish(width, gq, None)?;
+        if again {
+            // A stalled MoE combine resumed the forward outside the captured graph: recompute compact candidates.
+            if let Some(p) = &topk { self.gpu.solospec_topk(p)?; }
+        }
+        Ok(())
+    }
+
+    /// GPU-native SoloSpec draft-block forward: `width` rows starting at the pending `root` token (row 0) and masked
+    /// soft-carry rows `1..` (from `masked_embeddings`, else `mask_token`). Full-attention layers run block-bidirectional
+    /// attention over the draft block plus causal prefix read-only KV (`attn_tree` with all-row masks); DeltaNet/GDN
+    /// layers run a causal recurrence on cloned conv/state scratch stacks. Draft LoRA deltas are applied only in this
+    /// forward through the CUDA `lora_delta` kernels. Committed KV rows, recurrent state, PLE rings and verifier state
+    /// are untouched (`pos` is not advanced); draft K/V occupies only uncommitted cache rows `pos..pos+width`, which the
+    /// next verifier forward or linear step overwrites. Returns pre-output-norm last-layer hidden rows and logits.
+    pub fn solospec_draft_forward_gpu(
+        &mut self,
+        draft: Option<&std::sync::Arc<DraftLoraGpu>>,
+        root: u32,
+        width: usize,
+        masked_embeddings: Option<&[Vec<f32>]>,
+        mask_token: u32,
+    ) -> anyhow::Result<crate::model::DraftBlockOutput> {
+        let ne = self.m.cfg.n_embd;
+        let nvoc = self.m.cfg.n_vocab;
+        self.solospec_draft_begin(draft, root, width, masked_embeddings, mask_token)?;
+        let res = (|| -> anyhow::Result<crate::model::DraftBlockOutput> {
+            self.solospec_draft_run(width, None)?;
+            let logits_flat = self.gpu.get::<f32>(&self.logits, 0, width * nvoc)?;
+            let hidden_flat = self.gpu.get::<f32>(&self.x, 0, width * ne)?;
+            ensure!(logits_flat.iter().all(|v| v.is_finite()), "SoloSpec GPU draft block: non-finite logits");
+            ensure!(hidden_flat.iter().all(|v| v.is_finite()), "SoloSpec GPU draft block: non-finite hidden state");
+            let logits = logits_flat.chunks_exact(nvoc).map(|r| r.to_vec()).collect();
+            let hidden = hidden_flat.chunks_exact(ne).map(|r| r.to_vec()).collect();
+            Ok(crate::model::DraftBlockOutput { hidden, logits })
+        })();
+        self.solospec_draft_end();
+        res
+    }
+
+    /// GPU-native SoloSpec draft-block forward with fused device top-K/log-softmax extraction: runs the same draft
+    /// forward as [`Self::solospec_draft_forward_gpu`] but never copies the full vocabulary logits to the host.
+    /// Returns only the top-`k` candidate ids/log-probabilities per row, each row's full-vocabulary log-sum-exp and
+    /// the hidden rows. Candidate ordering/ties/exclusions match the CPU selection (`mask_token` and `eos` excluded,
+    /// finite logits only, `f32::total_cmp` descending then ascending token index). Requires
+    /// `Backend::supports_solospec_topk`, `k <= 32`, `width <= 64` and at most 64 EOS ids.
+    pub fn solospec_draft_forward_gpu_compact(
+        &mut self,
+        draft: Option<&std::sync::Arc<DraftLoraGpu>>,
+        root: u32,
+        width: usize,
+        masked_embeddings: Option<&[Vec<f32>]>,
+        mask_token: u32,
+        k: usize,
+        eos: &[u32],
+    ) -> anyhow::Result<crate::model::DraftCandidateRows> {
+        ensure!(self.gpu.supports_solospec_topk(),
+            "SoloSpec GPU compact draft top-K is not supported on backend {}", self.gpu.name());
+        let ne = self.m.cfg.n_embd;
+        let nvoc = self.m.cfg.n_vocab;
+        ensure!(k > 0 && k <= 32 && k <= nvoc, "SoloSpec GPU compact draft K {k} invalid (vocab {nvoc}, max 32)");
+        ensure!(eos.len() <= 64, "SoloSpec GPU compact draft: {} EOS tokens (max 64)", eos.len());
+        ensure!((mask_token as usize) < nvoc, "SoloSpec GPU compact draft mask token {mask_token} outside vocab {nvoc}");
+        self.solospec_draft_begin(draft, root, width, masked_embeddings, mask_token)?;
+        let res = (|| -> anyhow::Result<crate::model::DraftCandidateRows> {
+            let scratch = self.draft_scratch.as_ref().unwrap().clone();
+            let eos_i: Vec<i32> = eos.iter().map(|&v| v as i32).collect();
+            if !eos_i.is_empty() { self.gpu.put(&eos_i, &scratch.eos, 0)?; }
+            let p = crate::backend::SolospecTopkParams {
+                logits: self.logits.addr(), rows: width, vocab: nvoc, k,
+                mask_token: mask_token as i32, eos: if eos_i.is_empty() { 0 } else { scratch.eos.addr() },
+                eos_count: eos_i.len(), part: scratch.topk_part.addr(), parts: 32,
+                out_ids: scratch.topk_ids.addr(), out_lp: scratch.topk_lp.addr(), out_lse: scratch.topk_lse.addr(),
+            };
+            self.solospec_draft_run(width, Some(&p))?;
+            self.gpu.sync()?;
+            let ids_raw: Vec<i32> = self.gpu.get::<i32>(&scratch.topk_ids, 0, width * k)?;
+            let lp_flat: Vec<f32> = self.gpu.get::<f32>(&scratch.topk_lp, 0, width * k)?;
+            let lse: Vec<f32> = self.gpu.get::<f32>(&scratch.topk_lse, 0, width)?;
+            let hidden_flat = self.gpu.get::<f32>(&self.x, 0, width * ne)?;
+            ensure!(hidden_flat.iter().all(|v| v.is_finite()), "SoloSpec GPU draft block: non-finite hidden state");
+            for (row, &v) in lse.iter().enumerate() {
+                ensure!(!v.is_nan() && v != f32::INFINITY, "SoloSpec GPU compact draft: non-finite logsumexp in row {row}: {v}");
+            }
+            ensure!(lp_flat.iter().all(|v| !v.is_nan() && *v != f32::INFINITY), "SoloSpec GPU compact draft: non-finite log-probability");
+            let mut ids = Vec::with_capacity(width);
+            for (row, chunk) in ids_raw.chunks_exact(k).enumerate() {
+                let mut r = Vec::with_capacity(k);
+                for &id in chunk {
+                    ensure!(id >= 0 && (id as usize) < nvoc,
+                        "SoloSpec GPU compact draft candidate selection: row {row} has fewer than K {k} eligible tokens (id {id})");
+                    r.push(id as u32);
+                }
+                ids.push(r);
+            }
+            let logprobs = lp_flat.chunks_exact(k).map(|r| r.to_vec()).collect();
+            let hidden = hidden_flat.chunks_exact(ne).map(|r| r.to_vec()).collect();
+            Ok(crate::model::DraftCandidateRows { hidden, ids, logprobs, lse })
+        })();
+        self.solospec_draft_end();
+        res
+    }
 
     /// Whether this model/backend can run the native CUDA tree forward kernels (tree attention + branch-state
     /// conv/DeltaNet). Unsupported model configs still support `verify_tree_*` through the exact per-path fallback.
@@ -3447,6 +3830,10 @@ impl<'a> GpuModel<'a> {
             for &ch in children[row].iter().rev() { stack.push(ch); }
         }
         ensure!(dfs_order.len() == nt, "tree layout is not a connected rooted tree");
+        let order_buf = self.gpu.zeros::<i32>(nt)?;
+        let order_i: Vec<i32> = dfs_order.iter().map(|&r| r as i32).collect();
+        self.gpu.put(&order_i, &order_buf, 0)?;
+        let order_addr = order_buf.addr();
         let row_depths = layout.depths.clone();
         let has_delta = self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. }));
         let (conv_stack, conv_work, s_stack, s_work) = if has_delta {
@@ -3472,13 +3859,14 @@ impl<'a> GpuModel<'a> {
             base_logical: self.pos,
             row_depths,
             depths_addr,
+            order_addr,
             masks_addr,
             dfs_order,
             conv_stack,
             conv_work,
             s_stack,
             s_work,
-            _meta: vec![depths_buf, masks_buf],
+            _meta: vec![depths_buf, masks_buf, order_buf],
         };
         self.tree_run.replace(Some(tr));
         let gq = gq_min(self.pos, nt);
@@ -4753,6 +5141,28 @@ impl<'a> GpuModel<'a> {
         Ok(t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?)
     }
 
+    /// Live middle-drafter hook: run the existing MTP head at tree-node prefix `prefix` for `token` using target
+    /// hidden row `hidden_row`, and register its scored top-k candidates into the unified SoloSpec middle adapter for
+    /// TreeGraft grafting (MTP logits path). Preserves linear MTP behavior; callers in tree mode must keep the MTP
+    /// head's pending/KV state aligned with committed tokens (the linear `spec_step` path owns that bookkeeping).
+    /// Model-specific limit: EAGLE3 heads need the same hook via `SoloSpecMtpAdapter` with extracted features.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_tree_mtp_candidates(
+        &mut self,
+        adapter: &mut crate::solospec::SoloSpecMiddleAdapter,
+        prefix: &[u32],
+        token: u32,
+        hidden_row: usize,
+        top_k: usize,
+        mask_token: Option<u32>,
+        eos: &[u32],
+    ) -> anyhow::Result<usize> {
+        ensure!(self.tail().mtp.is_some(), "SoloSpec tree middle registration: model has no MTP draft head");
+        let logits = self.mtp_draft(token, hidden_row)?;
+        adapter.insert_node_logits(prefix, &logits, top_k, mask_token, eos)
+            .map_err(|e| anyhow::anyhow!("SoloSpec tree MTP middle candidate registration failed: {e}"))
+    }
+
     pub(super) fn dflash_commit_ctx(&mut self) -> anyhow::Result<()> {
         if self.next.is_some() {
             return self.tail_mut().dflash_commit_ctx();
@@ -5865,6 +6275,7 @@ impl<'a> GpuModel<'a> {
         let p = |n: &str| self.bufs[n].addr();
         let rope = self.rope_buf.addr();
         let tree = self.tree_run.borrow().clone();
+        let draft_lora = self.draft_lora_run.borrow().clone();
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read "h" read its rotation "hr" (and "hq"
         // quantizes "hr"); ssm_beta and ssm_alpha read the plain "h". `rot` rotates n wide rows of `src` into "hr".
         // The MTP draft block (il = n_layer) is stored plain (`config::Hadamard::from_gguf`).
@@ -5884,6 +6295,16 @@ impl<'a> GpuModel<'a> {
         let mv = |w: &GpuTensor, x: &str, xs: usize, y: &str, ys: usize|
             if x == "h" { g.gemvq(w, p(hx), xs, p("hq"), p(y), ys, nt) } else { self.mv(w, p(x), xs, p(y), ys, nt) };
         let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| g.gemvq2(a, b, p(hx), ne, p("hq"), p(ya), p(yb), nt);
+        let dlora = |il: usize, module: &str, xa: u64, ya: u64| -> anyhow::Result<()> {
+            let Some(dl) = draft_lora.as_ref() else { return Ok(()) };
+            for f in dl.factors.iter() {
+                if f.layer == il && f.module == module {
+                    g.lora_delta(f.a.addr(), f.b.addr(), xa, f.in_dim, ya, f.out_dim, nt,
+                                 f.in_dim, f.out_dim, f.rank, f.scale)?;
+                }
+            }
+            Ok(())
+        };
         // The SwiGLU for a down GEMV of type `ty` (float weights read g itself). Returns the xq for the GEMV.
         let sw = |ty: GgmlType, ga: &str, ua: &str, n: usize, rows: usize, q: &str| -> anyhow::Result<u64> {
             if ty.float_x() { g.swiglu(p(ga), p(ua), rows * n)?; return Ok(0); }
@@ -5981,46 +6402,61 @@ impl<'a> GpuModel<'a> {
                             g.gemvq2(beta, alpha, p("h"), ne, p("hq"), b_dst, g_dst, nt)
                         })?;
                     }
+                    dlora(il, "attn_qkv", p("h"), p("qkv"))?;
+                    dlora(il, "attn_gate", p("h"), p("z"))?;
+                    dlora(il, "ssm_beta", p("h"), b_dst)?;
+                    dlora(il, "ssm_alpha", p("h"), g_dst)?;
                     if let Some(tr) = tree.as_ref() {
                         // Tree conv branching: parent-before-child DFS over the layout rows with per-depth state slots.
-                        // Uses the existing conv_silu arithmetic (nn fused L2 norm only for a single-row tree) so a
-                        // linear layout equals sequential verify bit for bit. A fused CUDA tree-scan kernel is a
-                        // future optimization; this exact per-row schedule shares one global scratch stack per model.
+                        // A fused CUDA tree kernel walks the DFS in one launch with the exact conv_silu arithmetic;
+                        // other backends keep the exact per-row replay with the same global scratch stack per model.
                         let conv_buf = &conv[self.cur];
                         let conv_bytes = conv_buf.len();
                         let cs = tr.conv_stack.as_ref().context("tree conv stack missing")?;
-                        let cw = tr.conv_work.as_ref().context("tree conv work missing")?;
-                        ensure!(cs.len() >= (tr.row_depths.iter().copied().max().unwrap_or(0) as usize + 2) * conv_bytes
-                            && cw.len() >= conv_bytes, "tree conv scratch too small");
+                        ensure!(cs.len() >= (tr.row_depths.iter().copied().max().unwrap_or(0) as usize + 2) * conv_bytes,
+                            "tree conv scratch too small");
                         g.dtod(conv_buf, 0, cs, 0, conv_bytes)?;
-                        for &r in &tr.dfs_order {
-                            let d = tr.row_depths[r] as usize;
-                            g.dtod(cs, d * conv_bytes, cw, 0, conv_bytes)?;
-                            g.conv_silu(at("qkv", r, channels), cw.addr(), conv_w.ptr, at("y", r, channels), channels, c.ssm_conv, nn, eps)?;
-                            g.dtod(cw, 0, cs, (d + 1) * conv_bytes, conv_bytes)?;
+                        if g.supports_fused_tree_scan() {
+                            g.conv_silu_tree(p("qkv"), cs.addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps,
+                                tr.order_addr, tr.depths_addr, tr.row_depths.len(), conv_bytes / 4)?;
+                        } else {
+                            let cw = tr.conv_work.as_ref().context("tree conv work missing")?;
+                            ensure!(cw.len() >= conv_bytes, "tree conv scratch too small");
+                            for &r in &tr.dfs_order {
+                                let d = tr.row_depths[r] as usize;
+                                g.dtod(cs, d * conv_bytes, cw, 0, conv_bytes)?;
+                                g.conv_silu(at("qkv", r, channels), cw.addr(), conv_w.ptr, at("y", r, channels), channels, c.ssm_conv, nn, eps)?;
+                                g.dtod(cw, 0, cs, (d + 1) * conv_bytes, conv_bytes)?;
+                            }
                         }
                     }
                     if nn == 0 { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }
                     let scale = 1.0 / (dk as f32).sqrt();
                     if let Some(tr) = tree.as_ref() {
-                        // Exact per-row FP32 DeltaNet branch scan: each row runs deltanet_seq with t=1 from its
-                        // parent's saved state slot, preserving RustingStrata's FP32 recurrence order (no SoloSpec
-                        // BF16 state rounding). A fused CUDA tree-scan kernel is a future optimization; this exact
-                        // schedule shares one global scratch stack per model. The committed model state (s[cur]) is
-                        // left at the prefix and replayed along the accepted path on commit.
+                        // Exact FP32 DeltaNet branch scan: the fused CUDA tree kernel walks all DFS rows in one
+                        // launch with deltanet_seq's T=1 arithmetic and per-depth state slots; other backends keep
+                        // the exact per-row schedule. The committed state (s[cur]) stays at the prefix and is replayed
+                        // along the accepted path on commit.
                         let s_buf = &s[self.cur];
                         let s_bytes = s_buf.len();
                         let ss_stack = tr.s_stack.as_ref().context("tree DeltaNet stack missing")?;
-                        let sw = tr.s_work.as_ref().context("tree DeltaNet work missing")?;
-                        ensure!(ss_stack.len() >= (tr.row_depths.iter().copied().max().unwrap_or(0) as usize + 2) * s_bytes
-                            && sw.len() >= s_bytes, "tree DeltaNet scratch too small");
+                        ensure!(ss_stack.len() >= (tr.row_depths.iter().copied().max().unwrap_or(0) as usize + 2) * s_bytes,
+                            "tree DeltaNet scratch too small");
                         g.dtod(s_buf, 0, ss_stack, 0, s_bytes)?;
-                        for &r in &tr.dfs_order {
-                            let d = tr.row_depths[r] as usize;
-                            g.dtod(ss_stack, d * s_bytes, sw, 0, s_bytes)?;
-                            g.deltanet(at("y", r, channels), sw.addr(), at("beta", r, nv), at("g", r, nv), dt_bias.ptr, a.ptr,
-                                       at("o", r, c.ssm_d_inner), nk, nv, c.k_interleave, dk, dv, scale, 1, channels, 0, 0)?;
-                            g.dtod(sw, 0, ss_stack, (d + 1) * s_bytes, s_bytes)?;
+                        if g.supports_fused_tree_scan() {
+                            g.deltanet_tree(y_dst, ss_stack.addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"),
+                                nk, nv, c.k_interleave, dk, dv, scale, channels, s_bytes / 4,
+                                tr.order_addr, tr.depths_addr, tr.row_depths.len())?;
+                        } else {
+                            let sw = tr.s_work.as_ref().context("tree DeltaNet work missing")?;
+                            ensure!(sw.len() >= s_bytes, "tree DeltaNet scratch too small");
+                            for &r in &tr.dfs_order {
+                                let d = tr.row_depths[r] as usize;
+                                g.dtod(ss_stack, d * s_bytes, sw, 0, s_bytes)?;
+                                g.deltanet(at("y", r, channels), sw.addr(), at("beta", r, nv), at("g", r, nv), dt_bias.ptr, a.ptr,
+                                           at("o", r, c.ssm_d_inner), nk, nv, c.k_interleave, dk, dv, scale, 1, channels, 0, 0)?;
+                                g.dtod(sw, 0, ss_stack, (d + 1) * s_bytes, s_bytes)?;
+                            }
                         }
                     } else if rows {
                         g.batch(&mut || {
@@ -6046,6 +6482,7 @@ impl<'a> GpuModel<'a> {
                                  else { g.norm_gate_q(p("o"), norm.ptr, p("z"), dv, nt * nv, eps, p("oq"))? };
                         if oq != 0 { g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?; } else { mv(out, "o", c.ssm_d_inner, "mix", ne)?; }
                     }
+                    dlora(il, "ssm_out", p("o"), p("mix"))?;
                 }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
                     ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
@@ -6077,6 +6514,9 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.batch(&mut || { mv2(q, k, "qg", "kraw")?; mv(v, "h", ne, "v", kv) })?;
                     }
+                    dlora(il, "attn_q", p("h"), p("qg"))?;
+                    dlora(il, "attn_k", p("h"), p("kraw"))?;
+                    dlora(il, "attn_v", p("h"), p("v"))?;
                     if !self.rows.is_empty() {
                         // One token per slot (`step_rows`): each row reads and extends its own slot's KV.
                         let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
@@ -6176,6 +6616,7 @@ impl<'a> GpuModel<'a> {
                         } else {
                             mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                         }
+                        dlora(il, "attn_output", p("att"), p("mix"))?;
                     } else {
                     // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
                     if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 {
@@ -6268,17 +6709,27 @@ impl<'a> GpuModel<'a> {
                         g.gemm_dense(down, nt, p("ge"), down.cols, p("ye"), ne, 0)?;
                     } else {
                         g.batch(&mut || mv2(gate, up, "ge", "ue"))?;
+                        dlora(il, "ffn_gate", p("h"), p("ge"))?;
+                        dlora(il, "ffn_up", p("h"), p("ue"))?;
                         if let Some((s, r)) = dense {
                             g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), down.cols, r.block, nt)?;
                             self.mv(down, p("ge"), down.cols, p("ye"), ne, nt)?;
                         } else {
+                            let down_lora = draft_lora.as_ref().is_some_and(|dl|
+                                dl.factors.iter().any(|f| f.layer == il && f.module == "ffn_down"));
                             let q = if down.has_klsb() {
                                 g.swiglu(p("ge"), p("ue"), nt * down.cols)?;
                                 0
+                            } else if down_lora && !down.ty.float_x() {
+                                // Draft LoRA needs the f32 activation; swiglu_q quantizes without overwriting "ge".
+                                g.swiglu(p("ge"), p("ue"), nt * down.cols)?;
+                                g.quant_xq(p("ge"), down.cols, down.cols, nt, p("ffq"))?;
+                                p("ffq")
                             } else {
                                 sw(down.ty, "ge", "ue", down.cols, nt, "ffq")?
                             };
                             g.gemvq(down, p("ge"), down.cols, q, p("ye"), ne, nt)?;
+                            dlora(il, "ffn_down", p("ge"), p("ye"))?;
                         }
                     }
                     if let Some((mk, _, mhc_f)) = &l.mhc {
@@ -6484,7 +6935,7 @@ impl<'a> GpuModel<'a> {
                             // fallback runs the same two exact launches with bit-identical results).
                             let (rec, idx) = if dec_d { (0, 0) } else { (rd, id_idx) };
                             let mode = if dec_d { 0 } else { md.klsb_kernel_flags() };
-                            g.moe_down_combine_klsb_mode(md.ty, md.rows, md.cols, wd, sd, rec, idx, slots, k,
+                            g.moe_down_combine_klsb_mode(if dec_d { GgmlType::BF16 } else { md.ty }, md.rows, md.cols, wd, sd, rec, idx, slots, k,
                                 p("ge"), fx, p("ye"), md.scale, p("wh"), sh, sg, mb, w.layout.y, step, nt, mode)?;
                         } else {
                             if dec_d {
@@ -7779,6 +8230,114 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Fused CUDA tree conv/DeltaNet scan kernels match the exact sequential per-DFS-row reference bit for bit on
+    /// a branched synthetic tree (sibling branches share parent state slots).
+    #[test]
+    fn tree_fused_conv_deltanet_scan_bit_exact_tiny_cuda() {
+        let Some(gpu) = cuda_test_backend() else { return };
+        assert!(gpu.supports_fused_tree_scan());
+        let (ch, kw, nrows) = (256usize, 4usize, 7usize);
+        let depths: [i32; 7] = [0, 1, 2, 3, 1, 2, 1];
+        let order: [i32; 7] = [0, 1, 2, 3, 4, 5, 6];
+        let slots = 5usize;
+        let mut seed = 7u32;
+        let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); ((seed >> 8) % 2000) as f32 / 1000.0 - 1.0 };
+        // --- conv tree ---
+        let slot_f = (kw - 1) * ch;
+        let qkv: Vec<f32> = (0..nrows * ch).map(|_| rnd()).collect();
+        let w: Vec<f32> = (0..ch * kw).map(|_| rnd()).collect();
+        let init: Vec<f32> = (0..slot_f).map(|_| rnd()).collect();
+        let qkv_d = gpu.zeros::<f32>(nrows * ch).unwrap();
+        let w_d = gpu.zeros::<f32>(ch * kw).unwrap();
+        let y_f = gpu.zeros::<f32>(nrows * ch).unwrap();
+        let y_r = gpu.zeros::<f32>(nrows * ch).unwrap();
+        let st_f = gpu.zeros::<f32>(slots * slot_f).unwrap();
+        let st_r = gpu.zeros::<f32>(slots * slot_f).unwrap();
+        let ord_d = gpu.zeros::<i32>(nrows).unwrap();
+        let dep_d = gpu.zeros::<i32>(nrows).unwrap();
+        gpu.put(&qkv, &qkv_d, 0).unwrap();
+        gpu.put(&w, &w_d, 0).unwrap();
+        gpu.put(&init, &st_f, 0).unwrap();
+        gpu.put(&init, &st_r, 0).unwrap();
+        gpu.put(&order, &ord_d, 0).unwrap();
+        gpu.put(&depths, &dep_d, 0).unwrap();
+        let work = gpu.zeros::<f32>(slot_f).unwrap();
+        let eps = 1e-6f32;
+        for nn in [0usize, 2usize] {
+            gpu.put(&init, &st_f, 0).unwrap();
+            gpu.put(&init, &st_r, 0).unwrap();
+            gpu.conv_silu_tree(qkv_d.addr(), st_f.addr(), w_d.addr(), y_f.addr(), ch, kw, nn, eps,
+                ord_d.addr(), dep_d.addr(), nrows, slot_f).unwrap();
+            for &r in &order {
+                let i = r as usize;
+                let d = depths[i] as usize;
+                gpu.dtod(&st_r, d * slot_f * 4, &work, 0, slot_f * 4).unwrap();
+                gpu.conv_silu(qkv_d.addr() + 4 * (i * ch) as u64, work.addr(), w_d.addr(),
+                    y_r.addr() + 4 * (i * ch) as u64, ch, kw, nn, eps).unwrap();
+                gpu.dtod(&work, 0, &st_r, (d + 1) * slot_f * 4, slot_f * 4).unwrap();
+            }
+            gpu.sync().unwrap();
+            let yf = gpu.get::<f32>(&y_f, 0, nrows * ch).unwrap();
+            let yr = gpu.get::<f32>(&y_r, 0, nrows * ch).unwrap();
+            assert_eq!(yf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                yr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "conv tree outputs differ (nn={nn})");
+            let sf = gpu.get::<f32>(&st_f, 0, slots * slot_f).unwrap();
+            let sr = gpu.get::<f32>(&st_r, 0, slots * slot_f).unwrap();
+            assert_eq!(sf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                sr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "conv tree states differ (nn={nn})");
+        }
+        // --- DeltaNet tree ---
+        let (dk, nk, nv, dv) = (64usize, 1usize, 2usize, 64usize);
+        let state_f = nv * dv * dk;
+        let inner = nv * dv;
+        let ych = inner + 2 * nk * dk;
+        let y: Vec<f32> = (0..nrows * ych).map(|_| rnd()).collect();
+        let beta: Vec<f32> = (0..nrows * nv).map(|_| rnd() * 0.5 + 0.5).collect();
+        let g: Vec<f32> = (0..nrows * nv).map(|_| rnd() * 0.5).collect();
+        let dt_bias: Vec<f32> = (0..nv).map(|_| rnd()).collect();
+        let a: Vec<f32> = (0..nv).map(|_| rnd().abs() + 0.1).collect();
+        let init_s: Vec<f32> = (0..state_f).map(|_| rnd()).collect();
+        let y_d = gpu.zeros::<f32>(nrows * ych).unwrap();
+        let b_d = gpu.zeros::<f32>(nrows * nv).unwrap();
+        let g_d = gpu.zeros::<f32>(nrows * nv).unwrap();
+        let dtb_d = gpu.zeros::<f32>(nv).unwrap();
+        let a_d = gpu.zeros::<f32>(nv).unwrap();
+        let o_f = gpu.zeros::<f32>(nrows * inner).unwrap();
+        let o_r = gpu.zeros::<f32>(nrows * inner).unwrap();
+        let ss_f = gpu.zeros::<f32>(slots * state_f).unwrap();
+        let ss_r = gpu.zeros::<f32>(slots * state_f).unwrap();
+        gpu.put(&y, &y_d, 0).unwrap();
+        gpu.put(&beta, &b_d, 0).unwrap();
+        gpu.put(&g, &g_d, 0).unwrap();
+        gpu.put(&dt_bias, &dtb_d, 0).unwrap();
+        gpu.put(&a, &a_d, 0).unwrap();
+        gpu.put(&init_s, &ss_f, 0).unwrap();
+        gpu.put(&init_s, &ss_r, 0).unwrap();
+        let swork = gpu.zeros::<f32>(state_f).unwrap();
+        let scale = 1.0 / (dk as f32).sqrt();
+        gpu.deltanet_tree(y_d.addr(), ss_f.addr(), b_d.addr(), g_d.addr(), dtb_d.addr(), a_d.addr(), o_f.addr(),
+            nk, nv, true, dk, dv, scale, ych, state_f, ord_d.addr(), dep_d.addr(), nrows).unwrap();
+        for &r in &order {
+            let i = r as usize;
+            let d = depths[i] as usize;
+            gpu.dtod(&ss_r, d * state_f * 4, &swork, 0, state_f * 4).unwrap();
+            gpu.deltanet(y_d.addr() + 4 * (i * ych) as u64, swork.addr(),
+                b_d.addr() + 4 * (i * nv) as u64, g_d.addr() + 4 * (i * nv) as u64,
+                dtb_d.addr(), a_d.addr(), o_r.addr() + 4 * (i * inner) as u64,
+                nk, nv, true, dk, dv, scale, 1, ych, 0, 0).unwrap();
+            gpu.dtod(&swork, 0, &ss_r, (d + 1) * state_f * 4, state_f * 4).unwrap();
+        }
+        gpu.sync().unwrap();
+        let of = gpu.get::<f32>(&o_f, 0, nrows * inner).unwrap();
+        let or = gpu.get::<f32>(&o_r, 0, nrows * inner).unwrap();
+        assert_eq!(of.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            or.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "DeltaNet tree outputs differ");
+        let sf = gpu.get::<f32>(&ss_f, 0, slots * state_f).unwrap();
+        let sr = gpu.get::<f32>(&ss_r, 0, slots * state_f).unwrap();
+        assert_eq!(sf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            sr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "DeltaNet tree states differ");
+    }
+
     /// MoE tree forward above chain TMAX (20 layout rows) exercises the enlarged row buffers and the CPU expert
     /// worker mailbox capacity; greedy verification matches sequential greedy over the same 20-token chain.
     #[test]
@@ -7834,7 +8393,9 @@ mod tests {
         let path = dir.join("ple.gguf");
         crate::model::tests::make_qwen4exp_gpu_fixture(&path);
         let g = Gguf::open(&path).unwrap();
-        let m = Model::load(&g).unwrap();
+        let mut m = Model::load(&g).unwrap();
+        // Exercise the pinned/UVA gather tier (host slab + direct row gather) in addition to offload parity.
+        m.set_ple_pin_bytes(64 << 20);
         let make = || match crate::cuda::Gpu::new(0) {
             Ok(g) => Some(Box::new(g) as Box<dyn crate::backend::Backend>),
             Err(e) if e.chain().any(|c| c.to_string() == "CUDA init") => {
@@ -7871,6 +8432,218 @@ mod tests {
         assert!(gm_legacy.ple_gpu.is_none());
         let (_first_l, bits_l) = run(&mut gm_legacy);
         assert_eq!(bits1, bits_l, "GPU PLE offload path differs from legacy upload path");
+        // Direct pinned/UVA gather hook: exact byte copy from a mapped pinned slab with per-row offsets.
+        {
+            let off = gm.gpu.ple_offload().unwrap().expect("CUDA PleOffload");
+            let mut host = off.alloc_pinned(32).unwrap().expect("pinned host slab");
+            let src: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+            host.as_mut_slice().copy_from_slice(&src);
+            let dst = gm.gpu.zeros::<u8>(16).unwrap();
+            let ok = off.gather_pinned_to_slot(host.device_addr(), &[16, 0], 8, &dst, 0, 0).unwrap();
+            assert!(ok, "CUDA pinned gather must queue");
+            off.wait_slot(0).unwrap();
+            gm.gpu.sync().unwrap();
+            let got = gm.gpu.get::<u8>(&dst, 0, 16).unwrap();
+            let mut want = Vec::new();
+            want.extend_from_slice(&src[16..24]);
+            want.extend_from_slice(&src[0..8]);
+            assert_eq!(got, want, "pinned gather did not copy exact row bytes");
+        }
+        // Decode/verify hot rows resolve to a pinned gather plan once the pinned cache is warm.
+        let mut prev = gm.ple_prev;
+        let (plan, _) = m.ple_batch_gather(&mut prev, &[steps[0]]);
+        assert!(plan.is_some(), "warm pinned rows must produce a direct gather plan");
+        let plan = plan.unwrap();
+        assert!(!plan.offsets.is_empty() && plan.offsets.iter().all(|&o| (o as usize) < 64 << 20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn solospec_test_lora(layer: usize, module: &str, in_dim: usize, out_dim: usize, rank: usize) -> crate::solospec::DraftLoraFactor {
+        let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 17 + 5) % 23) as f32 * 0.01 - 0.11).collect();
+        let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i * 11 + 3) % 19) as f32 * 0.01 - 0.09).collect();
+        crate::solospec::DraftLoraFactor {
+            layer, gguf_module: module.into(), gguf_tensor: format!("blk.{layer}.{module}.weight"),
+            rank, in_dim, out_dim, scale: 0.75, a, b,
+        }
+    }
+
+    #[test]
+    fn solospec_gpu_draft_forward_matches_cpu_reference_tiny_cuda() {
+        use crate::model::State;
+        let dir = std::env::temp_dir().join(format!("strata_solo_gpu_draft_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1. Attention-only tiny qwen3: GPU draft forward (no adapter and with attn_q/ffn_gate/ffn_down LoRA)
+        // matches the CPU reference within f32 tolerance; committed KV, state and verifier bits are untouched.
+        let path = dir.join("qwen3.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert!(m.solospec_draft_support().is_ok());
+        let draft = crate::solospec::DraftLora { factors: vec![
+            solospec_test_lora(0, "attn_q", 64, 64, 2),
+            solospec_test_lora(0, "ffn_gate", 64, 64, 2),
+            solospec_test_lora(0, "ffn_down", 64, 64, 2),
+        ] };
+        let mut st = State::new(&m.cfg);
+        for &t in &[1u32, 2] { let _ = m.step(&mut st, t); }
+        let cpu_plain = m.draft_block_forward(None, &st, 3, 4, None, 7).unwrap();
+        let cpu_lora = m.draft_block_forward(Some(&draft), &st, 3, 4, None, 7).unwrap();
+        let Some(bk) = cuda_test_backend() else { return; };
+        let Some(bk_ref) = cuda_test_backend() else { return; };
+        let mut gm = GpuModel::load(&m, bk, 64, 0, 0, 0).unwrap();
+        let mut gm_ref = GpuModel::load(&m, bk_ref, 64, 0, 0, 0).unwrap();
+        assert!(gm.solospec_gpu_draft_supported(), "tiny attention + CUDA supports GPU draft forward");
+        for &t in &[1u32, 2] { let _ = gm.step(t).unwrap(); let _ = gm_ref.step(t).unwrap(); }
+        let pos0 = gm.pos;
+        let kv0 = attn_kv_used(&gm, gm.pos);
+        let st0 = delta_states(&gm);
+        let gpu_plain = gm.solospec_draft_forward_gpu(None, 3, 4, None, 7).unwrap();
+        assert_eq!(gm.pos, pos0, "GPU draft forward must not advance pos");
+        assert_eq!(attn_kv_used(&gm, gm.pos), kv0, "GPU draft forward corrupted committed KV rows");
+        assert_eq!(delta_states(&gm), st0, "GPU draft forward corrupted recurrent state");
+        let gpu_lora_dev = std::sync::Arc::new(gm.upload_solospec_draft_lora(&draft).unwrap());
+        let gpu_lora = gm.solospec_draft_forward_gpu(Some(&gpu_lora_dev), 3, 4, None, 7).unwrap();
+        assert_eq!(gm.pos, pos0);
+        assert_eq!(attn_kv_used(&gm, gm.pos), kv0);
+        assert_eq!(delta_states(&gm), st0);
+        // Soft-carry masks feed masked rows; GPU matches the CPU reference logits/hidden within tolerance.
+        let e0: Vec<f32> = (0..64).map(|i| ((i * 3) % 11) as f32 * 0.01 - 0.05).collect();
+        let cpu_carry = m.draft_block_forward(Some(&draft), &st, 3, 4, Some(&[e0.clone(), vec![0.0; 64], vec![0.0; 64]]), 7).unwrap();
+        let gpu_carry = gm.solospec_draft_forward_gpu(Some(&gpu_lora_dev), 3, 4,
+            Some(&[e0.clone(), vec![0.0; 64], vec![0.0; 64]]), 7).unwrap();
+        let mut max_h = 0f32;
+        let mut max_l = 0f32;
+        for (cpu, gpu) in [(&cpu_plain, &gpu_plain), (&cpu_lora, &gpu_lora), (&cpu_carry, &gpu_carry)] {
+            assert_eq!(cpu.hidden.len(), gpu.hidden.len());
+            assert_eq!(cpu.logits.len(), gpu.logits.len());
+            for (r, (ch, gh)) in cpu.hidden.iter().zip(&gpu.hidden).enumerate() {
+                assert_eq!(ch.len(), gh.len(), "hidden width row {r}");
+                for (a, b) in ch.iter().zip(gh) {
+                    let d = (a - b).abs();
+                    max_h = max_h.max(d);
+                    assert!(d <= 5e-2 + 5e-2 * a.abs(), "GPU draft hidden row {r} differs: cpu={a} gpu={b} diff={d}");
+                }
+            }
+            for (r, (cl, gl)) in cpu.logits.iter().zip(&gpu.logits).enumerate() {
+                assert_eq!(cl.len(), gl.len(), "logits width row {r}");
+                for (a, b) in cl.iter().zip(gl) {
+                    let d = (a - b).abs();
+                    max_l = max_l.max(d);
+                    assert!(d <= 2e-1 + 2e-1 * a.abs(), "GPU draft logits row {r} differ: cpu={a} gpu={b} diff={d}");
+                }
+            }
+        }
+        assert!(max_h.is_finite() && max_l.is_finite());
+        eprintln!("solo gpu draft parity max_h={max_h} max_l={max_l}");
+        // Compact fused device top-K/log-softmax path: same draft forward, only compact candidates on host.
+        let k = 3usize;
+        let eos: [u32; 1] = [6];
+        let compact = gm.solospec_draft_forward_gpu_compact(Some(&gpu_lora_dev), 3, 4,
+            Some(&[e0.clone(), vec![0.0; 64], vec![0.0; 64]]), 7, k, &eos).unwrap();
+        assert_eq!(compact.ids.len(), 4);
+        assert_eq!(compact.hidden.len(), 4);
+        for row in 0..4 {
+            let logits = &gpu_carry.logits[row];
+            let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = logits.iter().map(|&v| (v - max).exp()).sum();
+            let lse = max + sum.ln();
+            let mut order: Vec<usize> = (0..logits.len())
+                .filter(|&t| logits[t].is_finite() && t as u32 != 7 && !eos.contains(&(t as u32)))
+                .collect();
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+            let want: Vec<u32> = order[..k].iter().map(|&t| t as u32).collect();
+            assert_eq!(compact.ids[row], want, "compact GPU top-K ids differ in row {row}");
+            let d_lse = (compact.lse[row] - lse).abs();
+            assert!(d_lse <= 2e-3 + 2e-3 * lse.abs(), "compact GPU row {row} lse differs: cpu={lse} gpu={}", compact.lse[row]);
+            for rank in 0..k {
+                let want_lp = logits[want[rank] as usize] - lse;
+                let got = compact.logprobs[row][rank];
+                let d = (got - want_lp).abs();
+                assert!(d <= 2e-3 + 2e-3 * want_lp.abs(),
+                    "compact GPU row {row} rank {rank} lp differs: cpu={want_lp} gpu={got} diff={d}");
+            }
+            for (a, b) in compact.hidden[row].iter().zip(&gpu_carry.hidden[row]) {
+                assert_eq!(a.to_bits(), b.to_bits(), "compact hidden must equal full GPU draft hidden row {row}");
+            }
+        }
+        // CUDA graph replay parity: replay the recorded draft+top-K graph and compare with an uncaptured twin.
+        gm_ref.set_draft_uncaptured_for_test(true);
+        let ref_lora = std::sync::Arc::new(gm_ref.upload_solospec_draft_lora(&draft).unwrap());
+        let catch = [vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64]];
+        let uncaptured = gm_ref.solospec_draft_forward_gpu_compact(Some(&ref_lora), 3, 4,
+            Some(&catch), 7, k, &eos).unwrap();
+        let replay = gm.solospec_draft_forward_gpu_compact(Some(&gpu_lora_dev), 3, 4,
+            Some(&catch), 7, k, &eos).unwrap();
+        assert_eq!(replay.ids, uncaptured.ids, "draft graph replay top-K ids differ");
+        assert_eq!(replay.lse.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            uncaptured.lse.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "draft graph replay lse differs");
+        assert_eq!(replay.logprobs.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            uncaptured.logprobs.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(), "draft graph replay lp differs");
+        assert_eq!(replay.hidden.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            uncaptured.hidden.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(), "draft graph replay hidden differs");
+        assert_eq!(gm.pos, pos0);
+        assert_eq!(attn_kv_used(&gm, gm.pos), kv0);
+        assert_eq!(delta_states(&gm), st0);
+        // The LoRA delta itself (lora - plain) must match between CPU and GPU references.
+        for (i, ((cl, pl), (cg, pg))) in cpu_lora.logits[0].iter().zip(&cpu_plain.logits[0])
+            .zip(gpu_lora.logits[0].iter().zip(&gpu_plain.logits[0])).enumerate() {
+            let dc = cl - pl;
+            let dg = cg - pg;
+            assert!((dc - dg).abs() <= 2e-3 + 2e-2 * dc.abs(),
+                "GPU draft LoRA delta differs at logit {i}: cpu={dc} gpu={dg}");
+        }
+        // Adapter deltas change the draft logits (non-baked, draft-only).
+        let plain_bits = cpu_plain.logits[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let lora_bits = cpu_lora.logits[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_ne!(plain_bits, lora_bits, "draft LoRA delta must change draft logits");
+        // Verifier bit-identical with draft adapter upload/run: next step logits equal a no-draft twin.
+        let l_a = gm.step(3).unwrap();
+        let l_b = gm_ref.step(3).unwrap();
+        for (i, (a, b)) in l_a.iter().zip(&l_b).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "verifier logits after GPU draft forward differ at {i}");
+        }
+        // 2. Hybrid tiny qwen35 (DeltaNet + gated attention): cloned recurrent draft lane, committed state untouched.
+        let path2 = dir.join("qwen35.gguf");
+        make_qwen35_tiny(&path2);
+        let g2 = Gguf::open(&path2).unwrap();
+        let m2 = Model::load(&g2).unwrap();
+        let mut st2 = State::new(&m2.cfg);
+        let _ = m2.step(&mut st2, 1);
+        let draft2 = crate::solospec::DraftLora { factors: vec![
+            solospec_test_lora(0, "attn_qkv", 64, 256, 2),
+            solospec_test_lora(0, "ssm_beta", 64, 2, 2),
+            solospec_test_lora(0, "ssm_out", 128, 64, 2),
+            solospec_test_lora(1, "attn_q", 64, 128, 2),
+        ] };
+        let cpu2 = m2.draft_block_forward(Some(&draft2), &st2, 2, 3, None, 7).unwrap();
+        let Some(bk2) = cuda_test_backend() else { return; };
+        let mut gm2 = GpuModel::load(&m2, bk2, 64, 0, 0, 0).unwrap();
+        let _ = gm2.step(1).unwrap();
+        let pos2 = gm2.pos;
+        let kv2 = attn_kv_used(&gm2, gm2.pos);
+        let ds2 = delta_states(&gm2);
+        let dev2 = std::sync::Arc::new(gm2.upload_solospec_draft_lora(&draft2).unwrap());
+        let gpu2 = gm2.solospec_draft_forward_gpu(Some(&dev2), 2, 3, None, 7).unwrap();
+        assert_eq!(gm2.pos, pos2);
+        assert_eq!(attn_kv_used(&gm2, gm2.pos), kv2, "qwen35 GPU draft corrupted committed KV rows");
+        assert_eq!(delta_states(&gm2), ds2, "qwen35 GPU draft corrupted committed DeltaNet state");
+        let (mut mh2, mut ml2) = (0f32, 0f32);
+        for (r, (ch, gh)) in cpu2.hidden.iter().zip(&gpu2.hidden).enumerate() {
+            for (a, b) in ch.iter().zip(gh) {
+                let d = (a - b).abs();
+                mh2 = mh2.max(d);
+                assert!(d <= 5e-2 + 5e-2 * a.abs(), "qwen35 GPU draft hidden row {r} differs: cpu={a} gpu={b} diff={d}");
+            }
+        }
+        for (r, (cl, gl)) in cpu2.logits.iter().zip(&gpu2.logits).enumerate() {
+            for (a, b) in cl.iter().zip(gl) {
+                let d = (a - b).abs();
+                ml2 = ml2.max(d);
+                assert!(d <= 2e-1 + 2e-1 * a.abs(), "qwen35 GPU draft logits row {r} differ: cpu={a} gpu={b} diff={d}");
+            }
+        }
+        eprintln!("solo gpu qwen35 draft parity max_h={mh2} max_l={ml2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

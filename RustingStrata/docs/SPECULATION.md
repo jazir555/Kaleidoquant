@@ -1,10 +1,10 @@
 # TreeGraft / shared tree speculation
 
-Status of the TreeGraft workstream (arXiv:2608.26112) as of 2026-12-16. Documentation-only snapshot; test counts
-below are reported from the implementation work and were not re-run during this docs sync. Master tracker:
-[IMPLEMENTATION.md](IMPLEMENTATION.md). This sync updates [SPECULATION.md](SPECULATION.md),
-[IMPLEMENTATION.md](IMPLEMENTATION.md) and [SOLOSPEC.md](SOLOSPEC.md); `USAGE.md`/`ENGRAM.md`/`KLSB_FORMAT.md` are
-being edited by other agents.
+Status of the TreeGraft workstream (arXiv:2608.26112) as of **2026-12-17**. Final documentation-only sync of the
+completed source work (no source changes, no commit). Final real-model GPU TreeGraft n-gram measurement and final
+merged-tree test observations are recorded below; earlier implementation-pass counts are labeled as such. Master
+tracker: [IMPLEMENTATION.md](IMPLEMENTATION.md). Related docs: [SOLOSPEC.md](SOLOSPEC.md), [KLSB.md](KLSB.md),
+[BENCHMARKS.md](BENCHMARKS.md), [ENGRAM.md](ENGRAM.md), [USAGE.md](USAGE.md).
 
 ## Status
 
@@ -17,14 +17,14 @@ being edited by other agents.
 | Ancestor-preserving budgeted pruning / `VerificationPlan` | Implemented | `try_build_verification_plan`, `build_verification_plan`, `VerificationPlan::validate` |
 | Greedy and sampled path acceptance | Implemented | `verify_greedy`, `verify_sampled`, `verify_sampled_seeded`, `TreeRng`, helpers in `src/ops.rs:501-643` |
 | `OnlineScheduler` (14 features, heuristic + JSON linear/MLP) | Implemented | `SCHEDULER_FEATURE_NAMES` (14), `extract_scheduler_features`, `SchedulerWeights` version 1 JSON, `OnlineScheduler` |
-| N-gram `DraftSource` adapter (simple/suffix/map/mod/cache) | Implemented | `NgramCandidateSet`/`NgramCandidateMeta` (`src/ngram.rs:24-50`), immutable candidate queries (`1940-2020`), `NgramDraftSource` (`2261-2558`); reported tests: ngram suite, spec_tree 25, ops 12 |
+| N-gram `DraftSource` adapter (simple/suffix/map/mod/cache) | Implemented | `NgramCandidateSet`/`NgramCandidateMeta` (`src/ngram.rs:24-50`), immutable candidate queries (`1940-2020`), `NgramDraftSource` (`2261-2558`); ngram suite plus final observed `spec_tree` **25** (earlier `ops` 12) |
 | Root-aware verification layout / target-sampling-match / sampling eligibility | Implemented (runtime-wired) | `TreeVerificationLayout` (`src/spec_tree.rs`), `tree_sampled_target_step`, `TreeSamplingParams`, `tree_sampling_eligible` (`src/ops.rs`), greedy/sampled layout verification helpers, `SoloSpecTree` layout/DraftSource hooks; wired into CPU/GPU tree runtime and serve rejection |
-| Other `DraftSource` adapters (MTP / DFlash / DSpark) | Queued / stubs | Existing runtime MTP/DFlash paths use linear speculative loops; `SoloSpecAdapterStub` provides fail-closed stubs in `src/solospec.rs` |
-| GPU tree verification runtime (Wave 3b) | Implemented | CUDA `attn_tree_64/128/256/512` ancestor-masked kernels (`src/cuda/kernels.cu`), `STRATA_TREE_ROWS` default 33 (chain `verify_rows`/`TMAX` 17), `GpuModel::verify_tree_greedy`/`verify_tree_sampled_target`, `TreeVerifyOutput` contract; native attention path + exact per-path fallback for mHC/Hadamard/PLE/QSA/LoRA/host-KV; KLSB exact guard; `SoloSpecTree` layout/`DraftSource` hooks; HIP/Vulkan explicit reject; reported tests: `tree_runtime` 6, GPU unit 5, `spec_tree` 25, `ops` 12, `solospec` 3 |
-| Path commit/rollback incl. PLE/DeltaNet/QSA | Implemented for tree runtime | Committed path includes root; `accepted_tokens` + uncommitted `next_token` bonus; state/KV/Delta/conv/pos committed to accepted path, no sibling rollback; Delta/conv DFS branch-state exact FP32 kernels + path-replay commit (fused tree scan future); pure-attention KV gather commit; unsupported mHC/Hadamard/PLE/QSA/LoRA/host-KV use exact per-path fallback |
-| CPU tree oracle / runtime | Implemented | `src/model.rs` (`tree_layout_logits`, `tree_verify_greedy`, `tree_verify_sampled_target`, `tree_commit_layout_rows`, `tree_verify_self_test`); `src/cpu_tree.rs` (`TreeRuntimeConfig`, layout/EOS-filtered layout, `TreeStats`, eligibility, SoloSpec draft-lane validation, scheduler loader); reported `cpu_tree` 6, `model` 58 |
-| CLI / serve / bench flags and stats | Implemented | `src/main.rs`: `--spec-tree`/`--no-spec-tree`/`--spec-adapter`/`--spec-head`/`--spec-tree-width`/`--spec-tree-k`/`--spec-tree-branch-k`/`--spec-carry-topk`/`--spec-mask-token`/`--spec-klsb-exact`/`--spec-tree-top-w`/`--spec-tree-top-m`/`--spec-tree-verify-budget`/`--spec-tree-scheduler-weights`; `CpuRunner`/`GpuRunner::tree_spec_step`, tree precedence, capacity/budget clamp, duplicate-root prevention, deterministic sampler seed, GPU reply trimming disabled in tree mode, structured serve `400` rejection, bench JSON `tree` fields; reported bin tree 9 / bin spec 26 |
-| End-to-end distribution tests and benchmarks | Partial / Queued | Core distribution tests plus CPU/GPU synthetic tree parity tests (`tests/tree_runtime.rs`); real-model tree benchmarks and solo-spec draft-lane/carry integration pending |
+| Other `DraftSource` adapters (MTP / DFlash / DSpark) | Adapters + per-node graft hook implemented; model-side live hooks partial | `SoloSpecCandidateTable` + functional `SoloSpecMtpAdapter`/`SoloSpecDFlashAdapter`/`SoloSpecDSparkAdapter`/`SoloSpecMiddleAdapter` (`DraftSourceKind::Middle`) provide scored candidates (logits top-k with mask/EOS exclusion, block chain proposals, Markov bias) for TreeGraft `step_graft`; `insert_node_logits`/`insert_node_chain` register per-node prefixes and `cpu_tree::build_ngram_tree_layout_with_middle` grafts them after small expansion (synthetic integration test). Live GPU hook `GpuModel::register_tree_mtp_candidates` runs the existing MTP head at a node prefix; existing linear MTP/DFlash/DSpark paths/defaults are unchanged. Limits: live CLI rejects combining `--spec-tree` with `--mtp/--mtp-model/--draft-model` (adapters/registration exist); DFlash/DSpark block-proposal capture and per-node hidden-state maintenance across tree commits remain queued; `SoloSpecAdapterStub` remains fail-closed; tree verification topology dynamic/not graph-captured (draft forward+topK captured) |
+| GPU tree verification runtime (Wave 3b + SoloSpec Wave 3d/3e) | Implemented | CUDA `attn_tree_64/128/256/512` ancestor-masked kernels (`src/cuda/kernels.cu`), `STRATA_TREE_ROWS` default 33 (chain `verify_rows`/`TMAX` 17), `GpuModel::verify_tree_greedy`/`verify_tree_sampled_target`, `TreeVerifyOutput` contract; native attention path + exact per-path fallback for mHC/Hadamard/PLE/QSA/LoRA/host-KV; fused CUDA tree conv/DeltaNet scan kernels (`conv_silu_tree`/`solospec_deltanet_tree`, exact FP32 order, bit-exact branched-tree test) wired into tree forward; KLSB exact guard; `SoloSpecTree` layout/`DraftSource` hooks; GPU-native SoloSpec draft block (`solospec_draft_forward_gpu` + compact `solospec_draft_forward_gpu_compact` using fused device top-K/log-softmax `solospec_topk_*`, all-row `attn_tree` masks + cloned DeltaNet scratch + CUDA `lora_delta`, graph-captured stable draft subgraph) and GPU LiteTree scorer (`GpuLiteTreeScorer`/`solospec_lt_*`) with CPU fallback; direct pinned/UVA PLE gather (`ple_gather_rows`) for Qwen4Exp PLE offload; HIP/Vulkan explicit reject. Final merged-tree observed: `tree_runtime` 6, `spec_tree` 25, `solospec_runtime` 11, lib `solospec` 9, tests/solospec 21, bin tree 9, bin spec 28/1 ignored, `--test backend` 20/1 ignored, `klsb` 55/3 ignored, `cpu_moe` 19/2 ignored, `expert_cache` 15, `weights` 17, check clean; earlier Wave 3e pass also recorded `ops` 17, lib `model` 69 passed/2 ignored. Fused tree scan implemented; tree verification topology remains dynamic/not graph-captured |
+| Path commit/rollback incl. PLE/DeltaNet/QSA | Implemented for tree runtime | Committed path includes root; `accepted_tokens` + uncommitted `next_token` bonus; state/KV/Delta/conv/pos committed to accepted path, no sibling rollback; Delta/conv DFS branch-state exact FP32 kernels + fused one-launch CUDA tree scan + path-replay commit; pure-attention KV gather commit; unsupported mHC/Hadamard/PLE/QSA/LoRA/host-KV use exact per-path fallback |
+| CPU tree oracle / runtime | Implemented | `src/model.rs` (`tree_layout_logits`, `tree_verify_greedy`, `tree_verify_sampled_target`, `tree_commit_layout_rows`, `tree_verify_self_test`); `src/cpu_tree.rs` (`TreeRuntimeConfig`, layout/EOS-filtered layout, `TreeStats`, eligibility, SoloSpec draft-lane validation, scheduler loader); final observed `tree_runtime` 6; earlier `cpu_tree` 6, `model` 58 |
+| CLI / serve / bench flags and stats | Implemented | `src/main.rs`: `--spec-tree`/`--no-spec-tree`/`--spec-adapter`/`--spec-head`/`--spec-tree-width`/`--spec-tree-k`/`--spec-tree-branch-k`/`--spec-carry-topk`/`--spec-mask-token`/`--spec-klsb-exact`/`--spec-tree-top-w`/`--spec-tree-top-m`/`--spec-tree-verify-budget`/`--spec-tree-scheduler-weights`; `CpuRunner`/`GpuRunner::tree_spec_step`, tree precedence, capacity/budget clamp, duplicate-root prevention, deterministic sampler seed, GPU reply trimming disabled in tree mode, structured serve `400` rejection, bench JSON `tree` fields; final observed bin tree **9** / bin spec **28 passed / 1 ignored** (earlier 26) |
+| End-to-end distribution tests and benchmarks | Partial (ngram GPU tree real-model measured; SoloSpec/PLE-offload/tree-v4 not) | Core distribution tests plus CPU/GPU synthetic tree parity tests (`tests/tree_runtime.rs`); final real-model GPU TreeGraft n-gram (`--spec-tree -n 8 --temp 0`, RTX 4070 SUPER, `Qwen4-35B-A3B-Q4_0.gguf` + `Qwen4-35B-A3B-engram.v2.klsb`, greedy, native release): prompt 2.90 tok/s, gen **3.57 tok/s**, capacity 33 rows, output `" Paris. The capital of France is not"` matching greedy prefix, native/per-path fallback logged. SoloSpec draft-lane real-model, PLE-offload and tree-v4 benchmarks not measured |
 | Offline value-system training | N/A | Inference-only repository; weights are loaded from external versioned JSON, no optimizer/training loop |
 | DP / multi-GPU scheduler | N/A | Single-GPU scope |
 
@@ -67,16 +67,26 @@ being edited by other agents.
 
 ## Tests present
 
-Reported test results from the implementation work (not re-run in this docs sync): **tree_runtime 6**, **GPU tree
-unit 5**, **cpu_tree 6**, **spec_tree 25**, **ops 12**, **solospec 3**, plus **bin tree 9**, **bin spec 26** and
-**model 58** for the CLI/model tree paths. Re-run the filtered suites before promoting them to verified results.
+Final merged-tree observed filtered tests (RTX 4070 SUPER, CUDA sm_89): **tree_runtime 6**, **spec_tree 25**,
+**solospec_runtime 11**, lib `solospec` 9, `tests/solospec` 21, **bin tree 9**, **bin spec 28 passed / 1 ignored**,
+`--test backend` 20 passed / 1 ignored (CUDA + Vulkan incl. `spirv_is_fresh`), lib `klsb` 55 passed / 3 ignored,
+`cpu_moe` 19 passed / 2 ignored, `expert_cache` 15, `weights` 17, `cargo check --lib --bin rustingstrata` clean.
+Earlier Wave 3e pass also recorded **GPU tree unit 5** (including the fused branched-tree conv/DeltaNet bit-exact
+test), **cpu_tree 6**, **ops 17**, and **model 69 passed / 2 ignored**; a full model test run may be added
+separately. The pre-existing full bin suite has an unrelated environment-specific
+`answers_become_the_arguments_of_the_command` failure because `C:\no\such` exists on this machine. Real-model
+measurement: GPU TreeGraft n-gram (`--spec-tree -n 8 --temp 0`, Qwen4-35B-A3B Q4_0 + engram.v2.klsb, greedy,
+RTX 4070 SUPER 12 GB / i7-12700KF / 32 GB RAM, native release): prompt 2.90 tok/s, gen **3.57 tok/s**, capacity 33
+rows, output `" Paris. The capital of France is not"` matching the greedy prefix; native/per-path fallback logged.
+Real-model SoloSpec draft-lane, PLE-offload and tree-v4 benchmarks were not measured.
 
 - `tests/tree_runtime.rs`: tree attention vs independent causal path attention bitwise, tree conv/DeltaNet
   branching vs sequential path, KLSB exact MoE multi-position verify reference, tree layout/backend capacity,
   SoloSpec-to-shared layout/DraftSource conversion, CPU worker mailbox capacity for tree rows; CUDA tests skip
   cleanly without a device.
 - `src/gpu_model.rs`: tree-greedy vs sequential greedy + KV commit, capacity boundaries + sampled target, KLSB
-  exact guard rejection, DeltaNet tree greedy, MoE rows above TMAX.
+  exact guard rejection, DeltaNet tree greedy, fused tree conv/DeltaNet scan bit-exactness, MoE rows above TMAX,
+  SoloSpec compact top-K + CUDA graph replay parity, and pinned/UVA PLE gather parity/graph replay.
 - `src/cpu_tree.rs`: config resolution/validation, EOS-filtered layout, emission/truncation and eligibility.
 - `src/model.rs`: CPU tree oracle, greedy commit and self-test.
 - `src/spec_tree.rs`: tree validation/paths, expansion, grafting, verification-plan pruning, ngram adapter, greedy/
@@ -141,10 +151,22 @@ cargo test --lib gpu_model::tests::tree
 - **CPU/CLI runtime**: `src/cpu_tree.rs` builds EOS-filtered n-gram draft layouts and validates config/stats/
   eligibility/scheduler weights; `model.rs` provides the exact CPU tree oracle/commit/self-test; `main.rs` wires
   `--spec-tree` and related flags into `CpuRunner`/`GpuRunner::tree_spec_step`, bench JSON tree fields and serve
-  rejection, with tree mode taking precedence over linear speculation.
-- **Remaining**: MTP/DFlash/DSpark adapters; SoloSpec draft-lane LoRA/GPU scorer/head-driven k/carry and
-  `VerifierCarry` integration; fused CUDA tree scan; one-pass packed lane/sparse draft attention; real-model
-  benchmarks.
+  rejection, with tree mode taking precedence over linear speculation. Wave 3d adds non-baked SoloSpec draft-lane
+  LoRA/CUDA delta, exact BF16 embedding/head validation, head-driven LiteTree scorer/tree layout, verifier carry
+  soft embeddings, SoloSpec request-control structured rejection and SoloSpec bench/serve stats (`solo_*`).
+- **Wave 3e**: fused CUDA tree conv/DeltaNet scan is implemented and wired; SoloSpec GPU draft forward uses fused
+  device top-K/log-softmax and a CUDA-graph-captured stable draft subgraph; direct pinned/UVA PLE gather is wired
+  (`PleOffload::gather_pinned_to_slot`, CUDA `ple_gather_rows`); TreeGraft middle registration/graft helpers
+  (`build_ngram_tree_layout_with_middle`) and the live MTP node-prefix hook (`register_tree_mtp_candidates`) exist.
+- **Remaining**: live model-side DFlash/DSpark block-proposal capture and per-node hidden-state maintenance for MTP
+  in the tree decode loop; live CLI still rejects combining `--spec-tree` with `--mtp`/`--mtp-model`/`--draft-model`
+  (adapters/registration exist); Qwen4Exp-family SoloSpec draft lane (PLE/QSA/mHC/HC/Hadamard/sinks/SWA/M-RoPE/
+  routed-expert LoRA) not wired and fails closed; one-pass packed 64-row lane and sparse draft attention designed
+  but not implemented; tree verification topology dynamic/not graph-captured (draft forward+topK captured); fused
+  tree scan implemented. Backend limits: HIP runtime unvalidated; Vulkan host-share unavailable. Benchmarks:
+  real-model SoloSpec draft-lane, PLE-offload and tree-v4 were not measured; the GPU TreeGraft n-gram measurement
+  above is the only real-model tree figure. GPU-native SoloSpec draft forward + LiteTree scorer run on CUDA with
+  the CPU reference retained as fallback (`STRATA_SOLOSPEC_CPU_DRAFT=1` or unsupported config).
 
 ## Relationship to existing runtime speculation
 

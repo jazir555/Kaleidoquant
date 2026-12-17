@@ -20,7 +20,10 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 110] = [
+pub(crate) const KERNELS: [&str; 123] = [
+    "solospec_topk_part", "solospec_topk_finish", "conv_silu_tree", "solospec_deltanet_tree", "ple_gather_rows",
+    "solospec_lt_proj", "solospec_lt_parent_norm", "solospec_lt_hnorm", "solospec_lt_wh", "solospec_lt_ln",
+    "solospec_lt_none_qcf", "solospec_lt_prep", "solospec_lt_slots",
     "solospec_lora_a", "solospec_lora_b", "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
@@ -1675,13 +1678,19 @@ struct PleOffloadCuda {
     side: Arc<CudaStream>,
     slots: std::sync::Mutex<Vec<PleSlotState>>,
     gpu_use: AtomicBool,
+    gather_fn: CudaFunction,
 }
+
+/// Maximum row count handled by the direct pinned gather (decode/verify slots; larger prefills use host staging).
+const PLE_GATHER_MAX_ROWS: usize = 8192;
 
 struct PleSlotState {
     main_done: Option<CudaEvent>,
     copy_done: Option<CudaEvent>,
     main_used: bool,
     copy_pending: bool,
+    off_dev: CudaSlice<u64>,
+    off_pin: PinnedHostSlice<u64>,
 }
 
 struct CudaPinnedHost {
@@ -1709,12 +1718,18 @@ impl PinnedHost for CudaPinnedHost {
 impl PleOffloadCuda {
     fn new(gpu: &Gpu) -> anyhow::Result<Self> {
         let side = gpu.stream.fork()?;
-        let slots = (0..PLE_OFFLOAD_SLOTS).map(|_| PleSlotState {
-            main_done: None, copy_done: None, main_used: false, copy_pending: false,
-        }).collect();
+        let gather_fn = gpu.fns.get("ple_gather_rows").context("kernel ple_gather_rows missing")?.clone();
+        let mut slots = Vec::with_capacity(PLE_OFFLOAD_SLOTS);
+        for _ in 0..PLE_OFFLOAD_SLOTS {
+            slots.push(PleSlotState {
+                main_done: None, copy_done: None, main_used: false, copy_pending: false,
+                off_dev: gpu.stream.alloc_zeros::<u64>(PLE_GATHER_MAX_ROWS)?,
+                off_pin: unsafe { gpu.ctx.alloc_pinned::<u64>(PLE_GATHER_MAX_ROWS)? },
+            });
+        }
         Ok(Self {
             ctx: gpu.ctx.clone(), main: gpu.stream.clone(), side,
-            slots: std::sync::Mutex::new(slots), gpu_use: AtomicBool::new(false),
+            slots: std::sync::Mutex::new(slots), gpu_use: AtomicBool::new(false), gather_fn,
         })
     }
 
@@ -1771,6 +1786,48 @@ impl PleOffload for PleOffloadCuda {
             "PLE pinned copy: {bytes} bytes at {src_off} out of {}", all.len());
         self.note_gpu_read();
         self.enqueue_copy(&all[src_off..src_off + bytes], dst, dst_off, slot)
+    }
+
+    fn gather_pinned_to_slot(&self, src_dev_addr: u64, offsets: &[u64], row_bytes: usize, dst: &Buf, dst_off: usize, slot: usize)
+        -> anyhow::Result<bool> {
+        if offsets.is_empty() || row_bytes == 0 || row_bytes % 4 != 0 || offsets.len() > PLE_GATHER_MAX_ROWS {
+            return Ok(false);
+        }
+        let bytes = offsets.len().checked_mul(row_bytes).context("PLE pinned gather size overflow")?;
+        anyhow::ensure!(dst_off.checked_add(bytes).is_some_and(|end| end <= dst.len()),
+            "PLE pinned gather: {bytes} bytes at {dst_off} out of {}", dst.len());
+        self.ctx.bind_to_thread()?;
+        self.note_gpu_read();
+        let mut st = self.slots.lock().unwrap();
+        let i = slot.min(PLE_OFFLOAD_SLOTS - 1);
+        // Reusing the pinned offset staging: make sure the previous side copy/kernel no longer reads it.
+        if st[i].copy_pending {
+            if let Some(ev) = &st[i].copy_done { ev.synchronize()?; }
+        }
+        if st[i].main_used {
+            if let Some(ev) = &st[i].main_done { self.side.wait(ev)?; }
+            st[i].main_used = false;
+        }
+        let n = offsets.len();
+        let p = st[i].off_pin.as_mut_ptr()?;
+        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr(), p, n); }
+        let raw = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n * 8) };
+        let off_addr = st[i].off_dev.device_ptr(&self.side).0;
+        unsafe { result::memcpy_htod_async(off_addr, raw, self.side.cu_stream()) }?;
+        let dst_addr = dst.addr() + dst_off as u64;
+        let (n_i32, rb_i32) = (n as i32, row_bytes as i32);
+        {
+            let mut b = self.side.launch_builder(&self.gather_fn);
+            let _ = b.arg(&src_dev_addr).arg(&off_addr).arg(&n_i32).arg(&rb_i32).arg(&dst_addr);
+            let words = n * (row_bytes / 4);
+            let grid = words.div_ceil(256).max(1) as u32;
+            unsafe { b.launch(LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
+                .map_err(|e| anyhow::anyhow!("launch ple_gather_rows: {e}"))?;
+        }
+        let ev = self.side.record_event(None)?;
+        st[i].copy_done = Some(ev);
+        st[i].copy_pending = true;
+        Ok(true)
     }
 
     fn wait_slot(&self, slot: usize) -> anyhow::Result<()> {
@@ -2309,6 +2366,9 @@ impl Backend for Gpu {
             let bytes = elems.checked_mul(2).context("KLSB dense byte count overflow")?;
             anyhow::ensure!(dst.len() >= bytes, "klsb: decode destination {} bytes < {bytes}", dst.len());
             self.klsb_unpack_into(gt.ptr, &side, gt.rows, gt.cols, dst.addr())?;
+            // The transient Q4 and sidecar buffers are freed when this function returns; make the unpack
+            // finish reading them before they can be reused by the next slot placement.
+            self.sync()?;
             gt.klsb = None;
             return Ok(());
         }
@@ -2898,6 +2958,30 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn supports_fused_tree_scan(&self) -> bool { true }
+
+    fn conv_silu_tree(&self, qkv: u64, stack: u64, w: u64, y: u64, ch: usize, kw: usize, nn: usize, eps: f32,
+                      order: u64, depths: u64, nrows: usize, state_floats: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(ch > 0 && kw >= 2 && nrows > 0 && state_floats >= (kw - 1) * ch,
+            "conv_silu_tree: ch {ch} kw {kw} rows {nrows} slot {state_floats} floats (need >= {})", (kw - 1) * ch);
+        launch!(self, "conv_silu_tree", cfg((ch.div_ceil(128) as u32, 1), 128, 0),
+            qkv, stack, w, y, ch as i32, kw as i32, nn as i32, eps, order, depths, nrows as i32, state_floats as i32);
+        Ok(())
+    }
+
+    fn deltanet_tree(&self, y: u64, stack: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64,
+                     nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32,
+                     ych: usize, state_floats: usize, order: u64, depths: u64, nrows: usize) -> anyhow::Result<()> {
+        let rows = 512 / dk.max(1);
+        anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0 && nrows > 0,
+            "deltanet_tree: head dims {dk}/{dv} unsupported or rows {nrows}");
+        anyhow::ensure!(state_floats >= nv * dv * dk, "deltanet_tree: state slot {state_floats} < {}", nv * dv * dk);
+        launch!(self, "solospec_deltanet_tree", cfg((nv as u32, dv.div_ceil(8 * rows) as u32), 256, 0),
+            y, stack, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale,
+            ych as i32, state_floats as i32, dt_bias, a, order, depths, nrows as i32);
+        Ok(())
+    }
+
     fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, _scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
         let dst = out.addr() + (4 * layer * n) as u64;
         launch!(self, "dflash_capture", Self::grid(nt * n), x.addr(), dst, gate.addr(), n as i32, hc as i32, nt as i32, layers as i32);
@@ -3198,6 +3282,63 @@ impl Backend for Gpu {
         if rows == 0 { return Ok(()); }
         launch!(self, "lora_a", cfg((rows as u32, rank as u32), 128, 0), a, rank as i32, n as i32, nexp as i32, x, xq, rows as i32, ids, gate, tmp);
         launch!(self, "lora_b", cfg(((rows / group) as u32, ne.div_ceil(256) as u32), 256, 0), b, rank as i32, ne as i32, nexp as i32, ids, gate, wts, mult, tmp, group as i32, y);
+        Ok(())
+    }
+
+    fn supports_litetree_scorer(&self) -> bool { true }
+
+    fn litetree_project(&self, embed_bf16: u64, n_tokens: usize, d_embed: usize, r: usize,
+                        w: u64, wv: u64, wu: u64,
+                        unary: u64, child: u64, parent: u64, parent_raw: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(n_tokens > 0 && d_embed > 0 && r > 0, "litetree_project: empty geometry");
+        let total = n_tokens.checked_mul(r + 1).context("litetree_project: grid overflow")?;
+        let g = total.div_ceil(256) as u32;
+        let gt = n_tokens.div_ceil(256) as u32;
+        anyhow::ensure!(g > 0 && gt > 0 && g <= 0x7FFF_FFFF && gt <= 0x7FFF_FFFF, "litetree_project: grid overflow");
+        launch!(self, "solospec_lt_proj", cfg((g, 1), 256, 0), embed_bf16, w, wv, wu,
+            n_tokens as i32, d_embed as i32, r as i32, unary, child, parent_raw);
+        launch!(self, "solospec_lt_parent_norm", cfg((gt, 1), 256, 0), parent_raw, parent, n_tokens as i32, r as i32);
+        Ok(())
+    }
+
+    fn litetree_score(&self, p: &crate::backend::LiteTreeScoreParams) -> anyhow::Result<()> {
+        anyhow::ensure!(p.depth > 0 && p.k > 0 && p.k <= 255 && p.r > 0 && p.d_h > 0 && p.hid > 0,
+            "litetree_score: invalid geometry depth {} k {} r {} d_h {} hid {}", p.depth, p.k, p.r, p.d_h, p.hid);
+        let dg = p.depth.div_ceil(256) as u32;
+        let dr = p.depth.checked_mul(p.r).context("litetree_score: grid overflow")?.div_ceil(256) as u32;
+        anyhow::ensure!(dg > 0 && dr > 0, "litetree_score: grid overflow");
+        launch!(self, "solospec_lt_hnorm", cfg((dg, 1), 256, 0), p.hidden, p.s_hnorm, p.depth as i32, p.d_h as i32);
+        launch!(self, "solospec_lt_wh", cfg((dr, 1), 256, 0), p.s_hnorm, p.w_wh, p.s_raw,
+            p.depth as i32, p.r as i32, p.d_h as i32);
+        launch!(self, "solospec_lt_ln", cfg((dg, 1), 256, 0), p.s_raw, p.s_ph, p.depth as i32, p.r as i32);
+        launch!(self, "solospec_lt_none_qcf", cfg((p.depth as u32, 1), 256, 0), p.ids, p.lp, p.q_next, p.q_prev,
+            p.s_none0, p.s_qcf, p.depth as i32, p.k as i32);
+        let hfo = p.context_dim + p.slots + 1 + p.slots;
+        launch!(self, "solospec_lt_prep", cfg((p.depth as u32, 1), 256, 0), p.s_ph, p.w_m, p.w_wm, p.w_g, p.w_gh,
+            p.mlp0_w, p.mlp0_b, p.lp, p.s_none0, p.s_mixed, p.s_gm, p.s_ghv, p.s_a,
+            p.depth as i32, p.k as i32, p.r as i32, p.m_h as i32, p.hid as i32, p.feature_dim as i32, hfo as i32);
+        let shared = (p.hid + 2 * p.k + 6 + 2) * 4;
+        anyhow::ensure!(shared <= 48 << 10, "litetree_score: shared memory {shared} bytes exceeds 48 KiB");
+        launch!(self, "solospec_lt_slots", cfg((p.depth as u32, p.slots as u32), 128, shared as u32),
+            p.ids, p.lp, p.unary, p.child, p.parent, p.mlp0_w, p.mlp2_w, p.mlp2_b, p.s_gm, p.s_ghv, p.s_a,
+            p.s_none0, p.s_qcf, p.log_a, p.t_lat, p.eq, p.bn, p.out,
+            p.depth as i32, p.k as i32, p.slots as i32, p.r as i32, p.hid as i32, p.m_h as i32,
+            p.feature_dim as i32, p.context_dim as i32, p.root_compact);
+        Ok(())
+    }
+
+    fn supports_solospec_topk(&self) -> bool { true }
+
+    fn solospec_topk(&self, p: &crate::backend::SolospecTopkParams) -> anyhow::Result<()> {
+        anyhow::ensure!(p.rows > 0 && p.rows <= 64 && p.vocab > 0 && p.k > 0 && p.k <= 32,
+            "solospec_topk: rows {} vocab {} k {} (rows <= 64, k <= 32)", p.rows, p.vocab, p.k);
+        anyhow::ensure!(p.parts > 0 && p.parts * p.k <= 1024,
+            "solospec_topk: {} parts x k {}", p.parts, p.k);
+        anyhow::ensure!(p.eos_count <= 64, "solospec_topk: {} EOS tokens (max 64)", p.eos_count);
+        launch!(self, "solospec_topk_part", cfg((p.parts as u32, p.rows as u32), 256, 0),
+            p.logits, p.vocab as i32, p.k as i32, p.mask_token, p.eos, p.eos_count as i32, p.part);
+        launch!(self, "solospec_topk_finish", cfg((p.rows as u32, 1), 256, 0),
+            p.logits, p.vocab as i32, p.k as i32, p.parts as i32, p.part, p.out_ids, p.out_lp, p.out_lse);
         Ok(())
     }
 

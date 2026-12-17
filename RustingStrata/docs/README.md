@@ -14,16 +14,16 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 - [AMD.md](AMD.md): known AMD issues and what to send in a report.
 - [HIP.md](HIP.md): the HIP (ROCm) backend for AMD cards.
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
-- [KLSB.md](KLSB.md): the Kaleidoscope KLSB lossless Q4 sidecar (v2/v4), Wave 2c q12h CPU hot-loop parity, exact compact-pool size measurements, completed CUDA/HIP/Vulkan GPU v4 support and limitations, knobs, `klsb_tool` and parity checking.
+- [KLSB.md](KLSB.md): the Kaleidoscope KLSB lossless Q4 sidecar (v2/v4), final real-model GPU/CPU exact, lossy, long-prompt and TreeGraft n-gram measurements (RTX 4070 SUPER, Qwen4-35B-A3B Q4_0 + engram.v2.klsb), Wave 2c q12h CPU hot-loop parity, compact-pool size measurements, completed CUDA/HIP/Vulkan GPU v4 support, final integration fixes, test status and limitations, knobs, `klsb_tool` and parity checking.
 - [KLSB_FORMAT.md](KLSB_FORMAT.md): KLSB v2/v4 sidecar format, reconstruction math, exact dot order and design history.
-- [IMPLEMENTATION.md](IMPLEMENTATION.md): master feature/status tracker for KLSB/Q4 performance (Wave 2a/2b CPU/GPU, Wave 2c KLSB v4 and Wave 2c-GPU-v4), Wave 3a-gpu PLE offload, Wave 3b GPU/CPU TreeGraft tree runtime, Engram/PLE and SoloSpec (runtime integration in progress), with verification and benchmark plan.
-- [SPECULATION.md](SPECULATION.md): TreeGraft shared tree-speculation core and CPU/GPU tree-runtime status (CUDA `attn_tree`, exact fallbacks, CLI/serve/bench flags), API, invariants and remaining adapters.
-- [ENGRAM.md](ENGRAM.md): Engram/PLE status, tokenizer compression, shared exact helpers, diagnostics, GPU offload/pin/prewarm/prefetch knobs and experimental Engram-Nine MPHF tier.
-- [SOLOSPEC.md](SOLOSPEC.md): SoloSpec survey, native Rust core and tree/layout hook status, runtime draft-lane/carry/GPU-scorer integration plan.
+- [IMPLEMENTATION.md](IMPLEMENTATION.md): master final status tracker for KLSB/Q4 performance (Wave 2a/2b/2c, v4 and Wave 2c-GPU-v4), PLE host integration and GPU offload/direct pinned-UVA gather, TreeGraft CPU/GPU tree runtime and fused tree scan, Engram/PLE and SoloSpec, with final measurements, observed tests, smoke fixes, explicit remaining gaps and verification plan.
+- [SPECULATION.md](SPECULATION.md): TreeGraft shared tree-speculation core and CPU/GPU tree-runtime status (CUDA `attn_tree`, fused conv/DeltaNet scan, exact fallbacks, CLI/serve/bench flags), real-model ngram measurement, API, invariants and remaining adapters/gaps (live CLI rejects tree+draft-head, dynamic tree verification topology, Qwen4Exp draft lane, packed lane not implemented).
+- [ENGRAM.md](ENGRAM.md): Engram/PLE status, tokenizer compression, shared exact helpers, diagnostics, host PLE row cache, CUDA offload/pin/prewarm/prefetch and direct pinned/UVA PLE gather, experimental Engram-Nine MPHF tier, and remaining unmeasured PLE-offload benchmarks.
+- [SOLOSPEC.md](SOLOSPEC.md): SoloSpec survey, native Rust core, two-pass GPU-native draft runtime + fused compact top-K/log-softmax + graph-captured draft subgraph + device LiteTree scorer, verifier carry, functional middle-drafter adapters, final tests and explicit gaps (Qwen4Exp-family draft lane not wired, one-pass packed lane/sparse draft attention designed not implemented, real-model SoloSpec/PLE-offload/tree-v4 benchmarks not measured).
 
 ## Benchmark history
 
-- [BENCHMARKS.md](BENCHMARKS.md): every model against llama.cpp, other engines where measured, and KLSB/PLE runtime defaults, test status and tuning probes (real-model post-change benchmarks pending final integration).
+- [BENCHMARKS.md](BENCHMARKS.md): every model against llama.cpp, other engines where measured, and KLSB runtime defaults, final real-model measurements (GPU exact 3.38 tok/s `--no-spec`, default auto ngram 2.90, lossy Q4 34.05, CPU exact n16 1.07, long-prompt 1.75 prompt tok/s, TreeGraft ngram gen 3.57; RTX 4070 SUPER, Qwen4-35B-A3B Q4_0 + engram.v2.klsb, native release, greedy), test status and tuning probes. Real-model SoloSpec/PLE-offload/tree-v4 benchmarks were not measured.
 
 Raw results of single runs:
 

@@ -138,6 +138,15 @@ pub trait PleOffload: Send + Sync {
         let _ = (src, src_off, bytes, dst, dst_off, slot);
         Ok(false)
     }
+    /// Gather `offsets.len()` exact rows (`row_bytes` each) directly from a pinned/UVA-mapped host slab at
+    /// `src_dev_addr` into `dst` on the side stream for `slot`, same contract as `copy_pinned_to_slot`. No host
+    /// copy or pageable staging is used; `offset` values are byte offsets into the pinned slab. Returns `false`
+    /// when the backend cannot gather (caller falls back to its host upload path).
+    fn gather_pinned_to_slot(&self, src_dev_addr: u64, offsets: &[u64], row_bytes: usize, dst: &Buf, dst_off: usize, slot: usize)
+        -> anyhow::Result<bool> {
+        let _ = (src_dev_addr, offsets, row_bytes, dst, dst_off, slot);
+        Ok(false)
+    }
     /// Make the main queue wait for the side-stream copy queued for `slot`. Must be called outside graph capture.
     fn wait_slot(&self, slot: usize) -> anyhow::Result<()> { let _ = slot; Ok(()) }
     /// Record on the main queue that the consumer of `slot` has been enqueued; later side copies into `slot` wait
@@ -399,6 +408,37 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| crate::say!("VRAM: a {} MiB buffer uses part of the {} MiB --vram-margin ({} MiB free)", bytes >> 20, margin >> 20, free >> 20));
     Ok(())
+}
+
+/// Device addresses/geometry for the fused SoloSpec draft top-K + log-softmax kernel (`Backend::solospec_topk`).
+/// `logits` is `[rows, vocab]` FP32; `eos` is `eos_count` i32 excluded token ids (0 when none); `part` is scratch
+/// of `rows * parts * k` int2 pairs; outputs are `out_ids` `[rows, k]` i32 (selected token ids, or -1), `out_lp`
+/// `[rows, k]` f32 (`logits[id] - logsumexp(all logits)`), `out_lse` `[rows]` f32.
+#[derive(Clone, Copy, Debug)]
+pub struct SolospecTopkParams {
+    pub logits: u64, pub rows: usize, pub vocab: usize, pub k: usize,
+    pub mask_token: i32, pub eos: u64, pub eos_count: usize,
+    pub part: u64, pub parts: usize,
+    pub out_ids: u64, pub out_lp: u64, pub out_lse: u64,
+}
+
+/// Device addresses and geometry for the SoloSpec LiteTree scorer kernels (`Backend::litetree_score`).
+/// `ids` are compact token indices into the supplied projection tables (`i32`, `depth * k`), `lp` is `f32`
+/// (`depth * k`), `hidden` is pre-output-norm last-layer hidden state (`depth * d_h`). `out` receives the
+/// `[depth, k + 1, k]` log-softmax scores exactly as [`crate::solospec::LiteTreeScorer::scores`].
+#[derive(Clone, Copy, Debug)]
+pub struct LiteTreeScoreParams {
+    pub depth: usize, pub k: usize, pub slots: usize, pub r: usize, pub d_h: usize,
+    pub hid: usize, pub m_h: usize, pub feature_dim: usize, pub context_dim: usize,
+    pub n_tokens: usize,
+    pub ids: u64, pub lp: u64, pub hidden: u64, pub root_compact: i32,
+    pub unary: u64, pub child: u64, pub parent: u64,
+    pub w_wh: u64, pub w_m: u64, pub w_wm: u64, pub w_g: u64, pub w_gh: u64,
+    pub mlp0_w: u64, pub mlp0_b: u64, pub mlp2_w: u64, pub mlp2_b: u64,
+    pub q_next: u64, pub q_prev: u64, pub log_a: u64, pub t_lat: u64, pub eq: u64, pub bn: u64,
+    pub out: u64,
+    pub s_hnorm: u64, pub s_raw: u64, pub s_ph: u64, pub s_mixed: u64, pub s_gm: u64, pub s_ghv: u64,
+    pub s_a: u64, pub s_none0: u64, pub s_qcf: u64,
 }
 
 pub trait Backend: Send {
@@ -925,6 +965,29 @@ pub trait Backend: Send {
     }
     /// Causal conv + SiLU over `t` tokens of `ch` channels, then roll the conv state forward (snapshots as in `deltanet`).
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+
+    /// Whether the fused parent-before-child tree conv/DeltaNet scan kernels are implemented on this backend (CUDA).
+    /// When false, tree verification keeps the exact per-DFS-row replay using `conv_silu`/`deltanet`.
+    fn supports_fused_tree_scan(&self) -> bool { false }
+
+    /// Fused tree conv + SiLU over `nrows` layout rows in parent-before-child DFS order (`order`/`depths` are device
+    /// `i32[nrows]` arrays; row r's parent state is stack slot `depth[r]` and its updated state goes to slot
+    /// `depth[r] + 1`). `state_floats` is one stack slot's stride (`(kw - 1) * ch`). Arithmetic matches `conv_silu`.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_silu_tree(&self, _qkv: u64, _stack: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _nn: usize, _eps: f32,
+                      _order: u64, _depths: u64, _nrows: usize, _state_floats: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: conv_silu_tree not implemented (exact per-row tree fallback)", self.name())
+    }
+
+    /// Fused tree DeltaNet scan over `nrows` layout rows in DFS order (`order`/`depths` device `i32[nrows]`).
+    /// State stack slot stride is `state_floats` (`nv * dv * dk`), output row r at `o + r * nv * dv`, gate inputs at
+    /// `beta`/`g + r * nv`, token rows at `y + r * ych`. Per-row arithmetic matches `deltanet` with `t = 1`.
+    #[allow(clippy::too_many_arguments)]
+    fn deltanet_tree(&self, _y: u64, _stack: u64, _beta: u64, _g: u64, _dt_bias: u64, _a: u64, _o: u64,
+                     _nk: usize, _nv: usize, _interleave: bool, _dk: usize, _dv: usize, _scale: f32,
+                     _ych: usize, _state_floats: usize, _order: u64, _depths: u64, _nrows: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: deltanet_tree not implemented (exact per-row tree fallback)", self.name())
+    }
     /// Store one DFlash target layer at [token, layer, channel]. For hyper-connections,
     /// collapse streams with the same constant gate as decode. Scratch holds one tile.
     fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
@@ -1174,6 +1237,37 @@ pub trait Backend: Send {
     fn lora_rows(&self, _a: u64, _b: u64, _rank: usize, _n: usize, _ne: usize, _nexp: usize, _x: u64, _xq: u64, _rows: usize,
                  _ids: u64, _gate: u64, _wts: u64, _mult: f32, _tmp: u64, _group: usize, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("{}: lora_rows not implemented", self.name())
+    }
+
+    /// Whether the SoloSpec LiteTree scorer kernels (`litetree_project`/`litetree_score`) are implemented here (CUDA).
+    fn supports_litetree_scorer(&self) -> bool { false }
+
+    /// Project `n_tokens` compact BF16 embedding rows into unary/child/parent LiteTree tables. `embed_bf16` holds
+    /// `n_tokens * d_embed` little-endian BF16 words; `w` is `[d_embed]`, `wv`/`wu` are `[r * d_embed]` FP32. Outputs:
+    /// `unary` `[n_tokens]`, `child` `[n_tokens * r]`, `parent` `[n_tokens * r]`; `parent_raw` is scratch of the same
+    /// size. All addresses are device addresses; BF16/FP32 rounding matches [`crate::solospec::project_vocab_f32`].
+    #[allow(clippy::too_many_arguments)]
+    fn litetree_project(&self, _embed_bf16: u64, _n_tokens: usize, _d_embed: usize, _r: usize,
+                        _w: u64, _wv: u64, _wu: u64,
+                        _unary: u64, _child: u64, _parent: u64, _parent_raw: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: litetree_project not implemented (SoloSpec LiteTree scorer requires CUDA; CPU scorer fallback)", self.name())
+    }
+
+    /// Run the full SoloSpec LiteTree scorer (`crate::solospec::LiteTreeScorer::scores`) on compact projection tables.
+    /// All buffers are device addresses; scratch buffers are sized from the head config. See [`LiteTreeScoreParams`].
+    fn litetree_score(&self, _p: &LiteTreeScoreParams) -> anyhow::Result<()> {
+        anyhow::bail!("{}: litetree_score not implemented (SoloSpec LiteTree scorer requires CUDA; CPU scorer fallback)", self.name())
+    }
+
+    /// Whether `solospec_topk` runs the fused SoloSpec draft top-K + log-softmax kernel here (CUDA).
+    fn supports_solospec_topk(&self) -> bool { false }
+
+    /// Fused per-row top-K selection + full-vocabulary log-softmax over draft candidate logits on device.
+    /// Candidate order matches the CPU SoloSpec selection: finite logits only, tie-break by ascending token index
+    /// under `f32::total_cmp`, excluding `mask_token` and the `eos` list. The log-sum-exp covers the full vocabulary
+    /// (including excluded tokens) and uses a deterministic device reduction order. `part` is caller-provided scratch.
+    fn solospec_topk(&self, _p: &SolospecTopkParams) -> anyhow::Result<()> {
+        anyhow::bail!("{}: solospec_topk not implemented (SoloSpec compact top-K requires CUDA)", self.name())
     }
 
     /// Whether `lora_delta` runs the SoloSpec draft-lane dense LoRA delta on this backend (CUDA). Other
