@@ -3457,6 +3457,41 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// A `tokenize`/`detokenize` input value: `-` reads stdin, an existing file path reads that file, otherwise the
+/// value is taken literally. Lets `--text "hello"`, `--text -` and `--text prompt.txt` all work.
+fn read_cli_input(s: &str) -> anyhow::Result<String> {
+    if s == "-" {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        Ok(buf)
+    } else {
+        let p = Path::new(s);
+        if p.is_file() {
+            std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))
+        } else {
+            Ok(s.to_string())
+        }
+    }
+}
+
+/// Token ids from a string: a JSON array (`[1, 2, 3]`), or numbers separated by spaces, commas, newlines or
+/// semicolons. An empty/whitespace-only string is an empty id list.
+fn parse_token_ids(raw: &str) -> anyhow::Result<Vec<u32>> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(vec![]);
+    }
+    if t.starts_with('[') {
+        let v: serde_json::Value = serde_json::from_str(t).context("parsing the token-id array as JSON")?;
+        return v.as_array().context("expected a JSON array of token ids")?
+            .iter().map(|x| x.as_u64().and_then(|x| u32::try_from(x).ok()).context("a token id is not a u32")).collect();
+    }
+    t.split([',', ' ', '\t', '\n', '\r', ';'])
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().parse::<u32>().with_context(|| format!("`{s}` is not a token id")))
+        .collect()
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Serve layers of a model to another machine.
@@ -3473,6 +3508,34 @@ enum Cmd {
     Info {
         #[arg(long)]
         model: PathBuf,
+    },
+    /// Encode text to token ids with the model's tokenizer (llama.cpp's POST /tokenize). --text is the literal
+    /// text, "-" reads stdin, or a path to a UTF-8 file. Prints {"tokens": [id, ...]} JSON; --plain prints one id
+    /// per line, --with-pieces prints each id with its bytes.
+    Tokenize {
+        #[arg(long)]
+        model: PathBuf,
+        /// Text to encode: literal text, "-" for stdin, or a path to a UTF-8 file.
+        #[arg(long)]
+        text: String,
+        /// Prepend the BOS token when the model asks for one (llama.cpp /tokenize add_special).
+        #[arg(long)]
+        add_special: bool,
+        /// Also print each token's id and its bytes/piece (llama.cpp /tokenize with_pieces).
+        #[arg(long)]
+        with_pieces: bool,
+        /// Print one token id per line instead of JSON (easy to pipe into detokenize or score).
+        #[arg(long)]
+        plain: bool,
+    },
+    /// Decode token ids back to text with the model's tokenizer (llama.cpp's POST /detokenize). --ids is a JSON
+    /// array, space/comma/newline/semicolon separated numbers, "-" for stdin, or a path to a file of ids.
+    Detokenize {
+        #[arg(long)]
+        model: PathBuf,
+        /// Token ids to decode: a JSON array, separated numbers, "-" for stdin, or a path to a file.
+        #[arg(long)]
+        ids: String,
     },
     /// Teacher-force token ids; print argmax and top-5 logprobs for each continuation position.
     /// Input JSON: {"prompt": [ids], "continuation": [ids]} ("-" reads stdin).
@@ -4172,6 +4235,32 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 *hist.entry(name).or_default() += 1;
             }
             for (ty, n) in hist { println!("{n:5} {ty}"); }
+        }
+        Cmd::Tokenize { model, text, add_special, with_pieces, plain } => {
+            let g = Gguf::open(&model)?;
+            let tok = Tokenizer::from_gguf(&g)?;
+            let content = read_cli_input(&text)?;
+            let ids = tok.encode_special(&content, add_special)?;
+            if plain {
+                for id in &ids { println!("{id}"); }
+            } else if with_pieces {
+                let tokens: Vec<_> = ids.iter().map(|&id| {
+                    let b = tok.token_bytes(id);
+                    match std::str::from_utf8(b) {
+                        Ok(s) => json!({"id": id, "piece": s}),
+                        Err(_) => json!({"id": id, "piece": b}),
+                    }
+                }).collect();
+                println!("{}", serde_json::json!({"tokens": tokens}));
+            } else {
+                println!("{}", serde_json::json!({"tokens": ids}));
+            }
+        }
+        Cmd::Detokenize { model, ids } => {
+            let g = Gguf::open(&model)?;
+            let tok = Tokenizer::from_gguf(&g)?;
+            let id_list = parse_token_ids(&read_cli_input(&ids)?)?;
+            print!("{}", tok.decode(&id_list)?);
         }
         Cmd::Score { model, input, mut engine } => {
             let text = if input == "-" {

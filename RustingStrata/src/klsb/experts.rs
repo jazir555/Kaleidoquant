@@ -554,11 +554,6 @@ impl<'a> Matrix<'a> {
         self.slot.as_ref().is_some_and(|s| s.get().is_none())
     }
 
-    /// Cache key for deterministic ordering in parallel fills.
-    pub(crate) fn key(&self) -> Key {
-        (self.slice.q4.as_ptr() as usize, self.slice.elem_base, self.len)
-    }
-
     pub(crate) fn fill(&self) {
         let Some(slot) = &self.slot else { return };
         slot.get_or_init(|| {
