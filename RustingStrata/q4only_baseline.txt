@@ -1,0 +1,11 @@
+[13:24:33] sampling defaults from the GGUF: temp=1 top_k=20 top_p=0.95
+[13:24:34] cuda device 0: NVIDIA GeForce RTX 4070 SUPER, sm_89
+[13:24:34] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model ..\Qwen4-35B-A3B-Q4_0.gguf` once to tune them.
+[13:24:36] expert profile: C:\Users\mmeadow\AppData\Local\rusting_strata\profile-qwen4exp-40x256-882.f32
+[13:24:42] GPU memory: 2773 MB for weights and state (KV 80 MB for 4096 tokens, prefill 1142 MB); plus 4500 of 10240 experts on the GPU in 7594 MB
+[13:24:43] settings: ctx 4096, kv f16, chunk 4096 (default), mtp 0 (default), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+
+[13:24:45] prompt 5 tok 31.69 tok/s | gen 64 tok 30.42 tok/s
+[13:24:45] experts on the CPU: 30.0% of the gen time
+[13:24:45] expert hit rate 96.9% (686 misses), cache swaps 153
+ Paris, and the capital of Italy is Rome. The capital of Spain is Madrid. The capital of Germany is Berlin. The capital of Portugal is Lisbon. The capital of Austria is Vienna. The capital of Switzerland is Bern. The capital of Belgium is Brussels. The capital of the Netherlands is Amsterdam. The capital of Denmark

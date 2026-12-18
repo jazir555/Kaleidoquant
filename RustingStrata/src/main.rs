@@ -3794,6 +3794,10 @@ enum Cmd {
         /// --mmproj and a qwen3vl_merger projector.
         #[arg(long)]
         video: Option<PathBuf>,
+        /// Write the prompt and continuation token ids as JSON ({"prompt": [...], "continuation": [...]}) to
+        /// FILE, shaped exactly for `score --input FILE`. stdout keeps carrying the generated text.
+        #[arg(long, value_parser = json_out_path)]
+        tok_ids: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -4320,7 +4324,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
-        Cmd::Generate { model, prompt, n, image, video, mut engine } => {
+        Cmd::Generate { model, prompt, n, image, video, tok_ids, mut engine } => {
             anyhow::ensure!(engine.rpc.is_empty() || (image.is_empty() && video.is_none()), "images do not work with --rpc");
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
@@ -4436,6 +4440,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut r = engine.runner(&m, &model)?;
             let mut _live = term::Live::start();
             _live.prefill_total(vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len()));
+            // Captured before `vision_prompt` is moved into the prefill match below: the text path's ids, or the
+            // vision-expanded prompt's ids — whichever is actually prefilled.
+            let prompt_ids: Vec<u32> = match &vision_prompt { None => ids.clone(), Some((p, _)) => p.ids.clone() };
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
@@ -4456,6 +4463,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 say!("device {i}: {:.2} ms/token forward, {:.2} ms/token copy to the next device", ms(a - a0), ms(b - b0));
             }
             if !r.split_secs().is_empty() { say!("gen total {:.2} ms/token", ms(tg)); }
+            if let Some(path) = &tok_ids {
+                anyhow::ensure!(!out.is_empty(), "--tok-ids: the continuation is empty (immediate EOS?), nothing to write");
+                let (n_p, n_c) = (prompt_ids.len(), out.len());
+                std::fs::write(path, json!({"prompt": prompt_ids, "continuation": out}).to_string())
+                    .with_context(|| format!("writing --tok-ids {}", path.display()))?;
+                say!("wrote {n_p} prompt + {n_c} continuation token ids to {}", path.display());
+            }
             r.finish()?;
         }
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, mut engine } => {

@@ -1,0 +1,12 @@
+[14:13:48] sampling defaults from the GGUF: temp=1 top_k=20 top_p=0.95
+[14:13:49] warning: KLSB sidecar is 63340 MiB, larger than the 17850 MiB of available RAM: page-cache thrash is expected
+[14:13:49] cuda device 0: NVIDIA GeForce RTX 4070 SUPER, sm_89
+[14:13:49] note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model ..\Qwen4-35B-A3B-Q4_0.gguf` once to tune them.
+[14:13:56] expert profile: C:\Users\mmeadow\AppData\Local\rusting_strata\profile-qwen4exp-40x256-882.f32
+[14:14:02] GPU memory: 4954 MB for weights and state (KV 80 MB for 4096 tokens, prefill 273 MB); plus 880 of 10240 experts on the GPU in 5280 MB
+[14:14:03] settings: ctx 4096, kv f16, chunk 64 (default), mtp 0 (default), short 32 (default), threads 4 (flag), cache-ram 4096 MB
+
+[14:14:55] prompt 24 tok 4.39 tok/s | gen 128 tok 2.74 tok/s
+[14:14:55] experts on the CPU: 39.5% of the gen time
+[14:14:55] expert hit rate 69.5% (14834 misses), cache swaps 270
+ Spain is Madrid. The capital of Portugal is Lisbon. The capital of the Netherlands is Amsterdam. The capital of Belgium is Brussels. The capital of Switzerland is Bern. The capital of Austria is Vienna. The capital of Greece is Athens. The capital of Russia is Moscow. The capital of China is Beijing. The capital of Japan is Tokyo. The capital of South Korea is Seoul. The capital of India is New Delhi. The capital of Brazil is Brasília. The capital of Argentina is Buenos Aires. The capital of Mexico is Mexico City. The capital of Canada is Ottawa. The capital of Australia is Canberra. The capital of Egypt is Cairo.
