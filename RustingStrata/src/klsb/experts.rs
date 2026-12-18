@@ -461,6 +461,15 @@ pub(crate) fn preload_with_profile(
     }
     let n_expert = m.cfg.n_expert;
     let before = side.expert_cache_free();
+    // Cap the profile preload to a fraction of the cache. Pinning the hottest experts into 100% of
+    // the cache leaves zero room for the second-touch dynamic admission path, so mid-tier experts
+    // observed during the run can never be cached and every touch reconstructs from the sidecar.
+    // STRATA_KLSB_PRELOAD_FRAC (0..=100, default 60) reserves the remainder for dynamic admission.
+    let preload_frac: usize = std::env::var("STRATA_KLSB_PRELOAD_FRAC").ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(60)
+        .clamp(0, 100);
+    let preload_cap = before.saturating_mul(preload_frac) / 100;
     let mut mats = Vec::new();
     let mut experts = 0usize;
     'experts: for (il, e, heat) in profile.ranked() {
@@ -489,7 +498,8 @@ pub(crate) fn preload_with_profile(
         if desc.is_empty() {
             continue;
         }
-        if need > side.expert_cache_free() {
+        let used = before.saturating_sub(side.expert_cache_free());
+        if need > side.expert_cache_free() || used.saturating_add(need) > preload_cap {
             break 'experts;
         }
         for (ks, len) in desc {
@@ -542,6 +552,11 @@ impl<'a> Matrix<'a> {
 
     pub(crate) fn cold(&self) -> bool {
         self.slot.as_ref().is_some_and(|s| s.get().is_none())
+    }
+
+    /// Cache key for deterministic ordering in parallel fills.
+    pub(crate) fn key(&self) -> Key {
+        (self.slice.q4.as_ptr() as usize, self.slice.elem_base, self.len)
     }
 
     pub(crate) fn fill(&self) {

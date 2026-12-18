@@ -9,6 +9,46 @@ Goal: run inference with **bit-exact BF16 weights** (hence BF16-identical
 tokens) directly from the lossless Q4 quant pair
 (`*-Q4_0.gguf` + `*.kal7`), without materializing a 111 GB BF16 file.
 
+## Relationship to q12h: adaptation and backward extension
+
+This design is an **adaptation of, and backward extension to, the `q12h`
+project** — not a separate or competing scheme. `q12h` is the upstream
+exact format: `12.875 bpw`, fixed-stride `O(1)` blocks whose lanes
+reconstruct IEEE-754 BF16 bits (`sign | exp8 | mantissa[7]`, with
+`exp8 = e_ref ± delta` plus an exception pool) **inside GPU registers
+mid-matmul** — zero scratch buffer, zero CPU decode.
+
+Kaleidoscope **adapts** that block framing and **extends it backwards**
+down the precision ladder so the *lossy fast* path and the *exact* path
+share one representation instead of two disjoint files:
+
+- **Plane 0 — `Q4` base (`~4.5 bpw`):** the fast lossy representation;
+  hot experts fit in VRAM and run at Q4 speed.
+- **Bounce 1 — `Q4 → Q8` (`+4.0 bpw`, `~8.5 bpw` total):** a
+  fixed-stride block delta supplying the next 4 precision bits.
+- **Bounce 2 — `Q8 → Q12H` (`+4.375 bpw`, `12.875 bpw` total):** the
+  `q12h` exponent-delta, fine mantissa bits, and exception pool that
+  promote to **0-bit-difference BF16** in registers.
+
+Each promotion is a fixed-stride `O(1)` block-index gather + bit-shift/OR
+in registers, so `Q4 → Q8 → Q12H` needs no materialized BF16 copy and no
+CPU decode. The sidecar stores only the plane deltas (`~8.375 bpw`),
+which is roughly `q12h`'s own bit budget — versus the
+`Q4 + large KLSB → materialized 16 bpw BF16` pipeline this replaces.
+
+Two clean `O(1)` layouts support this backward extension:
+
+1. **Bit-sliced `Q12H` (cleanest):** treat `q12h`'s `QK = 256` framing as
+   the single underlying representation and slice it into the three
+   fixed-stride planes above; promotion is pure bit-shift/OR.
+2. **Stock `Q4_0` base + `Q12H`-space delta:** keep stock `Q4_0` GGUF for
+   the fast base path and store `Q4_0 → Q8` and `Q8 → exact BF16`
+   residuals, still `O(1)` per 256-element block.
+
+Naive float residuals (`Q4 + r1 + r2`) are deliberately **not** used:
+they do not bit-align to `q12h`'s `sign | exp8 | mantissa[7]` layout and
+would force slow FP arithmetic plus extra repair bits.
+
 ## What "100% lossless inference" requires
 
 Two independent conditions:
