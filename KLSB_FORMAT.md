@@ -1,4 +1,4 @@
-# Kaleidoscope Structural Bounce — `.klsb` format (v1/v2/v4)
+# Kaleidoscope Structural Bounce — `.klsb` format (v1/v2/v4/v5)
 
 Precision-exact, random-accessible companion to a Q4_0 GGUF that reconstructs
 the original BF16 weights **bit-for-bit** using integer arithmetic only.
@@ -56,9 +56,11 @@ self-test compares this integer path against the f64 reference on every build.
 
 ## 3. Layout (v1 historical, v2 legacy, v4 current; little-endian)
 
-Header version is 1 (historical streams), 2 (legacy interleaved records), or
+Header version is 1 (historical streams), 2 (legacy interleaved records),
 4 (current q==0-aware compact records; per-tensor `u32`/`u64` index and
-flags in entry fields 2/3 as documented below).
+flags in entry fields 2/3 as documented below), or 5 (opt-in exact-restore
+wrapper: v4 records plus original-header/binding/SHA-256 metadata, see
+below; Python `klsb --v5` only).
 
 ```
 offset 0:  "KLSB" u32 version(=1|2|4) u32 n_tensors u64 data_off
@@ -170,6 +172,44 @@ partial blocks, u32/u64 index paths, compact-pool q0/bitmap/u32/u64 paths,
 and v2 dot parity; real-slice Rust tool and Python compact outputs are
 byte-identical and cross-verified bit-exact, as are C and numpy compact
 encoders.
+
+### v5 exact-restore metadata (opt-in; Python `klsb --v5`)
+
+v5 keeps the v4 record/entry layout byte-for-byte and replaces the 20-byte
+header with a 124-byte one plus a metadata block, so the original BF16 GGUF
+can be reconstructed bit-for-bit from `Q4_0 GGUF + .klsb` alone (the BF16
+file is never read at restore time):
+
+```
+offset 0:   "KLSB" u32 version(=5) u32 n_entries u64 data_off
+            u8 q4_binding[32]         // SHA-256 structural binding of the Q4
+                                      // GGUF (name/type/dims + all tensor data,
+                                      // header-order walk; same as the KAL7
+                                      // binding but full 32 bytes)
+            u8 orig_bf16_sha256[32]   // SHA-256 of the entire original BF16 file
+            u64 orig_hdr_len          // raw bytes of the original GGUF header
+            u64 orig_data_start       // original header's aligned data start
+            u64 pad_manifest_len
+            u64 orig_file_size        // original file length (post-tensor tail)
+            u32 flags, u32 reserved   // both 0
+then:       orig_hdr_bytes[orig_hdr_len]        // verbatim [0, header_end)
+then:       pad manifest: u32 count, then count × (u64 offset, u32 len, bytes)
+            of every non-zero run in header pad / inter-tensor alignment gaps /
+            trailing bytes (empty in practice — alignment padding is zero)
+then:       n_entries v4-format entries; records start at data_off (256-aligned)
+EOF:        u8 sidecar_sha256[32]      // SHA-256 over [0, records_end), KAL7-style
+```
+
+`streaming_kaleidoscope.py klsb-restore Q4 GGUF v5.klsb -o out.gguf` verifies
+the sidecar trailer, the Q4 binding (fail-fast before any decode), per-tensor
+CRCs, and the restored whole-file SHA-256 against `orig_bf16_sha256`, then
+reports byte-identity. Ineligible tensors (1-D norms, non-BF16, `dims[0] % 32
+!= 0`) are copied verbatim from the Q4 file at their original offsets; the
+original header bytes are replayed as-is, so metadata ordering and
+`general.file_type` are preserved exactly. v5 requires full tensor coverage
+(no `--only`); v1–v4 files are unaffected and `klsb-verify`/`klsb-bench`
+auto-detect v5. Build cost: one extra sequential pass over the BF16 file
+(SHA-256 + pad scan) and the Q4 file (binding).
 
 ## 4. Decode
 

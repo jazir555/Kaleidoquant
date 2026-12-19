@@ -527,8 +527,14 @@ _KLSB_VERSION = 1
 _KLSB_VERSION_V2 = 2
 _KLSB_VERSION_V3 = 3
 _KLSB_VERSION_V4 = 4
+_KLSB_VERSION_V5 = 5
 _KLSB_BLOCK = 256
 _KLSB_HDR = struct.Struct("<4sIIQ")
+# v5 = v4 records unchanged, plus an exact-restore metadata block between the
+# header and the tensor entries: q4 binding SHA-256, original BF16 file
+# SHA-256, raw original GGUF header bytes, non-zero pad-run manifest, original
+# file size.  A whole-sidecar SHA-256 trailer (KAL7-style) is appended at EOF.
+_KLSB_HDR_V5 = struct.Struct("<4sIIQ32s32sQQQQII")
 _KLSB_V4_FLAG_BITMAP = 1
 _KLSB_V4_FLAG_COMPACT_POOL = 2
 _KLSB_COMPACT_POOL_HDR = 3
@@ -974,8 +980,10 @@ def _klsb_write_tensor(fout, fq, fb, qinfo, binfo, qstart, bstart,
 def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
                version=_KLSB_VERSION_V4, compact_pool=False):
     _klsb_selftest()
-    if compact_pool and version != _KLSB_VERSION_V4:
-        raise k.CodecError("--compact-pool is only supported for v4")
+    if compact_pool and version not in (_KLSB_VERSION_V4, _KLSB_VERSION_V5):
+        raise k.CodecError("--compact-pool is only supported for v4/v5")
+    if version == _KLSB_VERSION_V5 and only:
+        raise k.CodecError("v5 exact-restore sidecar requires full tensor coverage (no --only)")
     t0 = time.time()
     with open(q4_path, "rb", buffering=0) as fq, open(bf16_path, "rb", buffering=0) as fb:
         qh = read_gguf_header(fq)
@@ -985,8 +993,35 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
         order = [t["name"] for t in qh["infos"] if t["type"] == k.GGML_TYPE_Q4_0]
         if only:
             order = [nm for nm in order if nm in only]
+        v5 = None
+        if version == _KLSB_VERSION_V5:
+            missing = [t["name"] for t in bh["infos"] if t["name"] not in qmap]
+            if missing:
+                raise k.CodecError(
+                    f"v5: {len(missing)} original tensor(s) missing from Q4 file, e.g. {missing[0]!r}")
+            for t in bh["infos"]:
+                if list(qmap[t["name"]]["dims"]) != list(t["dims"]):
+                    raise k.CodecError(f"v5: dims mismatch for {t['name']!r} between BF16 and Q4 files")
+            file_size = os.path.getsize(bf16_path)
+            fb.seek(0)
+            orig_hdr_bytes = read_exact_into(fb, bh["header_end"])
+            pad_runs = _klsb_scan_pad_runs(fb, bh, file_size)
+            v5 = {
+                "hdr_bytes": orig_hdr_bytes,
+                "manifest": _klsb_pack_manifest(pad_runs),
+                "sha": _file_sha256(bf16_path, file_size),
+                "binding": _stream_binding_digest(q4_path, qh, full=True),
+                "file_size": file_size,
+            }
+            if pad_runs:
+                print(f"[klsb] v5: captured {len(pad_runs)} non-zero padding run(s) "
+                      f"({sum(len(r) for _o, r in pad_runs):,} B)", flush=True)
         entries_size = sum(_klsb_entry_size(nm, len(qmap[nm]["dims"])) for nm in order)
-        data_off = align_up(_KLSB_HDR.size + entries_size, 256)
+        if version == _KLSB_VERSION_V5:
+            data_off = align_up(
+                _KLSB_HDR_V5.size + len(v5["hdr_bytes"]) + len(v5["manifest"]) + entries_size, 256)
+        else:
+            data_off = align_up(_KLSB_HDR.size + entries_size, 256)
         fout = open(out_path, "w+b", buffering=0)
         try:
             fout.seek(data_off)
@@ -1000,7 +1035,7 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
                 bt = bmap[name]
                 n = int(math.prod(qt["dims"]))
                 nblocks = (n + 255) // 256
-                if version == _KLSB_VERSION_V4:
+                if version in (_KLSB_VERSION_V4, _KLSB_VERSION_V5):
                     rec_off = align_up(cursor, 8)
                     crc, rec_bytes, idx_off, hi_total, n_oow, idx_width = _klsb_write_tensor_v4(
                         fout, fq, fb, qt, bt, qh["data_start"], bh["data_start"],
@@ -1047,10 +1082,33 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
                     cursor = align_up(hi_off + hi_total, 8)
                 if (ti + 1) % 20 == 0 or ti + 1 == len(order):
                     print(f"[klsb] tensor {ti + 1}/{len(order)} ({name}) elapsed={time.time() - t0:.1f}s", flush=True)
+            records_end = fout.tell() if entry_blobs else data_off
             fout.seek(0)
-            fout.write(_KLSB_HDR.pack(_KLSB_MAGIC, version, len(order), data_off))
+            if version == _KLSB_VERSION_V5:
+                fout.write(_KLSB_HDR_V5.pack(
+                    _KLSB_MAGIC, version, len(order), data_off,
+                    v5["binding"], v5["sha"], len(v5["hdr_bytes"]), int(bh["data_start"]),
+                    len(v5["manifest"]), v5["file_size"], 0, 0))
+                fout.write(v5["hdr_bytes"])
+                fout.write(v5["manifest"])
+            else:
+                fout.write(_KLSB_HDR.pack(_KLSB_MAGIC, version, len(order), data_off))
             for b in entry_blobs:
                 fout.write(b)
+            if version == _KLSB_VERSION_V5:
+                # Whole-sidecar SHA-256 trailer (KAL7-style) over [0, records_end).
+                sha = hashlib.sha256()
+                fout.seek(0)
+                remaining = records_end
+                while remaining > 0:
+                    chunk = fout.read(min(8 << 20, remaining))
+                    if not chunk:
+                        raise k.CodecError("Unexpected EOF hashing v5 sidecar")
+                    sha.update(chunk)
+                    remaining -= len(chunk)
+                fout.seek(records_end)
+                fout.write(sha.digest())
+                fout.truncate(records_end + 32)
         finally:
             fout.close()
     size = os.path.getsize(out_path)
@@ -1058,6 +1116,33 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
           f"esc_pool {tot_hi:,} B, out-of-window {tot_oow_all:,}) in {time.time() - t0:.1f}s", flush=True)
     return {"size": size, "elems": tot_elems, "hi_bytes": tot_hi, "oow": tot_oow_all,
             "elapsed": time.time() - t0}
+
+
+def _klsb_read_entry(f, ver):
+    name_len, ndim, flags = struct.unpack("<HBB", f.read(4))
+    n_elems, = struct.unpack("<Q", f.read(8))
+    dims = struct.unpack(f"<{ndim}Q", f.read(8 * ndim)) if ndim else ()
+    f0, f1, f2, f3, f4, crc = struct.unpack("<QQQQQQ", f.read(48))
+    name = f.read(name_len).decode("utf-8")
+    e = dict(name=name, dims=list(dims), n=int(n_elems), ver=int(ver), crc=int(crc))
+    if ver in (_KLSB_VERSION_V4, _KLSB_VERSION_V5):
+        if f2 not in (4, 8):
+            raise k.CodecError(f"KLSB v{ver} tensor {name!r}: invalid index width {f2}")
+        if f3 & ~(_KLSB_V4_FLAG_BITMAP | _KLSB_V4_FLAG_COMPACT_POOL):
+            raise k.CodecError(f"KLSB v{ver} tensor {name!r}: unsupported flags {f3}")
+        e.update(rec_off=f0, idx_off=f1, rec_bytes=f4, idx_width=int(f2),
+                 flags=int(f3), bitmap_mode=bool(f3 & _KLSB_V4_FLAG_BITMAP),
+                 compact_pool=bool(f3 & _KLSB_V4_FLAG_COMPACT_POOL),
+                 lo_off=0, bmp_off=0, hi_off=0, hi_bytes=0)
+    elif ver in (2, 3):
+        # f0=rec_off, f1=idx_off, f2=f3=0, f4=rec_bytes
+        # (v3 = same record layout, bits-space delta semantics)
+        e.update(rec_off=f0, idx_off=f1, rec_bytes=f4, idx_width=8, flags=0,
+                 lo_off=0, bmp_off=0, hi_off=0, hi_bytes=0)
+    else:
+        e.update(lo_off=f0, bmp_off=f1, idx_off=f2, hi_off=f3, hi_bytes=f4,
+                 rec_off=0, rec_bytes=0)
+    return e
 
 
 def _klsb_read_header(f):
@@ -1068,33 +1153,104 @@ def _klsb_read_header(f):
     magic, ver, n, data_off = _KLSB_HDR.unpack(hdr)
     if magic != _KLSB_MAGIC or ver not in (_KLSB_VERSION, _KLSB_VERSION_V2, _KLSB_VERSION_V3, _KLSB_VERSION_V4):
         raise k.CodecError("not a KLSB v1/v2/v3/v4 sidecar")
-    entries = []
-    for _ in range(n):
-        name_len, ndim, flags = struct.unpack("<HBB", f.read(4))
-        n_elems, = struct.unpack("<Q", f.read(8))
-        dims = struct.unpack(f"<{ndim}Q", f.read(8 * ndim)) if ndim else ()
-        f0, f1, f2, f3, f4, crc = struct.unpack("<QQQQQQ", f.read(48))
-        name = f.read(name_len).decode("utf-8")
-        e = dict(name=name, dims=list(dims), n=int(n_elems), ver=int(ver), crc=int(crc))
-        if ver == _KLSB_VERSION_V4:
-            if f2 not in (4, 8):
-                raise k.CodecError(f"KLSB v4 tensor {name!r}: invalid index width {f2}")
-            if f3 & ~(_KLSB_V4_FLAG_BITMAP | _KLSB_V4_FLAG_COMPACT_POOL):
-                raise k.CodecError(f"KLSB v4 tensor {name!r}: unsupported flags {f3}")
-            e.update(rec_off=f0, idx_off=f1, rec_bytes=f4, idx_width=int(f2),
-                     flags=int(f3), bitmap_mode=bool(f3 & _KLSB_V4_FLAG_BITMAP),
-                     compact_pool=bool(f3 & _KLSB_V4_FLAG_COMPACT_POOL),
-                     lo_off=0, bmp_off=0, hi_off=0, hi_bytes=0)
-        elif ver in (2, 3):
-            # f0=rec_off, f1=idx_off, f2=f3=0, f4=rec_bytes
-            # (v3 = same record layout, bits-space delta semantics)
-            e.update(rec_off=f0, idx_off=f1, rec_bytes=f4, idx_width=8, flags=0,
-                     lo_off=0, bmp_off=0, hi_off=0, hi_bytes=0)
-        else:
-            e.update(lo_off=f0, bmp_off=f1, idx_off=f2, hi_off=f3, hi_bytes=f4,
-                     rec_off=0, rec_bytes=0)
-        entries.append(e)
-    return entries
+    return [_klsb_read_entry(f, ver) for _ in range(n)]
+
+
+def _read_klsb_v5(f):
+    f.seek(0)
+    hdr = f.read(_KLSB_HDR_V5.size)
+    if len(hdr) < _KLSB_HDR_V5.size:
+        raise k.CodecError("truncated KLSB v5 header")
+    (magic, ver, n, data_off, binding, sha256, hdr_len, orig_data_start,
+     man_len, file_size, _flags, _res) = _KLSB_HDR_V5.unpack(hdr)
+    if magic != _KLSB_MAGIC or ver != _KLSB_VERSION_V5:
+        raise k.CodecError("not a KLSB v5 sidecar")
+    orig_hdr_bytes = read_exact_into(f, hdr_len)
+    manifest_blob = read_exact_into(f, man_len)
+    entries = [_klsb_read_entry(f, _KLSB_VERSION_V5) for _ in range(n)]
+    return {
+        "binding": bytes(binding), "orig_sha256": bytes(sha256),
+        "orig_hdr_bytes": orig_hdr_bytes, "orig_data_start": int(orig_data_start),
+        "pad_runs": _klsb_unpack_manifest(manifest_blob),
+        "orig_file_size": int(file_size), "data_off": int(data_off),
+        "entries": entries,
+    }
+
+
+def _klsb_open_entries(f):
+    """Peek the sidecar version; return (entries, v5_meta_or_None)."""
+    f.seek(0)
+    head = f.read(8)
+    if len(head) < 8 or head[:4] != _KLSB_MAGIC:
+        raise k.CodecError("not a KLSB sidecar")
+    ver = struct.unpack("<I", head[4:8])[0]
+    if ver == _KLSB_VERSION_V5:
+        meta = _read_klsb_v5(f)
+        return meta["entries"], meta
+    return _klsb_read_header(f), None
+
+
+def _file_sha256(path, size):
+    h = hashlib.sha256()
+    with open(path, "rb", buffering=0) as f:
+        remaining = int(size)
+        while remaining > 0:
+            chunk = f.read(min(8 << 20, remaining))
+            if not chunk:
+                raise k.CodecError(f"Unexpected EOF hashing {path}")
+            h.update(chunk)
+            remaining -= len(chunk)
+    return h.digest()
+
+
+def _klsb_scan_pad_runs(fb, bhdr, file_size):
+    """Non-zero byte runs in GGUF padding regions (header pad, inter-tensor
+    gaps, trailing bytes) that a header-replay restore must reproduce."""
+    runs = []
+    intervals = []
+    if bhdr["data_start"] > bhdr["header_end"]:
+        intervals.append((bhdr["header_end"], bhdr["data_start"]))
+    infos = bhdr["infos"]
+    for i, t in enumerate(infos):
+        end = bhdr["data_start"] + int(t["offset"]) + int(t["nbytes"])
+        nxt = (bhdr["data_start"] + int(infos[i + 1]["offset"])) if i + 1 < len(infos) else file_size
+        if nxt > end:
+            intervals.append((end, nxt))
+    for lo, hi in intervals:
+        fb.seek(lo)
+        data = read_exact_into(fb, hi - lo)
+        nz = np.frombuffer(data, dtype=np.uint8) != 0
+        if not bool(nz.any()):
+            continue
+        idx = np.flatnonzero(nz)
+        breaks = np.flatnonzero(np.diff(idx) > 1)
+        starts = np.concatenate(([idx[0]], idx[breaks + 1]))
+        ends = np.concatenate((idx[breaks], [idx[-1]]))
+        for s, e in zip(starts, ends):
+            runs.append((lo + int(s), data[int(s):int(e) + 1]))
+    return runs
+
+
+def _klsb_pack_manifest(runs):
+    out = bytearray(struct.pack("<I", len(runs)))
+    for off, raw in runs:
+        out += struct.pack("<QI", off, len(raw))
+        out += raw
+    return bytes(out)
+
+
+def _klsb_unpack_manifest(blob):
+    (count,) = struct.unpack("<I", blob[:4])
+    pos = 4
+    runs = []
+    for _ in range(count):
+        off, ln = struct.unpack("<QI", blob[pos:pos + 12])
+        pos += 12
+        if pos + ln > len(blob):
+            raise k.CodecError("KLSB v5: truncated pad manifest")
+        runs.append((off, blob[pos:pos + ln]))
+        pos += ln
+    return runs
 
 
 def _klsb_decode_chunk(d4bits, q4flat, lo_b, bitmap, idx_rel, hi_seg):
@@ -1410,7 +1566,7 @@ def _klsb_decode_tensor_v4(fk, fq, entry, qinfo, qdata_start, chunk_elems):
 
 def _klsb_decode_tensor(fk, fq, entry, qinfo, qdata_start, chunk_elems):
     """Generator of (elem_offset, u16_array) chunks decoding one tensor."""
-    if entry.get("ver") == _KLSB_VERSION_V4:
+    if entry.get("ver") in (_KLSB_VERSION_V4, _KLSB_VERSION_V5):
         yield from _klsb_decode_tensor_v4(fk, fq, entry, qinfo, qdata_start, chunk_elems)
         return
     if entry.get("ver") in (2, 3):
@@ -1456,7 +1612,7 @@ def verify_klsb(q4_path, klsb_path, bf16_path=None, chunk_elems=4 << 20, only=No
     with open(q4_path, "rb", buffering=0) as fq, open(klsb_path, "rb", buffering=0) as fk:
         qh = read_gguf_header(fq)
         qmap = {t["name"]: t for t in qh["infos"]}
-        entries = _klsb_read_header(fk)
+        entries, _meta5 = _klsb_open_entries(fk)
         fb = open(bf16_path, "rb", buffering=0) if bf16_path else None
         bh = read_gguf_header(fb) if fb else None
         bmap = {t["name"]: t for t in bh["infos"]} if bh else {}
@@ -1490,17 +1646,121 @@ def verify_klsb(q4_path, klsb_path, bf16_path=None, chunk_elems=4 << 20, only=No
     return 1 if bad else 0
 
 
+def restore_klsb_streaming(q4_path, klsb_path, out_path, chunk_elems=4 << 20, verify_sha=True):
+    """Exact BF16 restore from a Q4 GGUF + KLSB v5 sidecar (no BF16 file needed).
+
+    Replays the original GGUF header bytes captured at build time, decodes
+    KLSB tensors with per-tensor CRC checks, copies ineligible tensors
+    verbatim from the Q4 file, re-applies any non-zero padding runs from the
+    pad manifest, and (by default) verifies the restored whole-file SHA-256
+    against the value recorded in the sidecar.
+    """
+    import io
+
+    t0 = time.time()
+    with open(klsb_path, "rb", buffering=0) as fk:
+        meta = _read_klsb_v5(fk)
+        if verify_sha:
+            size = os.path.getsize(klsb_path)
+            sha = hashlib.sha256()
+            fk.seek(0)
+            remaining = size - 32
+            while remaining > 0:
+                chunk = fk.read(min(8 << 20, remaining))
+                if not chunk:
+                    raise k.CodecError("Unexpected EOF hashing v5 sidecar")
+                sha.update(chunk)
+                remaining -= len(chunk)
+            trailer = fk.read(32)
+            if sha.digest() != trailer:
+                raise k.CodecError("KLSB v5 whole-file SHA-256 mismatch (sidecar corrupt)")
+            print("[PASS] KLSB v5 sidecar SHA-256 trailer verified", flush=True)
+    with open(q4_path, "rb", buffering=0) as fq, open(klsb_path, "rb", buffering=0) as fk:
+        qhdr = read_gguf_header(fq)
+        qmap = {t["name"]: t for t in qhdr["infos"]}
+        if _stream_binding_digest(q4_path, qhdr, full=True) != meta["binding"]:
+            raise k.CodecError("KLSB v5: Q4 binding SHA-256 mismatch")
+        print("[PASS] KLSB v5 Q4 binding digest matches", flush=True)
+        emap = {e["name"]: e for e in meta["entries"]}
+        bhdr = read_gguf_header(io.BytesIO(meta["orig_hdr_bytes"]))
+        if bhdr["data_start"] != meta["orig_data_start"]:
+            raise k.CodecError("KLSB v5: replayed header data_start disagrees with sidecar")
+        out_sha = hashlib.sha256()
+        with open(out_path, "w+b", buffering=0) as fo:
+            fo.write(meta["orig_hdr_bytes"])
+            pad0 = bhdr["data_start"] - len(meta["orig_hdr_bytes"])
+            if pad0 > 0:
+                fo.write(b"\x00" * pad0)
+            for idx, info in enumerate(bhdr["infos"]):
+                name = info["name"]
+                fo.seek(bhdr["data_start"] + info["offset"])
+                if name in emap:
+                    e = emap[name]
+                    if name not in qmap:
+                        raise k.CodecError(f"KLSB v5: tensor {name!r} missing from Q4 file")
+                    if int(e["n"]) * 2 != int(info["nbytes"]):
+                        raise k.CodecError(f"KLSB v5: tensor {name!r} size disagrees with header")
+                    crc = 0
+                    for _off0, u16 in _klsb_decode_tensor(
+                        fk, fq, e, qmap[name], qhdr["data_start"], chunk_elems
+                    ):
+                        raw = u16.astype("<u2").tobytes()
+                        crc = zlib.crc32(raw, crc)
+                        fo.write(raw)
+                    if (crc & 0xFFFFFFFF) != e["crc"]:
+                        raise k.CodecError(f"KLSB v5: CRC mismatch for {name!r}")
+                else:
+                    if name not in qmap:
+                        raise k.CodecError(f"KLSB v5: tensor {name!r} missing from Q4 file")
+                    qi = qmap[name]
+                    fq.seek(qhdr["data_start"] + qi["offset"])
+                    remaining = int(info["nbytes"])
+                    while remaining > 0:
+                        data = read_exact_into(fq, min(8 << 20, remaining))
+                        fo.write(data)
+                        remaining -= len(data)
+                tail_pad = align_up(int(info["nbytes"]), bhdr["align"]) - int(info["nbytes"])
+                if tail_pad > 0:
+                    fo.write(b"\x00" * tail_pad)
+                if (idx + 1) % 25 == 0 or idx + 1 == len(bhdr["infos"]):
+                    print(f"[klsb-restore] tensor {idx + 1}/{len(bhdr['infos'])} ({name}) "
+                          f"elapsed={time.time() - t0:.1f}s", flush=True)
+            for off, raw in meta["pad_runs"]:
+                fo.seek(off)
+                fo.write(raw)
+            fo.truncate(meta["orig_file_size"])
+            fo.seek(0)
+            remaining = meta["orig_file_size"]
+            while remaining > 0:
+                chunk = fo.read(min(8 << 20, remaining))
+                if not chunk:
+                    raise k.CodecError("Unexpected EOF hashing restored file")
+                out_sha.update(chunk)
+                remaining -= len(chunk)
+        got = out_sha.digest()
+        size = os.path.getsize(out_path)
+        if verify_sha:
+            if got != meta["orig_sha256"]:
+                raise k.CodecError("KLSB v5: full-file SHA-256 mismatch after restore")
+            print(f"[PASS] KLSB v5 restore is byte-identical to the original BF16 GGUF "
+                  f"(SHA-256 {got.hex()}, {size:,} bytes, {time.time() - t0:.1f}s)", flush=True)
+        else:
+            print(f"[klsb-restore] wrote {size:,} bytes in {time.time() - t0:.1f}s "
+                  f"(SHA-256 {got.hex()}; verification skipped)", flush=True)
+    return {"size": size, "sha256": got.hex(), "elapsed": time.time() - t0}
+
+
 def bench_klsb(q4_path, klsb_path, max_tensors=None, reps=1, chunk_elems=4 << 20):
     with open(q4_path, "rb", buffering=0) as fq, open(klsb_path, "rb", buffering=0) as fk:
         qh = read_gguf_header(fq)
         qmap = {t["name"]: t for t in qh["infos"]}
-        entries = _klsb_read_header(fk)
+        entries, _meta5 = _klsb_open_entries(fk)
         if max_tensors:
             entries = entries[:max_tensors]
         elems = sum(e["n"] for e in entries)
         sidecar_read = sum(
             (e["rec_bytes"] + int(e.get("idx_width", 8)) * ((e["n"] + 255) // 256))
-            if e.get("ver") in (2, 3, _KLSB_VERSION_V4)
+            if e.get("ver") in (2, 3, _KLSB_VERSION_V4, _KLSB_VERSION_V5)
             else (e["n"] + 36 * ((e["n"] + 255) // 256) + e["hi_bytes"])
             for e in entries)
         ck = 0
@@ -1613,7 +1873,7 @@ def _read_sidecar_index(kal_path, q4_meta, q4_align, q4_names):
     }
 
 
-def _stream_binding_digest(q4_path, hdr):
+def _stream_binding_digest(q4_path, hdr, full=False):
     h = hashlib.sha256()
     with open(q4_path, "rb", buffering=0) as f:
         for info in hdr["infos"]:
@@ -1624,7 +1884,7 @@ def _stream_binding_digest(q4_path, hdr):
                 data = read_exact_into(f, min(8 << 20, remaining))
                 h.update(data)
                 remaining -= len(data)
-    return h.digest()[:16]
+    return h.digest() if full else h.digest()[:16]
 
 
 def _stream_equal(fa, fb, nbytes):
@@ -2655,7 +2915,7 @@ def restore_streaming(q4_path, kal_path, out_path, chunk_elems=1 << 20):
                                 )
                                 if rc != 0 or LIB.br_error(reader48.state.p):
                                     raise k.CodecError(f"KQ48 C decode failed for tensor {name!r}")
-                                del arr
+                                del arr48
                                 reader48.consume()
                                 crc_q8 = zlib.crc32(pack_q8_from_bits(d8bits_out, q8out), crc_q8)
                                 u16_out = np.empty(m, dtype=np.uint16)
@@ -2666,7 +2926,7 @@ def restore_streaming(q4_path, kal_path, out_path, chunk_elems=1 << 20):
                                 )
                                 if rc != 0 or LIB.br_error(reader4.state.p):
                                     raise k.CodecError(f"KAL4 C decode failed for tensor {name!r}")
-                                del arr
+                                del arr4
                                 reader4.consume()
                                 chunk_bytes = u16_out.tobytes()
                                 crc_u16 = zlib.crc32(chunk_bytes, crc_u16)
@@ -2819,7 +3079,7 @@ def resegment_sidecar(bf16_path, q4_path, kal_v1_path, kal_v2_path,
         else:
             from concurrent.futures import ProcessPoolExecutor
 
-            with _hb_pool(out_path + ".heartbeat", nworkers) as pool:
+            with _hb_pool(kal_v2_path + ".heartbeat", nworkers) as pool:
                 for entry_bytes in pool.map(_resegment_tile_task, tasks, chunksize=4):
                     fout.write(entry_bytes)
                     body_end += len(entry_bytes)
@@ -2894,6 +3154,9 @@ def main(argv=None):
     pkb.add_argument("--chunk-elems", type=int, default=4 << 20)
     pkb.add_argument("--only", default="")
     pkb.add_argument("--v4", action="store_true", help="write v4 q==0-aware compact sidecar (default)")
+    pkb.add_argument("--v5", action="store_true",
+                     help="write v5 exact-restore sidecar (v4 records + original-header/"
+                          "binding/SHA-256/pad metadata; requires full coverage)")
     pkb.add_argument("--compact-pool", action="store_true", help="compact v4 escape-pool payload (flag bit1)")
     pkb.add_argument("--v2", action="store_true", help="write interleaved-record v2 sidecar")
     pkb.add_argument("--v1", action="store_true", help="write historical v1 sidecar")
@@ -2910,6 +3173,12 @@ def main(argv=None):
     pbn.add_argument("--tensors", type=int, default=0)
     pbn.add_argument("--reps", type=int, default=1)
     pbn.add_argument("--chunk-elems", type=int, default=4 << 20)
+    pkr = sub.add_parser("klsb-restore")
+    pkr.add_argument("q4")
+    pkr.add_argument("klsb")
+    pkr.add_argument("-o", "--out", required=True)
+    pkr.add_argument("--chunk-elems", type=int, default=4 << 20)
+    pkr.add_argument("--skip-sha", action="store_true", help="skip whole-file SHA-256 verification")
     args = ap.parse_args(argv)
     if args.cmd == "quantize":
         quantize_streaming(args.bf16, args.out_q4, args.out_kal, chunk_elems=args.chunk_elems,
@@ -2926,8 +3195,11 @@ def main(argv=None):
         resegment_sidecar(args.bf16, args.q4, args.kal_v1, args.out,
                           tile_elems=args.tile_elems, workers=args.workers)
     elif args.cmd == "klsb":
+        if args.v5 and (args.v1 or args.v2):
+            ap.error("--v5 cannot be combined with --v1/--v2")
         only = {s for s in args.only.split(",") if s} or None
-        version = 1 if args.v1 else (2 if args.v2 else _KLSB_VERSION_V4)
+        version = (_KLSB_VERSION_V5 if args.v5
+                   else (1 if args.v1 else (2 if args.v2 else _KLSB_VERSION_V4)))
         build_klsb(args.q4, args.bf16, args.out, chunk_elems=args.chunk_elems, only=only,
                    version=version, compact_pool=args.compact_pool)
     elif args.cmd == "klsb-verify":
@@ -2936,7 +3208,10 @@ def main(argv=None):
                            only=only, exact=args.exact)
     elif args.cmd == "klsb-bench":
         bench_klsb(args.q4, args.klsb, max_tensors=args.tensors or None,
-                   reps=args.reps, chunk_elems=args.chunk_elems)
+                  reps=args.reps, chunk_elems=args.chunk_elems)
+    elif args.cmd == "klsb-restore":
+        restore_klsb_streaming(args.q4, args.klsb, args.out, chunk_elems=args.chunk_elems,
+                               verify_sha=not args.skip_sha)
     else:
         validate_streaming(args.orig, args.q4, args.kal, chunk_elems=args.chunk_elems,
                            check_sidecar_sha=not args.skip_sidecar_sha)
