@@ -80,3 +80,109 @@ Targets (unverified hypotheses): 8–12 tok/s, 18 tok/s stretch.
 - Bypass exact_dot_row_multi_bf16_* shares reconstruction (verify reduction); GPU klsb_bf16 is the likely divergence (needs a dedicated cross-path parity test).
 - cache=0 outputs differed run-to-run (run A 'D. Abductive' vs warm 'D. Statistical'; swaps 55 vs 47) => GPU expert-cache adapt swapping is non-deterministic even with the CPU cache off.
 - PENDING: Item 4 allocation stress test; 3-5 prompt Q4-vs-exact agreement; minimal H_ref hash-manifest instrumentation plan; moe_cpu_layer_bench (needs 1.95 build; Q4-only baseline).
+
+---
+
+## Diagnostic Pass 2 — Reviewer follow-up (Items 1-3), measured
+
+### Item 1a — klsb_dot_bench is NOT apples-to-apples
+- examples/klsb_dot_bench.rs builds **v2** sidecars (`const VERSION: u32 = 2`), times `exact_matvec`/`exact_matmul` on synthetic data re-read 64x/16x (cache-hot). Real dims 512x2048 present but on the v2-hot path.
+- The model's decode uses a DIFFERENT kernel set: cached `packed_dot`, bypass `exact_dot_row_bf16_fused`(n=1)/`exact_dot_row_multi_generic`(n>1), on scattered mmap. So 26-38.7 Gelem/s is a v2-hot number; part of the 20-30x gap is benchmark artifact.
+
+### Item 1b — warm cliff = MoE reconstruct-per-dot, 99.6% of busy (no re-run needed)
+Source: track2_klsb_prof.txt (cache=0 warm, threads=4, 16 tok) + track2_cache_enabled.txt (1024 MiB warm, threads=4).
+- cache=0: wall 13076 / busy 11773 / wait 1302 ms (wait=10%). moe 11730 ms = 99.6% of busy. moe rate 6.85 Gelem -> 0.584 Gelem/s. dense_mv/mm/fill = 0/0/0. bypass_rows 6,429,696.
+- 1024 MiB: wall 14089 / busy 3609 / wait 10479 ms (wait=74%). moe 3578 ms = 99.1% of busy. rate 6.74 Gelem -> 1.88 Gelem/s. fill 1614 calls / 3176 ms.
+- threads=8 datapoint (benchmark_cache0_avx2.txt): 3.02 tok/s, GPU hit 62.4%, 47 adapt swaps (the non-determinism source).
+- PROVES: NOT page faults (cache=0 wait=10%, sidecar warm); NOT PLE/dense (0 calls, on GPU); ~all MoE expert dot/unpack. cache=0 reconstructs BF16 per dot -> 0.584 Gelem/s (below 1T v2 bench). 1024 cache cuts moe 3.2x but shifts cost to wait (74%). threads=4 gives only ~1-2.5x over 1T (poor scaling).
+- VERDICT: fix is CODE not RAM — kill reconstruct-per-dot (make packed/cached path dominant) + fix MoE thread scaling.
+
+### Item 2 — kernel parity: cached proven, bypass/GPU open
+- cached packed_dot == exact_dot_row_scalar: BIT-EXACT (test, klsb/experts.rs:862).
+- bypass exact_dot_row_multi_bf16_indexed_stride -> exact_dot_row_bf16_fused(n=1)/exact_dot_row_multi_generic(n>1) (klsb.rs:4796-4810): DIFFERENT funcs; parity vs scalar unverified. GPU klsb_bf16 unverified. Dedicated cross-path bitwise test needed.
+
+### Item 3 — deterministic toggle: 1-line fix identified
+- --fixed-experts/STRATA_FIXED_EXPERTS sets profile=None (expert_cache.rs:857) -> adapt early-return (1347) BUT kills profile-hot fill+preload (klsb/experts.rs:416,440) -> 9.1% hit. Wrong tool.
+- FIX: add at top of adapt (expert_cache.rs:1346): `if std::env::var_os("STRATA_FREEZE_ADAPT").is_some() { return Ok(()); }`. Keeps profile (62% hit fill), freezes swaps -> deterministic placement. The 47-vs-55 swap non-determinism lives in adapt/swap.
+
+### Phase 3 plan note (update)
+- DROP OVERLAPPED/IOCP. 1 synchronous FILE_FLAG_NO_BUFFERING reader thread already saturates the UD85 at ~2.53 GB/s at expert-slab size (3.57-5.26 MiB), ~80x faster than 4 KiB page faults (31 MB/s). Realistic storage ceiling 2.53 GB/s (~53 ms/tok at 92.4% coverage = ~19 tok/s; ~35 ms/tok at 95% = ~29 tok/s).
+
+### Binary
+- target/release/rustingstrata.exe present. Can run fresh threads=12 + per-core-utilization pass and implement STRATA_FREEZE_ADAPT on go-ahead.
+
+---
+
+## Execution Pass — Reviewer 4-step green-light (measured, rustingstrata.exe rebuilt w/ STRATA_FREEZE_ADAPT)
+
+### Step 1 — STRATA_FREEZE_ADAPT: works, but determinism NOT restored (BLOCKER)
+- 1-line guard added at expert_cache.rs adapt(): `if std::env::var_os("STRATA_FREEZE_ADAPT").is_some() { return Ok(()); }`. Rebuilt (5m22s).
+- 2 consecutive --klsb-cache-mb 0 -n 64 --temp 0 --gpu --threads 4 --no-spec runs, both "cache swaps 0" (freeze confirmed).
+- BUT tok-ids hashes DIFFER (1C3C970A... vs 297472A1...). Identical 26-token prefix, first divergence at token index 26 (864 vs 25). Hit rate 60.3% vs 62.3%.
+- => Non-determinism is NOT the adapt swap. Signature = near-tie flipped by a small numerical difference (GPU compute or residency). Freeze alone does NOT give a clean H_ref anchor.
+
+### Step 3 — Sweeps (freeze, greedy, -n 64, --no-spec)
+Thread sweep @ cache=0:
+- 4T: moe 1.02 Gelem/s, 2.19 tok/s, busy 27.5s, reconstruct-Sigma 102,019 ms
+- 8T: moe 1.11 Gelem/s, 2.35 tok/s, busy 23.9s, reconstruct-Sigma 149,209 ms
+- 12T: moe 1.65 Gelem/s, 3.40 tok/s, busy 16.1s, reconstruct-Sigma 180,730 ms
+- 4->12T (3x threads) = only 1.65x wall speedup. reconstruct-Sigma GROWS with threads => contention/spin, not clean parallelism.
+Cache sweep @ threads=12:
+- cache=0: 3.40 tok/s (no fill)
+- cache=1024: 2.96 tok/s (7,511 evictions = thrash; fill 8,023 calls)
+- cache=8192: 3.35 tok/s (1,373 evictions; fill 5,469; preload 4,914 MiB)
+- => KLSB CPU cache does NOT beat cache=0. Bypass reconstruct-per-dot is already efficient when parallelized + warm page cache; cache fill overhead offsets packed_dot benefit. (Contrast track2 @ threads=4/16tok where cache helped 1.93->3.54 because reconstruct was the serial bottleneck.)
+- track2 busy=3.6/wait=10.5 vs Turn14 busy=22.9/wait=3.0 explained: track2 was cold-sidecar (fill page-fault wait 74%); these runs are warm (wait ~4s).
+
+### Step 4 — why ~1-1.65 Gelem/s (not 26-38)
+- cache=0 bypass reconstructs BF16 from Q4+sidecar per dot (fill calls=0 => no cache). reconstruct-Sigma >> moe wall => reconstruction dominates.
+- cpu_moe dispatch: on_pool = rayon::broadcast when threads<CPU else into_par_iter (wakes "one steal at a time", short layers "end on fewer threads"); claim_down is a SPIN loop scanning all experts; per-group barriers left[gi]/down_left[gi].
+- packed_dot itself is bit-exact (test) and NOT the bottleneck; the bottleneck is reconstruct-per-dot + weak parallelism.
+
+### Net plan changes
+1. Determinism is a deeper problem than adapt — need to find the GPU/residency numerical source before any H_ref anchor is trustworthy.
+2. The KLSB CPU cache is NOT a win at threads>=8; Phase 2 (RAM/cache) premise is weakened.
+3. The real lever remains the MoE reconstruct-per-dot + parallelization (Step 4), worth more than cache/RAM.
+
+---
+
+## Execution Pass 2 — Reviewer diagnostics (threads=1 determinism + 16/20 sweep + cache columns)
+
+### Task 1(b) — DETERMINISM ROOT CAUSE LOCALIZED: CPU multi-threading, NOT GPU
+2 consecutive `--threads 1` runs (freeze, cache=0, -n 64): BIT-IDENTICAL, both SHA256 297472A1...
+Cross-reference with earlier threads=4 freeze runs:
+- threads=4 run1 = 1C3C970A... (raced)
+- threads=4 run2 = 297472A1... (== threads=1)
+- threads=1 run1 = threads=1 run2 = 297472A1... (deterministic)
+=> The GPU path is bit-stable. The non-determinism is a CPU multi-threading race in cpu_moe.rs
+(reduction/accumulation order or claim_down/barrier scheduling). The threads=1 output (297472A1)
+is the single-threaded deterministic reference; threads=4 occasionally flips the token-26 near-tie.
+NOTE: only 2 threads=1 samples; a 3rd would harden it, but the threads=4-run2==threads=1 match is strong.
+
+### Task 2 — thread sweep (cache=0, freeze, -n 64, --no-spec)
+threads | gen tok/s | dot_ms  | reconstruct-Sigma | busy   | wait
+4       | 2.19      | 27,006  | 102,019           | 27,451 | 5,534
+8       | 2.35      | 23,580  | 149,209           | 23,919 | 5,114
+12      | 3.40      | 15,773  | 180,730           | 16,094 | 4,253
+16      | 3.81      | 14,409  | 218,912           | 14,652 | 3,346
+20      | 3.96      | 14,165  | 263,777           | 14,386 | 3,046
+- Big jump is 8->12 (i7-12700K physical cores 8P+4E). SMT 16/20 only +12%/+4% (diminishing).
+- reconstruct-Sigma grows monotonically 102->264 G-ms; ratio to dot_ms grows 3.8x->18.6x
+  => spin/barrier contention + redundant reconstruct, exactly the reviewer's suspicion.
+- MoE is reconstruct-bound (bypass reconstructs BF16 per dot; fill=0).
+
+### Task 2 — cache columns @ threads=12 (the missing moe_ms/fill_ms/evictions)
+cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
+0     | 15,773 | 0          | 0         | 16,094 | 4,253| 3.40
+1024  | 18,731 | 17,443     | 7,511     | 19,128 | 4,322| 2.96
+8192  | 16,188 | 32,791     | 1,373     | 17,178 | 4,048| 3.35
+- cache=8192 moe_ms (16,188) ~= cache=0 moe_ms (15,773): packed_dot did NOT make moe faster.
+  The 5,469 fills are pure added overhead. Reviewer's "maybe 8192 made moe much faster" is NOT
+  supported — moe is tied, cache just adds fill cost. (fill_ms is a thread-sum, not a wall.)
+
+### Still pending (needs a rebuild / new instrumentation)
+1. busy-split inside cpu_moe.rs @threads=12: (i) v4 unpack+dot, (ii) claim_down spin/barrier wait,
+   (iii) kernel/system CPU% (Windows mmap PFN/lock contention).
+2. token-26 top-5 logits (gap between 864 and 25) — confirm ULP near-tie.
+3. cross-path kernel parity test (cached vs bypass vs GPU klsb_bf16 vs exact_tree scalar).
+4. (optional) 3rd threads=1 run to harden the determinism claim.

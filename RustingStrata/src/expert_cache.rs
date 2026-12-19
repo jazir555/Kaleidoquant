@@ -1344,6 +1344,7 @@ impl ExpertCache {
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         if self.mapped { return Ok(()); }
+        if std::env::var_os("STRATA_FREEZE_ADAPT").is_some() { return Ok(()); }
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
