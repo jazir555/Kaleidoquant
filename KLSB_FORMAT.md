@@ -206,10 +206,15 @@ CRCs, and the restored whole-file SHA-256 against `orig_bf16_sha256`, then
 reports byte-identity. Ineligible tensors (1-D norms, non-BF16, `dims[0] % 32
 != 0`) are copied verbatim from the Q4 file at their original offsets; the
 original header bytes are replayed as-is, so metadata ordering and
-`general.file_type` are preserved exactly. v5 requires full tensor coverage
-(no `--only`); v1–v4 files are unaffected and `klsb-verify`/`klsb-bench`
-auto-detect v5. Build cost: one extra sequential pass over the BF16 file
-(SHA-256 + pad scan) and the Q4 file (binding).
+`general.file_type` are preserved exactly. The build validates name order,
+dims, per-tensor type/size agreement between the BF16 and Q4 files, and
+non-overlapping monotonic tensor offsets, all fail-fast before any bulk I/O. v5 requires full tensor coverage (no `--only`); v1–v4 files are
+unaffected and `klsb-verify`/`klsb-bench` auto-detect v5. Build cost: the
+BF16 SHA-256/pad walk is folded into the encode loop as one in-order pass
+(the emitted records are byte-identical to the v4 writer); only the Q4
+binding pass is extra. Restore hashes inline while writing when the output
+is strictly sequential (no pad patches); otherwise it falls back to a
+read-back pass.
 
 ## 4. Decode
 

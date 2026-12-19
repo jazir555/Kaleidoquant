@@ -848,9 +848,11 @@ def _klsb_write_tensor_v2(fout, fq, fb, qinfo, binfo, qstart, bstart,
 
 
 def _klsb_write_tensor_v4(fout, fq, fb, qinfo, binfo, qstart, bstart,
-                          rec_off, chunk_elems, compact_pool=False):
+                          rec_off, chunk_elems, compact_pool=False, sha=None):
     """v4 q==0-aware writer: packed records exc_pos|lo_compact|pool with per-tensor
-    u32 (or u64 fallback) index. Returns (crc, rec_bytes, idx_off, hi_bytes, n_oow, idx_width)."""
+    u32 (or u64 fallback) index. Returns (crc, rec_bytes, idx_off, hi_bytes, n_oow, idx_width).
+    When `sha` is given, every BF16 byte read is folded into it in file order
+    (used by the v5 single-pass build)."""
     n = int(math.prod(qinfo["dims"]))
     fq.seek(qstart + qinfo["offset"])
     fb.seek(bstart + binfo["offset"])
@@ -868,6 +870,8 @@ def _klsb_write_tensor_v4(fout, fq, fb, qinfo, binfo, qstart, bstart,
         q4b = read_exact_into(fq, (m_real // 32) * 18)
         raw = read_exact_into(fb, m_real * 2)
         crc = zlib.crc32(raw, crc)
+        if sha is not None:
+            sha.update(raw)
         u16 = np.frombuffer(raw, dtype='<u2').copy()
         d4bits, q4flat = _klsb_parse_q4(q4b, m_real)
         if pad:
@@ -999,9 +1003,27 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
             if missing:
                 raise k.CodecError(
                     f"v5: {len(missing)} original tensor(s) missing from Q4 file, e.g. {missing[0]!r}")
-            for t in bh["infos"]:
-                if list(qmap[t["name"]]["dims"]) != list(t["dims"]):
-                    raise k.CodecError(f"v5: dims mismatch for {t['name']!r} between BF16 and Q4 files")
+            if [t["name"] for t in bh["infos"]] != [t["name"] for t in qh["infos"]]:
+                raise k.CodecError("v5: tensor name order differs between BF16 and Q4 files")
+            prev_end = 0
+            for bt in bh["infos"]:
+                t_start = bh["data_start"] + int(bt["offset"])
+                if t_start < prev_end:
+                    raise k.CodecError(
+                        f"v5: non-monotonic/overlapping BF16 tensor offset for {bt['name']!r} "
+                        f"({t_start} < {prev_end})")
+                prev_end = t_start + int(bt["nbytes"])
+                qt = qmap[bt["name"]]
+                if list(qt["dims"]) != list(bt["dims"]):
+                    raise k.CodecError(f"v5: dims mismatch for {bt['name']!r} between BF16 and Q4 files")
+                if qt["type"] == k.GGML_TYPE_Q4_0:
+                    if bt["type"] != k.GGML_TYPE_BF16 or int(math.prod(bt["dims"])) % 32 != 0:
+                        raise k.CodecError(
+                            f"v5: Q4_0 tensor {bt['name']!r} source must be BF16 with n%32==0")
+                else:
+                    if qt["type"] != bt["type"] or int(qt["nbytes"]) != int(bt["nbytes"]):
+                        raise k.CodecError(
+                            f"v5: copied tensor {bt['name']!r} type/size mismatch between BF16 and Q4 files")
             file_size = os.path.getsize(bf16_path)
             fb.seek(0)
             orig_hdr_bytes = read_exact_into(fb, bh["header_end"])
@@ -1009,7 +1031,6 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
             v5 = {
                 "hdr_bytes": orig_hdr_bytes,
                 "manifest": _klsb_pack_manifest(pad_runs),
-                "sha": _file_sha256(bf16_path, file_size),
                 "binding": _stream_binding_digest(q4_path, qh, full=True),
                 "file_size": file_size,
             }
@@ -1030,12 +1051,58 @@ def build_klsb(q4_path, bf16_path, out_path, chunk_elems=4 << 20, only=None,
             tot_elems = 0
             tot_hi = 0
             tot_oow_all = 0
-            for ti, name in enumerate(order):
+            if version == _KLSB_VERSION_V5:
+                # Single in-order walk of the BF16 file: SHA-256 is folded into
+                # the encode loop (the loop already reads every Q4_0 tensor's
+                # bytes in file order); only padding gaps and copied-tensor
+                # regions are read separately.  No separate full-file pass.
+                sha = hashlib.sha256()
+                sha.update(v5["hdr_bytes"])
+                pos = len(v5["hdr_bytes"])
+                for ti, bt in enumerate(bh["infos"]):
+                    name = bt["name"]
+                    t_start = bh["data_start"] + int(bt["offset"])
+                    _hash_gap(fb, sha, pos, t_start)
+                    qt = qmap[name]
+                    t_end = t_start + int(bt["nbytes"])
+                    if qt["type"] == k.GGML_TYPE_Q4_0:
+                        n = int(math.prod(qt["dims"]))
+                        nblocks = (n + 255) // 256
+                        rec_off = align_up(cursor, 8)
+                        crc, rec_bytes, idx_off, hi_total, n_oow, idx_width = _klsb_write_tensor_v4(
+                            fout, fq, fb, qt, bt, qh["data_start"], bh["data_start"],
+                            rec_off, chunk_elems, compact_pool=compact_pool, sha=sha)
+                        if n_oow:
+                            print(f"[klsb] {name}: {n_oow} out-of-window elems (absolute escapes)", flush=True)
+                        flags = _KLSB_V4_FLAG_COMPACT_POOL if compact_pool else 0
+                        entry_blobs.append(_klsb_pack_entry_v4(name, qt["dims"], n, rec_off,
+                                                                idx_off, rec_bytes, crc, idx_width, flags))
+                        tot_elems += n
+                        tot_hi += hi_total
+                        tot_oow_all += n_oow
+                        cursor = align_up(idx_off + idx_width * nblocks, 8)
+                    else:
+                        fb.seek(t_start)
+                        remaining = int(bt["nbytes"])
+                        while remaining > 0:
+                            chunk = read_exact_into(fb, min(8 << 20, remaining))
+                            sha.update(chunk)
+                            remaining -= len(chunk)
+                    # pos tracks the RAW tensor end so the next _hash_gap covers
+                    # the tail-padding span [t_end, align_up(t_end)) exactly once.
+                    pos = t_end
+                    if (ti + 1) % 20 == 0 or ti + 1 == len(bh["infos"]):
+                        print(f"[klsb] tensor {ti + 1}/{len(bh['infos'])} ({name}) "
+                              f"elapsed={time.time() - t0:.1f}s", flush=True)
+                _hash_gap(fb, sha, pos, v5["file_size"])
+                v5["sha"] = sha.digest()
+            loop_order = () if version == _KLSB_VERSION_V5 else order
+            for ti, name in enumerate(loop_order):
                 qt = qmap[name]
                 bt = bmap[name]
                 n = int(math.prod(qt["dims"]))
                 nblocks = (n + 255) // 256
-                if version in (_KLSB_VERSION_V4, _KLSB_VERSION_V5):
+                if version == _KLSB_VERSION_V4:
                     rec_off = align_up(cursor, 8)
                     crc, rec_bytes, idx_off, hi_total, n_oow, idx_width = _klsb_write_tensor_v4(
                         fout, fq, fb, qt, bt, qh["data_start"], bh["data_start"],
@@ -1190,27 +1257,29 @@ def _klsb_open_entries(f):
     return _klsb_read_header(f), None
 
 
-def _file_sha256(path, size):
-    h = hashlib.sha256()
-    with open(path, "rb", buffering=0) as f:
-        remaining = int(size)
-        while remaining > 0:
-            chunk = f.read(min(8 << 20, remaining))
-            if not chunk:
-                raise k.CodecError(f"Unexpected EOF hashing {path}")
-            h.update(chunk)
-            remaining -= len(chunk)
-    return h.digest()
+def _hash_gap(fb, sha, lo, hi):
+    """Chunked in-order SHA-256 of a padding gap [lo, hi)."""
+    if hi <= lo:
+        return
+    fb.seek(lo)
+    pos = lo
+    while pos < hi:
+        data = read_exact_into(fb, min(8 << 20, hi - pos))
+        sha.update(data)
+        pos += len(data)
 
 
 def _klsb_scan_pad_runs(fb, bhdr, file_size):
     """Non-zero byte runs in GGUF padding regions (header pad, inter-tensor
-    gaps, trailing bytes) that a header-replay restore must reproduce."""
+    gaps, trailing bytes) that a header-replay restore must reproduce.
+    Chunked at 8 MiB so non-standard GGUFs with large padding holes are safe."""
     runs = []
     intervals = []
     if bhdr["data_start"] > bhdr["header_end"]:
         intervals.append((bhdr["header_end"], bhdr["data_start"]))
-    infos = bhdr["infos"]
+    # Sort by offset so out-of-order headers cannot produce bogus spans; the
+    # tail interval then correctly follows the highest-offset tensor.
+    infos = sorted(bhdr["infos"], key=lambda t: int(t["offset"]))
     for i, t in enumerate(infos):
         end = bhdr["data_start"] + int(t["offset"]) + int(t["nbytes"])
         nxt = (bhdr["data_start"] + int(infos[i + 1]["offset"])) if i + 1 < len(infos) else file_size
@@ -1218,16 +1287,18 @@ def _klsb_scan_pad_runs(fb, bhdr, file_size):
             intervals.append((end, nxt))
     for lo, hi in intervals:
         fb.seek(lo)
-        data = read_exact_into(fb, hi - lo)
-        nz = np.frombuffer(data, dtype=np.uint8) != 0
-        if not bool(nz.any()):
-            continue
-        idx = np.flatnonzero(nz)
-        breaks = np.flatnonzero(np.diff(idx) > 1)
-        starts = np.concatenate(([idx[0]], idx[breaks + 1]))
-        ends = np.concatenate((idx[breaks], [idx[-1]]))
-        for s, e in zip(starts, ends):
-            runs.append((lo + int(s), data[int(s):int(e) + 1]))
+        pos = lo
+        while pos < hi:
+            data = read_exact_into(fb, min(8 << 20, hi - pos))
+            nz = np.frombuffer(data, dtype=np.uint8) != 0
+            if bool(nz.any()):
+                idx = np.flatnonzero(nz)
+                breaks = np.flatnonzero(np.diff(idx) > 1)
+                starts = np.concatenate(([idx[0]], idx[breaks + 1]))
+                ends = np.concatenate((idx[breaks], [idx[-1]]))
+                for s, e in zip(starts, ends):
+                    runs.append((pos + int(s), data[int(s):int(e) + 1]))
+            pos += len(data)
     return runs
 
 
@@ -1686,11 +1757,33 @@ def restore_klsb_streaming(q4_path, klsb_path, out_path, chunk_elems=4 << 20, ve
         if bhdr["data_start"] != meta["orig_data_start"]:
             raise k.CodecError("KLSB v5: replayed header data_start disagrees with sidecar")
         out_sha = hashlib.sha256()
+        # Inline hashing is valid only when the whole file is written strictly
+        # sequentially: no pad-manifest patches and every tensor starts exactly
+        # where the previous one ended.  Otherwise fall back to a read-back pass.
+        inline = not meta["pad_runs"]
+        inline_pos = 0
+        if inline:
+            pos = bhdr["data_start"]
+            for info in bhdr["infos"]:
+                target = bhdr["data_start"] + int(info["offset"])
+                if target != pos:
+                    inline = False
+                    break
+                nbytes = int(info["nbytes"])
+                pos = target + nbytes + align_up(nbytes, bhdr["align"]) - nbytes
+            if pos > meta["orig_file_size"]:
+                inline = False
+            else:
+                inline_pos = pos
         with open(out_path, "w+b", buffering=0) as fo:
             fo.write(meta["orig_hdr_bytes"])
             pad0 = bhdr["data_start"] - len(meta["orig_hdr_bytes"])
             if pad0 > 0:
                 fo.write(b"\x00" * pad0)
+            if inline:
+                out_sha.update(meta["orig_hdr_bytes"])
+                if pad0 > 0:
+                    out_sha.update(b"\x00" * pad0)
             for idx, info in enumerate(bhdr["infos"]):
                 name = info["name"]
                 fo.seek(bhdr["data_start"] + info["offset"])
@@ -1707,6 +1800,8 @@ def restore_klsb_streaming(q4_path, klsb_path, out_path, chunk_elems=4 << 20, ve
                         raw = u16.astype("<u2").tobytes()
                         crc = zlib.crc32(raw, crc)
                         fo.write(raw)
+                        if inline:
+                            out_sha.update(raw)
                     if (crc & 0xFFFFFFFF) != e["crc"]:
                         raise k.CodecError(f"KLSB v5: CRC mismatch for {name!r}")
                 else:
@@ -1718,10 +1813,14 @@ def restore_klsb_streaming(q4_path, klsb_path, out_path, chunk_elems=4 << 20, ve
                     while remaining > 0:
                         data = read_exact_into(fq, min(8 << 20, remaining))
                         fo.write(data)
+                        if inline:
+                            out_sha.update(data)
                         remaining -= len(data)
                 tail_pad = align_up(int(info["nbytes"]), bhdr["align"]) - int(info["nbytes"])
                 if tail_pad > 0:
                     fo.write(b"\x00" * tail_pad)
+                    if inline:
+                        out_sha.update(b"\x00" * tail_pad)
                 if (idx + 1) % 25 == 0 or idx + 1 == len(bhdr["infos"]):
                     print(f"[klsb-restore] tensor {idx + 1}/{len(bhdr['infos'])} ({name}) "
                           f"elapsed={time.time() - t0:.1f}s", flush=True)
@@ -1729,14 +1828,21 @@ def restore_klsb_streaming(q4_path, klsb_path, out_path, chunk_elems=4 << 20, ve
                 fo.seek(off)
                 fo.write(raw)
             fo.truncate(meta["orig_file_size"])
-            fo.seek(0)
-            remaining = meta["orig_file_size"]
-            while remaining > 0:
-                chunk = fo.read(min(8 << 20, remaining))
-                if not chunk:
-                    raise k.CodecError("Unexpected EOF hashing restored file")
-                out_sha.update(chunk)
-                remaining -= len(chunk)
+            if inline:
+                trail = meta["orig_file_size"] - inline_pos
+                while trail > 0:
+                    take = min(8 << 20, trail)
+                    out_sha.update(b"\x00" * take)
+                    trail -= take
+            else:
+                fo.seek(0)
+                remaining = meta["orig_file_size"]
+                while remaining > 0:
+                    chunk = fo.read(min(8 << 20, remaining))
+                    if not chunk:
+                        raise k.CodecError("Unexpected EOF hashing restored file")
+                    out_sha.update(chunk)
+                    remaining -= len(chunk)
         got = out_sha.digest()
         size = os.path.getsize(out_path)
         if verify_sha:
