@@ -51,6 +51,9 @@ pub mod klsb_prof {
     pub static FILL_CALLS: AtomicU64 = AtomicU64::new(0);
     pub static FILL_ELEMS: AtomicU64 = AtomicU64::new(0);
     pub static FILL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static FILL_WALL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_DOT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_SPIN_NS: AtomicU64 = AtomicU64::new(0);
     pub static CPU_WALL_NS: AtomicU64 = AtomicU64::new(0);
     pub static CPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
     pub static SIDECAR_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -97,6 +100,9 @@ pub mod klsb_prof {
         FILL_ELEMS.fetch_add(elems as u64, Relaxed);
         FILL_NS.fetch_add(d.as_nanos() as u64, Relaxed);
     }
+    #[inline] pub fn add_fill_wall(d: Duration) { FILL_WALL_NS.fetch_add(d.as_nanos() as u64, Relaxed); }
+    #[inline] pub fn add_moe_dot(d: Duration) { MOE_DOT_NS.fetch_add(d.as_nanos() as u64, Relaxed); }
+    #[inline] pub fn add_moe_spin(d: Duration) { MOE_SPIN_NS.fetch_add(d.as_nanos() as u64, Relaxed); }
     pub fn set_run(wall: Duration, busy: Duration) {
         CPU_WALL_NS.store(wall.as_nanos() as u64, Relaxed);
         CPU_BUSY_NS.store(busy.as_nanos() as u64, Relaxed);
@@ -142,6 +148,15 @@ pub mod klsb_prof {
             .saturating_add(moe_ns);
         let reconstruct_ns = RECONSTRUCT_NS.load(Relaxed).saturating_add(RECONSTRUCT_NS_MOE.load(Relaxed));
         let cs = crate::klsb::experts::cache_stats();
+        let threads_f = THREADS_MAX.load(Relaxed).max(1) as f64;
+        let moe_dot_ms = ms(MOE_DOT_NS.load(Relaxed));
+        let moe_spin_ms = ms(MOE_SPIN_NS.load(Relaxed));
+        let moe_wall_ms = ms(moe_ns);
+        let dot_pt = moe_dot_ms / threads_f;
+        let spin_pt = moe_spin_ms / threads_f;
+        let unaccounted_ms = moe_wall_ms - (dot_pt + spin_pt);
+        let fill_wall_ms = ms(FILL_WALL_NS.load(Relaxed));
+        let hit_rate = if cs.hits + cs.misses == 0 { 0.0 } else { cs.hits as f64 / (cs.hits + cs.misses) as f64 };
         format!(
             "klsb_prof enabled={} threads_max={}\n\
              dense_mv calls={} rows={} elems={} time_ms={:.3}\n\
@@ -149,6 +164,8 @@ pub mod klsb_prof {
              moe calls={} groups={} pairs={} rows={} elems={} time_ms={:.3}\n\
              reconstruct all_rows={} all_elems={} all_time_ms={:.3} | moe_rows={} moe_elems={} moe_time_ms={:.3}\n\
              fill calls={} elems={} time_ms={:.3}\n\
+             moe busy-split dot_sum_ms={:.3} spin_sum_ms={:.3} dot_per_thread_ms={:.3} spin_per_thread_ms={:.3} unaccounted_ms={:.3}\n\
+             fill wall_ms={:.3} fill_sum_ms={:.3} cache_hit_rate={:.4}\n\
              timers dot_ms={:.3} reconstruct_ms={:.3} fill_ms={:.3} exact_share={:.4} cpu_busy_share={:.4}\n\
              cpu wall_ms={:.3} busy_ms={:.3} wait_ms={:.3} sidecar_mb={} cache_budget_mb={} cache_hits={} cache_misses={}\n\
              cache evictions={} admissions={} admission_deferred={} admission_rejected={} preloads={} preload_mb={} matrix_fills={} fill_mb={} bypass_rows={} bypass_calls={} resident_mb={} pinned={} pinned_mb={} capacity_mb={}",
@@ -159,6 +176,8 @@ pub mod klsb_prof {
             RECONSTRUCT_ROWS.load(Relaxed), RECONSTRUCT_ELEMS.load(Relaxed), ms(RECONSTRUCT_NS.load(Relaxed)),
             RECONSTRUCT_ROWS_MOE.load(Relaxed), RECONSTRUCT_ELEMS_MOE.load(Relaxed), ms(RECONSTRUCT_NS_MOE.load(Relaxed)),
             FILL_CALLS.load(Relaxed), FILL_ELEMS.load(Relaxed), ms(fill_ns),
+            moe_dot_ms, moe_spin_ms, dot_pt, spin_pt, unaccounted_ms,
+            fill_wall_ms, ms(fill_ns), hit_rate,
             ms(dot_ns), ms(reconstruct_ns), ms(fill_ns), exact_share, busy_share,
             wall_ms, busy_ms, wait_ms,
             SIDECAR_BYTES.load(Relaxed) >> 20, CACHE_BUDGET_BYTES.load(Relaxed) >> 20,
@@ -173,6 +192,7 @@ pub mod klsb_prof {
                   &DENSE_MM_ROWS, &DENSE_MM_ELEMS, &DENSE_MM_NS, &RECONSTRUCT_ROWS, &RECONSTRUCT_ELEMS, &RECONSTRUCT_NS,
                   &MOE_CALLS, &MOE_GROUPS, &MOE_PAIRS, &MOE_TOKENS, &MOE_ROWS, &MOE_ELEMS, &MOE_NS,
                   &RECONSTRUCT_ROWS_MOE, &RECONSTRUCT_ELEMS_MOE, &RECONSTRUCT_NS_MOE, &FILL_CALLS, &FILL_ELEMS, &FILL_NS,
+                  &FILL_WALL_NS, &MOE_DOT_NS, &MOE_SPIN_NS,
                   &CPU_WALL_NS, &CPU_BUSY_NS, &SIDECAR_BYTES, &CACHE_BUDGET_BYTES, &THREADS_MAX] {
             c.store(0, Relaxed);
         }

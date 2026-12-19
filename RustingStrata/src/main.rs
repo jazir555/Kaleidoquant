@@ -6707,6 +6707,19 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
 /// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
 /// while still inside a `<think>` block. The close must match the next turn’s rendered history.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
+static DUMP_LOGITS_AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+#[inline]
+fn dump_logits_at() -> Option<usize> {
+    *DUMP_LOGITS_AT.get_or_init(|| std::env::var("STRATA_DUMP_LOGITS").ok().and_then(|v| v.trim().parse().ok()))
+}
+fn dump_top5(idx: usize, logits: &[f32]) {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    let top: Vec<(usize, f32)> = order.iter().take(5).map(|&i| (i, logits[i])).collect();
+    let gap = if top.len() >= 2 { top[0].1 - top[1].1 } else { f32::NAN };
+    eprintln!("DUMP_LOGITS token={idx} top5={top:?} top1_top2_gap={gap}");
+}
+
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
           think_cap: Option<(bool, usize, bool)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
@@ -6759,6 +6772,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         stop
     }} }
     'outer: while out.len() < n {
+        if let Some(d) = dump_logits_at() && out.len() == d { dump_top5(out.len(), &logits); }
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
         let mut feed = false;
@@ -6838,7 +6852,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 toks
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
-            Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            // With STRATA_DUMP_LOGITS set, take the logits path instead so the top-5 dump has fresh logits.
+            Runner::Gpu(g) if free && smp.temp <= 0.0 => {
+                if dump_logits_at().is_some() { logits = g.step(next)?; } else { ahead = Some(g.step_greedy(next)?); }
+                vec![next]
+            }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }

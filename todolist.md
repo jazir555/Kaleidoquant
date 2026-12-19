@@ -186,3 +186,44 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
 2. token-26 top-5 logits (gap between 864 and 25) — confirm ULP near-tie.
 3. cross-path kernel parity test (cached vs bypass vs GPU klsb_bf16 vs exact_tree scalar).
 4. (optional) 3rd threads=1 run to harden the determinism claim.
+
+## Execution Pass 3 (diag build + fix build, 2026-12-19)
+
+### Root cause of the token-26 flip: routing-profile drift, NOT a threading race
+- Every generation run calls `ExpertCache::record()` (sets `recorded`) and `save_profile()` rewrites
+  `AppData\Local\rusting_strata\profile-qwen4exp-40x256-882.f32` at exit. Next run loads drifted counts ->
+  heat-sort picks a DIFFERENT set of 880 VRAM experts -> GPU/CPU expert assignment per layer changes ->
+  GPU-exact vs CPU-bypass kernel paths produce 1-ULP-different bits -> near-tie argmax flips.
+- `STRATA_FREEZE_ADAPT=1` froze swaps but NOT the profile write.
+- Evidence: EXPERT_SLOTS hash (new instrumentation) differed across two identical t4 runs
+  (d2fef5e7165058a8 vs 7573be415e2b8063); profile file mtime sat between the runs; with the profile
+  RESTORED before each run, ST/t4/t4/t12/t12/t20/t20/cache8192 ALL hash 297472A1... with slot hash
+  12368669c343790f, and LAYERHASH is bit-identical run-to-run AND across thread counts (0/2402 diffs t4-vs-t12, t4-vs-t20).
+- Unpinned t4 pair: final tokens agreed (both 1C3C970A) but LAYERHASH diverged at seq=2 il=29 and stayed
+  diverged (2156/2416 lines); skip-set differences all at seq>=14 (routing fallout, not cause).
+- validated cache EXONERATED by code read: `resolve_block_avx2_cached` caches only the validation verdict;
+  the record span is re-read from the immutable mmap index each call; the flag never feeds data.
+- Corollary: GPU exact kernel != CPU bypass kernel bitwise (1-ULP) for some inputs - proven by slot-set change
+  alone changing the output hash. Masked while the profile is pinned; still the open cross-path parity item.
+
+### Fix (fix build, 5m41s)
+- `expert_cache.rs save_profile()`: `STRATA_FREEZE_ADAPT=1` now also returns before the write.
+- Verified: 2x t12 back-to-back, no file juggling: both 297472A1..., both slots 12368669..., profile file unmodified (8D9BCA05...).
+- Deterministic multi-thread H_ref = 297472A1... is now valid for profile state 8D9BCA05... (pin the file with the binary).
+
+### Reviewer bundle numbers (pinned profile, cache=0 unless noted)
+- Busy-split (new MOE_DOT_NS/MOE_SPIN_NS): t4 dot Sigma 84,987 ms (21,247/thr), spin Sigma 272 (68/thr),
+  unaccounted 912 (4% of 22,227 wall). t12: dot 143,437 (11,953/thr), spin 1,226 (102/thr), unaccounted 5,110
+  (30% of 17,165). t20: dot 208,043 (10,402/thr), spin 3,576 (179/thr), unaccounted 5,626.
+  Per-thread dot throughput falls with thread count (same elems 25.16G: ~175 Melem/s/thr @12 vs ~121 @20)
+  -> memory-bandwidth saturation stands; barrier/give-up spin is negligible.
+- User/Kernel (PowerShell, external): t12 User 84.1 s Kernel 21.5 s (20.4%); t20 104.9 / 26.1 (19.9%).
+- cache=8192 @ t12: fill wall 2,170 ms vs Sigma 28,551 ms (Sigma/12=2,379 ~= wall; fill wall IS inside
+  moe wall 15,814). CPU-tier cache hit rate 33.2%; VRAM pool hit rate 63.8% (7,997 misses).
+  VALIDATED_PROBE: 1,835/2,442 real slot hashes (rest cold), run hashes reference -> reconstruct deterministic.
+- Top-5 logits at out-token 26 (STRATA_DUMP_LOGITS=26, forced g.step path; run still hashes 297472A1):
+  25: 19.6786 | 864: 19.5511 | 279: 18.2615 | 264: 17.4398 | 449: 17.3799. top1-top2 gap = 0.127 (near-tie).
+- Side finding: STRATA_KLSB_PROF=1 costs ~25% at t12 (3.08 vs 4.20 tok/s without prof) - per-row Instant::now.
+  Thread-sweep absolute tok/s underestimates; relative shape stands.
+- New env/instrumentation in the diag build: STRATA_DUMP_LOGITS=n (top-5 + gap), STRATA_LAYER_HASH=1
+  (LAYERHASH seq/il + VALIDATED_PROBE per batch), EXPERT_SLOTS hash (always), MOE_DOT_NS/MOE_SPIN_NS/FILL_WALL_NS + hit rate in klsb_prof dump.

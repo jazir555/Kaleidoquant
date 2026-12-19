@@ -936,6 +936,16 @@ impl ExpertCache {
         // The experts that fit, read ahead in upload order.
         let mut room: Vec<usize> = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
+        {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &i in &order {
+                for part in [i / n, i % n] {
+                    let b = part as u64;
+                    for k in 0..8 { h = (h ^ ((b >> (8 * k)) & 0xff)).wrapping_mul(0x0000_0100_0000_01b3); }
+                }
+            }
+            eprintln!("EXPERT_SLOTS layers={} n_expert={} fitted={} hash={h:016x}", self.layers.len(), n, order.len());
+        }
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
         for &i in &order {
@@ -1401,6 +1411,9 @@ impl ExpertCache {
         // A run that recorded nothing (a fully resident cache skips `record`) leaves the saved profile alone: writing
         // it back would at best repeat what was loaded and, on a first run without one, replace it with zeros (R2b).
         if !self.recorded { return Ok(()); }
+        // STRATA_FREEZE_ADAPT also freezes the profile write: a run that saves its routing counts changes the next
+        // run's 880 VRAM slots, which moves layers between the GPU and CPU expert kernels and flips output bits.
+        if std::env::var("STRATA_FREEZE_ADAPT").as_deref() == Ok("1") { return Ok(()); }
         std::fs::create_dir_all(profile.parent().unwrap())?;
         // Layers of other caches (a model split over devices) keep the counts their caches saved.
         let existing: Vec<f32> = std::fs::read(profile).unwrap_or_default().chunks_exact(4)

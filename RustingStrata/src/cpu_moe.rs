@@ -4759,6 +4759,12 @@ thread_local! {
     static KLSB_EXPERT_WS: std::cell::RefCell<KlsbExpertWorkspace> = std::cell::RefCell::new(KlsbExpertWorkspace::default());
 }
 
+static VALIDATED_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+#[inline]
+fn validated_probe() -> bool {
+    *VALIDATED_PROBE.get_or_init(|| std::env::var("STRATA_LAYER_HASH").is_ok())
+}
+
 fn klsb_expert_batch_impl(
     ws: &mut KlsbExpertWorkspace,
     m: &Model,
@@ -4816,7 +4822,14 @@ fn klsb_expert_batch_impl(
     let kl_g: Vec<_> = ge_v.iter().map(matrix).collect();
     let kl_u: Vec<_> = ue_v.iter().map(matrix).collect();
     let kl_d: Vec<_> = de_v.iter().map(matrix).collect();
+    let fill_t0 = prof.then(std::time::Instant::now);
     klslb::experts::fill_missing(kl_g.iter().chain(&kl_u).chain(&kl_d).flatten());
+    if let Some(t0) = fill_t0 { crate::model::klsb_prof::add_fill_wall(t0.elapsed()); }
+    if validated_probe() {
+        if let Some(m) = kl_g.first().and_then(|o| o.as_ref()) {
+            eprintln!("VALIDATED_PROBE il={il} gate_slot_hash={:016x}", m.probe_slot_hash());
+        }
+    }
 
     // Rotated inputs for Gyro files (routed experts read rotated inputs; LoRA reads the plain activation).
     if let Some(r) = rot {
@@ -4942,7 +4955,9 @@ fn klsb_expert_batch_impl(
                             r, cols, xb_in, ne, toks, out, t.scale,
                         );
                         if let Some(tr) = tr {
-                            crate::model::klsb_prof::add_reconstruct_moe(1, cols, tr.elapsed());
+                            let d = tr.elapsed();
+                            crate::model::klsb_prof::add_reconstruct_moe(1, cols, d);
+                            crate::model::klsb_prof::add_moe_dot(d);
                             crate::model::klsb_prof::add_moe_rows(1);
                         }
                     }
@@ -5012,7 +5027,11 @@ fn klsb_expert_batch_impl(
                 }
             }
             let mut cursor = 0usize;
-            while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
+            loop {
+                let spin_t0 = prof.then(std::time::Instant::now);
+                let claimed = claim_down(down_chunks, &mut cursor, da);
+                if let Some(t0) = spin_t0 { crate::model::klsb_prof::add_moe_spin(t0.elapsed()); }
+                let Some((gi, ch)) = claimed else { break; };
                 let at = g_start[gi];
                 let gl = g_len[gi];
                 let t = &de[gi];
@@ -5029,7 +5048,9 @@ fn klsb_expert_batch_impl(
                         let out = unsafe { std::slice::from_raw_parts_mut(down_buf_ptr.0.add(dst), gl) };
                         ks.dot_flat(r, cls, xs, out, t.scale);
                         if let Some(tr) = tr {
-                            crate::model::klsb_prof::add_reconstruct_moe(1, cls, tr.elapsed());
+                            let d = tr.elapsed();
+                            crate::model::klsb_prof::add_reconstruct_moe(1, cls, d);
+                            crate::model::klsb_prof::add_moe_dot(d);
                             crate::model::klsb_prof::add_moe_rows(1);
                         }
                     }

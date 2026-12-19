@@ -152,6 +152,7 @@ impl CpuWorker {
             .build()?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
             let m = unsafe { &*(mp as *const Model) };
+            let layer_hash = std::env::var("STRATA_LAYER_HASH").is_ok();
             // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
             // the reads in flight together instead of one page fault at a time per compute thread.
             // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
@@ -279,6 +280,14 @@ impl CpuWorker {
                                 owned = crate::cpu_moe::experts(m, il, &hidden, &selected);
                                 &owned
                             };
+                            if layer_hash {
+                                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                                for &v in &y[..n.min(y.len())] {
+                                    let b = v.to_bits() as u64;
+                                    for i in 0..8 { h = (h ^ ((b >> (8 * i)) & 0xff)).wrapping_mul(0x0000_0100_0000_01b3); }
+                                }
+                                eprintln!("LAYERHASH seq={seq} il={il} n={n} hash={h:016x}");
+                            }
                             unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
                         }
                     }

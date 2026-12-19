@@ -607,6 +607,18 @@ impl<'a> Matrix<'a> {
             *v = packed_dot(row, x) * scale;
         }
     }
+
+    /// Deterministic probe of the reconstructed BF16 slot (the reconstruct / validated-cache path): hashes the
+    /// first 8192 reconstructed words. `u64::MAX` when the slot is cold (not filled, e.g. the `--klsb-cache-mb 0`
+    /// bypass path never populates it).
+    pub(crate) fn probe_slot_hash(&self) -> u64 {
+        let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else { return u64::MAX };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &w in bits.iter().take(8192) {
+            for i in 0..2 { h = (h ^ (((w as u64) >> (8 * i)) & 0xff)).wrapping_mul(0x0000_0100_0000_01b3); }
+        }
+        h
+    }
 }
 
 #[cfg(not(windows))]
