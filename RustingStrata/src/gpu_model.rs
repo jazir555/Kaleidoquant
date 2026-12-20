@@ -1217,13 +1217,13 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
 impl<'a> GpuModel<'a> {
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None)
+        Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, None)
     }
 
     /// `load` with `n` slots: sequences with their own KV cache and recurrent state each (`ctx` tokens a slot), which
     /// `step_rows` decodes together. No MTP draft head; not for hyper-connection, PLE or QSA models.
     pub fn load_slots(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, n: usize) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, n, None)
+        Self::load_part(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, n, None, None)
     }
 
     /// `load_split` with the same VRAM margin on every device.
@@ -1254,7 +1254,7 @@ impl<'a> GpuModel<'a> {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
             let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
-            return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto);
+            return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto, None);
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
         let free = gpus.iter().map(|g| Ok(g.mem_info()?.0 as f64)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1273,7 +1273,7 @@ impl<'a> GpuModel<'a> {
             ensure!(!r.is_empty(), "device {i} gets no layers ({:.0}% of {n}, free VRAM {:.0} MB; see --split)", 100.0 * share[i] / total, free[i] / 1048576.0);
             ensure!(ple.iter().all(|il| r.contains(il)) || !ple.iter().any(|il| r.contains(il)), "the PLE layers would be split across devices");
             crate::say!("{} ({}): layers {}..{}, host-to-VRAM copy {:.0} MB/s", gpu.device(), gpu.name(), r.start, r.end, rates[i]);
-            parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto)?);
+            parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto, None)?);
         }
         if auto.is_some() {
             // A part without its arena sized its prefill buffers for its fixed chunk, so it cannot grow with the
@@ -1300,19 +1300,29 @@ impl<'a> GpuModel<'a> {
         Ok(acc)
     }
 
-    fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some())
+    fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, pool_override: Option<usize>) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some(), pool_override)
     }
 
     /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
+    /// `pool_override` sets this part's expert-pool budget verbatim instead of deriving it from free VRAM (a nested
+    /// standalone draft model's load passes the reserve its host part made for it).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
+    pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, pool_override: Option<usize>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
             ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
         }
         let last = range.end == m.cfg.n_layer;
+        // `STRATA_DRAFT_POOL_MB`: an explicit expert-pool budget for a nested standalone draft model. The draft's
+        // pools are starved today (the host's derived budget + margin consume the card), leaving every draft expert
+        // on the CPU; the value reserves room in this part's derived budget and is the draft's own budget.
+        let draft_pool = if k > 0 && last && ns == 1 && m.draft_model.is_some() {
+            std::env::var("STRATA_DRAFT_POOL_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&mb| mb > 0).map(|mb| mb << 20)
+        } else {
+            None
+        };
         let row_cap = crate::cpu_worker::TMAX.max(gpu.tree_verify_rows());
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
@@ -1998,11 +2008,11 @@ impl<'a> GpuModel<'a> {
             let dm = m.draft_model.as_deref().unwrap();
             let d_gpu = gpu.share()?;
             let dchunk = if auto.is_some() { 4096.min(ctx) } else { chunk };
-            let mut dg = match Self::load_part(dm, d_gpu, ctx, dchunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None) {
+            let mut dg = match Self::load_part(dm, d_gpu, ctx, dchunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None, draft_pool) {
                 Ok(g) => g,
                 Err(e) if auto.is_some() && dchunk != chunk => {
                     crate::say!("draft model: {e:#}; loading it again with a {chunk} token chunk");
-                    Self::load_part(dm, gpu.share()?, ctx, chunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None)?
+                    Self::load_part(dm, gpu.share()?, ctx, chunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None, draft_pool)?
                 }
                 Err(e) => return Err(e),
             };
@@ -2091,7 +2101,7 @@ impl<'a> GpuModel<'a> {
                     free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
                 }
             };
-            Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
+            Some(ExpertCache::new(m, &*gpu, pool_override.unwrap_or_else(|| budget.saturating_sub(draft_pool.unwrap_or(0))), vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which

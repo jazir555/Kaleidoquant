@@ -363,3 +363,25 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
   Gate runs must compare EXPERT_SLOTS hashes BETWEEN arms (fit changes GPU/CPU split; hashes here stayed stable
   across fits, but that is workload luck, not a guarantee).
 - Artifacts: kilo/spec_off_t64*, spec_on*_t64*, ab_spec_off/on1/2, ab2_*, ab3_on/off1/2, ab4_on/off_256 (.json+logs).
+
+### Pass 7 addendum - draft VRAM pools knob (`STRATA_DRAFT_POOL_MB`): LANDED. Re-anchor +32% with draft-80 pools; sizing is free-VRAM roulette
+- Mechanism (gpu_model.rs load_part_snap): when a part hosts a standalone draft (k>0, last, ns==1, m.draft_model.is_some()),
+  STRATA_DRAFT_POOL_MB=<MB> (a) subtracts the reserve from the host part's DERIVED expert-pool budget and (b) is passed to
+  the nested draft load as its explicit pool budget (new pool_override param through load_part/load_part_snap; rpc.rs passes
+  None; other call sites None). Without the knob the draft always fitted 0 (host budget + margin consume the card).
+- MEASURED at -n 64 T12 ctx 2048 margin 768 pool=512 (draft fit = min(budget, free) -> 0/40/80 across runs):
+  * reanchor ON, draft-80: 2.50/2.54/2.60 tok/s (avg 2.55), acceptance 80.7% (46/57 x3, hash 50A9FBCF stable)
+  * reanchor OFF, draft-80: 1.93 tok/s, 65.2% (43/66), hash 50A9FBCF — SAME-FIT on==off BIT-IDENTICAL again
+  * reanchor ON, draft-40: 2.53, 88.9%; draft-0: 2.03-2.13, 88.9/82.5% (6B0DC5C7/672E408C)
+  * reanchor OFF, draft-40/0: 2.00/1.86-1.98, 73.0/65.2%
+  * VERDICT: reanchor alone +8%; reanchor + draft pools +32% (2.55 vs 1.93 same-fit). Acceptance with reanchor is
+    stable per fit (80.7 at draft-80, 88.9 at draft-40); without it 65-78% and fit-dependent.
+- EXACTNESS: reanchor on==off bit-identical at EVERY same-fit pair tested (draft-0, draft-40 via dp_on1/off1 672E408C,
+  draft-80 50A9FBCF). NOTE: the spec-mode OUTPUT hash is a function of the draft's pool fit (proposals change verify
+  batch composition -> the known 1-ULP near-tie caveat flips tokens): 672E408C (draft-0) vs 6B0DC5C7 (draft-40) vs
+  50A9FBCF (draft-80) are ALL valid exact-greedy outputs. Gate runs must pin/record the draft EXPERT_SLOTS hash too.
+- pool=1024 probe: the host's derived budget absorbs all slack (free-VRAM roulette), the draft fitted 0 both runs
+  (2.47/2.53, 88.9%) — the reserve does not account for the draft's own fixed VRAM (dense+KV+scratch ~1 GB at ctx 2048).
+  FUTURE: explicit draft-fixed accounting or a hard host-budget cap for deterministic draft pool sizing; bigger wins need
+  the host to leave 1.5-2 GB (e.g. margin 768 + reserve 1024 + smaller host budget cap).
+- Artifacts: kilo/dp_on/off1/2, dp3_on/off1-3, dp4_on1/2 (.json + logs).
