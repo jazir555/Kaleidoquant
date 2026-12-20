@@ -90,6 +90,10 @@ impl std::error::Error for KvNoRoom {}
 #[cfg(test)]
 static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
+/// Set once the ext-draft re-anchor meets an unsupported shape (`GpuModel::ext_draft_reanchor`): the rest of the
+/// run keeps the legacy pend catch-up instead of the KV copy.
+static REANCHOR_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
@@ -5688,30 +5692,125 @@ impl<'a> GpuModel<'a> {
         if self.next.is_some() {
             return self.tail_mut().ext_draft_sync_prompt(tokens);
         }
-        let Some(ed) = self.ext_draft.as_mut() else { return Ok(()) };
         if tokens.is_empty() {
-            ed.reset()?;
+            if let Some(ed) = self.ext_draft.as_mut() {
+                ed.reset()?;
+            }
             self.ext_draft_pend.clear();
             return Ok(());
         }
         let prefix = &tokens[..tokens.len() - 1];
-        let saved_len = ed.saved_ids.len();
-        if saved_len > 0 && prefix.starts_with(&ed.saved_ids) && ed.saved_pos == saved_len {
-            ed.restore_state()?;
-            if prefix.len() > saved_len {
-                ed.prefill_with(&prefix[saved_len..], &mut |_| Ok(()))?;
-                ed.saved_ids.extend_from_slice(&prefix[saved_len..]);
-                ed.save_state()?;
-            }
-        } else {
-            ed.reset()?;
-            if !prefix.is_empty() {
-                ed.prefill_with(prefix, &mut |_| Ok(()))?;
-                ed.saved_ids = prefix.to_vec();
-                ed.save_state()?;
+        let mut anchor_from = 0usize;
+        {
+            let Some(ed) = self.ext_draft.as_mut() else { return Ok(()) };
+            let saved_len = ed.saved_ids.len();
+            if saved_len > 0 && prefix.starts_with(&ed.saved_ids) && ed.saved_pos == saved_len {
+                ed.restore_state()?;
+                if prefix.len() > saved_len {
+                    ed.prefill_with(&prefix[saved_len..], &mut |_| Ok(()))?;
+                    ed.saved_ids.extend_from_slice(&prefix[saved_len..]);
+                    ed.save_state()?;
+                }
+                anchor_from = saved_len;
+            } else {
+                ed.reset()?;
+                if !prefix.is_empty() {
+                    ed.prefill_with(prefix, &mut |_| Ok(()))?;
+                    ed.saved_ids = prefix.to_vec();
+                    ed.save_state()?;
+                }
             }
         }
+        // Bidirectional sync, prompt side: the verifier's prompt rows are exact, so copy them over the draft's own
+        // prefill states and catch the draft all the way up (the last prompt token included) instead of leaving it
+        // pending. The first burst then drafts from the exact context.
+        let to = self.pos;
+        if Self::ext_draft_reanchor_enabled()
+            && self.ext_draft_reanchor(anchor_from, to).unwrap_or(false) {
+            let ed = self.ext_draft.as_mut().unwrap();
+            ed.pos = to;
+            ed.saved_ids = tokens.to_vec();
+            ed.save_state()?;
+            self.ext_draft_pend.clear();
+            return Ok(());
+        }
         self.ext_draft_pend = vec![tokens[tokens.len() - 1]];
+        Ok(())
+    }
+
+    /// Whether the bidirectional ext-draft re-anchor is requested (`STRATA_EXT_DRAFT_REANCHOR`, default on;
+    /// `0`/`false`/`no`/`off`/`none` disables).
+    fn ext_draft_reanchor_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| match std::env::var("STRATA_EXT_DRAFT_REANCHOR").as_deref() {
+            Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off" | "none"),
+            Err(_) => true,
+        })
+    }
+
+    /// Bidirectional sync, burst side: copy the verifier's exact KV rows `[from..to)` over the standalone draft
+    /// model's rows for the same positions, so the next burst drafts from the exact context instead of the draft's
+    /// own drifted states (`STRATA_EXT_DRAFT_REANCHOR`, default on). Requires a single device part, a single slot,
+    /// plain attention (no DeltaNet/PLE/QSA/MTP/DFlash), no sliding K/V window and no position offset; anything else
+    /// disables it for the run with a one-time notice and the caller keeps the legacy pend catch-up. Returns whether
+    /// the copy ran.
+    fn ext_draft_reanchor(&mut self, from: usize, to: usize) -> anyhow::Result<bool> {
+        if to <= from
+            || !Self::ext_draft_reanchor_enabled()
+            || REANCHOR_DEAD.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if self.next.is_some() {
+            return Self::reanchor_give_up("multi-part loads (--device split) are unsupported");
+        }
+        let mut ed = match self.tail_mut().ext_draft.take() {
+            Some(ed) => ed,
+            None => return Ok(false),
+        };
+        let r = Self::ext_draft_reanchor_copy(self, &mut ed, from, to);
+        self.tail_mut().ext_draft = Some(ed);
+        match r {
+            Ok(()) => Ok(true),
+            Err(e) => Self::reanchor_give_up(&format!("{e:#}")),
+        }
+    }
+
+    fn reanchor_give_up(why: &str) -> anyhow::Result<bool> {
+        if !REANCHOR_DEAD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::say!("ext-draft re-anchor: disabled for this run ({why}); the draft keeps its own states");
+        }
+        Ok(false)
+    }
+
+    fn ext_draft_reanchor_copy(t: &mut GpuModel, ed: &mut GpuModel, from: usize, to: usize) -> anyhow::Result<()> {
+        if t.seqs.len() > 1 || ed.seqs.len() > 1 { bail!("multi-slot (--parallel) is unsupported"); }
+        if t.has_delta() || ed.has_delta() { bail!("DeltaNet layers are unsupported"); }
+        if t.ple_ring.is_some() || ed.ple_ring.is_some() { bail!("PLE rings are unsupported"); }
+        if t.qsa.is_some() || ed.qsa.is_some() { bail!("QSA rings are unsupported"); }
+        if t.mtp.is_some() || ed.mtp.is_some() || t.dflash.is_some() || ed.dflash.is_some() {
+            bail!("MTP/DFlash draft heads are unsupported");
+        }
+        if t.windowed(t.cur) || ed.windowed(ed.cur) { bail!("sliding K/V windows are unsupported"); }
+        if t.rope_offset != 0 || ed.rope_offset != 0 { bail!("position offsets are unsupported"); }
+        if t.layers.len() != ed.layers.len() {
+            bail!("layer count mismatch ({} vs {})", t.layers.len(), ed.layers.len());
+        }
+        ed.kv_need(ed.cur, to)?;
+        t.kv_need(t.cur, to)?;
+        let g = &t.gpu;
+        let tbufs = t.kv_bufs();
+        let dbufs = ed.kv_bufs();
+        anyhow::ensure!(
+            tbufs.len() == dbufs.len() && tbufs.len() == t.layers.len() * 2,
+            "cache layout mismatch ({} vs {} buffers for {} layers)", tbufs.len(), dbufs.len(), t.layers.len(),
+        );
+        let rows = to - from;
+        for (i, ((tb, tr), (db, dr))) in tbufs.iter().zip(dbufs.iter()).enumerate() {
+            let rb = tb.len() / tr.max(1);
+            anyhow::ensure!(rb > 0 && rb == db.len() / dr.max(1), "buffer {i} KV row width mismatch");
+            anyhow::ensure!(to * rb <= tb.len() && to * rb <= db.len(), "buffer {i} holds fewer than {to} rows");
+            g.dtod(tb, from * rb, db, from * rb, rows * rb)?;
+        }
         Ok(())
     }
 
@@ -5722,7 +5821,17 @@ impl<'a> GpuModel<'a> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().ext_draft.is_none() {
+            let pre = self.pos;
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            if self.ext_draft_reanchor(pre, self.pos).unwrap_or(false) {
+                let tail = self.tail_mut();
+                if let Some(ed) = tail.ext_draft.as_mut() {
+                    ed.saved_ids.push(t);
+                    ed.pos = self.pos;
+                    ed.save_state()?;
+                }
+                tail.ext_draft_pend.clear();
+            }
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
@@ -5796,10 +5905,18 @@ impl<'a> GpuModel<'a> {
         if n < k_eff {
             self.rollback(start, n + 1)?;
         }
+        let anchored = self.ext_draft_reanchor(start, self.pos).unwrap_or(false);
         {
             let tail = self.tail_mut();
             let ed = tail.ext_draft.as_mut().unwrap();
-            if k_eff > 1 {
+            if anchored {
+                // Bidirectional sync: the verifier's exact KV now covers [start..pos); catch the draft up to it
+                // instead of re-forwarding accepted tokens over its own drifted states.
+                ed.saved_ids.extend_from_slice(&toks[1..=n]);
+                ed.pos = self.pos;
+                ed.save_state()?;
+                tail.ext_draft_pend.clear();
+            } else if k_eff > 1 {
                 if n == k_eff {
                     ed.saved_ids.extend_from_slice(&toks[1..k_eff]);
                     ed.save_state()?;
@@ -5956,7 +6073,19 @@ impl<'a> GpuModel<'a> {
             self.drafts.1 += n;
             if n < m { self.rollback_tokens(start, n + 1, &toks)?; }
             toks.truncate(n + 1);
-            self.tail_mut().ext_draft_pend.extend_from_slice(&toks);
+            let anchored = self.ext_draft_reanchor(start, self.pos).unwrap_or(false);
+            if anchored {
+                // Bidirectional sync: the draft's rows for the verified window are the verifier's exact ones now.
+                let tail = self.tail_mut();
+                if let Some(ed) = tail.ext_draft.as_mut() {
+                    ed.saved_ids.extend_from_slice(&toks);
+                    ed.pos = self.pos;
+                    ed.save_state()?;
+                }
+                tail.ext_draft_pend.clear();
+            } else {
+                self.tail_mut().ext_draft_pend.extend_from_slice(&toks);
+            }
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, n));
         }
@@ -6048,6 +6177,8 @@ impl<'a> GpuModel<'a> {
     /// synchronized with the KV cache. Used to inject `</think>\n\n` when `--thinking-budget` expires.
     pub fn force_tokens(&mut self, tokens: &[u32], row: &mut usize) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
+        let pre = self.pos;
+        let reanchor = GpuModel::ext_draft_reanchor_enabled();
         for &t in tokens {
             if self.mtp.is_some() {
                 let mut first = std::mem::take(&mut self.mtp.as_mut().unwrap().pend);
@@ -6060,10 +6191,19 @@ impl<'a> GpuModel<'a> {
                 self.mtp.as_mut().unwrap().pos = hp + 1;
                 *row = 0;
             }
-            if self.tail().ext_draft.is_some() {
+            if !reanchor && self.tail().ext_draft.is_some() {
                 self.tail_mut().ext_draft_pend.push(t);
             }
             logits = self.step(t)?;
+        }
+        if reanchor && self.ext_draft_reanchor(pre, self.pos).unwrap_or(false) {
+            let tail = self.tail_mut();
+            if let Some(ed) = tail.ext_draft.as_mut() {
+                ed.saved_ids.extend_from_slice(tokens);
+                ed.pos = self.pos;
+                ed.save_state()?;
+            }
+            tail.ext_draft_pend.clear();
         }
         if let Some(ng) = self.ngram.as_mut() { ng.accept(tokens); }
         Ok(logits)
