@@ -1,0 +1,285 @@
+//! Clean file-backed packed BF16 expert tier (B1): the routing profile's hottest experts that miss the VRAM
+//! pools are pre-decoded to raw BF16 bits into one read-only, page-aligned file. The CPU bypass dispatches
+//! their rows straight to `packed_dot` over a read-only mapping: clean file pages the OS can drop freely, no
+//! anonymous heap, no `fill`, no pagefile backing. `build-packed-tier` writes the file against a frozen
+//! routing profile; the header stores that profile's hash and the tier disables itself on a mismatch.
+
+use super::experts::{profile_path, RoutingProfile};
+use super::{Klsb, KlsbSlice};
+use crate::expert_cache::MATS;
+use crate::model::Model;
+use anyhow::{bail, Context};
+use memmap2::Mmap;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+
+const MAGIC: &[u8; 4] = b"PKT1";
+const VERSION: u32 = 1;
+const ALIGN: u64 = 4096;
+const HEADER_FIXED: usize = 40;
+const REC_STRIDE: usize = 64;
+const CHUNK: usize = 4096;
+
+static TIER: OnceLock<Option<&'static PackedTier>> = OnceLock::new();
+static TIER_CALLS: AtomicU64 = AtomicU64::new(0);
+static TIER_ROWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct PackedTier {
+    /// (entry_index, elem_base) -> (off_elems, len_elems, rows, cols).
+    entries: HashMap<(usize, u64), (u64, u64, u64, u64)>,
+    bits: &'static [u16],
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Load the tier for this model before any thread spawns (generate only). `STRATA_PACKED_TIER=0` disables,
+/// a path overrides, and the default derives `<klsb>.packedtier` next to the sidecar. A missing file, a bad
+/// header, or a routing-profile mismatch leaves the tier off: every miss then stays on the v4 bypass.
+pub(crate) fn init(m: &Model) {
+    let mode = std::env::var("STRATA_PACKED_TIER").unwrap_or_default();
+    let Some(ks) = m.w.g.klsb() else {
+        let _ = TIER.set(None);
+        return;
+    };
+    if mode == "0" {
+        let _ = TIER.set(None);
+        return;
+    }
+    let path = if mode.is_empty() {
+        let mut p = ks.file_path().as_os_str().to_owned();
+        p.push(".packedtier");
+        PathBuf::from(p)
+    } else {
+        PathBuf::from(mode)
+    };
+    let _ = TIER.set(PackedTier::open(&path, m));
+}
+
+fn tier() -> Option<&'static PackedTier> {
+    TIER.get().and_then(|t| *t)
+}
+
+impl PackedTier {
+    fn open(path: &Path, m: &Model) -> Option<&'static PackedTier> {
+        let Ok(file) = std::fs::File::open(path) else { return None };
+        let len = file.metadata().ok()?.len();
+        if len < (HEADER_FIXED + REC_STRIDE) as u64 {
+            eprintln!("packed tier: {} is too small ({} B), ignoring", path.display(), len);
+            return None;
+        }
+        let map = match unsafe { Mmap::map(&file) } {
+            Ok(map) => map,
+            Err(e) => {
+                eprintln!("packed tier: mapping {} failed ({e}), ignoring", path.display());
+                return None;
+            }
+        };
+        let b = &map[..];
+        if b[0..4] != *MAGIC || u32::from_le_bytes(b[4..8].try_into().unwrap()) != VERSION {
+            eprintln!("packed tier: {} has a bad header, ignoring", path.display());
+            return None;
+        }
+        let stored_hash = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        let n_entries = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
+        let header_bytes = u32::from_le_bytes(b[8..12].try_into().unwrap()) as u64;
+        if n_entries == 0
+            || header_bytes < (HEADER_FIXED + n_entries * REC_STRIDE) as u64
+            || header_bytes % ALIGN != 0
+            || (header_bytes as usize) > b.len()
+        {
+            eprintln!("packed tier: {} has a bad index, ignoring", path.display());
+            return None;
+        }
+        // The tier is only valid for the routing profile it was ranked from: a different profile would put a
+        // different expert set on the GPU and change which misses the tier should hold.
+        let count = m.cfg.n_layer.checked_mul(m.cfg.n_expert).unwrap_or(0) * 4;
+        let profile_hash = std::fs::read(profile_path(m)).map(|p| fnv(&p[..p.len().min(count)])).unwrap_or(0);
+        if stored_hash != profile_hash {
+            eprintln!("packed tier: {} was built for a different routing profile, ignoring", path.display());
+            return None;
+        }
+        let total_elems = len / 2;
+        let mut entries = HashMap::with_capacity(n_entries);
+        for i in 0..n_entries {
+            let at = HEADER_FIXED + i * REC_STRIDE;
+            let r = &b[at..at + REC_STRIDE];
+            let entry_index = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
+            let elem_base = u64::from_le_bytes(r[8..16].try_into().unwrap());
+            let rows = u64::from_le_bytes(r[16..24].try_into().unwrap());
+            let cols = u64::from_le_bytes(r[24..32].try_into().unwrap());
+            let off = u64::from_le_bytes(r[32..40].try_into().unwrap());
+            let len_elems = u64::from_le_bytes(r[40..48].try_into().unwrap());
+            if rows == 0 || cols == 0 || rows * cols != len_elems || off.checked_add(len_elems).is_none_or(|e| e > total_elems) {
+                eprintln!("packed tier: {} entry {i} is out of range, ignoring", path.display());
+                return None;
+            }
+            entries.insert((entry_index, elem_base), (off, len_elems, rows, cols));
+        }
+        // SAFETY: the map is read-only and leaked for the process lifetime, so the u16 view outlives it.
+        let map: &'static Mmap = Box::leak(Box::new(map));
+        let bits: &'static [u16] = unsafe { std::slice::from_raw_parts(map.as_ptr() as *const u16, map.len() / 2) };
+        let bytes: u64 = entries.values().map(|e| e.1 * 2).sum();
+        eprintln!("packed tier: {} mapped matrices, {} MiB from {}", entries.len(), bytes >> 20, path.display());
+        Some(Box::leak(Box::new(PackedTier { entries, bits })))
+    }
+
+    fn row(&self, key: (usize, u64), r: usize, cols: usize) -> Option<&'static [u16]> {
+        let &(off, len, rows, _) = self.entries.get(&key)?;
+        if r >= rows as usize || r * cols + cols > len as usize {
+            return None;
+        }
+        let at = off as usize + r * cols;
+        TIER_CALLS.fetch_add(1, Relaxed);
+        TIER_ROWS.fetch_add(1, Relaxed);
+        Some(&self.bits[at..at + cols])
+    }
+}
+
+/// The tier's BF16 row `r` for this expert slice, or None when the tier is off or does not hold the expert.
+pub(crate) fn tier_row(slice: &KlsbSlice<'_>, r: usize, cols: usize) -> Option<&'static [u16]> {
+    let t = tier()?;
+    t.row((slice.entry.entry_index, slice.elem_base), r, cols)
+}
+
+/// Per-token dot count for [`report`] (one dot per token per served row).
+pub(crate) fn add_rows(n: usize) {
+    TIER_ROWS.fetch_add(n as u64, Relaxed);
+}
+
+/// End-of-run summary (silent when the tier is off or served nothing).
+pub(crate) fn report() {
+    if let Some(t) = tier() {
+        let calls = TIER_CALLS.load(Relaxed);
+        let rows = TIER_ROWS.load(Relaxed);
+        crate::say!("packed tier: {calls} row groups / {rows} token dots served from {} mapped matrices", t.entries.len());
+    }
+}
+
+/// CLI entry for `build-packed-tier`: ranks the frozen profile's experts the way the runtime does (count
+/// descending, layer then expert on ties), skips the VRAM-resident top ranks, and writes the next `experts`
+/// ranks as BF16 bits, verifying sample rows bitwise against the v4 decode while building.
+pub(crate) fn build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts: usize, out: Option<PathBuf>) -> anyhow::Result<()> {
+    let mut g = crate::gguf::Gguf::open(model)?;
+    let kp: PathBuf = klsb.map(PathBuf::from)
+        .or_else(|| std::env::var_os("KALEIDOSCOPE_KLSB").filter(|p| !p.is_empty()).map(PathBuf::from))
+        .context("--klsb (or KALEIDOSCOPE_KLSB) is required to build a packed tier")?;
+    let k = Klsb::open(&kp).with_context(|| format!("opening {}", kp.display()))?;
+    k.validate_against(&g)?;
+    g.attach_klsb(&kp)?;
+    let m = Model::load(&g)?;
+    build(&m, skip, experts, out)
+}
+
+struct Built {
+    key: (usize, u64),
+    rows: u64,
+    cols: u64,
+    bits: Vec<u16>,
+    sum: u64,
+}
+
+fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>) -> anyhow::Result<()> {
+    let Some(ks_side) = m.w.g.klsb() else { bail!("the model has no KLSB sidecar attached") };
+    let n = m.cfg.n_expert;
+    let pbytes = std::fs::read(profile_path(m)).context("no routing profile: run a generation with the sidecar first")?;
+    let count = m.cfg.n_layer * n * 4;
+    let profile_hash = fnv(&pbytes[..pbytes.len().min(count)]);
+    let Some(profile) = RoutingProfile::parse(&pbytes, m.cfg.n_layer, n) else {
+        bail!("the routing profile does not match this model's geometry");
+    };
+    let ranked = profile.ranked();
+    if ranked.len() <= skip {
+        bail!("no experts to pack: the profile ranks {} experts and --skip is {skip}", ranked.len());
+    }
+    let picks: Vec<(usize, usize)> = ranked
+        .into_iter()
+        .skip(skip)
+        .take(if take == 0 { usize::MAX } else { take })
+        .map(|(il, e, _)| (il, e))
+        .collect();
+    crate::say!("packed tier: building {} experts (ranks {}..{})", picks.len(), skip, skip + picks.len());
+    let built: Vec<[Built; 3]> = picks
+        .par_iter()
+        .map(|&(il, e)| -> anyhow::Result<[Built; 3]> {
+            let mut mats = Vec::with_capacity(3);
+            for name in MATS {
+                let t = m.w.layer(il, name)?.expert(e, n);
+                let Some(s) = m.klsb_slice(&t) else { bail!("{} of blk.{il}.{name} has no sidecar slice", e) };
+                let len = t.rows * t.cols;
+                let cols = t.cols;
+                let mut bits = vec![0u16; len];
+                bits.par_chunks_mut(CHUNK)
+                    .enumerate()
+                    .for_each(|(ci, dst)| ks_side.reconstruct_bf16_bits(s.entry, s.q4, s.elem_base + (ci * CHUNK) as u64, dst));
+                // Sample rows must agree with the v4 decode bitwise: the tier only pays off if it never
+                // changes a bit.
+                let x: Vec<f32> = (0..cols).map(|i| ((i as u64).wrapping_mul(0x9e37_79b9) >> 40) as f32 / 1e6 - 500.0).collect();
+                let mut y = vec![0f32; t.rows];
+                s.exact_matvec(t.rows, cols, &x, &mut y, 1.0);
+                for &r in &[0usize, t.rows / 2, t.rows - 1] {
+                    let p = super::experts::packed_dot(&bits[r * cols..(r + 1) * cols], &x);
+                    anyhow::ensure!(
+                        p.to_bits() == y[r].to_bits(),
+                        "packed tier: blk.{il}.{name} expert {e} row {r} diverges from the v4 decode"
+                    );
+                }
+                mats.push(Built { key: (s.entry.entry_index, s.elem_base), rows: t.rows as u64, cols: cols as u64, sum: fnv(unsafe { std::slice::from_raw_parts(bits.as_ptr() as *const u8, bits.len() * 2) }), bits });
+            }
+            Ok([mats.remove(0), mats.remove(0), mats.remove(0)])
+        })
+        .collect::<anyhow::Result<Vec<[Built; 3]>>>()?;
+    let out_path = out.unwrap_or_else(|| {
+        let mut p = ks_side.file_path().as_os_str().to_owned();
+        p.push(".packedtier");
+        PathBuf::from(p)
+    });
+    let header_bytes = ((HEADER_FIXED + built.len() * 3 * REC_STRIDE) as u64).div_ceil(ALIGN) * ALIGN;
+    let total: u64 = header_bytes + built.iter().flat_map(|m3| m3.iter()).map(|b| b.bits.len() as u64 * 2).sum::<u64>();
+    crate::say!("packed tier: writing {} ({:.2} GiB) to {}", built.len() * 3, total as f64 / (1 << 30) as f64, out_path.display());
+    use std::io::Write;
+    let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&out_path)?);
+    let mut head = Vec::with_capacity(header_bytes as usize);
+    head.extend_from_slice(MAGIC);
+    head.extend_from_slice(&VERSION.to_le_bytes());
+    head.extend_from_slice(&(header_bytes as u32).to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&profile_hash.to_le_bytes());
+    head.extend_from_slice(&0u64.to_le_bytes());
+    head.extend_from_slice(&(built.len() as u64 * 3).to_le_bytes());
+    let mut off = header_bytes;
+    for m3 in &built {
+        for b in m3 {
+            head.extend_from_slice(&(b.key.0 as u32).to_le_bytes());
+            head.extend_from_slice(&0u32.to_le_bytes());
+            head.extend_from_slice(&b.key.1.to_le_bytes());
+            head.extend_from_slice(&b.rows.to_le_bytes());
+            head.extend_from_slice(&b.cols.to_le_bytes());
+            head.extend_from_slice(&(off / 2).to_le_bytes());
+            head.extend_from_slice(&(b.bits.len() as u64).to_le_bytes());
+            head.extend_from_slice(&b.sum.to_le_bytes());
+            head.extend_from_slice(&[0u8; 8]);
+            off += b.bits.len() as u64 * 2;
+        }
+    }
+    head.resize(header_bytes as usize, 0);
+    w.write_all(&head)?;
+    for m3 in &built {
+        for b in m3 {
+            // SAFETY: x86_64 is little-endian; the file format is little-endian u16 words.
+            w.write_all(unsafe { std::slice::from_raw_parts(b.bits.as_ptr() as *const u8, b.bits.len() * 2) })?;
+        }
+    }
+    w.flush()?;
+    let meta = std::fs::metadata(&out_path)?;
+    crate::say!("packed tier: wrote {:.2} GiB to {} (verify it with the generation hash gates)", meta.len() as f64 / (1 << 30) as f64, out_path.display());
+    Ok(())
+}

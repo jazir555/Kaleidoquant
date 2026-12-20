@@ -13,6 +13,22 @@ use std::sync::OnceLock;
 use crate::gguf::Gguf;
 
 pub(crate) mod experts;
+pub(crate) mod packed;
+
+/// CLI/generate facade for the packed tier (the module itself stays internal to the crate).
+pub fn packed_init(m: &crate::model::Model) {
+    packed::init(m)
+}
+
+/// End-of-run packed-tier summary; silent when the tier is off or served nothing.
+pub fn packed_report() {
+    packed::report()
+}
+
+/// `build-packed-tier`: see `klsb::packed::build_cmd`.
+pub fn packed_build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts: usize, out: Option<PathBuf>) -> anyhow::Result<()> {
+    packed::build_cmd(model, klsb, skip, experts, out)
+}
 
 const MAGIC: &[u8; 4] = b"KLSB";
 const VERSION: u32 = 2;
@@ -1447,6 +1463,13 @@ pub struct Klsb {
 impl Drop for Klsb {
     fn drop(&mut self) {
         crate::weights::sidecar_mapped_sub(self.mmap.len());
+    }
+}
+
+impl Klsb {
+    /// The sidecar file's own path (the packed tier derives `<klsb>.packedtier` from it).
+    pub(crate) fn file_path(&self) -> &Path {
+        &self.path
     }
 }
 

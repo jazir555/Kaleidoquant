@@ -227,3 +227,113 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
   Thread-sweep absolute tok/s underestimates; relative shape stands.
 - New env/instrumentation in the diag build: STRATA_DUMP_LOGITS=n (top-5 + gap), STRATA_LAYER_HASH=1
   (LAYERHASH seq/il + VALIDATED_PROBE per batch), EXPERT_SLOTS hash (always), MOE_DOT_NS/MOE_SPIN_NS/FILL_WALL_NS + hit rate in klsb_prof dump.
+
+## Execution Pass 4 (reviewer checks 1-3, 2026-12-19)
+
+### Check 1 - true un-profiled numbers + kernel% (PROF=0, FREEZE_ADAPT=1, all hash H_ref or matching -n256 hash)
+- cache=0 -n 64: T12 3.35 tok/s (User 102.8 Kernel 19.5 = 15.9%) | T16 3.65 (120.5/22.0 = 15.4%) | T20 3.72 (127.2/22.9 = 15.2%)
+- Kernel% WITHOUT prof is still ~15% -> real Windows mmap/kernel overhead; prof adds only ~4-5 points (20.4% -> 15.9%).
+- CORRECTION of Pass-3 side finding: prof overhead at T12 is ~9% (3.08 vs 3.35), NOT 25%. The earlier 4.20 tok/s
+  run had STRATA_DUMP_LOGITS set which switches the decode arm (g.step vs step_greedy); the arm delta is ~25%.
+  Two variables were conflated.
+- -n 256 T12: cache=0 4.75 tok/s (User 353 Kernel 43 = 10.8%, hash EE211D96...) vs cache=8192 3.67 (User 305.9
+  Kernel 125.4 = 29%!) and cache=8192 T20 3.84 (Kernel 175.8 = 31%). The 8 GiB anonymous packed tier gets
+  paged to the 18 GB pagefile under the 63 GB mmap working set -> fill does NOT amortize on this 19.6 GB box;
+  cache=8192 LOSES. Parity holds (identical -n 256 hashes across cache=0/8192, T12/T20).
+
+### Check 2 - unaccounted attribution (PROF=1, cache=0, -n 64, process affinity pinning)
+- T8 @ 0x5555 (8 distinct P-cores): moe wall 21.09 s, dot_pt 16.31 s, spin 1.09 s/thr, unaccounted 3.69 s (17.5%)
+- T16 @ 0xFFFF (8 P-cores, HT): moe wall 14.34 s (best seen), dot_pt 13.19 s, spin 211 ms/thr, unaccounted 941 ms (6.6%!)
+- vs default affinity: T12 unaccounted 5.11 s (30%), T20 5.63 s (35%).
+- VERDICT: E-core stragglers dominate the unaccounted slice; keeping rayon off E-cores cuts it 5x and gives the
+  fastest moe wall yet. Kernel% at T16P 15.6% ~= un-profiled level.
+
+### Check 3 - v4 vs packed_dot head-to-head (new #[ignore] test expert_ram_bench::v4_vs_packed_ram in
+### src/klsb/experts.rs; REAL blk.20.ffn_gate_exps, 16 experts (35 MB v4 / 33 MB packed, cold-L3), 6 reps;
+### aggregate Gelem/s; test exe run directly so PowerShell can set process affinity)
+- parity: v4 fused kernel == packed_dot BITWISE on 512 real rows (scale 1.0).
+- 1T: v4 1.00 Gelem/s | packed 11.02 (11.0x)
+- 8T @0x5555: v4 5.64 | packed 22.54 (4.0x)   8T @0xFFFF: v4 5.59 | packed 30.03 (5.4x)
+- 12T default: v4 7.27 | packed 19.33   16T default: v4 8.14 | packed 26.19   16T @0xFFFF: v4 8.38 | packed 27.72
+- 20T default: v4 9.15 | packed 29.56 (3.2x)
+- v4 aggregate 9.15 Gelem/s x ~1.25 B/elem ~= 11 GB/s of 41.2 GB/s DDR4 -> NOT bandwidth-bound; the v4 kernel is
+  decode/indirection-bound (1 ns/elem single-thread). packed exceeds DRAM (33 MB set is L3/L2-resident).
+- In-app CPU dots run at ~0.12-0.18 Gelem/s/thread (Pass 3) vs 0.46-0.7 in the bench -> the app loses another
+  3-5x to random expert access over the 63 GB set (TLB/L3 misses) + E-core/HT effects.
+- Bench output label bug (cosmetic): v4/packed ms columns print seconds; GB/s column uses tensor-total rec_bytes
+  (invalid) - use the Gelem/s columns; unit conversions above are authoritative. No rebuild spent on it.
+
+### Pass-4 verdict for Phase 2
+- Priority 1: P-core-only scheduling for the expert workers (unaccounted 30-35% -> 6.6%).
+- Priority 2: persistent packed BF16 tier, but FILE-BACKED (or sized to free RAM) - anonymous 8 GiB thrashes the
+  pagefile; packed compute is 3.2-11x faster per element and bitwise-equal to v4.
+- Priority 3 (optional): v4 kernel indirection reduction; only matters for the 56-67% of pairs that miss the tier.
+
+## Execution Pass 5 (reviewer Step A 1-4, 2026-12-19)
+
+### CRITICAL measurement-protocol finding: warm vs cold page cache swings gen tok/s by 40-60%
+- Same binary/config runs minutes apart: 3.35 -> 5.28 -> 5.44 tok/s (T12 cache=0 -n 64) as the 29 GB GGUF +
+  63 GB sidecar pages warmed in the OS page cache. Prompt-phase speed swings 1.8 -> 5.6 tok/s for identical work.
+- ALL prior absolute tok/s (thread sweep, prof overhead, cache columns) carry cold/warm bias. Protocol fix:
+  warm the cache with a throwaway run, then measure back-to-back A/B pairs. Hash gate unaffected (all runs
+  hash-checked: 297472A1... at -n 64, EE211D96... at -n 256, every config).
+
+### A1 - g.step vs step_greedy "25% gap": ARTIFACT. No arm change.
+- Warm back-to-back pairs, T12 cache=0: -n 64 step 5.44 vs greedy 5.28; -n 256 step 5.24 vs greedy 4.78.
+- Arms equal within the +-10% noise band; hashes identical both arms. Keep step_greedy (no 1 MB/token logits
+  copy-back). The Pass-3 4.20-vs-3.35 comparison was cold-vs-warm confounded.
+
+### A2 - STRATA_PIN_PCORES wired (default OFF), verified; but NO end-to-end win at -n 256 warm
+- weights.rs pin_process_affinity(mask) + main.rs pin_pcores_from_env(): STRATA_PIN_PCORES=<hex>|1 ->
+  SetProcessAffinityMask before threads spawn; prints "pinned process affinity to 0xFFFF". Verified run hash OK.
+- End-to-end -n 256 warm: T16@0xFFFF 4.52 (external) / 4.33 (wired) vs T12 unpinned 4.78-5.24. The Pass-4 moe-wall
+  win (14.34 s, unaccounted 6.6%) does NOT translate to end-to-end tok/s at this shape (GPU overlap hides the
+  E-core straggler). Keep default-off; pin remains useful for prof/analysis runs.
+
+### A3 - cold-DRAM packed vs v4 at 64 experts (134 MB, 5.4x L3) - labels fixed (v4! rows); GO for packed tier
+- 8T@0x5555: v4 6.30 Gelem/s | packed 17.48 (35.0 GB/s BF16) = 2.78x
+- 16T@0xFFFF: v4 7.05 | packed 21.25 Gelem/s (42.5 GB/s) = 3.01x; t=1: 0.95 vs 9.90 = 10.4x
+- packed at 16P == 42.5 GB/s ~= the measured 41.2 GB/s DDR4 ceiling: packed_dot is DDR4-BANDWIDTH-BOUND at
+  ~21 Gelem/s aggregate cold-DRAM; v4 stays indirection-bound at ~7-8. Parity bitwise on 512 real rows (both runs).
+
+### A4 - RAM headroom (sampler every 1.5 s; Get-CimInstance FreePhysicalMemory + proc WS/commit)
+- Box: 32 GB physical, ~24.5 GB available idle. Baseline cache=0 -n 256: commit 11.4 GB peak, avail floor 112 MB
+  (mapped-file standby fills the rest; floor is normal for every run).
+- cache=4096: commit 15.5 GB, avail floor 40-113 MB, gen 3.13 tok/s. cache=8192: commit 19.6 GB, avail floor
+  112 MB, gen 4.18 warm (3.67 earlier). cache=0: 4.78-5.24 tok/s.
+- VERDICT: anon tiers 4-8 GiB all LOSE to cache=0 at -n 256 (non-monotonic = memory-state noise); dirty anon
+  pages spill to the 18 GB pagefile under the 63 GB mmap pressure. Safe anon tier: <=2-3 GB. The right design is
+  a FILE-BACKED CLEAN packed tier (clean pages evict harmlessly, re-read from the packed file; no pagefile).
+- Artifacts: kilo/ram_samples.txt, ram_samples_4096.txt, arm_*.log, bench64_*.log, pin_t16_256*.log.
+
+### Step-B gate: PASSED (A3 confirms packed wins cold-DRAM 2.5-3x, saturating DDR4)
+- Build the file-backed packed BF16 tier + 1 synchronous NO_BUFFERING reader thread for the v4 cold tail, sized
+  by bandwidth not RAM (clean file pages); verify hash gate EE211D96 (-n 256) / 297472A1 (-n 64) on every change.
+- Bin changes this pass: STRATA_PIN_PCORES (weights.rs pin_process_affinity, main.rs pin_pcores_from_env,
+  default off). Bench: expert_ram_bench labels fixed, 64-expert runs via STRATA_BENCH_EXPERTS=64.
+
+### Execution Pass 6 - Step B1 file-backed packed BF16 tier: COMPLETE. Parity/exactness PASS, decode speed WASH-to-NEGATIVE; retained as batch-verify substrate
+- Format PKT1 v1: 40 B fixed header (magic, version, header_bytes u32, flags, profile_hash u64, reserved, n_entries u32) +
+  64 B index records at HEADER_FIXED + i*64 (entry_index, pad, elem_base u64, rows, cols, off_elems, len_elems, checksum, pad8),
+  then 4 KiB-aligned matrix blobs at header_bytes (311,296 B header; 4,860 matrices = ranks #881..2500 x 3 mats; 9.49 GiB).
+  Builder: `build-packed-tier --model .. --klsb .. --skip 880 --experts 1620` (~30 s, per-matrix 3-row bitwise verify inside).
+  Runtime: STRATA_PACKED_TIER=0|path (unset = <klsb>.packedtier); self-disables on bad header/profile-hash mismatch.
+- FIVE format bugs found+fixed during bring-up: header field order x2 (incl. 8 B reserved gap), writer off in bytes vs reader
+  element indexing (off/2), writer 56 B records vs REC_STRIDE 64 (+8 B pad), reader loop start at header_bytes vs HEADER_FIXED,
+  inverted off+len range check -> checked_add. Facade needed: bin crate cannot see pub(crate) -> klsb.rs packed_init/report/build_cmd.
+- PARITY GATES ALL PASS: -n 64 297472A1... (x4 runs, tier serving 17,703,936 row groups = 100% of misses) and
+  -n 256 EE211D96... (x7 runs, 68,029,440 row groups). EXPERT_SLOTS VRAM set hash 12368669c343790f unchanged.
+- NEW NONDETERMINISM SOURCE (besides profile drift): VRAM pool FIT varies with free-VRAM-at-load. One run fitted 320
+  (hash f068ecc6...) instead of 880 -> ~6.4k extra pairs moved GPU->CPU -> known 1-ULP cross-path gap flipped the hash.
+  Tier was bitwise-correct throughout (it served the extra misses). GATE DISCIPLINE: every run must now check
+  `EXPERT_SLOTS fitted=880 hash=12368669c343790f` in addition to tok-ids hash; discard runs that fit fewer.
+- Zero-spill VERIFIED for the tier: commit unchanged (11.4 GB peak, tier adds mapped-file not commit); clean tier pages
+  never enter the pagefile. BUT box runs at the RAM cliff (avail floor 243-331 MB with tier resident): system pfUsed rose
+  4.7->10.1 GB = OTHER processes squeezed out. The 9.5 GiB tier competes with dense-weight standby pages.
+- SPEED VERDICT (warm same-state A/B, EXPERT_SLOTS-gated): -n 64 T12: off 2.91 vs on 2.87 tok/s (wash).
+  -n 256 T12: off 2.73/3.88 vs on 2.67/3.15 (avg 3.31 vs 2.91, ~12% slower). Per-token decode is FAULT/LATENCY-bound
+  (~1 GB random expert working set/token, 2 MiB faults, L3 96 MB << working set), not bandwidth-bound: the A3 bench
+  advantage (2.5-3x, DDR4-saturating) only materializes with resident pages + batched/streaming access.
+  NOT wiring tier as default; keep STRATA_PACKED_TIER opt-in. It is the right SUBSTRATE for SoloSpec batched verify
+  (burst matmul reads each expert once -> bandwidth-bound regime where packed wins).
+- Artifacts: kilo/b1_t64*.json|log, b1_t12_256*.json, ab_off*/ab_on*, ab64_*, ram_b1_256.txt (sampler).

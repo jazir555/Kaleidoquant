@@ -521,6 +521,25 @@ pub fn trim_working_set() {
     }
 }
 
+/// Pins the whole process to the given affinity mask (Windows; a no-op reporting false elsewhere).
+/// `STRATA_PIN_PCORES` uses this to keep the expert workers off the E-cores: straggler E-threads made the
+/// other threads wait at the MoE barrier for up to a third of the decode wall (Execution Pass 4).
+pub fn pin_process_affinity(mask: u64) -> bool {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessAffinityMask(h: isize, mask: usize) -> i32;
+        }
+        unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mask;
+        false
+    }
+}
+
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
     // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without

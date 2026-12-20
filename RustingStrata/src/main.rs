@@ -2022,6 +2022,7 @@ impl Engine {
         }
         let mut klsb_preload_enabled = false;
         if let Some(side) = m.w.g.klsb() {
+            rusting_strata::klsb::packed_init(m);
             // The exact BF16 cache lives in process memory and competes with the page cache that serves the mapped
             // Q4 file and the sidecar. A saved routing profile gets a small profile-hot budget by default; explicit
             // flags still win, and 0 keeps the bypass path.
@@ -3509,6 +3510,23 @@ enum Cmd {
         #[arg(long)]
         model: PathBuf,
     },
+    /// Build the read-only packed BF16 expert tier file for the frozen routing profile's ranks (B1).
+    BuildPackedTier {
+        #[arg(long)]
+        model: PathBuf,
+        /// The KLSB sidecar (defaults to KALEIDOSCOPE_KLSB).
+        #[arg(long)]
+        klsb: Option<PathBuf>,
+        /// Ranked experts to skip: the VRAM-resident top ranks of the frozen profile.
+        #[arg(long, default_value_t = 880)]
+        skip: usize,
+        /// How many ranked experts to pack after the skipped ranks (0 = all remaining).
+        #[arg(long, default_value_t = 1620)]
+        experts: usize,
+        /// Output file (default: <klsb>.packedtier).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Encode text to token ids with the model's tokenizer (llama.cpp's POST /tokenize). --text is the literal
     /// text, "-" reads stdin, or a path to a UTF-8 file. Prints {"tokens": [id, ...]} JSON; --plain prints one id
     /// per line, --with-pieces prints each id with its bytes.
@@ -3861,11 +3879,24 @@ enum CalibrateSub {
 
 fn main() {
     no_power_throttling();
+    pin_pcores_from_env();
     let r = start();
     if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
     if let Err(e) = r {
         say!("error: {e:#}");
         std::process::exit(1);
+    }
+}
+
+/// `STRATA_PIN_PCORES=<hex mask>` (or `=1` for `FFFF`) pins the whole process to those logical CPUs before any
+/// thread spawns. On 12th-gen P+E systems, keeping the MoE workers off the E-cores cut the MoE barrier wait from
+/// about a third of the decode wall to under 7% (Execution Pass 4); off by default until verified on more shapes.
+fn pin_pcores_from_env() {
+    if let Ok(v) = std::env::var("STRATA_PIN_PCORES") {
+        let mask = if v == "1" { 0xFFFF } else { u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0) };
+        if mask != 0 && rusting_strata::weights::pin_process_affinity(mask) {
+            say!("pinned process affinity to 0x{mask:X}");
+        }
     }
 }
 
@@ -4471,6 +4502,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 say!("wrote {n_p} prompt + {n_c} continuation token ids to {}", path.display());
             }
             r.finish()?;
+            rusting_strata::klsb::packed_report();
+        }
+        Cmd::BuildPackedTier { model, klsb, skip, experts, out } => {
+            rusting_strata::klsb::packed_build_cmd(&model, klsb.as_deref(), skip, experts, out)?;
         }
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, mut engine } => {
             let g = engine.open_model(&model)?;

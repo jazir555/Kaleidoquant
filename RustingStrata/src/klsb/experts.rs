@@ -587,6 +587,13 @@ impl<'a> Matrix<'a> {
         let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
             bump(&G_BYPASS_ROWS, 1);
             bump(&G_BYPASS_CALLS, 1);
+            if let Some(row) = super::packed::tier_row(&self.slice, r, cols) {
+                for (v, &t) in out.iter_mut().zip(tokens) {
+                    *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
+                }
+                super::packed::add_rows(tokens.len());
+                return;
+            }
             return self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, out, scale);
         };
         let row = &bits[r * cols..(r + 1) * cols];
@@ -600,6 +607,13 @@ impl<'a> Matrix<'a> {
         let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
             bump(&G_BYPASS_ROWS, 1);
             bump(&G_BYPASS_CALLS, 1);
+            if let Some(row) = super::packed::tier_row(&self.slice, r, cols) {
+                for (v, x) in out.iter_mut().zip(xs.chunks_exact(cols)) {
+                    *v = packed_dot(row, x) * scale;
+                }
+                super::packed::add_rows(out.len());
+                return;
+            }
             return self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, out.len(), out, scale);
         };
         let row = &bits[r * cols..(r + 1) * cols];
@@ -648,7 +662,7 @@ pub(crate) fn fill_missing<'a, 'b: 'a>(matrices: impl Iterator<Item = &'a Matrix
     }
 }
 
-fn packed_dot(row: &[u16], x: &[f32]) -> f32 {
+pub(crate) fn packed_dot(row: &[u16], x: &[f32]) -> f32 {
     assert_eq!(row.len(), x.len());
     assert_eq!(row.len() % 32, 0);
     #[cfg(target_arch = "x86_64")]
@@ -878,6 +892,106 @@ mod tests {
             let x: Vec<_> = (0..cols).map(|i| super::super::bf16_round_f32((i as f32 - 73.0) * 0.0107)).collect();
             let reference = super::super::exact_dot_row_scalar(&wide, &x);
             assert_eq!(packed_dot(&w, &x).to_bits(), reference.to_bits());
+        }
+    }
+}
+
+#[cfg(test)]
+mod expert_ram_bench {
+    use super::*;
+    use crate::gguf::Gguf;
+    use std::time::Instant;
+
+    /// Reviewer check 3: real v4 expert weights vs pure-RAM packed rows, cold-L3 working set
+    /// (>25 MB), no per-row barriers. `STRATA_BENCH_KLSB`/`STRATA_BENCH_GGUF` required; `_IL`
+    /// (default 20), `_EXPERTS` (default 16), `_REPS` (default 6) optional. Run the test exe
+    /// directly with a process affinity mask to pin to P-cores.
+    #[test]
+    #[ignore]
+    fn v4_vs_packed_ram() {
+        let klsb_path = std::env::var("STRATA_BENCH_KLSB").expect("STRATA_BENCH_KLSB");
+        let gguf_path = std::env::var("STRATA_BENCH_GGUF").expect("STRATA_BENCH_GGUF");
+        let il: usize = std::env::var("STRATA_BENCH_IL").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+        let n_exp: usize = std::env::var("STRATA_BENCH_EXPERTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let reps: usize = std::env::var("STRATA_BENCH_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
+        let cols = 2048usize;
+        let rows = 512usize;
+        let name = format!("blk.{il}.ffn_gate_exps.weight");
+
+        let k = Klsb::open(std::path::Path::new(&klsb_path)).unwrap();
+        let g = Gguf::open(std::path::Path::new(&gguf_path)).unwrap();
+        k.validate_against(&g).unwrap();
+        let tensor = g.tensors.get(name.as_str()).unwrap_or_else(|| panic!("tensor {name} not found"));
+        let q4 = g.bytes(tensor);
+        let ks = KlsbSlice::resolve(&k, &g, q4).unwrap();
+
+        let experts: Vec<usize> = (0..n_exp).map(|i| (37 + i * 97) % 256).collect();
+        let subs: Vec<KlsbSlice> = experts.iter()
+            .map(|&e| KlsbSlice { klsb: ks.klsb, entry: ks.entry, q4: ks.q4, elem_base: (e * rows * cols) as u64 })
+            .collect();
+        // Pure-RAM packed rows: reconstruct once (untimed); the timed loop never touches the mmap.
+        let packed: Vec<Vec<u16>> = experts.iter().map(|&e| {
+            let mut bits = vec![0u16; rows * cols];
+            ks.klsb.reconstruct_bf16_bits(ks.entry, ks.q4, (e * rows * cols) as u64, &mut bits);
+            bits
+        }).collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as u64).wrapping_mul(0x9e37_79b9) >> 40) as f32 / 1e6 - 500.0).collect();
+
+        // Kernel-level parity on the first expert: the v4 fused kernel and packed_dot must agree bitwise.
+        {
+            let mut y = vec![0f32; rows];
+            subs[0].exact_matvec(rows, cols, &x, &mut y, 1.0);
+            for r in 0..rows {
+                let p = packed_dot(&packed[0][r * cols..(r + 1) * cols], &x);
+                assert_eq!(p.to_bits(), y[r].to_bits(), "v4 vs packed row {r}");
+            }
+            println!("parity: v4 == packed bitwise on {rows} rows");
+        }
+
+        println!(
+            "bench ffn_gate_exps il={il} experts={n_exp} elems/expert={} packed {:.2} MB/expert reps={reps}",
+            rows * cols,
+            (rows * cols) as f64 * 2.0 / 1e6
+        );
+        for &t in &[1usize, 8, 12, 16, 20] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap();
+            pool.install(|| {
+                for s in &subs {
+                    let mut y = vec![0f32; rows];
+                    s.exact_matvec(rows, cols, &x, &mut y, 1.0);
+                }
+                for bits in &packed {
+                    let mut acc = 0f32;
+                    for r in 0..rows { acc += packed_dot(&bits[r * cols..(r + 1) * cols], &x); }
+                    std::hint::black_box(acc);
+                }
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    subs.par_iter().for_each(|s| {
+                        let mut y = vec![0f32; rows];
+                        s.exact_matvec(rows, cols, &x, &mut y, 1.0);
+                        std::hint::black_box(&y);
+                    });
+                }
+                let v4 = t0.elapsed().as_secs_f64() / reps as f64 * 1e3;
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    packed.par_iter().for_each(|bits| {
+                        let mut acc = 0f32;
+                        for r in 0..rows { acc += packed_dot(&bits[r * cols..(r + 1) * cols], &x); }
+                        std::hint::black_box(acc);
+                    });
+                }
+                let pk = t0.elapsed().as_secs_f64() / reps as f64 * 1e3;
+                let elems = (n_exp * rows * cols) as f64;
+                let v4_gs = elems / (v4 / 1e3) / 1e9;
+                let pk_gs = elems / (pk / 1e3) / 1e9;
+                println!(
+                    "t={t:2}  v4! {v4:8.2} ms/rep {v4_gs:6.3} Gelem/s | packed {pk:8.2} ms/rep {pk_gs:6.3} Gelem/s {:5.1} GB/s(BF16) | packed {:.2}x faster",
+                    pk_gs * 2.0,
+                    v4 / pk
+                );
+            });
         }
     }
 }
