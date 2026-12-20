@@ -5784,9 +5784,6 @@ impl<'a> GpuModel<'a> {
 
     fn ext_draft_reanchor_copy(t: &mut GpuModel, ed: &mut GpuModel, from: usize, to: usize) -> anyhow::Result<()> {
         if t.seqs.len() > 1 || ed.seqs.len() > 1 { bail!("multi-slot (--parallel) is unsupported"); }
-        if t.has_delta() || ed.has_delta() { bail!("DeltaNet layers are unsupported"); }
-        if t.ple_ring.is_some() || ed.ple_ring.is_some() { bail!("PLE rings are unsupported"); }
-        if t.qsa.is_some() || ed.qsa.is_some() { bail!("QSA rings are unsupported"); }
         if t.mtp.is_some() || ed.mtp.is_some() || t.dflash.is_some() || ed.dflash.is_some() {
             bail!("MTP/DFlash draft heads are unsupported");
         }
@@ -5798,18 +5795,55 @@ impl<'a> GpuModel<'a> {
         ed.kv_need(ed.cur, to)?;
         t.kv_need(t.cur, to)?;
         let g = &t.gpu;
-        let tbufs = t.kv_bufs();
-        let dbufs = ed.kv_bufs();
-        anyhow::ensure!(
-            tbufs.len() == dbufs.len() && tbufs.len() == t.layers.len() * 2,
-            "cache layout mismatch ({} vs {} buffers for {} layers)", tbufs.len(), dbufs.len(), t.layers.len(),
-        );
+        // PLE rings hold per-layer token embeddings keyed by token id, not by hidden state, and the verifier's
+        // rollback already undid its rejected rows: the whole ring plus the cursor pair is the exact view.
+        match (&t.ple_ring, &ed.ple_ring) {
+            (Some(tp), Some(dp)) => {
+                let (tring, _) = &tp[t.cur];
+                let (dring, _) = &dp[ed.cur];
+                anyhow::ensure!(tring.len() == dring.len(), "PLE ring size mismatch ({} vs {})", tring.len(), dring.len());
+                g.dtod(tring, 0, dring, 0, tring.len())?;
+                ed.ple_prev = t.ple_prev;
+            }
+            (None, None) => {}
+            _ => bail!("PLE ring present on only one side"),
+        }
+        // QSA selection rings are attention-computed persistent state (`saved` is only its restore twin, score/sel/
+        // mask are per-forward scratch): the verifier's post-rollback ring is the exact view for the draft.
+        match (&t.qsa, &ed.qsa) {
+            (Some(tq), Some(dq)) => {
+                let tring = &tq.ring[t.cur];
+                let dring = &dq.ring[ed.cur];
+                anyhow::ensure!(tring.len() == dring.len(), "QSA ring size mismatch ({} vs {})", tring.len(), dring.len());
+                g.dtod(tring, 0, dring, 0, tring.len())?;
+            }
+            (None, None) => {}
+            _ => bail!("QSA ring present on only one side"),
+        }
         let rows = to - from;
-        for (i, ((tb, tr), (db, dr))) in tbufs.iter().zip(dbufs.iter()).enumerate() {
-            let rb = tb.len() / tr.max(1);
-            anyhow::ensure!(rb > 0 && rb == db.len() / dr.max(1), "buffer {i} KV row width mismatch");
-            anyhow::ensure!(to * rb <= tb.len() && to * rb <= db.len(), "buffer {i} holds fewer than {to} rows");
-            g.dtod(tb, from * rb, db, from * rb, rows * rb)?;
+        for (il, (tl, dl)) in t.layers.iter().zip(ed.layers.iter()).enumerate() {
+            match (&tl.mixer, &dl.mixer) {
+                (Mixer::Attn { kc: tkc, vc: tvc, .. }, Mixer::Attn { kc: dkc, vc: dvc, .. }) => {
+                    let trows = t.kv_rows();
+                    let drows = ed.kv_rows();
+                    for (bi, (tb, db)) in [(&tkc[t.cur], &dkc[ed.cur]), (&tvc[t.cur], &dvc[ed.cur])].into_iter().enumerate() {
+                        let rb = tb.len() / trows.max(1);
+                        anyhow::ensure!(rb > 0 && rb == db.len() / drows.max(1), "layer {il} buffer {bi} KV row width mismatch");
+                        anyhow::ensure!(to * rb <= tb.len() && to * rb <= db.len(), "layer {il} buffer {bi} holds fewer than {to} rows");
+                        g.dtod(tb, from * rb, db, from * rb, rows * rb)?;
+                    }
+                }
+                // DeltaNet layers carry a recurrent conv/state pair instead of per-position rows: the whole state
+                // after `to` tokens is position-free, so the verifier's exact state replaces the draft's outright.
+                (Mixer::Delta { conv: tconv, s: ts, .. }, Mixer::Delta { conv: dconv, s: ds, .. }) => {
+                    let (tc, tsv) = (&tconv[t.cur], &ts[t.cur]);
+                    let (dc, dsv) = (&dconv[ed.cur], &ds[ed.cur]);
+                    anyhow::ensure!(tc.len() == dc.len() && tsv.len() == dsv.len(), "layer {il} Delta state size mismatch");
+                    g.dtod(tc, 0, dc, 0, tc.len())?;
+                    g.dtod(tsv, 0, dsv, 0, tsv.len())?;
+                }
+                _ => bail!("layer {il} mixer mismatch between target and draft"),
+            }
         }
         Ok(())
     }
@@ -5824,10 +5858,11 @@ impl<'a> GpuModel<'a> {
             let pre = self.pos;
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             if self.ext_draft_reanchor(pre, self.pos).unwrap_or(false) {
+                let pos = self.pos;
                 let tail = self.tail_mut();
                 if let Some(ed) = tail.ext_draft.as_mut() {
                     ed.saved_ids.push(t);
-                    ed.pos = self.pos;
+                    ed.pos = pos;
                     ed.save_state()?;
                 }
                 tail.ext_draft_pend.clear();
@@ -5907,13 +5942,14 @@ impl<'a> GpuModel<'a> {
         }
         let anchored = self.ext_draft_reanchor(start, self.pos).unwrap_or(false);
         {
+            let pos = self.pos;
             let tail = self.tail_mut();
             let ed = tail.ext_draft.as_mut().unwrap();
             if anchored {
                 // Bidirectional sync: the verifier's exact KV now covers [start..pos); catch the draft up to it
                 // instead of re-forwarding accepted tokens over its own drifted states.
                 ed.saved_ids.extend_from_slice(&toks[1..=n]);
-                ed.pos = self.pos;
+                ed.pos = pos;
                 ed.save_state()?;
                 tail.ext_draft_pend.clear();
             } else if k_eff > 1 {
@@ -6076,10 +6112,11 @@ impl<'a> GpuModel<'a> {
             let anchored = self.ext_draft_reanchor(start, self.pos).unwrap_or(false);
             if anchored {
                 // Bidirectional sync: the draft's rows for the verified window are the verifier's exact ones now.
+                let pos = self.pos;
                 let tail = self.tail_mut();
                 if let Some(ed) = tail.ext_draft.as_mut() {
                     ed.saved_ids.extend_from_slice(&toks);
-                    ed.pos = self.pos;
+                    ed.pos = pos;
                     ed.save_state()?;
                 }
                 tail.ext_draft_pend.clear();
@@ -6197,10 +6234,11 @@ impl<'a> GpuModel<'a> {
             logits = self.step(t)?;
         }
         if reanchor && self.ext_draft_reanchor(pre, self.pos).unwrap_or(false) {
+            let pos = self.pos;
             let tail = self.tail_mut();
             if let Some(ed) = tail.ext_draft.as_mut() {
                 ed.saved_ids.extend_from_slice(tokens);
-                ed.pos = self.pos;
+                ed.pos = pos;
                 ed.save_state()?;
             }
             tail.ext_draft_pend.clear();

@@ -337,3 +337,29 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
   NOT wiring tier as default; keep STRATA_PACKED_TIER opt-in. It is the right SUBSTRATE for SoloSpec batched verify
   (burst matmul reads each expert once -> bandwidth-bound regime where packed wins).
 - Artifacts: kilo/b1_t64*.json|log, b1_t12_256*.json, ab_off*/ab_on*, ab64_*, ram_b1_256.txt (sampler).
+
+### Execution Pass 7 - True Bidirectional Sync (ext-draft re-anchor): LANDED. Bit-exact, acceptance +9-18pts, speed wash pending draft pools
+- Feature (`STRATA_EXT_DRAFT_REANCHOR`, default on, gpu_model.rs): `--draft-model` speculation now re-anchors the draft
+  to the verifier after EVERY commit. `GpuModel::ext_draft_reanchor(from,to)` copies the target's exact KV rows
+  [from..to) over the draft's rows per attention layer (dtod, row width checked), PLUS DeltaNet conv/recurrent state
+  wholesale (position-free), PLUS the PLE ring + ple_prev cursor, PLUS the QSA ring; then ed.pos = target pos,
+  saved_ids += accepted, save_state, pend cleared (the draft is caught up - no re-forwarding over drifted rows).
+- Wired at every commit site: ext_draft_spec_step (early-out + post-verify maintenance replacing restore_state/pend),
+  hybrid_spec_step's ngram+ext branch, force_tokens, and ext_draft_sync_prompt (prompt side: full copy [anchor..pos)
+  incl. the last prompt token; pend = []). Legacy pend path kept verbatim behind the flag / auto-disable.
+- Auto-disable with one-time notice + legacy fallback on: multi-part (--device split), multi-slot, MTP/DFlash heads,
+  sliding windows, position offsets, layer/mixer mismatch, dtype/row-width mismatch, PLE/QSA/Delta size mismatch.
+- EXACTNESS GATE PASS (-n 64 x6 runs, -n 256 x1 pair, temp 0): reanchor on == off BIT-IDENTICAL tok-ids
+  (672E408C... at -n 64 across fitted=40/300/410 and 9A976A11... at -n 256 across fitted=240/180; output also stable
+  across VRAM-fit variance in this workload). The verify commits the exact argmax chain regardless of proposals.
+- ACCEPTANCE: 65.2/69.8/65.2% off -> 82.5/88.9/82.5% on (-n 64, three same-fit pairs; -n 256: 77.5 -> 86.9%).
+  Drafts offered also drop (66->54-57) - fewer wasted verify rows.
+- SPEED: -n 64 wash (2.03 vs 2.02 avg), -n 256 +9% (2.30 vs 2.11). STILL ~30% below plain --no-spec exact (~2.9):
+  the draft chain is CPU-ONLY (draft EXPERT_SLOTS fitted=0 - the target + margin consume VRAM; ~15 CPU draft steps
+  per burst dominate). FOLLOW-UP (the actual payoff): give the draft a VRAM pool slice (needs a draft pool budget
+  knob; the target's budget calc starves it today). With 85-90% acceptance + resident draft experts the loop nets.
+- ops note: 12 GB card shared with WDDM desktop: pool fit is free-VRAM roulette (40..1560 fitted across runs) and the
+  post-load margin check fails when desktop usage spikes; --vram-margin 1536 --ctx 2048 was the stable test config.
+  Gate runs must compare EXPERT_SLOTS hashes BETWEEN arms (fit changes GPU/CPU split; hashes here stayed stable
+  across fits, but that is workload luck, not a guarantee).
+- Artifacts: kilo/spec_off_t64*, spec_on*_t64*, ab_spec_off/on1/2, ab2_*, ab3_on/off1/2, ab4_on/off_256 (.json+logs).
