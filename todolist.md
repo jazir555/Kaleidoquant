@@ -385,3 +385,41 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
   FUTURE: explicit draft-fixed accounting or a hard host-budget cap for deterministic draft pool sizing; bigger wins need
   the host to leave 1.5-2 GB (e.g. margin 768 + reserve 1024 + smaller host budget cap).
 - Artifacts: kilo/dp_on/off1/2, dp3_on/off1-3, dp4_on1/2 (.json + logs).
+
+### Pass 8 - LoopMax integration, stage 1: parallel block-extend + hybrid enablement; stage 2 = trained self-drafter via the solospec lane
+- LoopMax (subfolder, NUS, arXiv 2612.11533): spec decoding for looped transformers. The drafter = the TARGET's frozen
+  weights + trained per-layer q/k/v/o projections; it proposes a 16-token block in ONE parallel pass reading the
+  target's committed KV; shallow target passes gate/extend blocks; ONE full-depth pass verifies the staged window.
+  9.9x over AR on their looped models, tau 13-21 tokens accepted per verify.
+- Mapped to our stack: the drafter's "read the target's committed KV" == our re-anchor; the block proposal == a batched
+  multi-row forward with per-position argmax (verify_greedy's keep closure exposes am); proposal-only Jacobi rounds ==
+  ed.save_state/restore_state around ed.verify_greedy. Phase-2 (trained projections) == the solospec DraftLora lane,
+  which already maps PEFT q/k/v/o onto GGUF tensors.
+- LANED (gpu_model.rs): `ext_block_extend(&mut toks, greedy)` in the hybrid ngram-hit branch: STRATA_EXT_BLOCK=R Jacobi
+  rounds of a batched draft pass over the seed block (correct + extend toward the cap), snapshot/rewind around each
+  pass (proposal-only; the exact verify stays the only arbiter). STRATA_EXT_BLOCK_SEED=keep never overwrites seed
+  positions; STRATA_EXT_BLOCK_DEBUG=1 prints rounds/skips. Cap = spec_draft_cap (ngram-aware; was self.k=4).
+- ROOT-CAUSED two dispatch gotchas: (1) with --draft-model the auto ngram drafter is OFF (gpu_draft keeps its own
+  settings) - the hybrid hit path never ran and every burst was a chain; pass --spec-type ngram-mod to enable both
+  (the "FlashCascade (external draft + suffix/ngram)" print confirms it). (2) --draft-model defaults mtp=4 -> k=4 ->
+  nsnap=4 caps EVERYTHING on delta-hybrid models (spec_draft_cap returns nsnap when has_delta); --mtp 16 lifts it.
+- MEASURED (-n 64, ctx 2048, T12; repetitive 70-tok prompt; fresh 5-tok prompt in parens):
+  * plain ngram-mod (no draft model, k=0): **5.07 tok/s**, 43/48 (89.6%), fitted 480 (fresh prompt = plain decode 3.24,
+    fitted 440 - the ngram lane has nothing to look up there)
+  * chain only (--draft-model, no ngram): 2.30-2.90, 65-100%, fitted 300 + draft 0-80
+  * hybrid cap 4: 2.90-3.66, 51/53 (96.2%), fitted 300 + draft 80
+  * hybrid cap 16 (--mtp 16): 2.46-2.66, 65/80 (81.2%), fitted 300 + draft 0; the extension printed "no room" (the
+    seeds already saturate the cap on this pathological prompt)
+  * EXACTNESS: hash 064AFFE6 across plain/chain/hybrid/ext at every fit on the repetitive prompt; 672E408C/50A9FBCF/
+    6B0DC5C7 groups on the fresh prompt all re-confirmed on==off.
+- VERDICT: the second draft MODEL is VRAM-negative on this 12 GB box at batch 1 (its fixed VRAM + pools shrink the
+  target's fit 480->300, ~25-40% slower target steps; the chain's sequential CPU-expert streaming adds more). The
+  ngram lane alone is the fastest exact config measured. LoopMax's actual economics - the drafter SHARES the target's
+  weights (no second model) - map to our solospec/DraftLora lane: PHASE 2 = train q/k/v/o LoRA deltas with LoopMax's
+  objective (0.1 CE + 0.9 prob-L1 on target-regenerated replies), serve via the solospec lane, add the one-pass block
+  proposal there. The block-extend machinery stays for the hybrid lane and short-seed workloads.
+- BUG FOUND (follow-up): with k>0 (nsnap>0), the klsb dense sidecar record buffer grows but the expert-pool budget
+  does not reserve for it -> "klsb: dense sidecar record buffer: mapped host memory ... (no UVA)" load failure at
+  fitted >= ~800 with --mtp 8/16 (fitted 480 at nsnap 0 loads fine). Reserve the nsnap-dependent sidecar size in the
+  pool budget (lazy_scratch or load_part) before fitting.
+- Artifacts: kilo/eb1-5, rp_plain/chain/ext, hy0/hy3/hy3b, m16_*, p16*, p8b (.json + logs); ng1 (plain baseline).

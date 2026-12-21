@@ -5861,6 +5861,66 @@ impl<'a> GpuModel<'a> {
     /// Speculative decode using a standalone external causal LM draft model (`--draft-model <model.gguf>`,
     /// e.g. `nvidia/Qwen3.5-4B-Qwen3.8-27B-Draft`). Preserves exact lossless output for both `--temp 0` (greedy)
     /// and `--temp > 0` (Leviathan residual rejection sampling).
+    /// LoopMax-style parallel block draft: correct the N-gram seed and extend it toward the draft cap with batched
+    /// passes of the draft model over its own block (Jacobi rounds). The passes are proposal-only — the draft's state
+    /// is rewound to the anchor afterwards and the exact verify stays the only arbiter — so they cannot change the
+    /// output, only how much the verify gets to accept per pass. `STRATA_EXT_BLOCK` sets the round count (0: off, the
+    /// default); `STRATA_EXT_BLOCK_SEED=keep` never overwrites the seed's own positions, only appends.
+    fn ext_block_extend(&mut self, toks: &mut Vec<u32>, greedy: bool) -> anyhow::Result<()> {
+        let dbg = std::env::var_os("STRATA_EXT_BLOCK_DEBUG").is_some();
+        let rounds = std::env::var("STRATA_EXT_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        if rounds == 0 || !greedy || self.rope_offset != 0 || REANCHOR_DEAD.load(std::sync::atomic::Ordering::Relaxed)
+            || !GpuModel::ext_draft_reanchor_enabled() {
+            if dbg { crate::say!("ext_block: off rounds={rounds} greedy={greedy} rope={} dead={} en={}", self.rope_offset, REANCHOR_DEAD.load(std::sync::atomic::Ordering::Relaxed), GpuModel::ext_draft_reanchor_enabled()); }
+            return Ok(());
+        }
+        let keep_seed = std::env::var("STRATA_EXT_BLOCK_SEED").is_ok_and(|v| v == "keep");
+        {
+            let tail = self.tail();
+            let Some(ed) = tail.ext_draft.as_ref() else { return Ok(()); };
+            // The draft must sit at the verifier's exact anchor for its rows to mean anything; the re-anchor
+            // maintenance guarantees that, and anything that drifted skips the extension.
+            if ed.pos != self.pos || ed.rope_offset != 0 {
+                if dbg { crate::say!("ext_block: drift ed.pos={} self.pos={}", ed.pos, self.pos); }
+                return Ok(());
+            }
+        }
+        let ngram_cap = self.ngram.as_ref().map_or(0, |ng| ngram_draft_cap(&ng.cfg));
+        let cap = spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.nsnap, self.tmax());
+        let cap = self.ctx.saturating_sub(self.pos + 1).min(cap).min(self.tmax() - 1);
+        let cap = cap.min(self.tail().ext_draft.as_ref().unwrap().tmax() - 1);
+        if cap == 0 || toks.len() >= cap + 1 {
+            if dbg { crate::say!("ext_block: no room cap={cap} len={}", toks.len()); }
+            return Ok(());
+        }
+        self.tail_mut().ext_draft.as_mut().unwrap().save_state()?;
+        let mut block = std::mem::take(toks);
+        let mut am: Vec<u32> = Vec::new();
+        for r in 0..rounds {
+            if block.len() >= cap + 1 { break; }
+            am.clear();
+            let ed = self.tail_mut().ext_draft.as_mut().unwrap();
+            ed.verify_greedy(&block, |a| { am.extend_from_slice(a); 0 })?;
+            let mut next = Vec::with_capacity(cap + 1);
+            next.push(block[0]);
+            for (i, &a) in am.iter().enumerate() {
+                if next.len() >= cap + 1 { break; }
+                // Rows 0..block.len()-1 see the block's own positions; only the last row proposes a new one.
+                if i + 1 < block.len() && keep_seed { next.push(block[i + 1]); } else { next.push(a); }
+            }
+            let changed = next != block;
+            if dbg { crate::say!("ext_block: round {r} len {} -> {} changed={changed}", block.len(), next.len()); }
+            block = next;
+            if !changed { break; }
+            // Rewind the proposal pass so the next round re-reads the anchor.
+            self.tail_mut().ext_draft.as_mut().unwrap().restore_state()?;
+        }
+        self.tail_mut().ext_draft.as_mut().unwrap().restore_state()?;
+        if dbg { crate::say!("ext_block: final len {} (seed {})", block.len(), am.len()); }
+        *toks = block;
+        Ok(())
+    }
+
     pub fn ext_draft_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
@@ -6108,6 +6168,9 @@ impl<'a> GpuModel<'a> {
             let mut toks = Vec::with_capacity(1 + m);
             toks.push(t);
             toks.extend_from_slice(&draft);
+            let greedy = smp.temp <= 0.0;
+            self.ext_block_extend(&mut toks, greedy)?;
+            let m = toks.len() - 1;
             let start = self.pos;
             if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
             let (n, next) = if smp.temp <= 0.0 {
