@@ -84,7 +84,7 @@ pub fn tail_skip_report() -> Option<String> {
 
 /// Per layer: ids, weights and slots for up to `ntok` tokens of `k` entries (token t at t * k; the three arrays are
 /// each NTOK * k long), then `ntok` activations of `n` floats at `h` and `ntok` results at `y`.
-pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize, pub ntok: usize }
+pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub p: usize, pub stride: usize, pub ntok: usize }
 
 impl Mailbox {
     pub fn new(k: usize, n: usize) -> Mailbox {
@@ -95,7 +95,11 @@ impl Mailbox {
     pub fn with_capacity(k: usize, n: usize, ntok: usize) -> Mailbox {
         let ntok = ntok.max(1);
         let h = (IDS + 3 * ntok * k).next_multiple_of(16);
-        Mailbox { k, n, h, y: h + ntok * n, stride: (h + 2 * ntok * n).next_multiple_of(16), ntok }
+        // y: per-token miss-output rows (ntok * k rows of n, routed order) for the canonical combine;
+        // p: per-token miss partials (kept for the Vulkan combine, which reads those).
+        let y = h + ntok * n;
+        let p = y + ntok * k * n;
+        Mailbox { k, n, h, y, p, stride: (p + ntok * n).next_multiple_of(16), ntok }
     }
 }
 
@@ -158,18 +162,11 @@ impl CpuWorker {
             // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
             let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
-            let fused_enabled = !m.w.g.moe.no_fused;
-            let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
-                .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
-            let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
-            let mut multi_scratch = crate::cpu_moe::MultiExpertScratch::new();
+
             let mut route_words = Vec::new();
-            let mut selected = Vec::new();
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
             let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(ntok_max);
-            let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(ntok_max);
-            let mut multi_rows: Vec<usize> = Vec::with_capacity(ntok_max);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
@@ -235,60 +232,86 @@ impl CpuWorker {
                         // are in RAM, and MTP 2/3 decode lost 25-30% with it.
                         if nt > 2 && !cfg!(windows) { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
                     }
-                    let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
-                        // A verify batch: one pass over each missed expert's weights for all of its tokens.
-                        multi_sels.clear();
-                        multi_rows.clear();
-                        let mut active = 0usize;
+                        // Verify batch: per-token miss rows in routed order (see the nt == 1 path below).
+                        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+                        let mut pair_dst: Vec<(usize, usize)> = Vec::new();
+                        let mut t_active = 0usize;
                         for t in 0..nt {
-                            let (sel, any) = cpu_picks(v, kt, k, t, &keep);
-                            if sel.is_empty() { if any { zero(t) } continue; }
-                            if multi_hs.len() <= active { multi_hs.push(vec![0.0; n]); }
+                            if !(t * k..(t + 1) * k).any(|j| v[2 * kt + j] as i32 == -1) { continue; }
+                            unsafe { std::ptr::write_bytes(at(lay.y + t * lay.k * n) as *mut f32, 0, k * n) };
+                            unsafe { std::ptr::write_bytes(at(lay.p + t * n) as *mut f32, 0, n) };
+                            if multi_hs.len() <= t_active { multi_hs.push(vec![0.0; n]); }
                             unsafe { read_wc(at(lay.h + t * n), &mut hidden_words) };
-                            for (dst, &word) in multi_hs[active].iter_mut().zip(&hidden_words) { *dst = f32::from_bits(word); }
-                            multi_sels.push(sel);
-                            multi_rows.push(t);
-                            active += 1;
-                        }
-                        if active > 0 {
-                            if fused[il] && let Some(ys_flat) = multi_scratch.run(m, il, &multi_hs[..active], &multi_sels) {
-                                for (i, &t) in multi_rows.iter().enumerate() {
-                                    unsafe { std::ptr::copy_nonoverlapping(ys_flat.as_ptr().add(i * n), at(lay.y + t * n) as *mut f32, n) };
-                                }
-                            } else {
-                                let ys = crate::cpu_moe::experts_multi(m, il, &multi_hs[..active], &multi_sels);
-                                for (y, &t) in ys.iter().zip(&multi_rows) {
-                                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                            for (dst, &word) in multi_hs[t_active].iter_mut().zip(&hidden_words) { *dst = f32::from_bits(word); }
+                            let mut ord = 0usize;
+                            for j in t * k..(t + 1) * k {
+                                if v[2 * kt + j] as i32 == -1 {
+                                    if keep[j] {
+                                        pairs.push((t_active, v[j] as usize, f32::from_bits(v[kt + j])));
+                                        pair_dst.push((t, ord));
+                                    }
+                                    ord += 1;
                                 }
                             }
+                            t_active += 1;
+                        }
+                        if t_active > 0 && !pairs.is_empty() {
+                            let rows = crate::cpu_moe::expert_rows(m, il, &multi_hs[..t_active], &pairs);
+
+                            for (oi, &(t, ord)) in pair_dst.iter().enumerate() {
+                                unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr().add(oi * n), at(lay.y + t * lay.k * n + ord * n) as *mut f32, n) };
+                                let w = pairs[oi].2;
+                                unsafe {
+                                    let dst = at(lay.p + t * n) as *mut f32;
+                                    let src = rows.as_ptr().add(oi * n);
+                                    for i in 0..n { *dst.add(i) += w * *src.add(i); }
+                                }
+                            }
+
                         }
                     } else {
-                        selected.clear();
-                        selected.extend((0..k).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j])
-                            .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))));
-                        if selected.is_empty() {
-                            // Every CPU pick dropped: the combine still adds the result.
-                            if (0..k).any(|j| v[2 * kt + j] as i32 == -1) { zero(0) }
-                        } else {
-                            unsafe { read_wc(at(lay.h), &mut hidden_words) };
-                            for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
-                            let owned;
-                            let y = if fused[il] {
-                                decode_scratch.run(m, il, &hidden, &selected)
-                            } else {
-                                owned = crate::cpu_moe::experts(m, il, &hidden, &selected);
-                                &owned
-                            };
-                            if layer_hash {
-                                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-                                for &v in &y[..n.min(y.len())] {
-                                    let b = v.to_bits() as u64;
-                                    for i in 0..8 { h = (h ^ ((b >> (8 * i)) & 0xff)).wrapping_mul(0x0000_0100_0000_01b3); }
+                        // Canonical combine rows: the token's miss outputs in routed order (zero rows for
+                        // dropped picks), so the GPU combine sums every pick in routed order regardless of
+                        // the CPU/GPU split. The partials region keeps the routed-order miss sum for the
+                        // Vulkan combine.
+                        if (0..k).any(|j| v[2 * kt + j] as i32 == -1) {
+                            unsafe { std::ptr::write_bytes(at(lay.y) as *mut f32, 0, k * n) };
+                            unsafe { std::ptr::write_bytes(at(lay.p) as *mut f32, 0, n) };
+                            let kept: Vec<usize> = (0..k).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).collect();
+                            if !kept.is_empty() {
+                                unsafe { read_wc(at(lay.h), &mut hidden_words) };
+                                for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
+                                let pairs: Vec<(usize, usize, f32)> = kept.iter().map(|&j| (0, v[j] as usize, f32::from_bits(v[kt + j]))).collect();
+                                let rows = crate::cpu_moe::expert_rows(m, il, std::slice::from_ref(&hidden), &pairs);
+
+                                if layer_hash {
+                                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                                    for &v in &rows[..n.min(rows.len())] {
+                                        let b = v.to_bits() as u64;
+                                        for i in 0..8 { h = (h ^ ((b >> (8 * i)) & 0xff)).wrapping_mul(0x0000_0100_0000_01b3); }
+                                    }
+                                    eprintln!("LAYERHASH seq={seq} il={il} n={n} hash={h:016x}");
                                 }
-                                eprintln!("LAYERHASH seq={seq} il={il} n={n} hash={h:016x}");
+                                let mut mord = 0usize;
+                                for j in 0..k {
+                                    if v[2 * kt + j] as i32 == -1 {
+                                        if let Some(oi) = kept.iter().position(|&jj| jj == j) {
+                                            unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr().add(oi * n), at(lay.y + mord * n) as *mut f32, n) };
+                                        }
+                                        mord += 1;
+                                    }
+                                }
+                                unsafe {
+                                    let dst = at(lay.p) as *mut f32;
+                                    for (oi, &j) in kept.iter().enumerate() {
+                                        let w = f32::from_bits(v[kt + j]);
+                                        let src = rows.as_ptr().add(oi * n);
+                                        for i in 0..n { *dst.add(i) += w * *src.add(i); }
+                                    }
+                                }
+
                             }
-                            unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
                         }
                     }
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the

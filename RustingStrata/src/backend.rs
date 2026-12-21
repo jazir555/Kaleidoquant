@@ -1195,8 +1195,11 @@ pub trait Backend: Send {
     /// `hid`, `hmin`: the host share (see moe_route in kernels.cu); 0, 0 without one. Only CUDA takes it
     /// (`host_share`); the others leave every missed expert to the CPU.
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()>;
-    /// `mb` = 0: no CPU part. Otherwise adds the CPU result at word `y_off` of the mailbox once its done flag is `seq`.
-    fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()>;
+    /// `mb` = 0: no CPU part. Otherwise adds the CPU experts' outputs from the mailbox rows region at word
+    /// `y_off` (per token: `k` rows of `n` floats in routed order, zero for dropped picks) once its done flag
+    /// is `seq`; the sum runs in routed order over every pick (residents from `ye`, misses from the rows) with
+    /// separate rounded mul/add, then the shared term. `cap` is the mailbox token capacity.
+    fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()>;
     /// Whether `moe_route`/`moe_combine` accept `mb = 0`, i.e. a fully resident expert cache costs the CPU worker
     /// nothing (no mailbox traffic at all). False where the kernels read the mailbox unconditionally (Vulkan).
     /// Most tokens of one `gemvn`/verify forward: 4 unless the backend's kernels take `cpu_worker::TMAX`.
@@ -1310,9 +1313,9 @@ pub trait Backend: Send {
     /// `moe_gemv` of the down experts (`k` slots per token, x pre-quantized at `xq` when not 0) into `ye`, then
     /// `moe_combine` of ye into x.
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
-                        x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
+                        x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize, step: u64, t: usize) -> anyhow::Result<()> {
         self.moe_gemv(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq)?;
-        self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
+        self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, cap, step, slots, rows, t)
     }
     /// Exact KLSB down GEMV + weighted combine (the `moe_down_combine` of a sidecar layer): `rec0`/`idx0` are zero
     /// for decoded BF16 slots; otherwise the sidecar slot bases as in `moe_gemv_klsb`. The default is the two exact
@@ -1320,19 +1323,19 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn moe_down_combine_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
                              rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
-                             ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
+                             ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize,
                              step: u64, t: usize) -> anyhow::Result<()> {
         self.moe_gemv_klsb(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale)?;
-        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
+        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, cap, step, slots, rows, t)
     }
     /// As `moe_down_combine_klsb` with KLSB kernel mode flags for compressed slots.
     #[allow(clippy::too_many_arguments)]
     fn moe_down_combine_klsb_mode(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
                                   rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
-                                  ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
+                                  ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize,
                                   step: u64, t: usize, mode: u32) -> anyhow::Result<()> {
         self.moe_gemv_klsb_mode(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale, mode)?;
-        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
+        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, cap, step, slots, rows, t)
     }
 }
 

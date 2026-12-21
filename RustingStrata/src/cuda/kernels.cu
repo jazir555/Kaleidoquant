@@ -18,8 +18,28 @@ __device__ __forceinline__ float2 ink_h2f2(unsigned w) { return make_float2(h2f(
 __device__ __forceinline__ u32 ld16(const u8* p) { return *(const u16*)p; }  // 2-aligned only (every quant field is)
 __device__ __forceinline__ u32 ld32(const u8* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((u32)p[3] << 24); }
 __device__ __forceinline__ float ldh(const u8* p) { return h2f((u16)ld16(p)); }
-__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+// Deterministic expf mirrored bit-for-bit by ops::exp_rn (ops.rs): k = rint(x * log2e) in f32, residual in
+// f64 (IEEE rn intrinsics, no FMA contraction), degree-8 Horner in f32 with __fmul_rn/__fadd_rn, scaled by
+// bit-constructed 2^k. Accuracy ~2 ulp vs true exp; identical bits to the CPU mirror by construction.
+__device__ __forceinline__ float exp_rn(float x) {
+    if (x > 88.0f) return __int_as_float(0x7f800000);
+    if (x < -87.0f) return 0.0f;
+    float kf = rintf(__fmul_rn(x, 1.4426950408889634f));
+    double r = __dsub_rn((double)x, __dmul_rn((double)kf, 0.6931471805599453));
+    float rf = (float)r;
+    float p = 2.4801587e-5f;
+    p = __fadd_rn(__fmul_rn(p, rf), 0.0001984127f);
+    p = __fadd_rn(__fmul_rn(p, rf), 0.0013888889f);
+    p = __fadd_rn(__fmul_rn(p, rf), 0.008333334f);
+    p = __fadd_rn(__fmul_rn(p, rf), 0.041666668f);
+    p = __fadd_rn(__fmul_rn(p, rf), 0.16666667f);
+    p = __fadd_rn(__fmul_rn(p, rf), 0.5f);
+    p = __fadd_rn(__fmul_rn(p, rf), 1.0f);
+    p = __fadd_rn(__fmul_rn(p, rf), 1.0f);
+    return __fmul_rn(p, __int_as_float((int)((unsigned)((int)kf + 127) << 23)));
+}
+__device__ __forceinline__ float silu(float x) { return x / (1.0f + exp_rn(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + exp_rn(-x)); }
 __device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 #if STRATA_HIP
@@ -7844,18 +7864,18 @@ extern "C" __global__ void dense_prefetch(const unsigned int* mb, const int* slo
 // x += sum_j w[j] ye[j] + sigmoid(sg) sh + cpu. If a slot missed, wait for the CPU worker's done flag first.
 // grid.y = token: x, ye, w, slots, sh, sg and the CPU result advance by one token's worth.
 extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w, int k, const float* sh,
-                                       const float* sg, const unsigned int* mb, int y_off, const int* step,
+                                       const float* sg, const unsigned int* mb, int y_off, int cap, const int* step,
                                        const int* slots, int n) {
     unsigned int seq = step[1];
     int tk = blockIdx.y;
     // Every pointer offset is size_t. On sm_120 (NVRTC 13.0) compute-sanitizer showed a read through a pointer cut
     // to its low 32 bits here (#34); `w` and `sg` were the two with an int offset and one address for all threads.
-    x += (size_t)tk * n; ye += (size_t)tk * k * n; w += (size_t)tk * k; slots += (size_t)tk * k; y_off += tk * n;
+    x += (size_t)tk * n; ye += (size_t)tk * k * n; w += (size_t)tk * k; slots += (size_t)tk * k; y_off += tk * k * n;
     if (sh) { sh += (size_t)tk * n; if (sg) sg += (size_t)tk; }
     __shared__ int miss;
     if (threadIdx.x == 0) {
         int m = 0;
-        if (mb) for (int j = 0; j < k; j++) m |= slots[j] < 0;
+        if (mb) for (int j = 0; j < k; j++) m |= slots[j] == -1;
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
@@ -7869,11 +7889,20 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
     __syncthreads();
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    // Canonical combine: routed order over every pick (residents and host-share from ye, CPU misses
+    // (slot -1) from their mailbox row in routed order), separate rn mul/add (no FMA), shared term last.
+    // Miss weights come from the mailbox weights array: moe_route packs ids/weights/slots per request at
+    // words 32 + {0, kt, 2kt} (kt = k * gridDim.y) and zeroes the device wh entries of CPU picks.
     float y = 0.0f;
-    for (int j = 0; j < k; j++) if (w[j] != 0.0f) y += w[j] * ye[(size_t)j * n + i];
-    if (miss) y += __uint_as_float(((volatile const unsigned int*)mb)[y_off + i]);
-    if (sh) y += (sg ? sigmoid(sg[0]) : 1.0f) * sh[i];
-    x[i] += y;
+    int mord = 0;
+    for (int j = 0; j < k; j++) {
+        float ov = slots[j] == -1 ? __uint_as_float(((volatile const unsigned int*)mb)[y_off + mord++ * n + i])
+                                  : ye[(size_t)j * n + i];
+        float wj = slots[j] == -1 ? __uint_as_float(((volatile const unsigned int*)mb)[32 + k * (int)gridDim.y + tk * k + j]) : w[j];
+        y = __fadd_rn(y, __fmul_rn(wj, ov));
+    }
+    if (sh) y = __fadd_rn(y, __fmul_rn(sg ? sigmoid(sg[0]) : 1.0f, sh[i]));
+    x[i] = __fadd_rn(x[i], y);
 }
 
 // Prefill combine over T tokens: x[t] += sum_j wts[t, j] ye[inv[t, j]] + sigmoid(sg[t]) sh[t] (sh may be null).
@@ -7882,10 +7911,11 @@ extern "C" __global__ void moe_combine_seq(float* x, const float* ye, const floa
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * n) return;
     int t = i / n, d = i % n;
+    // Canonical combine (see moe_combine): routed order, separate rn mul/add, shared term last.
     float y = 0.0f;
-    for (int j = 0; j < k; j++) y += wts[t * k + j] * ye[(size_t)inv[t * k + j] * n + d];
-    if (sh) y += (sg ? sigmoid(sg[t]) : 1.0f) * sh[i];
-    x[i] += y;
+    for (int j = 0; j < k; j++) y = __fadd_rn(y, __fmul_rn(wts[t * k + j], ye[(size_t)inv[t * k + j] * n + d]));
+    if (sh) y = __fadd_rn(y, __fmul_rn(sg ? sigmoid(sg[t]) : 1.0f, sh[i]));
+    x[i] = __fadd_rn(x[i], y);
 }
 
 // LoRA on expert rows, first half: tmp[row, r] = A_e[r] . x[row], 0 for a row that is skipped (gate[row] < 0 or e

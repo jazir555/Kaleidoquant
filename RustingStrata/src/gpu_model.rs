@@ -7249,7 +7249,7 @@ impl<'a> GpuModel<'a> {
                             let (rec, idx) = if dec_d { (0, 0) } else { (rd, id_idx) };
                             let mode = if dec_d { 0 } else { md.klsb_kernel_flags() };
                             g.moe_down_combine_klsb_mode(if dec_d { GgmlType::BF16 } else { md.ty }, md.rows, md.cols, wd, sd, rec, idx, slots, k,
-                                p("ge"), fx, p("ye"), md.scale, p("wh"), sh, sg, mb, w.layout.y, step, nt, mode)?;
+                                p("ge"), fx, p("ye"), md.scale, p("wh"), sh, sg, mb, w.layout.y, w.layout.ntok, step, nt, mode)?;
                         } else {
                             if dec_d {
                                 g.moe_gemv_klsb(GgmlType::BF16, md.rows, md.cols, wd, sd, 0, 0, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
@@ -7263,7 +7263,7 @@ impl<'a> GpuModel<'a> {
                                     hm[2].elems, hid, kt, p("ge"), md.cols, 1, p("ye"), md.scale, hm[2].flags)?;
                             }
                             if dense_pf_here { self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?; }
-                            g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
+                            g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, w.layout.ntok, step, slots, md.rows, nt)?;
                         }
                     } else {
                         if let Some((hid, _, hl)) = hs {
@@ -7285,10 +7285,10 @@ impl<'a> GpuModel<'a> {
                                     hm[2].elems, hid, kt, p("ge"), md.cols, 1, p("ye"), md.scale, hm[2].flags)?;
                             }
                             self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?;
-                            g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
+                            g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, w.layout.ntok, step, slots, md.rows, nt)?;
                         } else {
                             g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ge"), p("ye"), dq,
-                                                fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
+                                                fx, p("wh"), sh, sg, mb, w.layout.y, w.layout.ntok, step, nt)?;
                         }
                     }
                     // The CPU worker adds the deltas of its experts (slot -1); these are the resident ones.

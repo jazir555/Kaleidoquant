@@ -2131,7 +2131,7 @@ impl Backend for Gpu {
         r
     }
 
-    fn beside_overlaps(&self) -> bool { true }
+    fn beside_overlaps(&self) -> bool { std::env::var_os("STRATA_NO_BESIDE").is_none() }
 
     fn batch_overlaps(&self) -> bool { true }
 
@@ -2514,29 +2514,21 @@ impl Backend for Gpu {
     #[allow(clippy::too_many_arguments)]
     fn moe_down_combine_klsb(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
                              rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
-                             ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
+                             ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize,
                              step: u64, t: usize) -> anyhow::Result<()> {
         self.moe_down_combine_klsb_mode(ty, rows, cols, w, stride, rec0, idx0, slots, k, ge, xout,
-            ye, scale, wh, sh, sg, mb, y_off, step, t, 0)
+            ye, scale, wh, sh, sg, mb, y_off, cap, step, t, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn moe_down_combine_klsb_mode(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize,
                                   rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
-                                  ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize,
+                                  ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize,
                                   step: u64, t: usize, mode: u32) -> anyhow::Result<()> {
-        if ty == GgmlType::BF16 && rec0 == 0 && idx0 == 0 && rows > 0 && t > 0 && cols % 32 == 0 {
-            const WPB: usize = 8;
-            let lc = LaunchConfig { grid_dim: (rows.div_ceil(WPB) as u32, t as u32, 1), block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
-            launch!(self, "klsb_bf16_down_combine", lc,
-                w, stride as i64, slots, ge, cols as i32, wh, xout, sh, sg, mb, y_off as i32, step,
-                k as i32, t as i32, rows as i32, cols as i32, scale);
-            crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * (t * k) as u64);
-            let _ = ye;
-            return Ok(());
-        }
+        // No fused BF16 down+combine launch: its internal accumulation order differed from the canonical
+        // two-launch combine (routed order, rn ops), and decoded expert slots are disabled anyway.
         self.moe_gemv_klsb_mode(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale, mode)?;
-        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
+        self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, cap, step, slots, rows, t)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3399,10 +3391,10 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
+    fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
         let mut c = Self::grid(n);
         c.grid_dim.1 = t as u32;
-        launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, step, slots, n as i32);
+        launch!(self, "moe_combine", c, x, ye, w, k as i32, sh, sg, mb, y_off as i32, cap as i32, step, slots, n as i32);
         Ok(())
     }
 }
@@ -3716,6 +3708,62 @@ mod tests {
                 assert_eq!(y[t * ys + r].to_bits(), want.to_bits(), "dense full t={t} r={r}");
             }
         }
+        // Wide rows at the real gate/up width (cols=2048): reduction-tree grouping beyond 512 columns.
+        {
+            let (wq4, wrec, widx, wweights) = synthetic_klsb(2, 2048, 0x5EED_2048);
+            let (wq4_d, wrec_d, widx_d) = (up_bytes(&wq4), up_bytes(&wrec), up_bytes(&widx));
+            let (wnt, wxs, wys) = (2usize, 2064usize, 4usize);
+            let wx: Vec<f32> = (0..wnt * wxs).map(|i| ((i * 53 % 211) as f32 - 105.0) * 0.017).collect();
+            let wx_d = up_f32(&wx);
+            let wy_d = stream.alloc_zeros::<f32>(wnt * wys).unwrap();
+            run_matvec(&wq4_d, &wrec_d, &widx_d, &wx_d, &wy_d, 0, 0, wxs, wnt, wys, 2, 2048, 0.75, 0);
+            let wy = down_f32(&wy_d, wnt * wys);
+            for t in 0..wnt {
+                for r in 0..2 {
+                    let want = cpu_exact(&wweights, r * 2048, 2048, &wx[t * wxs..t * wxs + 2048]) * 0.75;
+                    assert_eq!(wy[t * wys + r].to_bits(), want.to_bits(), "wide2048 matvec t={t} r={r}");
+                }
+            }
+            // moe_gemv at cols=2048, two slots selected [1, 0].
+            let (e1_q4, e1_rec, e1_idx, e1_w) = synthetic_klsb(2, 2048, 0x5EED_2049);
+            let stride = 32768usize;
+            let (rec_off, idx_off) = (4096usize, 24576usize);
+            let mut slots = vec![0u8; 2 * stride];
+            let put = |slots: &mut [u8], slot: usize, q4: &[u8], rec: &[u8], idx: &[u8]| {
+                slots[slot * stride..slot * stride + q4.len()].copy_from_slice(q4);
+                slots[slot * stride + rec_off..slot * stride + rec_off + rec.len()].copy_from_slice(rec);
+                slots[slot * stride + idx_off..slot * stride + idx_off + idx.len()].copy_from_slice(idx);
+            };
+            put(&mut slots, 0, &wq4, &wrec, &widx);
+            put(&mut slots, 1, &e1_q4, &e1_rec, &e1_idx);
+            let slots_d = up_bytes(&slots);
+            let ids: Vec<i32> = vec![1, 0];
+            let ids_d = up_ids(&ids);
+            let mx: Vec<f32> = (0..2 * 2048).map(|i| ((i * 71 % 223) as f32 - 111.0) * 0.013).collect();
+            let mx_d = up_f32(&mx);
+            let my_d = stream.alloc_zeros::<f32>(4).unwrap();
+            {
+                let w0 = slots_d.device_ptr(&stream).0;
+                let (rec0, idx0) = (w0 + rec_off as u64, w0 + idx_off as u64);
+                let (ids_p, x_p, y_p) = (ids_d.device_ptr(&stream).0, mx_d.device_ptr(&stream).0, my_d.device_ptr(&stream).0);
+                let (stride64, xs32, xg32, r32, c32) = (stride as i64, 2048i32, 1i32, 2i32, 2048i32);
+                let mscale = 0.5f32;
+                let zero_flags = 0u32;
+                let mut b = stream.launch_builder(&f_moe);
+                let _ = b.arg(&w0).arg(&stride64).arg(&rec0).arg(&idx0).arg(&ids_p).arg(&x_p)
+                    .arg(&xs32).arg(&xg32).arg(&y_p).arg(&r32).arg(&c32).arg(&mscale).arg(&zero_flags);
+                unsafe { b.launch(super::cfg((1, 2), 256, 0)) }.unwrap();
+                stream.synchronize().unwrap();
+            }
+            let my = down_f32(&my_d, 4);
+            for j in 0..2 {
+                let w = if ids[j] == 0 { &wweights } else { &e1_w };
+                for r in 0..2 {
+                    let want = cpu_exact(w, r * 2048, 2048, &mx[j * 2048..(j + 1) * 2048]) * 0.5;
+                    assert_eq!(my[j * 2 + r].to_bits(), want.to_bits(), "wide2048 moe j={j} r={r}");
+                }
+            }
+        }
         // Dense kernel dequant (row r, element c) * scale.
         let scale2 = 0.5f32;
         let out_d = stream.alloc_zeros::<f32>(4 * 512).unwrap();
@@ -3919,6 +3967,292 @@ mod tests {
         run_grouped(&gate_t_d, &gx_d, &y_add_d, 2);
         let y_add = down_f32(&y_add_d, xrows.len() * yg_s);
         for i in 0..y_add.len() { assert_eq!(y_add[i].to_bits(), (y_gate[i] + y_gate[i]).to_bits(), "grouped act2 i={i}"); }
+
+        // Wide grouped at the real gate/up width (cols=2048, rows=4): grouped reduction tree beyond 512 columns.
+        {
+            let (wgr_q4, wgr_rec, wgr_idx, wgr_w) = synthetic_klsb(4, 2048, 0x6A00_0001);
+            let (wgu_q4, wgu_rec, wgu_idx, wgu_w) = synthetic_klsb(4, 2048, 0x6A00_0002);
+            let (wgr_q4_d, wgr_rec_d, wgr_idx_d) = (up_bytes(&wgr_q4), up_bytes(&wgr_rec), up_bytes(&wgr_idx));
+            let (wgu_q4_d, wgu_rec_d, wgu_idx_d) = (up_bytes(&wgu_q4), up_bytes(&wgu_rec), up_bytes(&wgu_idx));
+            let (wxs, wys, wrows, wcols) = (2064usize, 6usize, 4usize, 2048usize);
+            let wx: Vec<f32> = (0..5 * wxs).map(|i| ((i * 71 % 223) as f32 - 111.0) * 0.013).collect();
+            let wx_d = up_f32(&wx);
+            let run_wide = |tiles: &CudaSlice<u8>, y: &CudaSlice<f32>, act: i32| {
+                let (tp, xp, xr, yp) = (gptr(tiles), wx_d.device_ptr(&stream).0, gptr(&xrows_d), y.device_ptr(&stream).0);
+                let (xs32, ys32, r32, c32) = (wxs as i32, wys as i32, wrows as i32, wcols as i32);
+                let zero_flags = 0u32;
+                let mut b = stream.launch_builder(&f_grouped);
+                let _ = b.arg(&tp).arg(&xp).arg(&xs32).arg(&xr).arg(&yp).arg(&ys32).arg(&r32).arg(&c32).arg(&gscale).arg(&act).arg(&zero_flags);
+                let mut gc = super::cfg((wrows.div_ceil(8) as u32, 2), 256, 0);
+                gc.grid_dim.2 = 2;
+                unsafe { b.launch(gc) }.unwrap();
+                stream.synchronize().unwrap();
+            };
+            let wgate_t = mk_tiles([gptr(&wgr_q4_d), gptr(&wgu_q4_d)], [gptr(&wgr_rec_d), gptr(&wgu_rec_d)], [gptr(&wgr_idx_d), gptr(&wgu_idx_d)]);
+            let wgate_t_d = up_bytes(unsafe { std::slice::from_raw_parts(wgate_t.as_ptr() as *const u8, wgate_t.len() * 8) });
+            let wy_d = stream.alloc_zeros::<f32>(xrows.len() * wys).unwrap();
+            run_wide(&wgate_t_d, &wy_d, 0);
+            let wy = down_f32(&wy_d, xrows.len() * wys);
+            for p in 0..xrows.len() {
+                let w = if p < 9 { &wgr_w } else { &wgu_w };
+                let xr = crate::klsb::bf16_round_vec(&wx[xrows[p] as usize * wxs..xrows[p] as usize * wxs + wcols]);
+                for r in 0..wrows {
+                    let want = crate::klsb::exact_dot_row(&w[r * wcols..(r + 1) * wcols], &xr) * gscale;
+                    assert_eq!(wy[p * wys + r].to_bits(), want.to_bits(), "wide grouped act0 p={p} r={r}");
+                }
+            }
+            let wup_t = mk_tiles([gptr(&wgu_q4_d), gptr(&wgr_q4_d)], [gptr(&wgu_rec_d), gptr(&wgr_rec_d)], [gptr(&wgu_idx_d), gptr(&wgr_idx_d)]);
+            let wup_t_d = up_bytes(unsafe { std::slice::from_raw_parts(wup_t.as_ptr() as *const u8, wup_t.len() * 8) });
+            let wy_up_d = up_f32(&wy);
+            run_wide(&wup_t_d, &wy_up_d, 1);
+            let wy_up = down_f32(&wy_up_d, xrows.len() * wys);
+            for p in 0..xrows.len() {
+                let w = if p < 9 { &wgu_w } else { &wgr_w };
+                let xr = crate::klsb::bf16_round_vec(&wx[xrows[p] as usize * wxs..xrows[p] as usize * wxs + wcols]);
+                for r in 0..wrows {
+                    let up = crate::klsb::exact_dot_row(&w[r * wcols..(r + 1) * wcols], &xr) * gscale;
+                    let want = crate::ops::silu(wy[p * wys + r]) * up;
+                    assert_eq!(wy_up[p * wys + r].to_bits(), want.to_bits(), "wide grouped act1 p={p} r={r}");
+                }
+            }
+        }
+    }
+
+    /// Real-sidecar GPU parity: the full backend exact path (`gemm_dense` over the V4 kernel reconstruction)
+    /// vs the CPU `exact_dot_row_bf16` reference on the actual engram.v4.klsb at expert widths. Fixture tests
+    /// use synthetic v2 streams with flags=0; production runs the V4|COMPACT kernel paths, which no fixture
+    /// covers. Ignored unless the real files are present (RS_REAL_GGUF / RS_REAL_KLSB override).
+    #[test]
+    #[ignore = "needs the real Qwen4 GGUF + engram.v4.klsb (RS_REAL_GGUF / RS_REAL_KLSB)"]
+    fn real_v4_gpu_matvec_matches_cpu() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let Ok(k) = crate::klsb::Klsb::open(std::path::Path::new(&klsb_path)) else { crate::say!("skipping: no klsb at {klsb_path}"); return; };
+        let Ok(g) = crate::gguf::Gguf::open(std::path::Path::new(&gguf_path)) else { crate::say!("skipping: no gguf at {gguf_path}"); return; };
+        if let Err(e) = k.validate_against(&g) { crate::say!("skipping: validate_against: {e:#}"); return; }
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut checked = 0usize;
+        for (name, cols) in [("blk.0.ffn_gate_exps.weight", 2048usize), ("blk.0.ffn_down_exps.weight", 512)] {
+            let Some(t) = g.tensors.get(name) else { continue };
+            let bytes = g.bytes(t);
+            let Some(ks) = crate::klsb::KlsbSlice::resolve(&k, &g, bytes) else { continue };
+            let rows = bytes.len() / 18 * 32 / cols;
+            let buf = b.alloc(bytes.len()).unwrap();
+            b.htod(bytes, &buf, 0).unwrap();
+            let mut w = GpuTensor::new(GgmlType::Q4_0, rows, cols, buf).with_scale(1.0);
+            b.attach_klsb(&mut w, &ks).unwrap();
+            let nt = 2usize;
+            let xs: Vec<f32> = (0..nt * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+            let x_buf = b.zeros::<f32>(nt * cols).unwrap();
+            b.put(&xs, &x_buf, 0).unwrap();
+            let y_buf = b.zeros::<f32>(nt * rows).unwrap();
+            b.gemm_dense(&w, nt, x_buf.addr(), cols, y_buf.addr(), rows, 0).unwrap();
+            let y: Vec<f32> = b.get(&y_buf, 0, nt * rows).unwrap();
+            let sample: Vec<usize> = (0..16).map(|_| (rnd() as usize) % rows).collect();
+            let mut sample: Vec<usize> = sample;
+            sample.extend([0, 1, rows - 1]);
+            for &r in &sample {
+                for t in 0..nt {
+                    let xr = crate::klsb::bf16_round_vec(&xs[t * cols..(t + 1) * cols]);
+                    let mut wbuf = vec![0f32; cols];
+                    let want = ks.exact_dot_row_bf16(r, cols, &xr, 1.0, &mut wbuf);
+                    let got = y[t * rows + r];
+                    assert_eq!(got.to_bits(), want.to_bits(), "real v4 gpu matvec {name} r={r} t={t} got={got:?} want={want:?}");
+                    checked += 1;
+                }
+            }
+        }
+        crate::say!("real v4 gpu matvec dots checked: {checked}");
+    }
+
+    /// Real-sidecar grouped parity: `klsb_gemm_grouped_mode` (the prefill expert kernel, V4 flags) over
+    /// per-expert staged uploads vs the CPU fused reference dot on the actual engram.v4.klsb. This is the
+    /// one production kernel/data combination no fixture covers (fixtures use synthetic v2, flags=0).
+    #[test]
+    #[ignore = "needs the real Qwen4 GGUF + engram.v4.klsb (RS_REAL_GGUF / RS_REAL_KLSB)"]
+    fn real_v4_gpu_grouped_matches_cpu() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let Ok(k) = crate::klsb::Klsb::open(std::path::Path::new(&klsb_path)) else { crate::say!("skipping: no klsb at {klsb_path}"); return; };
+        let Ok(g) = crate::gguf::Gguf::open(std::path::Path::new(&gguf_path)) else { crate::say!("skipping: no gguf at {gguf_path}"); return; };
+        if let Err(e) = k.validate_against(&g) { crate::say!("skipping: validate_against: {e:#}"); return; }
+        let mut checked = 0usize;
+        for (name, cols, rows_e) in [("blk.0.ffn_gate_exps.weight", 2048usize, 512usize), ("blk.0.ffn_down_exps.weight", 512, 2048)] {
+        let t = g.tensors.get(name).expect("expert tensor");
+        let bytes = g.bytes(t);
+        let ks = crate::klsb::KlsbSlice::resolve(&k, &g, bytes).expect("resolve gate slice");
+        let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width, ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+        crate::say!("grouped real test: version={} idx_width={} bitmap={} compact={} mode={mode:#x}", ks.entry.version, ks.entry.idx_width, ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+        let exp_bytes = rows_e * cols / 32 * 18;
+        let blocks_e = (rows_e * cols / 256) as u64;
+        let mut tile_ptrs: Vec<(u64, u64, u64)> = Vec::new();
+        let mut keep: Vec<crate::backend::Buf> = Vec::new();
+        for &e in &[3usize, 17] {
+            let (rs, re, idx_buf) = crate::expert_cache::klsb_validated_upload(&ks, e as u64 * blocks_e, blocks_e).unwrap();
+            let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+            let q4_dev = b.alloc(exp_bytes).unwrap();
+            b.htod(&bytes[e * exp_bytes..(e + 1) * exp_bytes], &q4_dev, 0).unwrap();
+            let rec_dev = b.alloc(re - rs).unwrap();
+            b.htod(&rec_s[rs..re], &rec_dev, 0).unwrap();
+            let idx_dev = b.alloc(idx_buf.len()).unwrap();
+            b.htod(&idx_buf, &idx_dev, 0).unwrap();
+            tile_ptrs.push((q4_dev.addr(), rec_dev.addr(), idx_dev.addr()));
+            keep.push(q4_dev);
+            keep.push(rec_dev);
+            keep.push(idx_dev);
+        }
+        let xrows: Vec<i32> = vec![4, 0, 2, 1, 4, 3, 0, 2, 1, 3, 0, 4, 1, 2];
+        let tiles_host: Vec<u64> = vec![
+            tile_ptrs[0].0, tile_ptrs[0].1, tile_ptrs[0].2, 9u64 << 32,
+            tile_ptrs[1].0, tile_ptrs[1].1, tile_ptrs[1].2, 9u64 | (5u64 << 32),
+        ];
+        let tiles_dev = b.zeros::<u64>(tiles_host.len()).unwrap();
+        b.put(&tiles_host, &tiles_dev, 0).unwrap();
+        let xrow_dev = b.zeros::<i32>(xrows.len()).unwrap();
+        b.put(&xrows, &xrow_dev, 0).unwrap();
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let xs: Vec<f32> = (0..5 * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+        let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+        b.put(&xs, &x_buf, 0).unwrap();
+        let y_buf = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+        b.sync().unwrap();
+        b.klsb_gemm_grouped_mode(rows_e, cols, tiles_dev.addr(), &tiles_host, x_buf.addr(), cols, 5, xrow_dev.addr(), y_buf.addr(), rows_e, 1.0, 0, mode).unwrap();
+        b.sync().unwrap();
+        let y: Vec<f32> = b.get(&y_buf, 0, xrows.len() * rows_e).unwrap();
+
+        for p in 0..xrows.len() {
+            let e = if p < 9 { 3usize } else { 17 };
+            let xr = crate::klsb::bf16_round_vec(&xs[xrows[p] as usize * cols..xrows[p] as usize * cols + cols]);
+            for &r in &[0usize, 1, 5, 100, 255, 256, 511] {
+                let want = ks.exact_dot_row_bf16_fused(e * rows_e + r, cols, &xr, 1.0);
+                let got = y[p * rows_e + r];
+                assert_eq!(got.to_bits(), want.to_bits(), "real v4 grouped {name} p={p} e={e} r={r} got={got:?} want={want:?}");
+                checked += 1;
+            }
+        }
+        }
+        crate::say!("real v4 grouped dots checked: {checked}");
+    }
+
+    /// Pool-resident variant of the grouped real test: tiles address a real ExpertCache pool slot exactly as
+    /// prefill's resident path does (mat_addrs/side_addrs + slot stride). A divergence here (but not in the
+    /// staged variant) localizes the fitted>0 prefill divergence to pool contents/addressing.
+    #[test]
+    #[ignore = "needs the real Qwen4 GGUF + engram.v4.klsb (RS_REAL_GGUF / RS_REAL_KLSB)"]
+    fn real_v4_gpu_grouped_pool_matches_cpu() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let Ok(mut g) = crate::gguf::Gguf::open(std::path::Path::new(&gguf_path)) else { crate::say!("skipping: no gguf"); return; };
+        if g.attach_klsb(std::path::Path::new(&klsb_path)).is_err() { crate::say!("skipping: attach klsb"); return; }
+        let Ok(m) = crate::model::Model::load(&g) else { crate::say!("skipping: model load"); return; };
+        let Ok(k) = crate::klsb::Klsb::open(std::path::Path::new(&klsb_path)) else { return; };
+        if k.validate_against(&g).is_err() { return; }
+        let cache = crate::expert_cache::ExpertCache::new(&m, b, 512 << 20, 0, 0..m.cfg.n_layer).unwrap();
+        let lx = cache.layer(0).expect("layer0 experts");
+        let wa = cache.mat_addrs(lx);
+        let side = cache.side_addrs(lx);
+        let e = (0..m.cfg.n_expert).find(|&e| cache.slot(0, e) >= 0).expect("a resident expert");
+        let ss = cache.slot(0, e) as usize;
+        crate::say!("pool test: expert {e} slot {ss} wa={wa:?} side={side:?}");
+        let (cols, rows_e) = (2048usize, 512usize);
+        let t = g.tensors.get("blk.0.ffn_gate_exps.weight").unwrap();
+        let ks = crate::klsb::KlsbSlice::resolve(&k, &g, g.bytes(t)).unwrap();
+        {
+            // Pool slot contents vs staged-upload contents for the same expert (gate mat).
+            let exp_bytes = rows_e * cols / 32 * 18;
+            let blocks_e = (rows_e * cols / 256) as u64;
+            let (rs, re, idx_buf) = crate::expert_cache::klsb_validated_upload(&ks, e as u64 * blocks_e, blocks_e).unwrap();
+            let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+            let q4_pool = b.get::<u8>(&crate::backend::Buf::new(wa[0].0 + (ss * wa[0].1) as u64, exp_bytes, ()), 0, exp_bytes).unwrap();
+            let want_q4 = &g.bytes(t)[e * exp_bytes..(e + 1) * exp_bytes];
+            let q4_bad = q4_pool.iter().zip(want_q4).filter(|(a, b)| a != b).count();
+            let rec_pool = b.get::<u8>(&crate::backend::Buf::new(side[0].0 + (ss * side[0].2) as u64, re - rs, ()), 0, re - rs).unwrap();
+            let rec_bad = rec_pool.iter().zip(&rec_s[rs..re]).filter(|(a, b)| a != b).count();
+            let idx_pool = b.get::<u8>(&crate::backend::Buf::new(side[0].1 + (ss * side[0].2) as u64, idx_buf.len(), ()), 0, idx_buf.len()).unwrap();
+            let idx_bad = idx_pool.iter().zip(idx_buf.iter()).filter(|(a, b)| a != b).count();
+            crate::say!("pool contents expert {e} slot {ss}: q4_bad={q4_bad}/{exp_bytes} rec_bad={rec_bad}/{} idx_bad={idx_bad}/{}", re - rs, idx_buf.len());
+            // Up (mi=1) and down (mi=2) pool sections vs staged uploads of the same expert.
+            for (mi, nm) in [(1usize, "blk.0.ffn_up_exps.weight"), (2, "blk.0.ffn_down_exps.weight")] {
+                let t2 = g.tensors.get(nm).unwrap();
+                let ks2 = crate::klsb::KlsbSlice::resolve(&k, &g, g.bytes(t2)).unwrap();
+                let (rs2, re2, idx2) = crate::expert_cache::klsb_validated_upload(&ks2, e as u64 * blocks_e, blocks_e).unwrap();
+                let rec2 = ks2.klsb.rec_slice(ks2.entry).unwrap();
+                let eb = exp_bytes;
+                let q4p2 = b.get::<u8>(&crate::backend::Buf::new(wa[mi].0 + (ss * wa[mi].1) as u64, eb, ()), 0, eb).unwrap();
+                let q4b2 = q4p2.iter().zip(&g.bytes(t2)[e * eb..(e + 1) * eb]).filter(|(a, b)| a != b).count();
+                let recp2 = b.get::<u8>(&crate::backend::Buf::new(side[mi].0 + (ss * side[mi].2) as u64, re2 - rs2, ()), 0, re2 - rs2).unwrap();
+                let recb2 = recp2.iter().zip(&rec2[rs2..re2]).filter(|(a, b)| a != b).count();
+                let idxp2 = b.get::<u8>(&crate::backend::Buf::new(side[mi].1 + (ss * side[mi].2) as u64, idx2.len(), ()), 0, idx2.len()).unwrap();
+                let idxb2 = idxp2.iter().zip(idx2.iter()).filter(|(a, b)| a != b).count();
+                crate::say!("pool contents mi={mi} expert {e}: q4_bad={q4b2} rec_bad={recb2} idx_bad={idxb2}");
+            }
+        }
+        let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width, ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+        let tiles_host: Vec<u64> = vec![wa[0].0 + (ss * wa[0].1) as u64, side[0].0 + (ss * side[0].2) as u64, side[0].1 + (ss * side[0].2) as u64, 5u64 << 32];
+        let tiles_dev = b.zeros::<u64>(tiles_host.len()).unwrap();
+        b.put(&tiles_host, &tiles_dev, 0).unwrap();
+        let xrows: Vec<i32> = vec![0, 1, 2, 3, 4];
+        let xrow_dev = b.zeros::<i32>(xrows.len()).unwrap();
+        b.put(&xrows, &xrow_dev, 0).unwrap();
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let xs: Vec<f32> = (0..5 * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+        let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+        b.put(&xs, &x_buf, 0).unwrap();
+        let y_buf = b.zeros::<f32>(5 * rows_e).unwrap();
+        b.sync().unwrap();
+        b.klsb_gemm_grouped_mode(rows_e, cols, tiles_dev.addr(), &tiles_host, x_buf.addr(), cols, 5, xrow_dev.addr(), y_buf.addr(), rows_e, 1.0, 0, mode).unwrap();
+        b.sync().unwrap();
+        let y: Vec<f32> = b.get(&y_buf, 0, 5 * rows_e).unwrap();
+        let mut checked = 0usize;
+        for p in 0..5usize {
+            let xr = crate::klsb::bf16_round_vec(&xs[p * cols..(p + 1) * cols]);
+            for &r in &[0usize, 1, 5, 100, 255, 256, 511] {
+                let want = ks.exact_dot_row_bf16_fused(e * rows_e + r, cols, &xr, 1.0);
+                let got = y[p * rows_e + r];
+                assert_eq!(got.to_bits(), want.to_bits(), "pool grouped blk.0 gate p={p} r={r} got={got:?} want={want:?}");
+                checked += 1;
+            }
+        }
+        crate::say!("real v4 pool grouped dots checked: {checked}");
+
+        // Down projection from the same pool slot (mi=2 tiles).
+        {
+            let (name2, cols2, rows2) = ("blk.0.ffn_down_exps.weight", 512usize, 2048usize);
+            let t2 = g.tensors.get(name2).unwrap();
+            let ks2 = crate::klsb::KlsbSlice::resolve(&k, &g, g.bytes(t2)).unwrap();
+            let mode2 = crate::backend::klsb_kernel_flags(ks2.entry.version, ks2.entry.idx_width, ks2.entry.v4_bitmap_mode, ks2.entry.v4_compact_pool);
+            let tiles_host2: Vec<u64> = vec![wa[2].0 + (ss * wa[2].1) as u64, side[2].0 + (ss * side[2].2) as u64, side[2].1 + (ss * side[2].2) as u64, 5u64 << 32];
+            let tiles_dev2 = b.zeros::<u64>(tiles_host2.len()).unwrap();
+            b.put(&tiles_host2, &tiles_dev2, 0).unwrap();
+            let xs2: Vec<f32> = (0..5 * cols2).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+            let x2_buf = b.zeros::<f32>(xs2.len()).unwrap();
+            b.put(&xs2, &x2_buf, 0).unwrap();
+            let y2_buf = b.zeros::<f32>(5 * rows2).unwrap();
+            b.sync().unwrap();
+            b.klsb_gemm_grouped_mode(rows2, cols2, tiles_dev2.addr(), &tiles_host2, x2_buf.addr(), cols2, 5, xrow_dev.addr(), y2_buf.addr(), rows2, 1.0, 0, mode2).unwrap();
+            b.sync().unwrap();
+            let y2: Vec<f32> = b.get(&y2_buf, 0, 5 * rows2).unwrap();
+            let mut checked2 = 0usize;
+            for p in 0..5usize {
+                let xr = crate::klsb::bf16_round_vec(&xs2[p * cols2..(p + 1) * cols2]);
+                for &r in &[0usize, 1, 5, 100, 511, 512, 2047] {
+                    let want = ks2.exact_dot_row_bf16_fused(e * rows2 + r, cols2, &xr, 1.0);
+                    let got = y2[p * rows2 + r];
+                    assert_eq!(got.to_bits(), want.to_bits(), "pool grouped down p={p} r={r} got={got:?} want={want:?}");
+                    checked2 += 1;
+                }
+            }
+            crate::say!("real v4 pool grouped DOWN dots checked: {checked2}");
+        }
     }
 
     /// Full-backend path: `Gpu::new` loads the new kernels and `gemm_dense`/`moe_gemv_klsb` dispatch through the
@@ -4298,12 +4632,12 @@ mod tests {
             b.put(&x0, &xr_buf, 0).unwrap();
             let (shp, sgp) = if shared { (sh_buf.addr(), sg_buf.addr()) } else { (0, 0) };
             b.moe_down_combine_klsb(GgmlType::BF16, rows, cols, w0, stride, 0, 0, ids_buf.addr(), k,
-                ge_buf.addr(), xf.addr(), ye.addr(), 0.5, wh_buf.addr(), shp, sgp, 0, 0,
+                ge_buf.addr(), xf.addr(), ye.addr(), 0.5, wh_buf.addr(), shp, sgp, 0, 0, 0,
                 step_buf.addr(), nt).unwrap();
             let yref = b.zeros::<f32>(kt * rows).unwrap();
             b.moe_gemv_klsb(GgmlType::BF16, rows, cols, w0, stride, 0, 0, ids_buf.addr(), kt,
                 ge_buf.addr(), cols, 1, yref.addr(), 0.5).unwrap();
-            b.moe_combine(xr_buf.addr(), yref.addr(), wh_buf.addr(), k, shp, sgp, 0, 0,
+            b.moe_combine(xr_buf.addr(), yref.addr(), wh_buf.addr(), k, shp, sgp, 0, 0, 0,
                 step_buf.addr(), ids_buf.addr(), rows, nt).unwrap();
             let (gf, gr) = (b.get::<f32>(&xf, 0, nt * rows).unwrap(), b.get::<f32>(&xr_buf, 0, nt * rows).unwrap());
             for i in 0..nt * rows {
@@ -4364,6 +4698,107 @@ mod tests {
         let rg1 = b.get::<f32>(&r2, 0, n1).unwrap();
         for i in 0..n0 { assert_eq!(fg0[i].to_bits(), rg0[i].to_bits(), "swiglu2 first i={i}"); }
         for i in 0..n1 { assert_eq!(fg1[i].to_bits(), rg1[i].to_bits(), "swiglu2 second i={i}"); }
+    }
+
+    /// GPU `swiglu` vs CPU `ops::silu` must agree bit-for-bit over a dense gate-value sweep: both route
+    /// through the mirrored ops::exp_rn / CUDA exp_rn (the previous libm-vs-CUDA expf pair diverged on
+    /// ~12% of inputs, which made GPU-hit and CPU-miss experts disagree).
+    #[test]
+    fn swiglu_matches_cpu_silu_sweep() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping swiglu sweep: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let n = 1usize << 18;
+        let mut seed = 0x51_1A_1234u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let g: Vec<f32> = (0..n).map(|_| ((rnd() % 240001) as f32 - 120000.0) * 0.00025).collect();
+        let u: Vec<f32> = (0..n).map(|_| ((rnd() % 2001) as f32 - 1000.0) * 0.01).collect();
+        let gb = b.zeros::<f32>(n).unwrap();
+        b.put(&g, &gb, 0).unwrap();
+        let ub = b.zeros::<f32>(n).unwrap();
+        b.put(&u, &ub, 0).unwrap();
+        b.swiglu(gb.addr(), ub.addr(), n).unwrap();
+        let got: Vec<f32> = b.get(&gb, 0, n).unwrap();
+        let mut mism = 0usize;
+        let mut worst = 0i64;
+        for i in 0..n {
+            let want = crate::ops::silu(g[i]) * u[i];
+            if got[i].to_bits() != want.to_bits() {
+                mism += 1;
+                worst = worst.max((got[i].to_bits() as i64 - want.to_bits() as i64).abs());
+                if mism <= 5 {
+                    crate::say!("swiglu mismatch i={i} g={} u={} got={:08x} want={:08x}", g[i], u[i], got[i].to_bits(), want.to_bits());
+                }
+            }
+        }
+        crate::say!("swiglu sweep [-30,30]: {mism}/{n} mismatched, worst bit diff {worst}");
+        assert_eq!(mism, 0, "GPU swiglu must mirror CPU ops::silu bit-for-bit (exp_rn)");
+    }
+
+    /// Canonical decode combine with mailbox miss rows: residents from ye, slot -1 picks from their
+    /// mailbox row in routed order, slot -2 (host share) from ye; routed-order rn sum must match CPU.
+    #[test]
+    fn moe_combine_mailbox_rows_match_canonical() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (n, k, t) = (16usize, 4usize, 2usize);
+        let ye: Vec<f32> = (0..t * k * n).map(|i| (i as f32) * 0.031 - 2.0).collect();
+        let wh: Vec<f32> = (0..t * k).map(|i| 0.11 + 0.07 * i as f32).collect();
+        let slots: Vec<i32> = vec![-1, 0, -1, 2, 1, -1, -2, -1];
+        let x0: Vec<f32> = (0..t * n).map(|i| (i as f32) * 0.05 - 0.3).collect();
+        // Miss rows in routed order per token: t0 ord0 (j0), ord1 (j2); t1 ord0 (j1), ord1 (j3) -- j2 is -2 (ye).
+        let rows: Vec<f32> = (0..4 * n).map(|i| (i as f32) * 0.077 - 1.0).collect();
+        let y_off = 64usize;
+        let total_words = y_off + t * k * n + 64;
+        let (mem, host) = b.host_mailbox(total_words * 4).unwrap();
+        let hp = host as *mut u32;
+        // Rows are written AFTER the launch below (concurrent spin path, as in production).
+        let ye_buf = b.zeros::<f32>(ye.len()).unwrap();
+        b.put(&ye, &ye_buf, 0).unwrap();
+        let wh_buf = b.zeros::<f32>(wh.len()).unwrap();
+        b.put(&wh, &wh_buf, 0).unwrap();
+        let slots_buf = b.zeros::<i32>(slots.len()).unwrap();
+        b.put(&slots, &slots_buf, 0).unwrap();
+        let step_buf = b.zeros::<u32>(2).unwrap();
+        b.put(&[0u32, 7], &step_buf, 0).unwrap();
+        let x_buf = b.zeros::<f32>(x0.len()).unwrap();
+        b.put(&x0, &x_buf, 0).unwrap();
+        b.sync().unwrap();
+        b.moe_combine(x_buf.addr(), ye_buf.addr(), wh_buf.addr(), k, 0, 0, mem.addr(), y_off, t, step_buf.addr(), slots_buf.addr(), n, t).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        unsafe {
+            // t0: ord0 -> rows[0..n], ord1 -> rows[n..2n]; t1 base = y_off + k*n: ord0 -> rows[2n..3n], ord1 -> rows[3n..4n]
+            for i in 0..n { *hp.add(y_off + i) = rows[i].to_bits(); }
+            for i in 0..n { *hp.add(y_off + n + i) = rows[n + i].to_bits(); }
+            for i in 0..n { *hp.add(y_off + k * n + i) = rows[2 * n + i].to_bits(); }
+            for i in 0..n { *hp.add(y_off + k * n + n + i) = rows[3 * n + i].to_bits(); }
+            // Mailbox weights (IDS=32, cap=t): the kernel reads miss weights from here.
+            for (idx, &w) in wh.iter().enumerate() { *hp.add(32 + t * k + idx) = w.to_bits(); }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            std::ptr::write_volatile(hp.add(16), 7);
+        }
+        b.sync().unwrap();
+        let got: Vec<f32> = b.get(&x_buf, 0, x0.len()).unwrap();
+        for tk in 0..t {
+            for i in 0..n {
+                let mut y = 0.0f32;
+                let mut ord = 0usize;
+                for j in 0..k {
+                    let ov = if slots[tk * k + j] == -1 {
+                        let r = rows[(tk * 2 + ord) * n + i];
+                        ord += 1;
+                        r
+                    } else {
+                        ye[(tk * k + j) * n + i]
+                    };
+                    y += wh[tk * k + j] * ov;
+                }
+                let want = x0[tk * n + i] + y;
+                assert_eq!(got[tk * n + i].to_bits(), want.to_bits(), "combine rows tk={tk} i={i} got={:?} want={want:?}", got[tk * n + i]);
+            }
+        }
     }
 
     const SRC: &str = "extern \"C\" __global__ void k(float* x){x[0]=1.0f;}";

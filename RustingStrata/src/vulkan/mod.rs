@@ -2187,22 +2187,25 @@ impl Backend for Vk {
         self.run("moe_route", topk_spec(n), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
     }
     fn moe_prefetch_supported(&self) -> bool { !self.0.gfx11 && !self.0.igpu }
-    fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
+    fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
         let err = self.0.st().err.3;
-        self.run("moe_combine", &[], [n.div_ceil(256), t, 1], &[&x, &ye, &w, &sh, &sg, &mb, &step, &slots, &err, &(k as u32), &(y_off as u32), &(n as u32)])?;
+        // Vulkan reads the worker's partials, which sit after the rows region (y_off + cap*k*n).
+        let p_off = (y_off + cap * k * n) as u32;
+        self.run("moe_combine", &[], [n.div_ceil(256), t, 1], &[&x, &ye, &w, &sh, &sg, &mb, &step, &slots, &err, &(k as u32), &p_off, &(n as u32)])?;
         if mb != 0 { self.0.skip_rest(&mut self.0.st())?; }
         Ok(())
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
-                        x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
+                        x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize, step: u64, t: usize) -> anyhow::Result<()> {
         if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 {  // t > 1 deduplicates shared experts across tokens in moe_gemv
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
-            return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
+            return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, cap, step, slots, rows, t);
         }
         // Rows per workgroup as moe_gemv's rows per subgroup: each subgroup takes a slot.
         let (rpw, err) = ((2048 / cols).clamp(1, 8), self.0.st().err.3);
+        let p_off = (y_off + cap * k * rows) as u32;
         self.run("moe_down_combine", &self.wspec(ty), [rows.div_ceil(rpw), t, 1], &[&w, &slots, &xq, &(stride as u64), &x, &wh, &sh, &sg, &mb, &step,
-            &err, &(rows as u32), &((cols / 256) as u32), &((t * k) as u32), &(k as u32), &(y_off as u32), &(rpw as u32)])?;
+            &err, &(rows as u32), &((cols / 256) as u32), &((t * k) as u32), &(k as u32), &p_off, &(rpw as u32)])?;
         if mb != 0 { self.0.skip_rest(&mut self.0.st())?; }
         Ok(())
     }

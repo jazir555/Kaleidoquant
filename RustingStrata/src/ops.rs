@@ -11,8 +11,32 @@ pub fn l2_norm(x: &mut [f32], eps: f32) {
     for v in x { *v *= s; }
 }
 
-pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
-pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+/// Deterministic expf mirrored bit-for-bit by the CUDA `exp_rn` helper in kernels.cu: the integer part
+/// k = round_ties_even(x * log2e) is selected in f32 (identical product + rounding on both sides), the
+/// residual is formed in f64 (IEEE round-to-nearest on both sides) and rounded once to f32, then a
+/// degree-8 Horner polynomial in f32 with every op rounded separately (no FMA on either side: plain Rust
+/// ops here, __fmul_rn/__fadd_rn in CUDA), scaled by the bit-constructed 2^k. Accuracy ~2 ulp vs true exp.
+/// Used by silu/sigmoid so CPU-bypass and GPU expert activations agree bit-for-bit (the previous libm-vs-
+/// CUDA expf pair diverged on ~12% of inputs; see the swiglu sweep test in cuda/mod.rs).
+pub fn exp_rn(x: f32) -> f32 {
+    if x > 88.0 { return f32::INFINITY; }
+    if x < -87.0 { return 0.0; }
+    let kf = (x * 1.4426950408889634f32).round_ties_even();
+    let r = (x as f64 - kf as f64 * 0.6931471805599453) as f32;
+    let mut p = 2.4801587e-5f32;
+    p = p * r + 0.0001984127f32;
+    p = p * r + 0.0013888889f32;
+    p = p * r + 0.008333334f32;
+    p = p * r + 0.041666668f32;
+    p = p * r + 0.16666667f32;
+    p = p * r + 0.5f32;
+    p = p * r + 1.0f32;
+    p = p * r + 1.0f32;
+    p * f32::from_bits(((kf as i32 + 127) as u32) << 23)
+}
+
+pub fn silu(x: f32) -> f32 { x / (1.0 + exp_rn(-x)) }
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + exp_rn(-x)) }
 pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
 
 /// SoloSpec draft-lane LoRA delta `y += scale * B(A x)` in the shared reference order.

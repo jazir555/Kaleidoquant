@@ -7584,6 +7584,53 @@ mod tests {
         }
     }
 
+    /// Real-sidecar parity: production fused AVX2 v4 dot (`exact_dot_row_bf16_fused`, the CPU prefill/decode
+    /// bypass) vs the scalar walk dot on the actual engram.v4.klsb at real expert widths. Fixture tests only
+    /// cover cols=256 for v4; a tree/order divergence at 2048/512 would split CPU-bypass from GPU-grouped
+    /// experts in prefill. Ignored unless the real files are present (RS_REAL_GGUF / RS_REAL_KLSB override).
+    #[test]
+    #[ignore = "needs the real Qwen4 GGUF + engram.v4.klsb (RS_REAL_GGUF / RS_REAL_KLSB)"]
+    fn real_v4_fused_dot_matches_scalar() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        let Ok(k) = Klsb::open(std::path::Path::new(&klsb_path)) else { crate::say!("skipping: no klsb at {klsb_path}"); return; };
+        let Ok(g) = Gguf::open(std::path::Path::new(&gguf_path)) else { crate::say!("skipping: no gguf at {gguf_path}"); return; };
+        if let Err(e) = k.validate_against(&g) { crate::say!("skipping: validate_against: {e:#}"); return; }
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut checked = 0usize;
+        for (name, cols) in [("blk.0.ffn_gate_exps.weight", 2048usize), ("blk.0.ffn_up_exps.weight", 2048), ("blk.0.ffn_down_exps.weight", 512), ("blk.7.ffn_gate_exps.weight", 2048), ("blk.7.ffn_down_exps.weight", 512)] {
+            let Some(t) = g.tensors.get(name) else { crate::say!("no tensor {name}"); continue };
+            let bytes = g.bytes(t);
+            let Some(ks) = KlsbSlice::resolve(&k, &g, bytes) else { crate::say!("resolve None for {name} ({} bytes)", bytes.len()); continue };
+            let n_rows = (bytes.len() / 18 * 32) / cols;
+            let sample: Vec<usize> = (0..24).map(|i| ((rnd() as usize) % n_rows.max(1)).min(n_rows - 1) + if i == 0 { 0 } else { 0 }).collect();
+            let mut rows: Vec<usize> = sample;
+            rows.extend([0, 1, 2, 511 % n_rows.max(1), n_rows - 1]);
+            for &r in &rows {
+                let elem0 = ks.elem_base + r as u64 * cols as u64;
+                let mut row = vec![0f32; cols];
+                k.reconstruct_f32_cached_scalar_v4(ks.entry, ks.q4, elem0, &mut row);
+                for kind in 0..3 {
+                    let x: Vec<f32> = (0..cols).map(|i| match kind {
+                        0 => (((i * 37 + r * 13) % 101) as f32 - 50.0) * 0.013,
+                        1 => (((rnd() % 2001) as i32 - 1000) as f32) * 0.004,
+                        _ => if i % 3 == 0 { 2.5 } else { -0.75 },
+                    }).collect();
+                    let xr = bf16_round_vec(&x);
+                    let want = exact_dot_row_scalar(&row, &xr);
+                    let got = ks.exact_dot_row_bf16_fused(r, cols, &xr, 1.0);
+                    assert_eq!(got.to_bits(), want.to_bits(), "real v4 fused vs scalar {name} r={r} kind={kind} got={got:?} want={want:?}");
+                    let mut wbuf = vec![0f32; cols];
+                    let got2 = ks.exact_dot_row_bf16(r, cols, &xr, 1.0, &mut wbuf);
+                    assert_eq!(got2.to_bits(), want.to_bits(), "real v4 reconstruct-dot vs scalar {name} r={r} kind={kind}");
+                    checked += 1;
+                }
+            }
+        }
+        crate::say!("real v4 fused-vs-scalar dots checked: {checked}");
+    }
+
     #[test]
     fn v4_compact_pool_roundtrip_and_gpu_host_helpers() {
         let dims = [256u64, 3];

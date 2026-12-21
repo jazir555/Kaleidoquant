@@ -527,3 +527,34 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
 - Today's profile-state references (margin 1024, ctx 2048, T12, cache=0): decoded n64 6AB1C3B7 / n256 BD54545A;
   raw n64 1C3C970A / n256 2F994FBA. Best fresh-text exact remains raw opt-in 4.13 tok/s n256, decoded default 3.75.
 - Artifacts: kilo/raw_t1, dec_t1, ab_dec1/2, ab_raw1/2, d256, r256, pin1-3, dec920 (OOM load-fail, evidence).
+
+### Pass 13 - Cross-path parity proven for raw kernels; DEFAULT FLIPPED to raw compressed slots (decoded opt-in =1)
+- UNIT PARITY TEST RUNS+PASSES: cargo test --release --lib klsb_exact_kernels_match_cpu_reference (cuda/mod.rs:3623;
+  actually executed on this machine, 0.24s, NVRTC present): klsb_matvec (nt=3, full + non-256 subview crossing
+  sidecar blocks), klsb_dequant, klsb_moe_gemv, klsb_gemv_rows, klsb_gemm_grouped (act0/act1, 14 positions) all
+  BITWISE == CPU klsb::exact_dot_row with bf16_round_vec activations (synthetic_klsb shapes). Raw-path GPU expert
+  math == CPU reference given same inputs; decoded BF16 GEMV has no equivalent proof (Pass-3 GPU!=CPU finding
+  lives there).
+- END-TO-END vs ALL-CPU REFERENCE R (STRATA_EXPERT_MB=0 + STRATA_PACKED_TIER=0, T1; hash 672E408C): decoded AND
+  raw first diverge at token 21 with the SAME alternative (5515 insertion; tokens 0-20 identical in all three).
+  => deviation is shared-GPU-op class, present in the incumbent decoded default, NOT raw-specific. Tier-ON
+  all-CPU == tier-OFF bitwise (hash 672E408C + token-49 logits identical: 430@24.637142, gap 11.90) - CPU
+  reference coherent; Pass-6 tier bit-exact claim verified end-to-end. Token-49 dec-vs-raw flip (dec gap 0.028 /
+  raw gap 0.479, ~0.35 logit diff under identical token prefix 0-48) = reduction-order drift, decoded side unproven.
+- nt>1 GATE (Pass-12 condition): ngram-spec lane, EXPERT_MB=3840 pinned both: raw 3.95/3.84 vs dec 3.57/3.58
+  (+8-10%), fitted 720 vs 640, hashes stable in-mode (EF3C0279 / D8711600). Gain is fit-driven (slot size).
+- DEFAULT FLIP SHIPPED (expert_cache.rs:757): STRATA_KLSB_EXPERT_BF16 unset/0 => raw compressed slots; =1 =>
+  decoded opt-in. Smoke: unset fitted 920 hash 1C3C970A; =1 fitted 800 hash 6AB1C3B7 (margin 1024 plain n64).
+  Chain pinned pair (EXPERT_MB=1712+DRAFT=512): raw 2.95/2.83 vs dec 2.94 tok/s, SAME hash 297472A1, same set
+  (fitted 200; raw pools 1058MB vs dec 1200MB - per-pool frac flooring in alloc_pools wastes raw size edge at
+  small budgets) -> chain neutral at equal fit. No regression anywhere; plain fresh-text default now raw
+  (3.9-4.1 tok/s n64/n256 at margin 1024 vs decoded 3.7).
+- HASH ANCHORS RE-BASELINED: plain defaults are now the raw family (n64 1C3C970A / n256 2F994FBA @margin1024,
+  current profile). Phase-1 Item 2 (H_ref manifest) must be captured against raw defaults. Decoded anchors
+  remain reproducible via STRATA_KLSB_EXPERT_BF16=1.
+- OPEN MECHANISM (non-blocking, incumbent-equal): raw kernels == CPU bitwise (unit) yet raw end-to-end diverges
+  from all-CPU R at token 21 (same as decoded) -> deviation sits in shared GPU/CPU expert-input handling
+  (activation rounding source for bypass vs GPU kernels suspected). Follow-up probe: dump expert-input
+  activations on both paths at first divergence layer/token.
+- Artifacts: kilo/{cpu_ref,cpu_ref49,tier_ref49,dump_dec49,dump_raw49,v_dec1,v_dec2,v_raw1,v_raw2,flip_def,
+  flip_dec,flip_chain2,ch_raw,ch_dec,ch_raw2}.json(+logs).

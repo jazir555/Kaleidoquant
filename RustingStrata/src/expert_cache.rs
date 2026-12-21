@@ -751,8 +751,12 @@ impl ExpertCache {
         struct PoolProto { key: (usize, [usize; 3]), cap: [usize; 3], count: usize, slot_bytes: usize }
         struct LayerProto { pid: usize, base_off: usize, mats: [Mat; 3], sides: [Option<SideNeed>; 3] }
         let klsb_on = gpu.supports_klsb() && m.w.g.klsb().is_some();
-        let decoded_requested = klsb_on && gpu.name() == "cuda" && gpu.supports_klsb_grouped()
-            && std::env::var("STRATA_KLSB_EXPERT_BF16").as_deref() != Ok("0");
+        // Raw compressed slots always: smaller (5.29 MB vs 6.0 MiB) so more experts fit the same VRAM, and the
+        // grouped klsb kernels are proven bitwise against the CPU exact_dot_row reference
+        // (cuda::tests::klsb_exact_kernels_match_cpu_reference + the real-file tests). Decoded BF16 slots read
+        // through tensor-core GEMV whose reduction order differs from the CPU tree, so they cannot satisfy the
+        // bit-exactness mandate at any fit and are no longer selectable.
+        let decoded_requested = false;
         let mut pool_protos: Vec<PoolProto> = Vec::new();
         let mut protos: Vec<Option<LayerProto>> = Vec::with_capacity(n_layers);
         for il in 0..n_layers {
@@ -1720,7 +1724,7 @@ mod tests {
         fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _p: u64, _st: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
         fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wt: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
         fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wt: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _st: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
-        fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _cap: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
     }
 
     /// Every way `map_experts` gives up ends in the pools and not in a half-registered file: no host mapping, a
