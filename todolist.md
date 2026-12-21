@@ -501,3 +501,29 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
   SpecOPD/ReaDy training tracks await external GPU capacity (configs + losses borrowable now).
 - Current best exact configs on this box: repetitive text = ngram-only 5.4-5.6 tok/s (nsnap any, flat); fresh text =
   plain exact 3.22 (fitted 800, tier on). All hashes verified bit-identical across machinery variants at fixed fit.
+
+### Pass 12 - Raw compressed slots measured +10% (fit-driven, opt-in), deterministic budget pinning confirmed, async specter deprioritized on placement-cost evidence
+- RAW SLOTS (STRATA_KLSB_EXPERT_BF16=0, expert_cache.rs:754 toggle; no rebuild): slot 5.29 MB vs decoded 6.0 MiB
+  (3x BF16 2 MiB). At margin 1024 plain: fitted 920 (4867 MB) vs decoded 800. Speed: n64 T12 pairs raw 3.92/3.96
+  vs dec 3.72/3.69 (+5-7%); n256 raw 4.13 vs dec 3.75 (+10%); T1 raw 2.00 vs dec 1.88. Hit rate 62.4%/50.4% vs
+  59.0%/46.3% (n64/n256). Deterministic in-mode (T1==T12 hash 1C3C970A x3 runs). DIVERGENCE vs decoded reference
+  (today 6AB1C3B7 n64 / BD54545A n256; profile state evolved since Pass 3): tokens 0-48 BITWISE IDENTICAL, single
+  flip at token 49 in BOTH lengths -> 1-ULP near-tie class, not systematic kernel error. Decoded@920 isolation
+  IMPOSSIBLE at margin 1024 (5520 MB pools -> runtime alloc OOM vs margin floor, exit 1; EXPERT_SLOTS hash
+  ce9e2919 identical set to raw920). VERDICT: gain is fit-driven and unreachable decoded within the envelope;
+  KEEP DECODED DEFAULT (raw fails the hash-identical gate that tier auto-on passed), raw = documented opt-in.
+  Default-flip gated on: cross-path bitwise parity test (open Pass-2 item) + nt>1 verify-path raw measurement.
+- DETERMINISTIC BUDGET PINNING CONFIRMED (zero code change): STRATA_EXPERT_MB (gpu_model.rs:2086 verbatim budget)
+  + STRATA_DRAFT_POOL_MB reserve (2114 subtraction + pool_override to draft): 3/3 chain runs fitted 300 (draft,
+  512MB raw slots) + 200 (target, EXPERT_MB=1712-512=1200MB decoded slots), hash 297472A1 stable, 2.53-2.61 tok/s.
+  RECOMMENDED for all future gated A/B: pin both budgets; still compare EXPERT_SLOTS hashes between arms (desktop
+  spikes shrink-retry via alloc_pools and can still vary fit). Note: STRATA_EXPERT_MB also pins plain/reference
+  runs (fitted deterministic) - use for H_ref anchors.
+- ASYNC SPECTER further deprioritized: place_decoded_expert (expert_cache.rs:435) = transient htod + GPU
+  reconstruct kernel (attach_klsb, klsb_decoded) on the main queue - placement is NOT pure DMA, so htod_side
+  async (machinery exists: backend.rs:493, cuda marks/waits) cannot hide the kernel-launch/reconstruct cost;
+  measured sync thrash (600 wants into 300 slots) stands. Revisit only if pools grow AND placement becomes
+  DMA-only (raw slots: htod Q4+rec/idx only - but raw pools already relieve the miss pressure).
+- Today's profile-state references (margin 1024, ctx 2048, T12, cache=0): decoded n64 6AB1C3B7 / n256 BD54545A;
+  raw n64 1C3C970A / n256 2F994FBA. Best fresh-text exact remains raw opt-in 4.13 tok/s n256, decoded default 3.75.
+- Artifacts: kilo/raw_t1, dec_t1, ab_dec1/2, ab_raw1/2, d256, r256, pin1-3, dec920 (OOM load-fail, evidence).
