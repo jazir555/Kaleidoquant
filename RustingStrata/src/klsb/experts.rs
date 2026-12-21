@@ -870,7 +870,10 @@ mod tests {
         g.klsb().unwrap().set_expert_cache(256 * 128 * 2 * 3);
         let raw = [1.0f32, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let profile = RoutingProfile::parse(&raw.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), 1, 4).unwrap();
+        let had_frac = std::env::var_os("STRATA_KLSB_PRELOAD_FRAC");
+        unsafe { std::env::set_var("STRATA_KLSB_PRELOAD_FRAC", "100") };
         let report = preload_with_profile(&m, &profile, PathBuf::new(), None).unwrap().unwrap();
+        match had_frac { Some(v) => unsafe { std::env::set_var("STRATA_KLSB_PRELOAD_FRAC", v) }, None => unsafe { std::env::remove_var("STRATA_KLSB_PRELOAD_FRAC") } }
         assert_eq!(report.experts, 1);
         assert_eq!(report.matrices, 3);
         let s = cache_stats();

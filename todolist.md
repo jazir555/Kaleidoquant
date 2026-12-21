@@ -558,3 +558,45 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
   activations on both paths at first divergence layer/token.
 - Artifacts: kilo/{cpu_ref,cpu_ref49,tier_ref49,dump_dec49,dump_raw49,v_dec1,v_dec2,v_raw1,v_raw2,flip_def,
   flip_dec,flip_chain2,ch_raw,ch_dec,ch_raw2}.json(+logs).
+
+### Pass 14 - Bit/token exactness enforced by construction: silu mirrored, canonical routed-order combine, decoded slots disabled, fit-independence proven by hash matrix
+- TOKEN-21 MECHANISM FOUND+FIXED (Pass-13 follow-up): GPU swiglu (CUDA expf) vs CPU ops::silu (libm exp)
+  diverged on 12.2% of inputs (<=4 ulp) - every GPU-hit expert activation differed from CPU-bypass. Fix:
+  bit-mirrored deterministic exp_rn in ops.rs + kernels.cu (f32 k=rint(x*log2e), f64 residual reduction,
+  degree-8 Horner with rn ops only, bit-constructed 2^k; ~2 ulp typical accuracy, 31 ulp worst at |x|~33).
+  Sweep test (262144 values in [-30,30]) now asserts 0 mismatches permanently. Reduction-tree hypothesis
+  separately exonerated: cols=2048 matvec/moe_gemv/grouped unit sections pass bitwise vs scalar reference.
+- REAL-FILE PARITY TESTS ADDED (ignored, RS_REAL_GGUF/RS_REAL_KLSB env, defaults to workspace files):
+  CPU fused AVX2 v4 dot == scalar walk (435 dots, cols 2048+512); GPU matvec_side == CPU (76); GPU grouped
+  == CPU gate2048+down512 (196); GPU grouped-from-pool == CPU (35+35) with pool slot contents byte-identical
+  to staged uploads for all 3 mats. moe_combine mailbox-rows kernel test (concurrent spin protocol) passes.
+- CANONICAL COMBINE (the mandated architecture change): hybrid decode/verify previously summed GPU-resident
+  partial + CPU-miss partial + shared (fit-dependent grouping, FMA-contracted). Now: worker writes per-miss
+  output ROWS to the mailbox (routed order, zero rows for tail-dropped picks); ONE summation in routed order
+  over every pick (residents/host-share from ye, misses from mailbox rows) with separate rn mul/add, shared
+  term last - moe_combine (decode/verify) and moe_combine_seq (prefill) both canonical. Trait gains a cap
+  param (Vulkan partials region offset; shader/SPIR-V unchanged, compat partials still written by worker).
+  BUG FOUND during bring-up: moe_route zeroes device wh for CPU picks, so miss weights must be read from
+  the mailbox weights array (offset 32 + k*gridDim.y + tk*k + j: request-sized kt, NOT capacity - first
+  attempt used capacity and read zeros; kernel printf debug confirmed w=0.0 on every miss).
+- DECODED BF16 EXPERT SLOTS DISABLED (expert_cache.rs): tensor-core GEMV reduction order differs from the
+  CPU tree and cannot be bitwise at any fit; raw compressed slots (proven bitwise) are now unconditional.
+  Fused BF16 down_combine dispatch removed (two-launch canonical path only; equivalence test passes).
+  Dense decoded path unchanged (proven bitwise). STRATA_KLSB_EXPERT_BF16 env retired with it.
+- HASH MATRIX (France prompt, FREEZE_ADAPT=1): ALL EQUAL per length -
+  n64 D0277056: fitted {0,200,720,920-derived} x prefill-frac {0,0.5,1,adaptive} x threads {1,12};
+  n256 EE327518: fitted {0,200,920}; n128 186694B9: {ngram-spec fitted720, chain 300+200, plain920+NO_BESIDE}
+  and again after the allocator change below (chain fitted 303+226). Outputs are now bitwise independent of
+  pool fit, prefill split, thread count, and speculation lane. Anchors re-baselined to these hashes.
+- ALLOCATOR TOP-UP (pool_slot_counts): per-pool floor stranded ~12% of pinned budgets (1200MB -> 1058MB used,
+  fitted 200); leftover slots now go to largest fractional remainders (chain target 200->226 slots at the same
+  1200MB, hash unchanged). Unit test added. Arena path unchanged.
+- TEST FIXES: prefill grouped-path test updated to raw-slot layout asserts (decoded-era asserts removed);
+  preload test sets STRATA_KLSB_PRELOAD_FRAC=100 (pre-existing HEAD failure: 60% cap < one expert's bytes).
+  tree/solospec tiny-cuda failures under parallel suite runs are flakes (pass solo and single-threaded:
+  gpu_model 56, klsb 55, cpu_worker 10, expert_cache 16, cpu_moe 27 all green single-threaded).
+- RESIDUALS: Vulkan combine shaders unchanged (FMA+partial semantics; Vulkan backend remains lossy-class
+  overall and no glslc/VulkanSDK exists on this box to regen SPIR-V - spirv_is_fresh unaffected). HIP shares
+  kernels.cu (canonical applies; no ROCm device here to validate runtime). STRATA_NO_BESIDE env added as a
+  beside-overlap diagnostic (default unchanged). Phase-1 Item 2 (H_ref manifest) should now be captured
+  against canonical semantics (anchors above).

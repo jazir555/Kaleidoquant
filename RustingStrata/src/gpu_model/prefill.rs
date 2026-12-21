@@ -2625,12 +2625,11 @@ mod tests {
         {
             let cache = gm.cache.as_ref().expect("KLSB MoE model has an expert cache");
             let lx = cache.layer(0).unwrap();
-            assert!(lx.mats.iter().all(|m| m.decoded_bf16() && !m.has_klsb_side() && m.klsb_source()),
-                "CUDA KLSB slots are decoded BF16 with no sidecar layout");
-            assert_eq!(cache.side_addrs(lx), [(0, 0, 0); 3], "decoded slots carry no record/index buffers");
-            let expected = lx.mats.iter().map(|m| m.bf16_off + m.bf16_bytes).max().unwrap().next_multiple_of(16);
+            assert!(lx.mats.iter().all(|m| !m.decoded_bf16() && m.has_klsb_side() && m.klsb_source()),
+                "CUDA KLSB slots are raw compressed with sidecar layout");
             let slot_bytes = cache.mat_addrs(lx)[0].1;
-            assert_eq!(slot_bytes, expected, "slot stride is exactly the three BF16 matrices");
+            assert!(cache.side_addrs(lx).iter().all(|&(r, i, s)| r != 0 && i != 0 && s == slot_bytes),
+                "raw slots carry record/index buffers at the slot stride");
             assert_eq!(cache.slot_bytes_total(), cache.slots() * slot_bytes, "capacity accounting matches slots");
         }
         gm.short = 1;
