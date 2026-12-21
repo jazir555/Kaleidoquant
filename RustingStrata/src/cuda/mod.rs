@@ -1395,10 +1395,20 @@ impl Gpu {
         match self.alloc(bytes) {
             Ok(b) => Ok(b),
             Err(e) => {
-                static WARN: std::sync::Once = std::sync::Once::new();
-                WARN.call_once(|| crate::say!("klsb: dense sidecar buffer did not fit in VRAM ({e:#}); using mapped host memory"));
-                crate::backend::klsb_gpu_prof::add_mapped_fallback(bytes);
-                Backend::alloc_host(self, bytes.max(1))
+                // The margin floor refused. The mapped-host fallback needs UVA (the device address must equal
+                // the host one), which WDDM does not provide, so it hard-fails the load. Allocate on the device
+                // without the floor instead: these are bounded dense-sidecar buffers taken during the load,
+                // before the expert pools fit against the remaining free memory, so the margin still holds in
+                // total (the pools simply fit fewer slots).
+                match self.stream.alloc_zeros::<u8>(bytes.max(1)) {
+                    Ok(s) => Ok(Buf::new(self.ptr(&s), s.len(), s)),
+                    Err(_) => {
+                        static WARN: std::sync::Once = std::sync::Once::new();
+                        WARN.call_once(|| crate::say!("klsb: dense sidecar buffer did not fit in VRAM ({e:#}); using mapped host memory"));
+                        crate::backend::klsb_gpu_prof::add_mapped_fallback(bytes);
+                        Backend::alloc_host(self, bytes.max(1))
+                    }
+                }
             }
         }
     }

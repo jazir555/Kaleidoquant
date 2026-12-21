@@ -54,7 +54,7 @@ pub(crate) fn init(m: &Model) {
         let _ = TIER.set(None);
         return;
     }
-    let path = if mode.is_empty() {
+    let path = if mode.is_empty() || mode == "1" {
         let mut p = ks.file_path().as_os_str().to_owned();
         p.push(".packedtier");
         PathBuf::from(p)
@@ -123,6 +123,17 @@ impl PackedTier {
                 return None;
             }
             entries.insert((entry_index, elem_base), (off, len_elems, rows, cols));
+        }
+        // Sequential read-ahead at open (load time, before token 0): faulting every page in order streams the file
+        // at disk speed instead of stalling decode on random 4 KiB faults. Opt-in (`STRATA_PACKED_TIER_PREWARM=1`):
+        // on RAM-tight boxes the multi-GB read-ahead evicts the sidecar's hot pages and costs more than it saves.
+        if std::env::var_os("STRATA_PACKED_TIER_PREWARM").is_some_and(|v| v != "0") {
+            let mut sink = 0u8;
+            for i in (0..map.len()).step_by(4096) {
+                sink = sink.wrapping_add(map[i]);
+            }
+            std::hint::black_box(sink);
+            eprintln!("packed tier: pre-warmed {} MiB sequentially at open", map.len() >> 20);
         }
         // SAFETY: the map is read-only and leaked for the process lifetime, so the u16 view outlives it.
         let map: &'static Mmap = Box::leak(Box::new(map));

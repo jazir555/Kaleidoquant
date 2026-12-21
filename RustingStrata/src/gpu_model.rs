@@ -94,6 +94,13 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// run keeps the legacy pend catch-up instead of the KV copy.
 static REANCHOR_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    /// Specter-lite prefetch accumulator (`STRATA_PREFETCH=1`): the external draft's per-layer expert counts for
+    /// the current draft phase, harvested into the target cache's heat by `ext_draft_spec_step` before the verify.
+    /// Empty = off. Decode is single-threaded, so a thread-local needs no plumbing through `GpuModel`.
+    static PF_COUNTS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
@@ -1434,10 +1441,13 @@ impl<'a> GpuModel<'a> {
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
+        // `STRATA_SNAP_MAX` bounds the snapshot depth (and with it, on DeltaNet models, the speculative burst cap
+        // and the per-layer snapshot buffers): lowering it trades burst width for expert-pool slots.
+        let snap_cap = std::env::var("STRATA_SNAP_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(SNAP_MAX).clamp(1, SNAP_MAX);
         let nsnap = if k > 0 {
-            k.min(SNAP_MAX)
+            k.min(snap_cap)
         } else if snap {
-            SNAP_MAX.min(gpu.verify_rows() - 1)
+            snap_cap.min(gpu.verify_rows() - 1)
         } else {
             0
         };
@@ -4212,8 +4222,8 @@ impl<'a> GpuModel<'a> {
         self.after_forward(nt)?;
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
             let t4 = std::time::Instant::now();
-            crate::say!("greedy_prof pos={}: embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
-                self.pos, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
+            crate::say!("greedy_prof pos={} nt={}: embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
+                self.pos, nt, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
         }
         Ok((n, am[n]))
     }
@@ -5940,6 +5950,15 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
+        // Specter-lite prefetch (`STRATA_PREFETCH=1`): size the draft-phase routing accumulator; the draft's
+        // `after_experts` fills it during the chain below and it is harvested into the target cache's heat
+        // right before the verify.
+        if std::env::var_os("STRATA_PREFETCH").is_some_and(|v| v != "0") {
+            PF_COUNTS.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.is_empty() { c.resize(self.m.cfg.n_layer * self.m.cfg.n_expert, 0); }
+            });
+        }
         let mut toks = Vec::with_capacity(k_eff + 1);
         toks.push(t);
         let mut q_dists = Vec::new();
@@ -5987,6 +6006,32 @@ impl<'a> GpuModel<'a> {
                     let (di, qi) = smp.draft_dist(&l)?;
                     toks.push(di);
                     q_dists.push(qi);
+                }
+            }
+        }
+        // Specter-lite harvest: inject the draft phase's routing counts into the target cache's heat (by
+        // occurrence, capped), so placement swaps in this burst's predicted experts ahead of the verify.
+        if std::env::var_os("STRATA_PREFETCH").is_some_and(|v| v != "0") {
+            let counts = PF_COUNTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            if !counts.is_empty() {
+                if let Some(cache) = self.cache.as_mut() {
+                    let n = self.m.cfg.n_expert;
+                    for il in 0..self.m.cfg.n_layer {
+                        let mut ids: Vec<i32> = Vec::new();
+                        for e in 0..n {
+                            let ct = counts.get(il * n + e).copied().unwrap_or(0).min(64);
+                            for _ in 0..ct {
+                                ids.push(e as i32);
+                            }
+                        }
+                        if !ids.is_empty() {
+                            cache.record(il, &ids);
+                        }
+                    }
+                    // NOTE: directed synchronous placement here (`prefetch_experts`, top-16/layer) measured
+                    // 2.3x SLOWER (640 serial 6 MB copies before the verify) — specter's win needs async copies
+                    // beside the draft compute on a side stream, which this is not. Heat injection only: the
+                    // fresher counts steer the regular adapt swaps and the cold-range read-ahead.
                 }
             }
         }
@@ -6602,6 +6647,23 @@ impl<'a> GpuModel<'a> {
                     (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || dense.is_some() { 0 } else { p("hq") }, res)?,
                     (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &ha, pre)?,
                     _ => unreachable!(),
+                }
+            }
+            // Probe capture (`STRATA_TAP_DUMP=<path>`): dump this layer's attention-input rows ("h", the
+            // post-hyper-connection vector) for offline drafter probes (DLite's `attn_hyper_connection` tap).
+            // Record: [layer u32][pos u32][nt u32][nt*ne f32]. Only the tapped layers; probe-only cost.
+            {
+                static TAP: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+                let on = TAP.get_or_init(|| std::env::var_os("STRATA_TAP_DUMP").and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new));
+                if on.is_some() && [0usize, 1, 5, 9, 13, 17, 22, 26, 30, 34, 38, 39].contains(&il) {
+                    let rows = g.get::<f32>(&self.bufs["h"], 0, nt * ne)?;
+                    let mut rec = Vec::with_capacity(12 + rows.len() * 4);
+                    rec.extend_from_slice(&(il as u32).to_le_bytes());
+                    rec.extend_from_slice(&(self.pos as u32).to_le_bytes());
+                    rec.extend_from_slice(&(nt as u32).to_le_bytes());
+                    for v in &rows { rec.extend_from_slice(&v.to_le_bytes()); }
+                    use std::io::Write;
+                    let _ = on.as_ref().unwrap().lock().unwrap().write_all(&rec);
                 }
             }
             rot_h()?;
@@ -7408,6 +7470,38 @@ impl<'a> GpuModel<'a> {
                 if fast { self.hits += k * nt; continue; }
                 let r = w.routing(il);
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
+                // Specter-lite prefetch accumulator (`STRATA_PREFETCH=1`): the external draft's routing counts
+                // here are harvested by `ext_draft_spec_step` into the target cache's heat before the verify, so
+                // the existing adapt/placement swaps in the experts this burst is about to route to (measured
+                // draft->target recall 69% vs 42% temporal baseline). Thread-local: decode is single-threaded.
+                if self.graph_tag != 0 {
+                    PF_COUNTS.with(|c| {
+                        let mut c = c.borrow_mut();
+                        if !c.is_empty() {
+                            let n = self.m.cfg.n_expert;
+                            for x in &r {
+                                if x.0 >= 0 { c[il * n + x.0 as usize] += 1; }
+                            }
+                        }
+                    });
+                }
+                // Routing-recall probe (`STRATA_ROUTE_DUMP=<path>`): record this forward's per-layer expert ids
+                // (role: 1 = external draft, 0 = target) for offline prefetch-recall analysis. pos already
+                // advanced in `after_forward`, so the forward's first row is `pos - nt`.
+                {
+                    static RDUMP: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+                    let on = RDUMP.get_or_init(|| std::env::var_os("STRATA_ROUTE_DUMP").and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new));
+                    if let Some(f) = on {
+                        let mut rec = Vec::with_capacity(13 + r.len() * 4);
+                        rec.push(u8::from(self.graph_tag != 0));
+                        rec.extend_from_slice(&il.to_le_bytes());
+                        rec.extend_from_slice(&((self.pos - nt) as u32).to_le_bytes());
+                        rec.extend_from_slice(&(nt as u32).to_le_bytes());
+                        for x in &r { rec.extend_from_slice(&x.0.to_le_bytes()); }
+                        use std::io::Write;
+                        let _ = f.lock().unwrap().write_all(&rec);
+                    }
+                }
                 let (hits, misses) = tally(&r);
                 self.hits += hits;
                 self.misses += misses;

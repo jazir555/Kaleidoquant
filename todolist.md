@@ -423,3 +423,81 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
   fitted >= ~800 with --mtp 8/16 (fitted 480 at nsnap 0 loads fine). Reserve the nsnap-dependent sidecar size in the
   pool budget (lazy_scratch or load_part) before fitting.
 - Artifacts: kilo/eb1-5, rp_plain/chain/ext, hy0/hy3/hy3b, m16_*, p16*, p8b (.json + logs); ng1 (plain baseline).
+
+### Pass 9 - 10-project survey synthesis (agents + verification) + preseeding analysis + Gate 0/1 measurements
+- Ran 10 parallel investigation agents (reports in SpecDecoding Projects/_reports/*.md, 16-30 KB each); spot-verified the
+  load-bearing claims directly: DLite and DSpine2 Qwen4-35B-A3B checkpoints EXIST on HF (SJTU-DAI-Sys/Qwen4-35B-A3B-DLite
+  550M BF16 ~1.1 GB; tencent/Qwen4-35B-A3B-DSpine2-b8 ~1.45 GB); AngelSpec ships shape-matched 35B-A3B MTP/DFlash configs
+  (2048/248320/256exp) but NO weights (training needs 8 GPUs or offline >=2). Verdicts: DLite/DSpine/SpecPilot/specter =
+  adopt-after-gates; AngelSpec = adopt after rented training capacity; ReaDy = after a Qwen4 DSpark exists (+6% reader);
+  SpecOPD = skip-as-shipped (finisher recipe, no code); D3D = skip (2-GPU; steal CPU packed-ngram precompute);
+  BlockPilot = skip (pilot = train-set memorization, 32/32 oracle on its own training file); wavefront = skip (looped-only).
+- GATE 0 SOLVED (preseeding hypothesis verified): enabling ANY speculation sets STRATA_SPEC_SNAP=1 (main.rs:2236-2240)
+  -> nsnap=16 -> per-Delta-layer snap buffers (~64 MB per unit depth; buf2 = nsnap*d_inner*d_state) == the 1,021 MB /
+  160-slot delta (800->640 fitted at margin 1024, deterministic both directions, re-verified interleaved). The ngram
+  index itself is pure CPU (16 MB Vec). --no-spec removes the env var (why forced STRATA_SPEC_SNAP=1 had no effect).
+  On delta models nsnap = burst cap = snap cost (one knob, three roles).
+- NEW KNOB: STRATA_SNAP_MAX (1..16, gpu_model.rs load) caps snap depth/burst width; all rollback logic reads self.nsnap
+  so it is safe. Measured (repetitive prompt, ngram-only, margin 1024, prof on): nsnap16 fitted 640 / nsnap8 720 /
+  nsnap4 760; tok/s 5.42-5.43 / 5.54 / 5.50-5.57 - flat. Default recommendation: leave 16 for now (flat), revisit if
+  pools bind on fresh text.
+- GATE 1 ANSWER (verify scaling): T_verify(B) ~= 115ms + 114ms*B at fitted ~640-760 (nt1 228ms, nt5 2.95x, nt9 5.2x,
+  nt17 9x). Batched verify amortizes only ~50% here (expert-union streaming). Consequence: a block-8 parallel drafter
+  (DLite/DSpine2/ReaDy-class) needs tau>=5.2 to beat plain exact on fresh text, tau>=6.6 to beat repetitive ngram
+  (5.5 tok/s). DLite published tau 3.64-6.48 (H800/BF16/Qwen3) straddles the line -> probe threshold is tau>=5 on OUR
+  tapped features, not 2.5. All hashes bit-identical (064AFFE6 repetitive; 297472A1 fresh at fitted 640).
+- PRESEEDING (user analysis, verified): (1) ngram static cache exists (lookup_cache_static + llama.cpp-format loader) ->
+  prompt/repo preseeding = wiring, CPU-only, cheap. (2) B1 packed-tier sequential pre-warm at load = cheap, unimplemented.
+  (3) Prompt-cache persistence already exists (prefill_cached/load_prompt_cache) - verify coverage, enable. (4) Prefill-
+  conditioned draft-pool preseeding (frozen at token 0) = medium, after A0/A1.
+- PROFILES: greedy_prof now prints nt (verify width) - STRATA_VK_PROF=1.
+
+### Pass 10 - DLite probe verdict (tap correct, tau below bar) + specter trace primed
+- DLite probe COMPLETE (infra reusable): Rust tap capture (STRATA_TAP_DUMP, bufs["h"] post-hc_read at 12 tap layers;
+  needs STRATA_NO_GRAPH=1 - host reads break CUDA graph capture) + Python harness (dlite_venv, torch CPU, ref GGUF
+  dequant via gguf-py's dequantize - hand-rolled Q4_0 unpack was WRONG vs gguf-py layout, corr 0.09).
+  Checkpoint SJTU-DAI-Sys/Qwen4-35B-A3B-DLite loads clean (missing=0) under BOTH repo and checkpoint packages.
+  RESULT: first-token exact 75.0% (France) / 68.8% (photosynthesis); single-block tokens/verify 3.06 / 3.04;
+  rollout 3.50 / 3.43 -> est 3.18-3.25 tok/s fresh vs plain exact 3.22. VERDICT: tap contract verified correct,
+  tau BELOW the >=5.2 win bar (break-even ~=3.48 at T_verify(8)~1.03s). DO NOT PORT. Revisit only if verify gets
+  cheaper (e.g. bigger pools) or a stronger checkpoint appears.
+- Preseeding shipped: (a) B1 packed-tier sequential pre-warm at open (opt-in STRATA_PACKED_TIER_PREWARM=1; default OFF -
+  measured: tier auto-on +8% steady-state (3.25 vs 3.01 interleaved clean A/B) but the 9.7GB prewarm evicts sidecar
+  pages; (b) tier init: STRATA_PACKED_TIER=1 now means derived path (was literal file "1"); unset = auto-on by file
+  existence (all Pass 7-9 baselines were tier-on). (c) ngram static preseed verified: --spec-type ngram-cache
+  --lookup-cache-static <text> -> 97.1% acceptance repetitive (67/69); prompt seeding via ng.begin() already existed.
+- BUG FIXED (blocks runs): klsb_alloc fallback. On WDDM the mapped-host fallback can never pass its UVA check, so a
+  margin-floor refusal hard-failed the load (bt_paris, p16/p8) instead of degrading. Fix: unchecked device alloc
+  for bounded dense-sidecar buffers (pool budget from free1 absorbs them); UVA errors now classified vram_short
+  for the load retry loop. Verified: bt_paris2 loads.
+- Remaining queue by value: specter routing-recall trace (prefetch attacks the 78-80% CPU-expert time; gates the
+  whole prefetch family) -> prefetch impl if recall viable. DSpine2 probe DEFERRED (Triton/SGLang-bound; DLite tau
+  lesson says block-8 needs tau>=5.2 - DSpine2 accept-length claims unverified on CPU-streamed verify). TLV/Jacobi-
+  miss DEPRIORITIZED (Gate 1 math: batched draft passes cost ~verify; chain steps are cheaper). D3D packed-ngram
+  precompute SKIPPED (ngram draft is ~0.1ms - nothing to hide).
+
+### Pass 11 - Full program executed: preseeding shipped, DLite probed+rejected on economics, specter trace -> directed placement measured harmful, heat injection kept
+- SHIPPED: (1) B1 packed-tier sequential pre-warm at open (STRATA_PACKED_TIER_PREWARM=1, opt-in: default-off after
+  finding the 9.7GB read evicts sidecar pages on this RAM-tight box; tier auto-on stays, measured +8% steady-state
+  3.25 vs 3.01 interleaved clean A/B at fitted 800, hash-identical). Tier init: STRATA_PACKED_TIER=1 now = derived
+  path (was literal file "1"). (2) ngram preseeding verified complete (static-cache loader accepts text corpora;
+  ng.begin() seeds prompt at prefill; --spec-type ngram-cache --lookup-cache-static measured 97.1% repetitive).
+  (3) UVA load bug fixed (klsb_alloc unchecked device fallback + vram_short classification) - bt_paris class of
+  failures gone. (4) Routing trace + tap capture hooks (STRATA_ROUTE_DUMP / STRATA_TAP_DUMP, probe-only).
+- DLITE PROBE VERDICT (decision-grade, two prompts): tap contract CORRECT (bufs["h"] == HF attn_hyper_connection
+  output[0]; 69-75% first-token exact through the real checkpoint). Rollout tokens/verify 3.43-3.50 -> est
+  3.18-3.25 tok/s vs plain exact 3.22: PARITY, below the tau>=5.2 win bar from Gate 1. NOT PORTED. Infra retained
+  (dlite_venv + probe_dlite.py) for re-probing if a stronger checkpoint appears. Lesson logged: hand-rolled Q4_0
+  unpack was wrong vs gguf-py layout (corr 0.09) - use gguf.quants.dequantize for probes.
+- SPECTER TRACE: draft-phase routing predicts 69.2% of verify expert needs (top-16: 64.0%) vs 41.6% temporal
+  baseline (2800 records, chain config). DIRECTED synchronous placement measured 2.3x SLOWER (1.20 vs 2.84 tok/s:
+  ~640 serial 6MB copies/burst before verify) - reverted. SHIPPED instead: heat injection (draft-phase counts ->
+  target cache.record before verify, STRATA_PREFETCH=1 opt-in): within-noise neutral under freeze (2.91 vs 2.77
+  pair, hash/acceptance/hit-rate identical), feeds adapt + cold-range read-ahead when unfrozen. True specter
+  (async side-stream copies DURING draft compute) remains future work.
+- DISPOSITIONED without implementation (evidence-based): DSpine2 probe/test - Triton/SGLang-bound port (~7k lines)
+  against Gate-1 economics (block-8 needs tau>=5.2; DLite's trained block-8 got 3.4); TLV - batched Q-passes cost
+  ~verify here, chain steps cheaper; D3D packed precompute - ngram draft is ~0.1ms, nothing to hide. AngelSpec/
+  SpecOPD/ReaDy training tracks await external GPU capacity (configs + losses borrowable now).
+- Current best exact configs on this box: repetitive text = ngram-only 5.4-5.6 tok/s (nsnap any, flat); fresh text =
+  plain exact 3.22 (fitted 800, tier on). All hashes verified bit-identical across machinery variants at fixed fit.

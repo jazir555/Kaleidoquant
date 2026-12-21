@@ -3147,7 +3147,7 @@ fn seed(s: Option<u64>) -> u64 {
 /// that the loaded model leaves the margin free.
 fn vram_short(e: &anyhow::Error) -> bool {
     let s = format!("{e:#}").to_lowercase();
-    ["out_of_memory", "out of memory", "outofmemory", "out_of_device_memory", "of vram free, under the"].iter().any(|k| s.contains(k))
+    ["out_of_memory", "out of memory", "outofmemory", "out_of_device_memory", "of vram free, under the", "no uva", "mapped host memory"].iter().any(|k| s.contains(k))
 }
 const LOAD_HINT: &str = "loading the model onto the GPU failed (if VRAM ran out: lower --ctx, add --kv q8, or close programs using VRAM)";
 
