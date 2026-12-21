@@ -515,6 +515,45 @@ fn rate(bytes: u64, secs: f64) -> f64 { bytes as f64 / secs.max(1e-6) / 1e9 }
 /// Slots for `frac` of a pool's `k` experts, at least `min` and at most `k`.
 fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as usize).max(min).min(k) }
 
+/// Slot counts per pool for `frac` of the total expert bytes: floor per pool, then the leftover whole
+/// slots go to the pools with the largest fractional remainders (a plain per-pool floor strands up to one
+/// slot per pool — at small pinned budgets that was ~12% of the expert pool).
+fn pool_slot_counts(specs: &[(usize, usize)], frac: f64, min: usize) -> Vec<usize> {
+    let mut slots: Vec<usize> = specs.iter().map(|&(_, k)| pool_slots(frac, k, min)).collect();
+    let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+    let spent: usize = slots.iter().zip(specs).map(|(s, (b, _))| s * b).sum();
+    let mut left = (frac * total as f64) as usize;
+    if spent >= left { return slots; }
+    left -= spent;
+    let mut order: Vec<usize> = (0..specs.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ra = frac * specs[a].1 as f64 - (frac * specs[a].1 as f64).floor();
+        let rb = frac * specs[b].1 as f64 - (frac * specs[b].1 as f64).floor();
+        rb.total_cmp(&ra)
+    });
+    for &i in &order {
+        let (b, k) = specs[i];
+        if slots[i] < k && left >= b {
+            slots[i] += 1;
+            left -= b;
+        }
+    }
+    slots
+}
+
+#[test]
+fn pool_slot_counts_distribute_leftover_by_remainder() {
+    // 4 pools of 256 experts x 1000 B slots; frac 0.1 -> 25.6/pool: floor 25 each (100000 B spent of
+    // 102400 B), leftover 2400 B buys two more slots for the first pools in remainder order.
+    let specs = vec![(1000usize, 256usize); 4];
+    assert_eq!(pool_slot_counts(&specs, 0.1, 0), vec![26, 26, 25, 25]);
+    // A min above the frac share spends past the budget: nothing more is distributed.
+    assert_eq!(pool_slot_counts(&specs, 0.1, 30), vec![30, 30, 30, 30]);
+    // Full and empty extremes.
+    assert_eq!(pool_slot_counts(&specs, 1.0, 0), vec![256, 256, 256, 256]);
+    assert_eq!(pool_slot_counts(&specs, 0.0, 0), vec![0, 0, 0, 0]);
+}
+
 /// Pools for `frac` of each spec's experts, at least `min` slots each. The budget comes from the driver's free-memory
 /// estimate, which can be more than it will allocate (AMD's Windows driver), and the backend refuses a pool that would
 /// cut into `margin`, the `--vram-margin`. A failed attempt drops its pools (each `Pool` owns its buffer), which frees
@@ -527,8 +566,8 @@ fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as 
 fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
     loop {
-        let r = specs.iter().map(|&(slot_bytes, k)| {
-            let slots = pool_slots(frac, k, min);
+        let counts = pool_slot_counts(specs, frac, min);
+        let r = specs.iter().zip(&counts).map(|(&(slot_bytes, _), &slots)| {
             Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
         }).collect::<anyhow::Result<Vec<_>>>();
         match r {
