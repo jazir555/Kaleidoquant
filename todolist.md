@@ -600,3 +600,5 @@ cache | moe_ms | fill-Sigma | evictions | busy   | wait | gen tok/s
   kernels.cu (canonical applies; no ROCm device here to validate runtime). STRATA_NO_BESIDE env added as a
   beside-overlap diagnostic (default unchanged). Phase-1 Item 2 (H_ref manifest) should now be captured
   against canonical semantics (anchors above).
+
+- Full contract, test inventory, and hash anchors: RustingStrata/docs/EXACTNESS.md
