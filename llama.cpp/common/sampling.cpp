@@ -764,15 +764,35 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         const auto & q     = draft_q[i];
 
         const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+        // Only run grammar rejection across the few non-zero top_k/top_p candidates (~40) instead of all 248,320 vocab logits!
+        std::vector<size_t> active_k;
         if (masked) {
-            cand.assign(cur_p->data, cur_p->data + cur_p->size);
-            llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
-            llama_sampler_apply(gsmpl->grmr, &arr);
+            cand.clear();
+            active_k.clear();
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                if (cur_p->data[k].p > 0.0f) {
+                    active_k.push_back(k);
+                    cand.push_back(cur_p->data[k]);
+                }
+            }
+            if (!cand.empty()) {
+                llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
+                llama_sampler_apply(gsmpl->grmr, &arr);
+            }
         }
 
         // a candidate the grammar rejects carries no probability, whatever the target thinks
+        std::vector<uint8_t> allowed;
+        if (masked) {
+            allowed.assign(cur_p->size, 0);
+            for (size_t j = 0; j < active_k.size(); ++j) {
+                if (cand[j].logit != -INFINITY) {
+                    allowed[active_k[j]] = 1;
+                }
+            }
+        }
         auto p_raw = [&](size_t k) {
-            return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
+            return (masked && !allowed[k]) ? 0.0f : cur_p->data[k].p;
         };
 
         // masking drops probability mass, so rescale what is left or the residual is over-weighted
