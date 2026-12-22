@@ -21,6 +21,11 @@ pub fn packed_init(m: &crate::model::Model) {
     packed::init(m)
 }
 
+/// Whether `packed_init` activated a packed tier for this process.
+pub fn packed_active() -> bool {
+    packed::active()
+}
+
 /// End-of-run packed-tier summary; silent when the tier is off or served nothing.
 pub fn packed_report() {
     packed::report()

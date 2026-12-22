@@ -90,6 +90,11 @@ fn tier() -> Option<&'static PackedTier> {
     TIER.get().and_then(|t| *t)
 }
 
+/// Whether `init` activated a packed tier (PKT1 raw or PKT2 entropy) for this process.
+pub(crate) fn active() -> bool {
+    tier().is_some()
+}
+
 impl PackedTier {
     fn open(path: &Path, m: &Model) -> Option<&'static PackedTier> {
         let Ok(file) = std::fs::File::open(path) else { return None };

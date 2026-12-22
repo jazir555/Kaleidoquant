@@ -9,6 +9,8 @@ Targets (unverified hypotheses): 8–12 tok/s, 18 tok/s stretch.
 
 ## Phase 1 — EXECUTE NOW (stop for reviewer sign-off after Items 1–6)
 
+**Status 2026-12-22: CLOSED / SUPERSEDED.** Coverage moved to `RustingStrata/docs/H_REF_MANIFEST.md` (Item 2 token parity), `RustingStrata/docs/EXACTNESS.md` (format bytes, anchors, test inventory), and Passes 1–17 diagnostics in this file (see Pass 16 addendum §J, Pass 17). Open boxes below are historical diagnostics, not remaining work; nothing here blocks Tier-2 builds.
+
 ### Item 1 — Tensor-Level Physical Residency & Ownership Ledger (exact bytes)
 - [ ] Inventory every tensor/expert group: dense, attention, router, embeddings, PLE, top-880 BF16 experts, RAM experts, SSD tail, KV cache, activations/scratch, CUDA context/runtime overhead.
 - [ ] For each: physical location, representation, **exact integer byte size**, plus `cudaMemGetInfo` total/free bytes.
@@ -35,7 +37,7 @@ Targets (unverified hypotheses): 8–12 tok/s, 18 tok/s stretch.
 - [ ] Output a provisional safe RAM pool cap in exact bytes (revalidate after each phase altering peak memory).
 
 ### Item 5 — Close Out `ngram-mod` Confound + Quick `Q4→exact` Agreement Sample
-- [ ] Check whether `ngram-mod` consumed the 160 missing GPU slots (~960 MiB VRAM) or if it was transient VRAM jitter (re-run once at matched GPU slot count if jitter).
+- [x] Check whether `ngram-mod` consumed the 160 missing GPU slots (~960 MiB VRAM) or if it was transient VRAM jitter (re-run once at matched GPU slot count if jitter). — CLOSED Pass 9 / re-confirmed Pass 16: deterministic snap-buffer tax (1,021 MB), not jitter; see Pass 16 addendum §J.
 - [ ] Optionally log a quick read-only `Q4-only` vs `RS-KLSB` greedy token-agreement check on fixed prompts for ballpark `Q4→exact` acceptance.
 
 ### Item 6 — Exact Format Byte Audit (`Q4_0`, `engram.v4.klsb`, `BF16`)
@@ -43,7 +45,7 @@ Targets (unverified hypotheses): 8–12 tok/s, 18 tok/s stretch.
 - [ ] Note how the `q12h` repo patches relate to `engram.v4.klsb` (confirmed no `q12h` model file on disk).
 
 ### Phase 1 Exit
-- [ ] Report Items 1–6 and **STOP for reviewer sign-off**. No Phase 2+ code changes.
+- [x] Report Items 1–6 and **STOP for reviewer sign-off**. No Phase 2+ code changes. — Closed by supersession 2026-12-22 (status banner above; Passes 6–17 long since overtook the gate).
 
 ---
 
@@ -626,3 +628,79 @@ Reviewer-directed measurement-only pass (items 1–4) on the Pass-15 binary, whi
 2. **Gate 1 re-measured** (greedy_prof totals, cat text where drafts engage; fresh prose proposes no ngram drafts even at n-min 0/match 4): T_verify mean/median ms — nt1 342/342 (n=112), nt2 434/406 (n=44, SNAP_MAX=1), nt4 755/725 (n=25, SNAP_MAX=3), nt8 1136/1077 (n=14, SNAP_MAX=7), nt13 1382/1283 (n=9), nt17 1794/1537 (n=24). Slope ≈75–90 ms/row (vs Pass 9's 114), intercept higher (342 vs 228 ms, machine-load dependent). Ratio T(8)/T(1) ≈ 3.2–3.4 (vs Pass 9's ~4.5). **DLite break-even (τ+1 ≈ 4.45 at τ=3.43–3.50) now clears on these numbers** — Pass 10's do-not-port verdict flips to re-probe: fresh-text slope is unmeasured directly (no drafter proposes bursts on fresh prose today), and the ~0.55–1.1 GiB draft residency handicap is unmeasured; the retained `dlite_venv` tap probe re-run decides both. `--spec-draft-n-max` does not cap the ngram burst (burst cap is nsnap/SNAP_MAX).
 3. **SNAP_MAX on fresh text**: 4/8/16 all fitted 946, tokens == plain — with lazy allocation SNAP_MAX no longer trades against slots at load; on fresh prose it is a no-op (no drafts engage). On cat text SNAP_MAX hot-swaps burst depth (1→3.84, 3→4.11, 7→5.15, 16→4.80–5.17 tok/s; depth ≥7 saturates). **H_ref manifest locked**: `RustingStrata/docs/H_REF_MANIFEST.md` (prose `867984f189a4617c` n64 / `e63ed8f8133d3fe3` n128, code `b7949ef3021a48c0`, math `27f2855e8afdb297`; h16 = SHA-256(u32-LE continuation)[:16] — legacy 8-hex formula not recoverable from stored JSONs by common candidates, documented there). Phase-1 Item 2 closed.
 4. **Scoping (no code)**: (a) **GPU PKT2 pool slots** — ent blob/expert ≈4.39 MB avg vs current 5.29 MB slot, but fixed-stride slots must cover the max blob (≈4.8 MB) → fit ~946→~1040 (+10%), ≈+2–3% tok/s (miss picks/token 291→283). Effort: high (new in-register ent-decode GEMV/grouped kernels, slot-layout rework, prefill fallback, full-tier build). **Defer.** (b) **Step B2 NO_BUFFERING cold-tail** — tier reads are mmap page faults (`packed.rs` memmap2; fills 28% of wall). A sector-aligned pread reader behind the existing `tier_row` Cow seam is moderate effort; payoff bounded by fill share minus the 30% PKT2 byte cut, est. +5–15% tok/s steady-state plus RAM-floor relief (bypass reads stop evicting hot pages). **B2 > GPU slots; both dwarfed by a DLite re-probe.**
+
+## Pass 16 addendum — documentation audit (2026-12-22)
+
+Audit of this file against session work (Passes 14–16, Pulsar paper analysis, reviewer Tier 1–3 roadmap). The Pass 16 section above is the summary; this addendum records the raw numbers, identities, and residuals it omits. Nothing below changes any Pass 1–16 verdict.
+
+### A. Build / run identity (Pass 16)
+- Binary: `RustingStrata\target\release\rustingstrata.exe`, 36,750,336 bytes, built 12/21/2026 5:13:33 PM (lazy-snap fix; supersedes a 36,743,680-byte intermediate). Box RAM 31.8 GiB total vs 61.9 GiB sidecar.
+- Routing profile had been rewritten 12/21 16:16, invalidating the 12/19 PKT1 tier (`packed tier: ... was built for a different routing profile, ignoring`; fitted fell to 548 on auto-ngram runs). PKT1 rebuilt via `build-packed-tier` defaults: skip 880, 1,620 experts, 4,860 matrices, 9.49 GiB (ranks 880..2500). Fitted-slot hash changed **3478a43f1f8be2f8 → 450a0ae4126cd2b8** (still 946 slots at margin 1024) — always compare slot hashes between arms.
+- Defaults discovered: KLSB exact mode auto-enables ngram-mod (log line) unless `--no-spec` / `STRATA_NO_SPEC=1`; `STRATA_SPEC_ADAPT` defaults on (`=0` disables). Prior "plain" runs used `--no-spec` as a baseline methodology, not a speculation disablement.
+- Machine-load caveat: Pass-16 afternoon absolute tok/s ran low (fresh plain 2.11–2.83 vs reviewer-cited 5.2–6.5 same-config class). Token hashes/equality are comparable across sessions; tok/s only within-session/interleaved.
+
+### B. Lazy-snap fix internals (`gpu_model.rs`)
+- New `GpuModel` state: `snap_wanted`, `snap_failed`, `snap_fixed_bytes`, `snap_per_state_bytes`; `snap_cap()` getter; `ensure_snap()` infallible. Funding: reserve = `(vram_margin/2).max(256 MiB)`; depth = min(wanted, affordable from `mem_info` free − reserve); deficit funded by `ExpertCache::resize` eviction + `graph_clear` + `sync_freed`; allocate per half-depth on failure; total failure sets `snap_failed` → plain-step fallback with log `speculate: snapshot buffers unavailable; drafting disabled (plain steps)`; partial fit logs `speculate: snapshot buffers fitted at depth {d} of {wanted} on first draft`. Never aborts a run.
+- Eager vs lazy: `load_part`/`load_part_snap` gained `snap_eager: bool` — eager at multi-part sites (`load_split_from` start>0, parts loop) and `gpu_model/rpc.rs`; lazy in `load()`, `load_slots()`, nested draft-model loads. Part merge propagates min `snap_wanted`.
+- Lanes truncating to `snap_cap()` after `ensure_snap`: `ngram_spec_step`, hybrid (strong/ext/mtp-mixed extract 1+nsnap tokens), `spec_step` MTP `k_eff`, `ext_draft_spec_step`, `dflash_spec_step`, linear lane (gpu_model.rs:5950).
+- Compile bugs fixed en route: `&*self.gpu` deref (Box<dyn Backend>), `ssm_conv.saturating_sub(1)` at both sizing sites (test fixtures `ssm_conv=0` panicked at gpu_model.rs:2149; 5 prefill tests).
+- Verification (fixed binary): fresh spec-on fitted 946, no `speculate:` line (zero drafts in 128 tok), 2.36 tok/s, tokens == plain; cat ngram-mod 946→794 hash **e38bac0be0d283bc**, depth 15/16, 4.91 tok/s, hit 38.6% (36,366 misses), tokens == pre-fix cat; plain sanity 946, 2.11 tok/s, tokens == plain. Superseded v1 (slots-first, no eviction): fresh OK but cat depth 3/16 at 4.10 tok/s.
+- **User question resolved ("does `--no-spec` defeat latent speculation?"):** No — speculation works where drafts exist (cat: 4.80–5.17 tok/s speculative vs ~3.05 tok/s plain-step phases; Pass 15 repetitive 9.49 tok/s). The real defect was the load-time snap tax above; `--no-spec` merely sidestepped it by requesting zero snap depth.
+
+### C. Profile raw numbers (Pass 16 item 1)
+- Fresh plain run 1 (pre-fix binary, `--no-spec`, prof on): gen 2.83 tok/s, experts CPU 89.1%, hit 36.8% (31,551 misses); `greedy_prof` total mean 353.17/median 311.60 ms, `gpu_wait_dtoh` mean 344.88/median 301.26, `embed_htod` mean 8.17, `pass_submit` mean 0.09, `after_experts` 0.03 ms; drift first16 411 ms → last16 299 ms (drain, not steady state). CPU dump: wall 58,732.9 / busy 53,229.4 / wait 5,503.4 ms; moe 5,200 calls / 51,887 ms; reconstruct_ms 310,281 (thread-sum); fill_ms 98,717; hits 2,915 / misses 103,018 / evictions 38,254; bypass_rows 46,095,872; busy-split dot/thread 25,856.8 ms, spin/thread 119.2 ms, unaccounted 25,911 ms; fill wall 16,288 ms.
+- Warm repeat: 2.59 tok/s, total mean 386.2/median 344.0 ms, `gpu_wait` mean 376.2/median 334. Cold (after 28 GiB streaming-read eviction at 1.89 GiB/s): 2.62 tok/s, mean 380.7/median 349.4, first16 447 ms → last16 335 ms, output == warm. Experts CPU 83.7–89.1% across fresh runs.
+- Repetitive cat profile on **fixed** binary: fitted 946→835 hash **37cffd3b143adefe**, depth 12/16, gen 4.80 tok/s, CPU experts 83.7%, hit 39.4% (33,730 misses); verifies: nt=1 n=28 mean 328.1/median 314.7 ms, nt=13 n=9 mean 1737.3/median 1717.1 ms (~117 ms/extra row mean); CPU wall 36,179.3 / busy 31,427.7 / wait 4,751.5; dot/thread 17,293.9 ms, spin/thread 26.5 ms, unaccounted 13,763.5 ms; fill wall 8,542.0 ms, hit 0.0155; tokens == pre-fix cat.
+- Pre-fix cat baseline (for reference): fitted 753 hash **99e5d14202ca86a5**, 5.17 tok/s, hit 22.9% (47,607 misses). Capital-prompt exposure run: ngram-mod all 128 verifies nt=1 yet fitted 753 at 3.95 tok/s (the tax with zero drafts).
+
+### D. Gate 1 sweep raw data (item 2)
+- Method: `STRATA_SPEC_ADAPT=0`; `--spec-draft-n-max` does NOT cap the ngram burst (cap is nsnap/`STRATA_SNAP_MAX`); Roman fresh yields zero drafts even at `--spec-ngram-mod-n-min 0 --spec-ngram-mod-n-match 4`, so bursts came from cat text.
+- B-sweep (`--spec-draft-n-max` 2/4/8/16, all nt buckets still 1 and 13/17): resize fitted 789 (B2/B4), 841 depth 12 (B8), 794 (B16); tok/s ~4.95/4.96/5.59/4.93. Pooled with SNAP sweep: nt=13 mean 1381.8/median 1283.1 (n=9), nt=17 mean 1794.2/median 1537.4 (n=24).
+- SNAP_MAX sweep (cat, controls burst B=SNAP+1): SNAP=1 fitted→931, nt=2 mean 433.6/median 405.6 (n=44), 3.84 tok/s; SNAP=3 fitted→939, nt=4 mean 755.3/median 724.8 (n=25), 4.11 tok/s; SNAP=7 fitted 946 (no resize), nt=8 mean 1136.3/median 1076.9 (n=14), 5.15 tok/s. All sweep tokens == pre-fix cat reference.
+
+### E. SNAP_MAX fresh (item 3a) + H_ref artifacts (item 3b)
+- Fresh Roman (spec-on default auto-ngram, n64): SNAP=4 gen 1.89 tok/s, SNAP=8 gen 1.66 tok/s (SNAP=16 previously 2.36 @n128) — fitted 946 all cases, no drafts, tokens == plain[:64]; differences are machine noise (see A caveat). SNAP_MAX binds only when drafts engage.
+- H_ref capture runs: code prompt (`--no-spec` n64) 1.00 tok/s prompt 67 tok; math prompt 1.44 tok/s; hashes as in `docs/H_REF_MANIFEST.md`.
+
+### F. Pulsar paper analysis (delivered in chat; recorded here)
+Source `pulsar-revised.pdf` (Betelguese/Muse Glimmer 1.5 30B dense on RTX 3060): their wins are residency-driven (ordinary 16.53 tok/s; 139 tok/s = DFlash-2 at 9.6 tok/round; MT12 7.03→16.73 tok/s from more weights on-device); MoE explicitly future work (§11; needs 93.9% hit at 30 tok/s). Non-transferable as-is: ZipVerify abandons exact accumulation (warp-private shared memory + INT8 tensor MMA §7; 122/128 top-1, KL 0.01735) and INT8 activations/KV — forbidden under BF16-exactness; flat verify cost in width (dense reuse) vs our slope, so adaptive-width gate rarely binds here; 1M context is research-only (production verified 32K). Corroborating: their producer–consumer DMA lost (642.94 µs vs 289.18 µs §5.1), matching our neutral DMA staging. MT12 3.6202 BPW is worse ratio than their zlib baseline 3.5778 (trades ratio for decode parallelism) — GPU LUT-decode consumption is the viable path, deferred per §Pass16-4(a). Bottom line: paper corroborates our measurements; no code change resulted.
+- Docs created this session: `RustingStrata/docs/EXACTNESS.md` (exactness contract; pointer at line 604) and root `README.md` (104 lines: pitch, bounce method, layout, quickstart, status).
+
+### G. Reviewer roadmap status (Tier 1–3, as of 2026-12-22)
+- **Tier 1 (done, Pass 16):** 1 profile ✓ (§C), 2 Gate 1 + DLite re-check ✓ (Pass-16 "break-even clears" SUPERSEDED by Pass 17: τ double-count; DLite parked), 3 SNAP_MAX fresh + H_ref manifest ✓ (§E).
+- **Tier 2:** 4 Step B2 scoped ✓ Pass 16-4(b) (moderate effort, +5–15% est.; not built). 5 ngram-cache auto-preseeding **partial**: static-cache loader + prompt seeding verified (97.1% acceptance, Pass 10/11); auto-seeding from repo files/RAG/prior turns **not built**. 6 SoloSpec/DraftLora/AngelSpec **blocked**: no Qwen4-35B-A3B checkpoint exists (DFlash lane 6 idle/untested); needs external training capacity.
+- **Tier 3 (parked, confirmed):** fused down+combine (−40%, opt-in only), DSpine2 (~7k-line port), synchronous Specter (2.3× slower), D3D precompute (ngram ~0.1 ms), Vulkan/HIP on this box.
+- Next-build green-light pending user decision: DLite tap re-probe (cheapest, decisive for fresh-text speculation: measures fresh slope + residency handicap) → then Step B2. GPU PKT2 slots deferred (Pass 16-4a).
+
+### H. Residuals / blocked (Pass 16)
+- Lazy-snap eager path (multi-part/RPC) and ext-draft/DFlash lanes are compile-only on this box (single GPU, no checkpoint); only ngram/MTP-adjacent lazy funding exercised live (cat). Snap allocation timing does not affect semantics (tokens verified identical), so `EXACTNESS.md` anchors unchanged.
+- VRAM roulette (free-at-load variance) remains for non-snap allocations; occasional load refusal possible (`out of memory: ... would cut into the --vram-margin`) — mitigated for spec-on by lazy snap, not eliminated generally.
+- GPU fused-consumption entropy kernel for pool slots still NOT implemented (Pass 15 item 4); benefit on this box would be load/swap-time only until built.
+- At audit time `git status` showed only `todolist.md` (this addendum) and the `llama.cpp` submodule dirty; Pass 16 code changes are in HEAD (`20538a5 upprogress`).
+
+### I. Artifacts (Pass 16)
+- 50 files `p16_*` (`.log`/`.json`) in `C:\Users\mmeadow\AppData\Local\Temp\kilo\`: `p16_prof_fresh{,_warm,_cold}.*`, `p16_prof_cat.*`, `p16_prefix_cat.*`, `p16_fix_*.*`, `p16_fix2_freshspec.*`, `p16_gatecat_b{2,4,8,16}.*`, `p16_snap{1,3,7}.*`, `p16_snapfresh{4,8}.*`, `p16_href_code.*`, `p16_href_math.*`. Manifest: `RustingStrata/docs/H_REF_MANIFEST.md`.
+
+### J. Phase 1 checkbox status (top of file)
+- Item 5, bullet 1 **closed**: Gate 0 solved Pass 9 (snap buffers = 1,021 MB deterministic slot delta, re-confirmed Pass 16 with lazy fix) — not VRAM jitter. Checkbox ticked at line 38.
+- Item 2, bullet 1 **substantially closed**: multi-prompt token manifest locked (`docs/H_REF_MANIFEST.md`, prose/code/math); logits, expert selections, hidden-state and KV hashes were not captured (manifest scope is continuation token ids) and the RS-plain-BF16 / llama.cpp reference categories (bullet 2) remain open.
+- Items 1, 3, 4, 6 bullets remain open as written: diagnostics exist scattered across passes (sector/read benchmarks Pass 1–2 follow-ups, RAM sampler Pass 5, format sizes in EXACTNESS.md) but no formal byte-ledger report was produced.
+
+## Pass 17 — reviewer catches verified: DLite double-count corrected (parked); CPU-cache thrash isolated, default flipped to 0 under PKT1 (2026-12-22)
+
+Two reviewer red flags against Pass 16 numbers, both confirmed by direct inspection/measurement. **Pass 16 item 2 ("DLite break-even now clears") and addendum §G are superseded by this section.**
+
+1. **DLite τ vs τ+1 — reviewer correct, Pass 16 double-counted.** `probe_dlite.py` (temp kilo): `taus` = accepted count `a` per block (lines 126–131); reported `mean_tokens/verify = taus.mean() + 1` (line 135); rollout walk counts `toks += a + 1` per verify (line 149) and prints `toks/steps` (line 151). So Pass 10's **rollout 3.50/3.43 and single-block 3.06/3.04 were already tokens/verify including the bonus token** (accepted τ ≈ 2.43–2.50 rollout / 2.04–2.06 single-block) — Pass 16's "τ+1 ≈ 4.45" added the bonus twice. Correct break-even: tokens/verify must exceed T(8)/T(1) plus draft overhead and VRAM tax. Idle re-check (cat, SNAP_MAX=7, VK_PROF, default cache, this session): nt=1 median 356.2 ms (n=28), nt=8 median 1190.4 ms (n=14), **ratio 3.34** (afternoon Pass 16: 3.39 median / 3.56 mean; nt1 was 317.6 ms, not inflated — ratio is robust ~3.3–3.4). DLite 3.43–3.50 vs 3.34 = +3–5% **before** ~0.05 s draft forward (≈+0.14 to required ratio → ~3.48 needed) and the ~0.55–1.1 GiB residency tax (lowers fitted slots, raises T). Net ≤ break-even. **Verdict reverts to Pass 10: do-not-port, parked.** Pass-16 §G "tap re-probe pending" is moot unless T(B) is re-measured under the new cache=0 default (below) and shifts materially.
+2. **Fill-wall thrash was the default 1 GiB CPU cache on top of PKT1 — isolated and fixed.** Both Pass-16 profiles ran `profile-aware ... up to 1024 MiB` default (`main.rs` `resolve_klsb_cache_mb` auto-budget) with PKT1 also on. Interleaved A/B (Roman prose n128 `--no-spec`, FREEZE_ADAPT, KLSB_PROF, PKT1 on, fitted 946 hash 450a0ae4126cd2b8 all arms; VRAM-roulette retries needed, exit-1 load refusals at 284–342 MiB free vs 1024 MiB margin):
+   - cache=0: gen **3.87 / 3.60 tok/s**, wall 46.7 / 42.4 s, fill wall **1.3 / 1.7 ms**, evictions 0, bypass_rows 88,470,528 (all misses via tier bypass), wait 10,274 / 6,478 ms.
+   - cache=1024: gen **2.01 / 2.84 tok/s**, wall 78.0 / 58.6 s, fill wall **27,245 / 15,384 ms** (35% / 26% of wall), hits 2,915 / misses 103,018 / evictions 38,254 (identical counters every run incl. Pass 16 afternoon), fill_mb 38,766, preloads 306 (612 MiB).
+   - `unaccounted` explained: 40,952 ms/thread at cache=1024 vs 1,860 / 3,871 ms/thread at cache=0 — it is fill/eviction contention booked outside dot/spin timers, **not E-core stragglers** (spin/thread stays ≤336 ms in all arms). Pass 16's 25.9 s fresh / 13.8 s cat unaccounted was the same artifact.
+   - All four arms' continuation tokens == Pass-16 reference (`p16_prof_fresh.json`); cat idle run == `p16_prefix_cat.json`. Cache size is semantics-neutral (expected: bypass vs cache-fill read identical rows).
+   - **Real cold-tail (Step B2 target) is therefore the remaining cache=0 wait: 6.5–10.3 s per 128 tok** (PKT1/sidecar page-fault reads on the bypass path, bypass_rows 88.5M) — isolate B2 against this, not the old 16.3 s fill number.
+3. **Default flipped (parity-gated, shipped this pass):** `main.rs` generate path — when no explicit `--klsb-cache-mb`/`STRATA_KLSB_CACHE_MB` (auto_budget) **and** a packed tier is active (`klsb::packed_active()`, new facade over `packed::active()` in `klsb/packed.rs`, set by `packed_init` just above), cache MB = 0 with log `KLSB: packed tier active; exact CPU expert cache defaults to 0 (...)`. Explicit flag/env and the tier-off profile-aware 1024 default are unchanged; `resolve_klsb_cache_mb` itself untouched (its unit tests unaffected). Verified on rebuilt binary (5m58s build, clean except pre-existing `cpu_picks` dead-code warning):
+   - default Roman n128: new log line, budget 0, fill 1.2 ms, gen 4.43 tok/s, tokens == reference, h16 `e63ed8f8133d3fe3` == manifest;
+   - explicit `--klsb-cache-mb 1024` code n64: cache active (hit 1.56%, fill 9.3 s), h16 `b7949ef3021a48c0` == manifest;
+   - `STRATA_PACKED_TIER=0` default Roman n32: profile-aware 1024 line restored, tokens[:32] == reference prefix.
+   All Pass-16 tok/s quoted with the old default cache (incl. Gate 1 absolutes and cat 4.80) are pessimistic; ratios/tables remain valid as within-default comparisons. Re-measure T(B) under cache=0 before any future DLite/SoloSpec gate math.
+4. **Phase 1 formally closed/superseded** (banner at Phase 1 header + exit checkbox): coverage lives in `docs/H_REF_MANIFEST.md`, `docs/EXACTNESS.md`, and Passes 1–17 here; remaining boxes are historical diagnostics, not blocking work.
+- Artifacts: `p17_cache{0,1024}_{a,b,c}.*`, `p17_cat_snap7_idle.*`, `p17_defdefault.*`, `p17_expl1024.*`, `p17_tieroff.*` in `%TEMP%\kilo\`. Next builds in reviewer order: Step B2 against the §2 residual wait → ngram-cache auto-preseeding → SoloSpec/DraftLora/AngelSpec when training capacity exists (DLite parked).
