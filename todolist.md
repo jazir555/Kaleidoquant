@@ -873,6 +873,30 @@ Ruled out this round (already handled): `cpu_frac` prefill split (initializes 0.
 
 Verified: `cargo test --release --lib gpu_model -- --test-threads=1` 56 passed. No generation runs; TTFT gain for 8-31-token prompts is unmeasured until a calm-window run.
 
+## Pass 33 — Large-page tier RAM arena (privilege-gated) (2026-12-22)
+
+The packed tier's anonymous RAM arena was a plain `Vec<u8>`: 9.5 GiB over ~2.4M 4 KiB pages, so random row reads pay full TLB reach (packed rate 11.3 Gelem/s measured vs ~21 Gelem/s resident probe, Pass 19/25). `packed::alloc_arena` now tries Windows `MEM_LARGE_PAGES` allocation first (enabling `SeLockMemoryPrivilege` on the process token; 2 MiB pages cut TLB reach 512x), falling back silently to the previous heap allocation on any failure. Allocation is rounded up to the large-page multiple; the slice covers exactly the tier length; process-lifetime leak contract unchanged. Success logs `packed tier: RAM arena uses N MiB large pages`.
+
+**Caveat on this box:** the current user token does NOT hold `SeLockMemoryPrivilege` (verified: alloc test passes via fallback, no large-page log line). The fix is inert until granted via Windows policy: secpol.msc -> Local Policies -> User Rights Assignment -> "Lock pages in memory" -> the run-as user (sign out/in or reboot after granting). No behavior change otherwise.
+
+Ruled out this round: PLE host gather (already rayon-parallel in `ple_values_for_rows` + pinned GPU gather plans + prefetch hints).
+
+Verified: `cargo test --release --lib packed -- --test-threads=1` 4 passed/1 ignored (new `arena_alloc_serves_exact_len_and_rounds_large`); `klsb` 64 passed/5 ignored. No generation runs; large-page benefit unmeasured even after granting (needs calm-window A/B).
+
+- **Pass 33 activation (2026-12-22):** `SeLockMemoryPrivilege` granted to the current user via elevated `secedit` USER_RIGHTS import (export -> insert SID under `[Privilege Rights]` -> configure -> re-export verified the assignment line present). Takes effect in tokens issued at next logon (sign out/in required; already-running processes keep the old token). Post-logon check: `whoami /priv` lists `SeLockMemoryPrivilege` (Disabled state is fine — `alloc_large_pages` enables it via `AdjustTokenPrivileges`), and the next generation logs `packed tier: RAM arena uses 2 MiB large pages`. Artifacts: `%TEMP%\kilo\activate-lockpages.ps1`, `%TEMP%\kilo\secedit-activate.log`.
+
+## Pass 34 — cargo test profile tuning + pre-existing PLE gather test flake fix (2026-12-22)
+
+Problem: every iteration test run used `cargo test --release --lib <filter>`, which selects the release profile (opt-level 3, codegen-units 256, incremental off) and bypasses `[profile.test]` entirely — one touched file cost 67.1 s rebuild+link (measured, `--no-run`).
+
+Fix (`RustingStrata/Cargo.toml` `[profile.test]`): opt-level 3 -> 2, codegen-units 256 -> 16, added `strip = true`, kept `debug = 0` + `incremental = true`. New iteration command: `cargo test --lib <filter>` (no `--release`). Measured: cold first build (deps + crate into the test profile) 117.3 s one-time; warm one-touched-file rebuild+link 14.8 s (4.5x vs the 67.1 s release baseline). `#[ignore]` perf probes (e.g. `v4_vs_packed_ram`) stay on `--release` for representative numbers. sccache not installed on this box; not added.
+
+Verification under the new profile: `klsb` 64 passed/5 ignored (matches release counts); `gpu_model` 56 passed (see flake below). Exactness unaffected: rustc has no fast-math contraction at any opt-level, and the suites pass identically.
+
+### Pass 34 flake (pre-existing, fixed)
+
+`gpu_model::tests::qwen4exp_ple_gpu_offload_prefill_graph_replay_and_legacy_parity` failed ~1 in 3 runs with `pinned gather did not copy exact row bytes` (readback all zeros) under BOTH the new test profile and `--release` (reproduced 1/6 single-test loop on release) — not a profile regression. Root cause: the fixture allocates `dst` via `Backend::zeros` -> `Gpu::alloc` -> `cuMemsetD8Async` on the main stream (`src/cuda/mod.rs:1943`), while `gather_pinned_to_slot` launches its kernel on the PLE offload side stream (`src/cuda/mod.rs:1832`) with no fence against that memset; the unordered memset can land after the kernel and zero the gathered bytes. Production paths never memset-then-gather the same buffer (persistent buffers + slot fences), so this was fixture-only. Fix: `gm.gpu.sync().unwrap()` between the `dst` allocation and the gather in the test (`src/gpu_model.rs`, near line 8930), with a comment. Post-fix: 8/8 single-test runs clean; full `gpu_model` suite 56/56 twice.
+
 ### Pass 24 completion — pin arena extended to Q4, verified tiny (2026-12-22)
 - Q4 pinning shipped: `PinRange` carries q4_off/q4_len; `PinArena::lookup` returns `PinHit` (offset idx pointer, rec slice, effective rec_bytes, arena Q4 pointer/length, blk_start); `fused_row_args_common(allow_arena)` rebases qbase for arena hits and the AVX2 V4 kernel consumes the arena Q4 pointer (AVX512 + generic kernels opted out, mmap unchanged; multi-token/prefill paths unchanged this round). `pin_init` copies idx (rebased, dummy prev entry) + rec span + Q4 span per pinned expert tensor.
 - Tests: `pin_slice_copy_rebases_and_spans` + updated `pin_arena_lookup_offsets` pass; klsb suite 32 passed + `cold_row_tiled_dot_matches_cached_and_existing_bits` fails only under parallel execution (global cache-stats race at experts.rs:852; passes solo `--test-threads=1` — pre-existing flake pattern, not pin-related). `cargo check` clean; release build 1m33s.

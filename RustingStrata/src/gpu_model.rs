@@ -8925,6 +8925,11 @@ mod tests {
             let src: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
             host.as_mut_slice().copy_from_slice(&src);
             let dst = gm.gpu.zeros::<u8>(16).unwrap();
+            // `alloc` zeroes via a memset on the main stream, but the gather kernel runs on
+            // the offload side stream with no fence against it: the memset can land after the
+            // kernel and the readback sees zeros (flaky on both profiles, Pass 34). Sync the
+            // main stream so the zero-fill completes before the gather is queued.
+            gm.gpu.sync().unwrap();
             let ok = off.gather_pinned_to_slot(host.device_addr(), &[16, 0], 8, &dst, 0, 0).unwrap();
             assert!(ok, "CUDA pinned gather must queue");
             off.wait_slot(0).unwrap();

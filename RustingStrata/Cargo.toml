@@ -51,8 +51,15 @@ strip = true
 codegen-units = 256
 lto = false
 
+# Iteration tests: plain `cargo test --lib <filter>` (NOT --release, which bypasses this
+# profile and rebuilds the whole crate at opt-level 3 / 256 codegen units per edit, ~67 s
+# for one touched file, Pass 34). opt-level 2 compiles materially faster than 3 while
+# keeping overflow checks and exact integer/FP semantics; 16 codegen units keeps the
+# incremental merge and link cheap. Perf probes marked #[ignore] (e.g. v4_vs_packed_ram)
+# still belong on --release for representative numbers.
 [profile.test]
-opt-level = 3
+opt-level = 2
 debug = 0
-codegen-units = 256
+strip = true
+codegen-units = 16
 incremental = true

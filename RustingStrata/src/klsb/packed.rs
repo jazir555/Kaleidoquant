@@ -103,6 +103,97 @@ pub(crate) fn arena_bytes() -> u64 {
     tier().map_or(0, |t| t.arena_len)
 }
 
+/// Allocation size for a large-page arena of `len` bytes (large pages are whole units).
+fn large_alloc_size(len: usize, page: usize) -> usize {
+    len.next_multiple_of(page.max(1))
+}
+
+/// Tier RAM-arena backing store: process-lifetime `len` zeroed bytes, never freed (same contract as the leaked
+/// `Vec` this replaces). On Windows this first tries `MEM_LARGE_PAGES` allocation — 2 MiB pages instead of
+/// 4 KiB over a ~9.5 GiB arena cut TLB reach 512x for the random row reads (`packed_dot` measured 11.3 vs
+/// ~21 Gelem/s resident probe, Pass 25/19) — and falls back to the heap allocation when the
+/// `SeLockMemoryPrivilege` privilege or the allocation itself is unavailable. Any failure is silent fallback.
+fn alloc_arena(len: usize) -> Option<&'static mut [u8]> {
+    #[cfg(windows)]
+    if let Some(s) = alloc_large_pages(len) {
+        return Some(s);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(Box::leak(buf.into_boxed_slice()))
+}
+
+#[cfg(windows)]
+fn alloc_large_pages(len: usize) -> Option<&'static mut [u8]> {
+    #[repr(C)]
+    struct LuidAndAttributes {
+        luid: u64,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenPrivileges {
+        privilege_count: u32,
+        privileges: [LuidAndAttributes; 1],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetLargePageMinimum() -> usize;
+        fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, alloc_type: u32, protect: u32) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut u64) -> i32;
+        fn AdjustTokenPrivileges(token: isize, disable: i32, new_state: *const TokenPrivileges, len: u32,
+                                 prev: *mut TokenPrivileges, ret_len: *mut u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+    const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+    const PAGE_READWRITE: u32 = 0x04;
+    unsafe {
+        let page = GetLargePageMinimum();
+        if page == 0 {
+            return None;
+        }
+        let mut token: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let name: Vec<u16> = "SeLockMemoryPrivilege".encode_utf16().collect();
+        let mut luid: u64 = 0;
+        let ok = LookupPrivilegeValueW(core::ptr::null(), name.as_ptr(), &mut luid) != 0
+            && AdjustTokenPrivileges(token, 0, &TokenPrivileges {
+                privilege_count: 1,
+                privileges: [LuidAndAttributes { luid, attributes: SE_PRIVILEGE_ENABLED }],
+            }, core::mem::size_of::<TokenPrivileges>() as u32, core::ptr::null_mut(), core::ptr::null_mut()) != 0
+            && GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let size = large_alloc_size(len, page);
+        let ptr = VirtualAlloc(core::ptr::null_mut(), size, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: freshly committed zeroed pages, `size >= len` bytes, leaked for the process lifetime
+        // (never freed, matching the Vec arena contract). The returned slice covers exactly `len` bytes;
+        // the tail padding of the last large page simply stays part of the same allocation.
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len) };
+        eprintln!("packed tier: RAM arena uses {} MiB large pages", page >> 20);
+        Some(slice)
+    }
+}
+
 impl PackedTier {
     fn open(path: &Path, m: &Model) -> Option<&'static PackedTier> {
         let Ok(mut file) = std::fs::File::open(path) else { return None };
@@ -135,16 +226,10 @@ impl PackedTier {
         };
         let (b, map_holder): (&'static [u8], Option<&'static Mmap>) = if ram_wanted {
             use std::io::Read;
-            let mut buf: Vec<u8> = Vec::new();
-            let arena = if buf.try_reserve_exact(len as usize).is_ok() {
-                buf.resize(len as usize, 0);
-                match file.read_exact(&mut buf) {
-                    Ok(()) => Some(Box::leak(buf.into_boxed_slice()) as &'static [u8]),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
+            let arena: Option<&'static [u8]> = alloc_arena(len as usize).and_then(|buf| match file.read_exact(buf) {
+                Ok(()) => Some(&*buf),
+                Err(_) => None,
+            });
             match arena {
                 Some(bytes) => (bytes, None),
                 None => load_mmap(&file)?,
@@ -762,5 +847,19 @@ mod tests {
         assert_eq!(pin_cap(Some(18 * gib), 9 * gib, 10 * gib, false), 0);
         assert_eq!(pin_cap(None, 0, 0, false), 1 * gib / 3);
         assert_eq!(pin_cap(None, 9 * gib, 10 * gib, false), 0);
+    }
+
+    #[test]
+    fn arena_alloc_serves_exact_len_and_rounds_large() {
+        assert_eq!(large_alloc_size(1, 2 << 20), 2 << 20);
+        assert_eq!(large_alloc_size(2 << 20, 2 << 20), 2 << 20);
+        assert_eq!(large_alloc_size((2 << 20) + 1, 2 << 20), 4 << 20);
+        assert_eq!(large_alloc_size(0, 2 << 20), 0);
+        // Large pages when the privilege is held, heap fallback otherwise; either way exactly `len` writable bytes.
+        let buf = alloc_arena(1 << 20).unwrap();
+        assert_eq!(buf.len(), 1 << 20);
+        buf[0] = 7;
+        buf[buf.len() - 1] = 9;
+        assert_eq!((buf[0], buf[buf.len() - 1]), (7, 9));
     }
 }
