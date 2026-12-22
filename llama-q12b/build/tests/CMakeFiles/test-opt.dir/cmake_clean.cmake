@@ -1,0 +1,12 @@
+file(REMOVE_RECURSE
+  "../bin/test-opt.exe"
+  "../bin/test-opt.pdb"
+  "CMakeFiles/test-opt.dir/test-opt.cpp.o"
+  "CMakeFiles/test-opt.dir/test-opt.cpp.o.d"
+  "libtest-opt.dll.a"
+)
+
+# Per-language clean rules from dependency scanning.
+foreach(lang CXX)
+  include(CMakeFiles/test-opt.dir/cmake_clean_${lang}.cmake OPTIONAL)
+endforeach()

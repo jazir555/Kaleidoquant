@@ -1,0 +1,12 @@
+file(REMOVE_RECURSE
+  "../bin/test-alloc.exe"
+  "../bin/test-alloc.pdb"
+  "CMakeFiles/test-alloc.dir/test-alloc.cpp.o"
+  "CMakeFiles/test-alloc.dir/test-alloc.cpp.o.d"
+  "libtest-alloc.dll.a"
+)
+
+# Per-language clean rules from dependency scanning.
+foreach(lang CXX)
+  include(CMakeFiles/test-alloc.dir/cmake_clean_${lang}.cmake OPTIONAL)
+endforeach()

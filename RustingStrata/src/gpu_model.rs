@@ -1091,6 +1091,14 @@ pub struct GpuModel<'a> {
     pub k: usize,
     /// DeltaNet snapshot slots allocated for speculative rollback (from MTP or `--spec-type`).
     nsnap: usize,
+    /// Snapshot depth wanted at load (`STRATA_SNAP_MAX` / MTP k). Lazy loads allocate it at the first
+    /// non-empty draft (`ensure_snap`); eager loads (multi-part / RPC) allocate it with the layers.
+    snap_wanted: usize,
+    /// Lazy snapshot allocation failed; drafted bursts stay disabled (plain steps) for this load.
+    snap_failed: bool,
+    /// Fixed and per-depth bytes of the snapshot buffers, for `ensure_snap`'s funding arithmetic.
+    snap_fixed_bytes: usize,
+    snap_per_state_bytes: usize,
     /// Prompts shorter than this go through `step` instead of the batched prefill.
     pub short: usize,
     /// Prefill scratch (None: prompts go through `step`).
@@ -1234,13 +1242,13 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
 impl<'a> GpuModel<'a> {
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, None)
+        Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, None, false)
     }
 
     /// `load` with `n` slots: sequences with their own KV cache and recurrent state each (`ctx` tokens a slot), which
     /// `step_rows` decodes together. No MTP draft head; not for hyper-connection, PLE or QSA models.
     pub fn load_slots(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, n: usize) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, n, None, None)
+        Self::load_part(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, n, None, None, false)
     }
 
     /// `load_split` with the same VRAM margin on every device.
@@ -1271,7 +1279,7 @@ impl<'a> GpuModel<'a> {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
             let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
-            return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto, None);
+            return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto, None, start > 0);
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
         let free = gpus.iter().map(|g| Ok(g.mem_info()?.0 as f64)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1290,7 +1298,7 @@ impl<'a> GpuModel<'a> {
             ensure!(!r.is_empty(), "device {i} gets no layers ({:.0}% of {n}, free VRAM {:.0} MB; see --split)", 100.0 * share[i] / total, free[i] / 1048576.0);
             ensure!(ple.iter().all(|il| r.contains(il)) || !ple.iter().any(|il| r.contains(il)), "the PLE layers would be split across devices");
             crate::say!("{} ({}): layers {}..{}, host-to-VRAM copy {:.0} MB/s", gpu.device(), gpu.name(), r.start, r.end, rates[i]);
-            parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto, None)?);
+            parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto, None, true)?);
         }
         if auto.is_some() {
             // A part without its arena sized its prefill buffers for its fixed chunk, so it cannot grow with the
@@ -1310,22 +1318,23 @@ impl<'a> GpuModel<'a> {
         // One draft length for every part: each caps it by its own backend's verify rows.
         let k = parts.iter().map(|p| p.k).min().unwrap();
         let nsnap = parts.iter().map(|p| p.nsnap).min().unwrap();
-        for p in &mut parts { p.k = k; p.nsnap = nsnap; }
+        let snap_wanted = parts.iter().map(|p| p.snap_wanted).min().unwrap();
+        for p in &mut parts { p.k = k; p.nsnap = nsnap; p.snap_wanted = snap_wanted; }
         let mut it = parts.into_iter().rev();
         let mut acc = it.next().unwrap();
         for mut p in it { p.next = Some(Box::new(acc)); acc = p; }
         Ok(acc)
     }
 
-    fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, pool_override: Option<usize>) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some(), pool_override)
+    fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, pool_override: Option<usize>, snap_eager: bool) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some(), pool_override, snap_eager)
     }
 
     /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
     /// `pool_override` sets this part's expert-pool budget verbatim instead of deriving it from free VRAM (a nested
     /// standalone draft model's load passes the reserve its host part made for it).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, pool_override: Option<usize>) -> anyhow::Result<GpuModel<'a>> {
+    pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, pool_override: Option<usize>, snap_eager: bool) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
@@ -1452,9 +1461,11 @@ impl<'a> GpuModel<'a> {
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
         // `STRATA_SNAP_MAX` bounds the snapshot depth (and with it, on DeltaNet models, the speculative burst cap
-        // and the per-layer snapshot buffers): lowering it trades burst width for expert-pool slots.
+        // and the per-layer snapshot buffers). The buffers themselves are allocated after the expert pool is
+        // fitted (below), funded from what the pool leaves above the reserve, so this cap only bounds burst
+        // width now — it no longer trades against expert-pool slots.
         let snap_cap = std::env::var("STRATA_SNAP_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(SNAP_MAX).clamp(1, SNAP_MAX);
-        let nsnap = if k > 0 {
+        let snap_wanted = if k > 0 {
             k.min(snap_cap)
         } else if snap {
             snap_cap.min(gpu.verify_rows() - 1)
@@ -1469,11 +1480,14 @@ impl<'a> GpuModel<'a> {
                     conv_w: lt(il, "ssm_conv1d.weight")?, norm: lt(il, "ssm_norm.weight")?, out: lt(il, "ssm_out.weight")?,
                     conv: (0..ns).map(|_| gpu.zeros::<f32>((c.ssm_conv - 1) * channels)).collect::<anyhow::Result<_>>()?,
                     s: (0..ns).map(|_| gpu.zeros::<f32>(nv * c.ssm_dv() * dk)).collect::<anyhow::Result<_>>()?,
-                    snap: if nsnap > 0 {
+                    // Eager loads allocate the snapshot buffers with the layers; lazy loads defer them to
+                    // the first non-empty draft (`ensure_snap`), after the expert pool is fitted, so they
+                    // never tax the pool when drafts never engage.
+                    snap: if snap_eager && snap_wanted > 0 {
                         let stride = gpu.delta_snap_stride().max(1);
                         Some((
-                            gpu.zeros::<f32>(nsnap * (c.ssm_conv - 1) * channels)?,
-                            gpu.zeros::<f32>(nsnap.div_ceil(stride) * c.ssm_d_inner * dk)?,
+                            gpu.zeros::<f32>(snap_wanted * (c.ssm_conv - 1) * channels)?,
+                            gpu.zeros::<f32>(snap_wanted.div_ceil(stride) * c.ssm_d_inner * dk)?,
                             gpu.zeros::<f32>(TMAX * channels)?,
                             gpu.zeros::<f32>(TMAX * nv)?,
                             gpu.zeros::<f32>(TMAX * nv)?,
@@ -2028,11 +2042,11 @@ impl<'a> GpuModel<'a> {
             let dm = m.draft_model.as_deref().unwrap();
             let d_gpu = gpu.share()?;
             let dchunk = if auto.is_some() { 4096.min(ctx) } else { chunk };
-            let mut dg = match Self::load_part(dm, d_gpu, ctx, dchunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None, draft_pool) {
+            let mut dg = match Self::load_part(dm, d_gpu, ctx, dchunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None, draft_pool, false) {
                 Ok(g) => g,
                 Err(e) if auto.is_some() && dchunk != chunk => {
                     crate::say!("draft model: {e:#}; loading it again with a {chunk} token chunk");
-                    Self::load_part(dm, gpu.share()?, ctx, chunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None, draft_pool)?
+                    Self::load_part(dm, gpu.share()?, ctx, chunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None, draft_pool, false)?
                 }
                 Err(e) => return Err(e),
             };
@@ -2123,6 +2137,17 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, pool_override.unwrap_or_else(|| budget.saturating_sub(draft_pool.unwrap_or(0))), vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
+        // Eager loads (multi-part / RPC, where the lanes run on the head part but verifies execute across
+        // parts) allocated their snapshot buffers with the layers above; lazy loads defer them to the first
+        // non-empty draft (`ensure_snap`), funded by whatever VRAM is then free plus pool eviction, so
+        // speculation costs no pool slots until it is actually used.
+        let nsnap = if snap_eager { snap_wanted } else { 0 };
+        let (snap_fixed_bytes, snap_per_state_bytes) = if snap_wanted > 0 {
+            let stride = gpu.delta_snap_stride().max(1);
+            let n_delta = layers.iter().filter(|l| matches!(l.mixer, Mixer::Delta { .. })).count();
+            (n_delta * TMAX * (channels + 2 * nv) * 4,
+             n_delta * (c.ssm_conv.saturating_sub(1) * channels * 4 + (c.ssm_d_inner * dk + stride - 1) / stride * 4))
+        } else { (0, 0) };
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
         // held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load (HIP).
@@ -2208,7 +2233,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0,
@@ -5421,11 +5446,92 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Depth the draft lanes may burst to now: the allocated snapshot depth, or the wanted depth while the
+    /// lazy allocation has not run yet (`ensure_snap` funds it at the first non-empty draft and the lanes
+    /// truncate to what was funded).
+    fn snap_cap(&self) -> usize {
+        if self.nsnap > 0 { self.nsnap } else if self.snap_failed { 0 } else { self.snap_wanted }
+    }
+
+    /// Allocate the DeltaNet verify-snapshot buffers on first use, funded from the VRAM free above a
+    /// reserve (half the margin, at least 256 MiB), evicting expert-pool slots for any deficit (the pool
+    /// refills with the hottest experts and captured graphs are cleared, as at the other resize sites).
+    /// Until this runs, speculation costs no pool slots at all — before, the buffers were allocated with
+    /// the layers and the pool fitted around them, so spec-on loads lost ~1 GiB of slots even when the
+    /// draft gate never proposed a token. When funding fails entirely, drafting stays disabled
+    /// (`snap_failed`) and the lanes fall back to plain steps. Infallible: failures degrade, never abort.
+    fn ensure_snap(&mut self) {
+        if self.nsnap > 0 || self.snap_failed || self.snap_wanted == 0 || !self.has_delta() { return; }
+        let c = &self.m.cfg;
+        let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
+        let channels = c.ssm_d_inner + 2 * nk * dk;
+        let conv_per = c.ssm_conv.saturating_sub(1) * channels;
+        let s_per = c.ssm_d_inner * dk;
+        let tmax_c = TMAX * channels;
+        let tmax_nv = TMAX * nv;
+        let stride = self.gpu.delta_snap_stride().max(1);
+        let reserve = (self.vram_margin / 2).max(256 << 20);
+        let avail = |gpu: &dyn Backend| gpu.mem_info().map(|(free, _)| free.saturating_sub(reserve)).unwrap_or(0);
+        let bytes = |n: usize| self.snap_fixed_bytes + n * self.snap_per_state_bytes;
+        let affordable = |gpu: &dyn Backend| {
+            if self.snap_per_state_bytes == 0 { 0 } else { avail(gpu).saturating_sub(self.snap_fixed_bytes) / self.snap_per_state_bytes }
+        };
+        let mut depth = self.snap_wanted.min(affordable(&*self.gpu));
+        if depth < self.snap_wanted {
+            let deficit = bytes(self.snap_wanted).saturating_sub(avail(&*self.gpu));
+            if deficit > 0 {
+                if let Some(cache) = self.cache.as_mut() {
+                    let cur = cache.slot_bytes_total();
+                    if cur > deficit {
+                        if let Ok(true) = cache.resize(self.m, &*self.gpu, cur - deficit) {
+                            let _ = self.gpu.graph_clear();
+                            let _ = self.gpu.sync_freed();
+                        }
+                    }
+                }
+            }
+            depth = self.snap_wanted.min(affordable(&*self.gpu));
+        }
+        while depth > 0 {
+            let mut ok = true;
+            for l in self.layers.iter_mut() {
+                if let Mixer::Delta { snap, .. } = &mut l.mixer {
+                    let bufs = (|| -> anyhow::Result<_> {
+                        Ok(Some((
+                            self.gpu.zeros::<f32>(depth * conv_per)?,
+                            self.gpu.zeros::<f32>(depth.div_ceil(stride) * s_per)?,
+                            self.gpu.zeros::<f32>(tmax_c)?,
+                            self.gpu.zeros::<f32>(tmax_nv)?,
+                            self.gpu.zeros::<f32>(tmax_nv)?,
+                        )))
+                    })();
+                    match bufs {
+                        Ok(v) => *snap = v,
+                        Err(_) => { ok = false; break; }
+                    }
+                }
+            }
+            if ok {
+                self.nsnap = depth;
+                if depth < self.snap_wanted {
+                    crate::say!("speculate: snapshot buffers fitted at depth {depth} of {} on first draft", self.snap_wanted);
+                }
+                return;
+            }
+            for l in self.layers.iter_mut() {
+                if let Mixer::Delta { snap, .. } = &mut l.mixer { *snap = None; }
+            }
+            depth /= 2;
+        }
+        self.snap_failed = true;
+        crate::say!("speculate: snapshot buffers unavailable; drafting disabled (plain steps)");
+    }
+
     /// Parallel block-diffusion speculative step using DFlash: generates `b_len - 1` draft tokens in one forward pass
     /// over `6` DFlash layers, verifies all `b_len` tokens `[t, d_1..]` on the target model in parallel, and
     /// preserves lossless output (`--temp 0` greedy / `--temp > 0` Leviathan residual rejection sampling).
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
-        let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
+        let cap_delta = if self.has_delta() { self.snap_cap() } else { self.tmax() - 1 };
         let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
         // Acceptance-following draft length (the #154 controller): `STRATA_DFLASH_GATE` replaces the fixed
         // `--mtp` depth (and the block ladder) with a length that ramps on acceptance within the
@@ -5454,6 +5560,8 @@ impl<'a> GpuModel<'a> {
             }
         }).min(cap_delta).min(self.tmax() - 1);
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
+        self.ensure_snap();
+        let k_eff = if self.has_delta() { k_eff.min(self.nsnap) } else { k_eff };
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
@@ -5906,7 +6014,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         let ngram_cap = self.ngram.as_ref().map_or(0, |ng| ngram_draft_cap(&ng.cfg));
-        let cap = spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.nsnap, self.tmax());
+        let cap = spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.snap_cap(), self.tmax());
         let cap = self.ctx.saturating_sub(self.pos + 1).min(cap).min(self.tmax() - 1);
         let cap = cap.min(self.tail().ext_draft.as_ref().unwrap().tmax() - 1);
         if cap == 0 || toks.len() >= cap + 1 {
@@ -5942,9 +6050,11 @@ impl<'a> GpuModel<'a> {
     }
 
     pub fn ext_draft_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
-        let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
+        let cap_delta = if self.has_delta() { self.snap_cap() } else { self.tmax() - 1 };
         let k_max = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
         let k_eff = if spec_adapt_on() { self.ext_gate.take(k_max) } else { k_max };
+        self.ensure_snap();
+        let k_eff = if self.has_delta() { k_eff.min(self.nsnap) } else { k_eff };
         if k_eff == 0 || self.rope_offset != 0 || self.tail().ext_draft.is_none() {
             let pre = self.pos;
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
@@ -6142,6 +6252,8 @@ impl<'a> GpuModel<'a> {
         } else {
             k
         };
+        self.ensure_snap();
+        let k_eff = if self.has_delta() { k_eff.min(self.nsnap) } else { k_eff };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         for i in 0..k_eff {
@@ -6178,7 +6290,7 @@ impl<'a> GpuModel<'a> {
     /// keeps DFlash KV / `MtpHead` synchronized across N-gram steps, and feeds verified tokens back into `NgramDrafter`.
     pub fn hybrid_spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let ngram_cap = self.ngram.as_ref().map_or(0, |ng| ngram_draft_cap(&ng.cfg));
-        let max_draft = spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.nsnap, self.tmax());
+        let max_draft = spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.snap_cap(), self.tmax());
         let room_cap = if spec_adapt_on() && self.ngram.is_some() { self.ngram_gate.take(max_draft) } else { max_draft };
         let room = self.ctx.saturating_sub(self.pos + 1).min(room_cap);
         if self.tail().dflash.is_some() {
@@ -6190,10 +6302,11 @@ impl<'a> GpuModel<'a> {
             let strong = draft.len() >= 14 && order >= 8;
             if strong {
                 self.dflash_commit_ctx()?;
-                let m = draft.len();
-                let mut toks = Vec::with_capacity(1 + m);
+                let mut toks = Vec::with_capacity(1 + draft.len());
                 toks.push(t);
                 toks.extend_from_slice(&draft);
+                if self.has_delta() { self.ensure_snap(); toks.truncate(1 + self.nsnap); }
+                let m = toks.len() - 1;
                 let start = self.pos;
                 if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
                 let (n, next) = if smp.temp <= 0.0 {
@@ -6229,6 +6342,7 @@ impl<'a> GpuModel<'a> {
             toks.extend_from_slice(&draft);
             let greedy = smp.temp <= 0.0;
             self.ext_block_extend(&mut toks, greedy)?;
+            if self.has_delta() { self.ensure_snap(); toks.truncate(1 + self.nsnap); }
             let m = toks.len() - 1;
             let start = self.pos;
             if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
@@ -6270,10 +6384,11 @@ impl<'a> GpuModel<'a> {
         let hid = self.row_ptr(row + 1 - nf);
         self.mtp_run(&first, hid, false)?;
 
-        let m = draft.len();
-        let mut toks = Vec::with_capacity(1 + m);
+        let mut toks = Vec::with_capacity(1 + draft.len());
         toks.push(t);
         toks.extend_from_slice(&draft);
+        if self.has_delta() { self.ensure_snap(); toks.truncate(1 + self.nsnap); }
+        let m = toks.len() - 1;
         let start = self.pos;
         if self.ple_ring.is_some() && self.m.ple_prefetch_enabled() { let _ = self.m.prefetch_ple_sequence(self.ple_prev, &toks); }
         let (n, next) = if smp.temp <= 0.0 {
@@ -6302,18 +6417,22 @@ impl<'a> GpuModel<'a> {
     /// with zero GPU overhead. When `m > 0` draft tokens are proposed, verifies `[t, draft..]` in a single pass and
     /// rolls back any rejected suffix via `rollback_tokens`.
     pub fn ngram_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32)> {
-        let max_draft = if self.has_delta() && self.nsnap == 0 {
+        let max_draft = if self.has_delta() && self.snap_cap() == 0 {
             0
         } else {
             let ngram_cap = self.ngram.as_ref().map_or(0, |ng| ngram_draft_cap(&ng.cfg));
-            spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.nsnap, self.tmax())
+            spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.snap_cap(), self.tmax())
         };
         let room_cap = if spec_adapt_on() && self.ngram.is_some() { self.ngram_gate.take(max_draft) } else { max_draft };
         let room = self.ctx.saturating_sub(self.pos + 1).min(room_cap);
-        let draft = match self.ngram.as_mut() {
+        let mut draft = match self.ngram.as_mut() {
             Some(ng) if room > 0 => ng.draft(t, room),
             _ => Vec::new(),
         };
+        if !draft.is_empty() && self.has_delta() {
+            self.ensure_snap();
+            draft.truncate(self.nsnap);
+        }
         if draft.is_empty() {
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&[t]); }
             let next = if smp.temp <= 0.0 {
