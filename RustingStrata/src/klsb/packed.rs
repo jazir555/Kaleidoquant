@@ -39,6 +39,9 @@ pub(crate) struct PackedTier {
     entries: HashMap<(usize, u64), (u64, u64, u64, u64, u64)>,
     bits: &'static [u16],
     ent: Option<EntData>,
+    /// Tier file length when the tier was copied into the anonymous RAM arena at open, else 0 (mmap):
+    /// the pin budget subtracts exactly this from any anonymous pin arena (Pass 28).
+    arena_len: u64,
 }
 
 struct EntData {
@@ -93,6 +96,11 @@ fn tier() -> Option<&'static PackedTier> {
 /// Whether `init` activated a packed tier (PKT1 raw or PKT2 entropy) for this process.
 pub(crate) fn active() -> bool {
     tier().is_some()
+}
+
+/// Anonymous RAM committed by the tier's RAM arena (0 when the tier is mmap-backed or off).
+pub(crate) fn arena_bytes() -> u64 {
+    tier().map_or(0, |t| t.arena_len)
 }
 
 impl PackedTier {
@@ -233,7 +241,7 @@ impl PackedTier {
         };
         let bytes: u64 = entries.values().map(|e| e.4).sum();
         eprintln!("packed tier: {} mapped matrices, {} MiB from {}{}", entries.len(), bytes >> 20, path.display(), if ram { " (RAM arena)" } else { "" });
-        Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data })))
+        Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 } })))
     }
 
     fn row(&self, key: (usize, u64), r: usize, cols: usize) -> Option<Cow<'static, [u16]>> {
@@ -482,11 +490,60 @@ fn pin_slice_copy(
     Some((idx_copy, rec_s[base as usize..span_end as usize].to_vec()))
 }
 
-/// Pin hot v4 idx+rec+Q4 spans into a RAM arena so decode reads resident pages instead of
-/// faulting scattered mmap records all generation (Pass 24). Env: `STRATA_KLSB_PIN_RAM=<expert
-/// count>` (absent/0 = off; default-on was reverted in Pass 25 after pagefile-peak growth under
-/// combined arena commit), `STRATA_KLSB_PIN_SKIP=<rank offset>` (default 2500 ≈ GPU pool +
-/// packed-tier coverage). Arena capped at min(available RAM / 3, 4 GiB); partial arena kept.
+const PIN_CAP_MAX: u64 = 4 << 30;
+/// RAM left untouched by an anonymous pin arena: OS, the mapped-file page-cache working set that
+/// serves the sidecar/Q4 tail, and the rest of the desktop. `STRATA_KLSB_PIN_HEADROOM_MB` overrides.
+const PIN_HEADROOM_DEFAULT: u64 = 10 << 30;
+
+fn pin_headroom() -> u64 {
+    std::env::var("STRATA_KLSB_PIN_HEADROOM_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb << 20)
+        .unwrap_or(PIN_HEADROOM_DEFAULT)
+}
+
+/// Pin arena size cap in bytes. File-backed pages are clean and evictable to the cache file, so
+/// they consume no anonymous commit and the tier arena is not subtracted; an anonymous copy must
+/// leave the tier arena plus `headroom` untouched, or the combined commit pages to `pagefile.sys`.
+fn pin_cap(avail: Option<u64>, tier_bytes: u64, headroom: u64, file_backed: bool) -> u64 {
+    let avail = avail.unwrap_or(1 << 30);
+    let by_ram = (avail / 3).min(PIN_CAP_MAX);
+    if file_backed {
+        by_ram
+    } else {
+        by_ram.min(avail.saturating_sub(tier_bytes).saturating_sub(headroom))
+    }
+}
+
+/// Streaming destination for pinned spans: anonymous RAM (opt-in) or the cache file `pin_init`
+/// mmaps read-only afterwards. The file path never materializes the arena anonymously.
+enum PinSink {
+    Ram(Vec<u8>),
+    File(std::io::BufWriter<std::fs::File>),
+}
+
+impl PinSink {
+    fn extend(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        match self {
+            PinSink::Ram(v) => v.extend_from_slice(bytes),
+            // A failed write surfaces as a size mismatch at the end (pin disabled, never halved).
+            PinSink::File(w) => {
+                let _ = w.write_all(bytes);
+            }
+        }
+    }
+}
+
+/// Pin hot v4 idx+rec+Q4 spans so decode reads contiguous resident pages instead of faulting
+/// scattered mmap records all generation (Pass 24). Default storage is Pass 28's file-backed
+/// cache (`%TEMP%\strata-pin.dat`, `STRATA_KLSB_PIN_FILE=<path>` to override): the spans are
+/// streamed to disk once and mmap'd read-only, so the OS evicts cold pinned experts under
+/// pressure instead of paging anonymous memory (the Pass 25 `pagefile.sys` freeze). Env:
+/// `STRATA_KLSB_PIN_RAM=<expert count>` (absent/0 = off), `STRATA_KLSB_PIN_SKIP=<rank offset>`
+/// (default 2500 ≈ GPU pool + packed-tier coverage), `STRATA_KLSB_PIN_FILE=0` for the legacy
+/// anonymous arena (commit-budgeted against the packed tier, see `pin_cap`). Partial arena kept.
 pub(crate) fn pin_init(m: &Model) {
     let want: usize = std::env::var("STRATA_KLSB_PIN_RAM")
         .ok()
@@ -499,6 +556,17 @@ pub(crate) fn pin_init(m: &Model) {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(2500);
+    let file_env = std::env::var("STRATA_KLSB_PIN_FILE").ok();
+    let file_trimmed = file_env.as_deref().map(str::trim);
+    let file_backed = file_trimmed != Some("0");
+    let file_path: Option<PathBuf> = if file_backed {
+        Some(match file_trimmed {
+            Some("1") | None => std::env::temp_dir().join("strata-pin.dat"),
+            Some(p) => PathBuf::from(p),
+        })
+    } else {
+        None
+    };
     let Some(ks) = m.w.g.klsb() else { return };
     let Ok(pbytes) = std::fs::read(profile_path(m)) else {
         eprintln!("klsb pin: no routing profile, skipping");
@@ -515,13 +583,23 @@ pub(crate) fn pin_init(m: &Model) {
         .take(want)
         .map(|(il, e, _)| (il, e))
         .collect();
-    let cap: u64 = crate::memory::available_ram()
-        .map(|a| (a / 3).min(4u64 << 30))
-        .unwrap_or(1u64 << 30);
-    let mut arena = crate::klsb::PinArena {
-        bytes: Vec::new(),
-        index: std::collections::HashMap::new(),
+    let cap: u64 = pin_cap(crate::memory::available_ram(), arena_bytes(), pin_headroom(), file_backed);
+    if cap == 0 {
+        eprintln!("klsb pin: no commit budget for an anonymous arena (tier {} MiB + headroom), skipping", arena_bytes() >> 20);
+        return;
+    }
+    let mut sink = match &file_path {
+        Some(p) => match std::fs::File::create(p) {
+            Ok(f) => PinSink::File(std::io::BufWriter::with_capacity(1 << 20, f)),
+            Err(e) => {
+                eprintln!("klsb pin: cannot create {} ({e}); pin disabled", p.display());
+                return;
+            }
+        },
+        None => PinSink::Ram(Vec::new()),
     };
+    let mut index: std::collections::HashMap<usize, Vec<crate::klsb::PinRange>> = std::collections::HashMap::new();
+    let mut used: u64 = 0;
     let mut pinned_experts = 0usize;
     'outer: for &(il, e) in &picks {
         let mut ok = true;
@@ -559,23 +637,25 @@ pub(crate) fn pin_init(m: &Model) {
                 ok = false;
                 break;
             };
-            if (arena.bytes.len() + idx_copy.len() + rec_span.len() + q4_span.len()) as u64 > cap {
+            if used + (idx_copy.len() + rec_span.len() + q4_span.len()) as u64 > cap {
                 eprintln!(
                     "klsb pin: arena cap reached ({} MiB), stopping at {pinned_experts} experts",
-                    arena.bytes.len() >> 20
+                    used >> 20
                 );
                 break 'outer;
             }
-            let idx_off = arena.bytes.len() as u32;
-            arena.bytes.extend_from_slice(&idx_copy);
-            let rec_off = arena.bytes.len() as u32;
+            let idx_off = used as u32;
+            sink.extend(&idx_copy);
+            used += idx_copy.len() as u64;
+            let rec_off = used as u32;
             let rec_len = rec_span.len() as u32;
-            arena.bytes.extend_from_slice(&rec_span);
-            let q4_off = arena.bytes.len() as u32;
+            sink.extend(&rec_span);
+            used += rec_span.len() as u64;
+            let q4_off = used as u32;
             let q4_len = q4_span.len() as u32;
-            arena.bytes.extend_from_slice(q4_span);
-            arena
-                .index
+            sink.extend(q4_span);
+            used += q4_span.len() as u64;
+            index
                 .entry(s.entry.entry_index)
                 .or_default()
                 .push(crate::klsb::PinRange {
@@ -593,17 +673,54 @@ pub(crate) fn pin_init(m: &Model) {
             pinned_experts += 1;
         }
     }
-    for ranges in arena.index.values_mut() {
+    for ranges in index.values_mut() {
         ranges.sort_by_key(|r| r.blk_start);
     }
-    if pinned_experts > 0 {
-        eprintln!(
-            "klsb pin: pinned {pinned_experts} experts ({} MiB idx+rec+Q4 RAM arena, ranks {skip}..{})",
-            arena.bytes.len() >> 20,
-            skip + picks.len()
-        );
-        crate::klsb::set_pin_arena(arena);
+    if pinned_experts == 0 {
+        return;
     }
+    let storage = match sink {
+        PinSink::Ram(bytes) => crate::klsb::PinStorage::Ram(bytes),
+        PinSink::File(mut w) => {
+            use std::io::Write as _;
+            let Some(path) = file_path.as_ref() else { return };
+            if w.flush().is_err() {
+                eprintln!("klsb pin: flushing {} failed; pin disabled", path.display());
+                return;
+            }
+            drop(w);
+            let Ok(file) = std::fs::File::open(path) else {
+                eprintln!("klsb pin: reopening {} failed; pin disabled", path.display());
+                return;
+            };
+            if !matches!(file.metadata(), Ok(m) if m.len() == used) {
+                eprintln!("klsb pin: {} size mismatch (expected {used} B); pin disabled", path.display());
+                return;
+            }
+            match unsafe { Mmap::map(&file) } {
+                Ok(map) => {
+                    let leaked: &'static Mmap = Box::leak(Box::new(map));
+                    crate::klsb::PinStorage::File(&leaked[..used as usize])
+                }
+                Err(e) => {
+                    eprintln!("klsb pin: mapping {} failed ({e}); pin disabled", path.display());
+                    return;
+                }
+            }
+        }
+    };
+    let detail = match (&storage, &file_path) {
+        (crate::klsb::PinStorage::File(_), Some(p)) => format!(" at {}", p.display()),
+        _ => String::new(),
+    };
+    eprintln!(
+        "klsb pin: pinned {pinned_experts} experts ({} MiB idx+rec+Q4 {}{}, ranks {skip}..{})",
+        used >> 20,
+        if matches!(storage, crate::klsb::PinStorage::File(_)) { "file-backed pin arena" } else { "RAM arena" },
+        detail,
+        skip + picks.len()
+    );
+    crate::klsb::set_pin_arena(crate::klsb::PinArena { storage, index });
 }
 
 #[cfg(test)]
@@ -630,5 +747,20 @@ mod tests {
         assert_eq!(u64::from_le_bytes(idx0[0..8].try_into().unwrap()), 0);
         assert_eq!(u64::from_le_bytes(idx0[8..16].try_into().unwrap()), 100);
         assert_eq!(u64::from_le_bytes(idx0[16..24].try_into().unwrap()), 260);
+    }
+
+    #[test]
+    fn pin_cap_budgets_anonymous_against_tier_and_headroom() {
+        let gib = 1u64 << 30;
+        // File-backed: tier/headroom do not consume the cap (evictable clean pages, no anon commit).
+        assert_eq!(pin_cap(Some(24 * gib), 10 * gib, 10 * gib, true), 4 * gib);
+        assert_eq!(pin_cap(Some(6 * gib), 10 * gib, 10 * gib, true), 2 * gib);
+        // Anonymous: avail/3, the 4 GiB ceiling, and avail - tier - headroom all bind.
+        assert_eq!(pin_cap(Some(48 * gib), 10 * gib, 10 * gib, false), 4 * gib);
+        assert_eq!(pin_cap(Some(24 * gib), 9 * gib, 10 * gib, false), 4 * gib); // min(24/3, 4, 24-9-10=5)
+        assert_eq!(pin_cap(Some(20 * gib), 9 * gib, 10 * gib, false), 1 * gib);
+        assert_eq!(pin_cap(Some(18 * gib), 9 * gib, 10 * gib, false), 0);
+        assert_eq!(pin_cap(None, 0, 0, false), 1 * gib / 3);
+        assert_eq!(pin_cap(None, 9 * gib, 10 * gib, false), 0);
     }
 }

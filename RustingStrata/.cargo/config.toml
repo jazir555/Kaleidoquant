@@ -1,2 +1,9 @@
+[build]
+# Compile-time AVX2/AVX-512 kernel selection (fused KLSB dot, GEMMs) needs target-cpu=native;
+# without it a plain `cargo build --release` silently falls back to ~10x slower generic CPU
+# paths while generation faults the sidecar for minutes (Pass 29). An env RUSTFLAGS overrides
+# this, so measured and plain builds stay identical when the values match.
+rustflags = ["-C", "target-cpu=native"]
+
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"

@@ -26,11 +26,30 @@ pub fn packed_active() -> bool {
     packed::active()
 }
 
-/// Pin hot v4 idx+rec sections into a RAM arena (see `packed::pin_init`); consulted only by the
+/// Pin hot v4 idx+rec sections into a resident arena (see `packed::pin_init`); consulted only by the
 /// AVX2 fused path in `fused_row_args_common`. Arena idx entries are rebased to the copied rec
 /// span; the returned idx pointer is offset so the kernels' absolute block indexing is unchanged.
+///
+/// Storage is either an anonymous RAM copy (`Ram`, opt-in) or a read-only mmap of the cache file
+/// `pin_init` streamed the spans into (`File`). File pages are clean and OS-evictable: under RAM
+/// pressure the OS trims cold pinned experts back to the cache file instead of paging anonymous
+/// memory to `pagefile.sys`, which is what froze the box when the anon arena grew (Pass 25/28).
+pub(crate) enum PinStorage {
+    Ram(Vec<u8>),
+    File(&'static [u8]),
+}
+
+impl PinStorage {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            PinStorage::Ram(v) => v,
+            PinStorage::File(b) => b,
+        }
+    }
+}
+
 pub(crate) struct PinArena {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) storage: PinStorage,
     pub(crate) index: std::collections::HashMap<usize, Vec<PinRange>>,
 }
 
@@ -70,13 +89,14 @@ impl PinArena {
         if blk >= r.blk_end {
             return None;
         }
+        let bytes = self.storage.bytes();
         let prepend = usize::from(r.blk_start > 0);
-        let region = unsafe { self.bytes.as_ptr().add(r.idx_off as usize) };
+        let region = unsafe { bytes.as_ptr().add(r.idx_off as usize) };
         let idxp = region.wrapping_sub(((r.blk_start as usize - prepend) * r.idx_width as usize));
-        let rec_s = self.bytes.get(r.rec_off as usize..(r.rec_off + r.rec_len) as usize)?;
-        let q4p = unsafe { self.bytes.as_ptr().add(r.q4_off as usize) };
+        let rec_s = bytes.get(r.rec_off as usize..(r.rec_off + r.rec_len) as usize)?;
+        let q4p = unsafe { bytes.as_ptr().add(r.q4_off as usize) };
         let idx_base = r.idx_off as usize + prepend * r.idx_width as usize;
-        let idx_s = self.bytes.get(idx_base..idx_base + (r.blk_end - r.blk_start) as usize * r.idx_width as usize)?;
+        let idx_s = bytes.get(idx_base..idx_base + (r.blk_end - r.blk_start) as usize * r.idx_width as usize)?;
         Some(PinHit {
             idxp,
             idx_s,
@@ -5284,7 +5304,7 @@ mod tests {
         let q4_off = bytes.len() as u32;
         bytes.extend_from_slice(&[9u8; 100]);
         let arena = PinArena {
-            bytes,
+            storage: PinStorage::Ram(bytes),
             index: std::collections::HashMap::from([(
                 7usize,
                 vec![PinRange { blk_start: 2, blk_end: 4, idx_off, rec_off, rec_len: 800, q4_off, q4_len: 100, idx_width: 8 }],
@@ -5311,6 +5331,34 @@ mod tests {
         assert!(arena.lookup(7, 4).is_none());
         assert!(arena.lookup(7, 1).is_none());
         assert!(arena.lookup(8, 2).is_none());
+    }
+
+    #[test]
+    fn pin_arena_file_storage_lookup_matches_ram() {
+        // Same ranges over the file-backed storage variant must resolve identically (Pass 28).
+        let mut bytes = vec![0xAAu8; 16];
+        let idx_off = bytes.len() as u32;
+        for v in [0u64, 0, 160, 800] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let rec_off = bytes.len() as u32;
+        bytes.extend_from_slice(&[7u8; 800]);
+        let q4_off = bytes.len() as u32;
+        bytes.extend_from_slice(&[9u8; 100]);
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        let arena = PinArena {
+            storage: PinStorage::File(leaked),
+            index: std::collections::HashMap::from([(
+                7usize,
+                vec![PinRange { blk_start: 2, blk_end: 4, idx_off, rec_off, rec_len: 800, q4_off, q4_len: 100, idx_width: 8 }],
+            )]),
+        };
+        let hit = arena.lookup(7, 3).unwrap();
+        assert_eq!(hit.rec_s, &[7u8; 800]);
+        assert_eq!(hit.idx_s.len(), 16);
+        assert_eq!(unsafe { std::slice::from_raw_parts(hit.q4p, hit.q4_len) }, &[9u8; 100]);
+        assert!(arena.lookup(7, 4).is_none());
+        assert!(arena.lookup(9, 2).is_none());
     }
 
     #[test]

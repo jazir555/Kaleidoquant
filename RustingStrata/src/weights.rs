@@ -1631,16 +1631,21 @@ pub fn drop_cached(b: &[u8]) {
 
 /// Reads ranges of mapped weights into the page cache from a background thread (`will_need`), in the order sent, so
 /// a cold read keeps many drive reads in flight instead of one page fault at a time. Dropping it joins the thread.
-pub struct Prefetch { tx: Option<std::sync::mpsc::Sender<Vec<(usize, usize)>>>, th: Option<std::thread::JoinHandle<()>> }
+///
+/// The queue is bounded and drops on overflow: prefetch is a hint, and an unbounded backlog lets staging/fill
+/// producers enqueue speculative reads the thread issues long after demand has moved on, competing with demand
+/// faults for the drive and standby list (thrash amplifier, Pass 29). A dropped batch degrades to plain demand
+/// faults, exactly as if no prefetch had been sent.
+pub struct Prefetch { tx: Option<std::sync::mpsc::SyncSender<Vec<(usize, usize)>>>, th: Option<std::thread::JoinHandle<()>> }
 
 impl Prefetch {
     pub fn start() -> Prefetch {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<(usize, usize)>>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, usize)>>(64);
         let th = std::thread::spawn(move || for rs in rx { for (p, n) in rs { will_need(p, n); } });
         Prefetch { tx: Some(tx), th: Some(th) }
     }
-    /// (address, bytes) ranges of mapped weights.
-    pub fn send(&self, rs: Vec<(usize, usize)>) { let _ = self.tx.as_ref().unwrap().send(rs); }
+    /// (address, bytes) ranges of mapped weights. Drops the batch when the queue is full (hint only).
+    pub fn send(&self, rs: Vec<(usize, usize)>) { let _ = self.tx.as_ref().unwrap().try_send(rs); }
 }
 
 impl Drop for Prefetch {

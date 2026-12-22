@@ -813,6 +813,32 @@ Operator wants faster iteration (TTFT) before rerunning. No generation runs laun
 - **Right flags for iteration:** `--prompt-cache <dir>` (prefix reuse), `--threads 8`–`10` (Pass 22), `--chunk 128/256` (or `--chunk dynamic`, which grows the slab to free VRAM) for long prompts (fewer chunks ⇒ fewer per-chunk expert re-stagings and GEMM launches; chunk-size exactness is proven by the Pass-14 hash matrix over prefill splits; VRAM scratch is ~3 MiB at 256 vs 44 MiB at 4096), `--cf`... n/a. Keep prompts short and reuse them verbatim so the cache hits.
 - **Remaining TTFT cost is prefill itself** (staging every missed expert per chunk from mmap, Pass 25 analysis) plus per-process startup (pool upload ~6.3 GB, tier RAM arena read 9.5 GiB, pin arena if enabled). Those need the calm-window A/B (pin=750) to prove gains; nothing further is code-safe to change blind.
 
+## Pass 28 — Evictable file-backed pin arena + combined commit budget (2026-12-22)
+
+Problem: the v4 tail (61% of elems, ~80% of dot time, ~1.94 Gelem/s, Pass 19) cannot be brute-forced into the 31.8 GiB RAM alongside the 9.5 GiB tier arena: both copies live in anonymous memory, which the OS can only reclaim via `pagefile.sys` (10,538 MiB peak in Pass 25 -> freezes). Contributing bug: `pin_init` capped the arena at `min(avail/3, 4 GiB)` independently of the tier arena already committed.
+
+Fix shipped (identical span bytes/order; exactness untouched):
+- **File-backed pin storage (default):** `pin_init` streams the same idx+rec+Q4 spans into `%TEMP%\strata-pin.dat` (`STRATA_KLSB_PIN_FILE=<path>` overrides, `=1` = default path) and mmaps it read-only. Pages are clean/evictable, so pressure trims cold pinned experts instead of paging anon; no silent fallback to anon on write/flush/mmap failure (pin disabled with a log line). `PinArena.storage` is now `PinStorage::{Ram, File}`; `lookup`/`pin_lookup` API unchanged.
+- **Anonymous opt-in budgeted:** `STRATA_KLSB_PIN_FILE=0` keeps the legacy RAM arena, capped by `pin_cap(avail, tier_bytes, headroom, file_backed)` = `min(avail/3, 4 GiB, avail - tier - headroom)` with 10 GiB default headroom (`STRATA_KLSB_PIN_HEADROOM_MB` overrides). File-backed cap stays `min(avail/3, 4 GiB)` (no anon commit consumed).
+- `packed::arena_bytes()` exposes the tier RAM-arena length (0 when mmap/off) for the budget.
+
+Verified (no generation runs): `cargo check --lib` clean (4 pre-existing warnings); `cargo test --release --lib pin -- --test-threads=1` 11 passed (new `pin_cap_budgets_anonymous_against_tier_and_headroom`, `pin_arena_file_storage_lookup_matches_ram`); `klsb` 63 passed/5 ignored; `gpu_model` 56 passed.
+
+Operator use: `STRATA_KLSB_PIN_RAM=750` now defaults to the file-backed arena and can coexist with the 9.5 GiB tier arena without pagefile growth. Calm-window A/B (pin=750 file vs off, token-parity gated on `H_REF_MANIFEST.md`) still pending; expect gains bounded by eviction under pressure, not full RAM residency.
+
+- **A/B attempt 2026-12-22 ABORTED:** Run A (pin off, prose n64) exited 1 after partial generation amid disk thrashing; user canceled both the run and its follow-up diagnostic. Process confirmed stopped afterwards; no retry launched. The attempt would have been invalid as a measurement anyway: the binary lacked `-C target-cpu=native` (startup AVX2 warning, ~10x slower CPU path). Prerequisites for any future attempt: native rebuild in a calm window, RAM/commit gate rechecked, single run only. Pin default-on decision remains unmeasured.
+
+## Pass 29 — Disk-thrash fixes: native codegen config + bounded prefetch (2026-12-22)
+
+Diagnosis from the aborted Pass 28 Run A log (`%TEMP%\kilo\p28_off.log`): log line 1 is the non-AVX2 build warning; decode then ran the generic scalar CPU paths, stretching generation ~10x while the 61.9 GiB sidecar faulted continuously (user canceled; exit 1, no error line). Two defects fixed, no generation runs:
+
+- **Build-flag bug:** `main.rs` assumed `.cargo/config.toml` supplied `target-cpu=native`; the file only set the linker, so every plain `cargo build --release` silently produced a non-AVX2 binary. Added `[build] rustflags = ["-C", "target-cpu=native"]` to `RustingStrata/.cargo/config.toml`. Plain and measured builds are now identical (env `RUSTFLAGS` still overrides when set to the same value). Verified: fresh release binary's `stats` subcommand prints no AVX2 warning.
+- **Unbounded prefetch backlog:** `weights::Prefetch` used an unbounded mpsc channel; staging/fill producers could enqueue unbounded speculative `PrefetchVirtualMemory` reads that the background thread issued after demand had moved on, competing with demand faults. Queue is now `sync_channel(64)` with drop-on-full `try_send` in `send` (hint semantics preserved; overflow degrades to demand faults).
+
+Verified: `cargo test --release --lib pin -- --test-threads=1` 11 passed; `klsb` 63 passed/5 ignored; release bin built clean.
+
+Residual (structural, not fixed here): the v4 tail working set (61.9 GiB sidecar) still exceeds RAM, so cold-tail decode will show real disk reads; the fixes remove the 10x duration multiplier and speculative-read competition. Any resumed A/B still needs a calm window, RAM gate, and single runs.
+
 ### Pass 24 completion — pin arena extended to Q4, verified tiny (2026-12-22)
 - Q4 pinning shipped: `PinRange` carries q4_off/q4_len; `PinArena::lookup` returns `PinHit` (offset idx pointer, rec slice, effective rec_bytes, arena Q4 pointer/length, blk_start); `fused_row_args_common(allow_arena)` rebases qbase for arena hits and the AVX2 V4 kernel consumes the arena Q4 pointer (AVX512 + generic kernels opted out, mmap unchanged; multi-token/prefill paths unchanged this round). `pin_init` copies idx (rebased, dummy prev entry) + rec span + Q4 span per pinned expert tensor.
 - Tests: `pin_slice_copy_rebases_and_spans` + updated `pin_arena_lookup_offsets` pass; klsb suite 32 passed + `cold_row_tiled_dot_matches_cached_and_existing_bits` fails only under parallel execution (global cache-stats race at experts.rs:852; passes solo `--test-threads=1` — pre-existing flake pattern, not pin-related). `cargo check` clean; release build 1m33s.
