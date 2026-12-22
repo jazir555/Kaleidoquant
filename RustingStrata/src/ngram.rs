@@ -329,6 +329,11 @@ pub struct NgramConfig {
     pub seed_paths: Vec<PathBuf>,
     /// Token budget for preseeding (0 = unlimited). Bounds static-cache growth from corpora.
     pub seed_max_tokens: usize,
+    /// Drop preseeded entries whose total count is below this (0/1 = keep all). Hapax ngrams
+    /// dominate table size under Zipf but almost never draft (thresholds need samples >= 2).
+    pub seed_min_count: i32,
+    /// Cap preseeded lookup entries kept, by total count (0 = unlimited).
+    pub seed_max_entries: usize,
     /// Target model vocabulary size (0 = unchecked). Tokens >= `n_vocab` are filtered from caches and drafts.
     pub n_vocab: usize,
 }
@@ -351,6 +356,8 @@ impl Default for NgramConfig {
             lookup_cache_dynamic: None,
             seed_paths: Vec::new(),
             seed_max_tokens: 4_000_000,
+            seed_min_count: 2,
+            seed_max_entries: 1_000_000,
             n_vocab: 0,
         }
     }
@@ -1224,6 +1231,44 @@ pub fn ngram_cache_draft(
     )
 }
 
+/// Static-lane candidate over the preseeded corpus cache, longest key first (4-, 3-, then
+/// 2-grams): returns (token, confidence share, total count) for the first key whose dominant
+/// token holds >= 50% of >= 2 samples. Preseeded static entries carry corpus-scale counts, so
+/// longer keys that collide at generation time are high-precision (the stock bigram-only static
+/// lane under-uses preseeded corpora on held-out text).
+fn try_draft_static_multi(
+    cache: &NgramCacheMap,
+    full_inp: &[u32],
+    draft: &[u32],
+    total_len: usize,
+) -> Option<(u32, f32, i32)> {
+    for size in [4usize, 3, 2] {
+        if total_len < size {
+            continue;
+        }
+        let start = total_len - size;
+        let mut k = NgramKey::default();
+        for j in 0..size {
+            k.0[j] = get_seq_token(full_inp, draft, start + j) as i32;
+        }
+        let Some(part) = cache.get(&k) else { continue };
+        let (mut mx, mut sum, mut bt) = (0i32, 0i32, None::<u32>);
+        for (&t, &c) in part {
+            if c > 0 {
+                sum += c;
+                if c > mx || (c == mx && bt.is_none_or(|b| t < b)) {
+                    mx = c;
+                    bt = Some(t);
+                }
+            }
+        }
+        if sum >= 2 && 100 * mx >= 50 * sum {
+            return bt.map(|t| (t, mx as f32 / sum as f32, sum));
+        }
+    }
+    None
+}
+
 pub fn ngram_cache_draft_p_min(
     inp: &[u32],
     sampled: u32,
@@ -1274,23 +1319,31 @@ pub fn ngram_cache_draft_p_min(
             ngrams_cd.push(key);
         }
 
-        let drafted = try_draft_primary(
-            nc_context,
-            &ngrams_cd,
-            part_static,
-            &DRAFT_MIN_SAMPLE_SIZE_LAX,
-            &DRAFT_MIN_PERCENT_LAX,
-        )
-        .or_else(|| {
-            try_draft_primary(
-                nc_dynamic,
-                &ngrams_cd,
-                part_static,
-                &DRAFT_MIN_SAMPLE_SIZE_STRICT,
-                &DRAFT_MIN_PERCENT_STRICT,
-            )
-        })
-        .or_else(|| ngram_static.and_then(|k| try_draft_static(nc_static, k)));
+        let static_cand = try_draft_static_multi(nc_static, &full_inp, &draft, total_len);
+        // High-confidence static (corpus) candidates preempt low-count context candidates;
+        // otherwise context/dynamic primaries keep priority, static is the fallback.
+        let drafted = static_cand
+            .filter(|&(_, conf, sum)| conf >= 0.85 && sum >= 8)
+            .map(|(t, c, _)| (t, c))
+            .or_else(|| {
+                try_draft_primary(
+                    nc_context,
+                    &ngrams_cd,
+                    part_static,
+                    &DRAFT_MIN_SAMPLE_SIZE_LAX,
+                    &DRAFT_MIN_PERCENT_LAX,
+                )
+            })
+            .or_else(|| {
+                try_draft_primary(
+                    nc_dynamic,
+                    &ngrams_cd,
+                    part_static,
+                    &DRAFT_MIN_SAMPLE_SIZE_STRICT,
+                    &DRAFT_MIN_PERCENT_STRICT,
+                )
+            })
+            .or_else(|| static_cand.map(|(t, c, _)| (t, c)));
 
         let Some((tok, conf)) = drafted else {
             break;
@@ -1637,6 +1690,34 @@ pub fn ngram_cache_seed_files(
     (n_files, n_toks)
 }
 
+/// Drop entries whose total count is below `min_count`. Returns entries removed.
+pub fn ngram_cache_prune_min_count(cache: &mut NgramCacheMap, min_count: i32) -> usize {
+    if min_count <= 1 {
+        return 0;
+    }
+    let before = cache.len();
+    cache.retain(|_, part| part.values().sum::<i32>() >= min_count);
+    before - cache.len()
+}
+
+/// Cap table size at `max_entries`, keeping highest total counts (deterministic tie-break on
+/// key bytes). Returns entries removed. 0 = unlimited.
+pub fn ngram_cache_cap_entries(cache: &mut NgramCacheMap, max_entries: usize) -> usize {
+    if max_entries == 0 || cache.len() <= max_entries {
+        return 0;
+    }
+    let mut scored: Vec<(i64, [i32; LLAMA_NGRAM_MAX], NgramKey)> = cache
+        .iter()
+        .map(|(k, part)| (part.values().map(|&c| c as i64).sum::<i64>(), k.0, k.clone()))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let keep: std::collections::HashSet<NgramKey> =
+        scored[..max_entries].iter().map(|s| s.2.clone()).collect();
+    let before = cache.len();
+    cache.retain(|k, _| keep.contains(k));
+    before - cache.len()
+}
+
 pub struct NgramDrafter {
     pub cfg: NgramConfig,
     pub history: Vec<u32>,
@@ -1669,23 +1750,35 @@ impl NgramDrafter {
             Some(p) if p.exists() => ngram_cache_load(p, tok).unwrap_or_default(),
             _ => NgramCacheMap::new(),
         };
+        let mut preseeded: Option<(usize, usize)> = None;
         if !cfg.seed_paths.is_empty() {
             match tok {
                 Some(tok) => {
-                    let (n_files, n_toks) =
-                        ngram_cache_seed_files(&mut nc_static, tok, &cfg.seed_paths, cfg.seed_max_tokens);
-                    if n_toks > 0 {
-                        crate::say!(
-                            "ngram-cache: preseeded static lookup from {n_files} file(s), {n_toks} tokens ({} entries)",
-                            nc_static.len()
-                        );
-                    }
+                    preseeded = Some(ngram_cache_seed_files(
+                        &mut nc_static,
+                        tok,
+                        &cfg.seed_paths,
+                        cfg.seed_max_tokens,
+                    ));
                 }
                 None => crate::say!("warning: --spec-cache-seed ignored (no tokenizer available)"),
             }
         }
         let pruned = ngram_cache_filter_vocab(&mut nc_static, cfg.n_vocab)
             + ngram_cache_filter_vocab(&mut nc_dynamic, cfg.n_vocab);
+        if let Some((n_files, n_toks)) = preseeded {
+            // Streaming ingest retained only the lookup table; compact it before use: drop
+            // hapax entries and cap size by count so a large corpus cannot blow up RAM or
+            // drown cache locality. (Preseed tokens never enter model context/KV.)
+            let p1 = ngram_cache_prune_min_count(&mut nc_static, cfg.seed_min_count);
+            let p2 = ngram_cache_cap_entries(&mut nc_static, cfg.seed_max_entries);
+            if n_toks > 0 {
+                crate::say!(
+                    "ngram-cache: preseeded static lookup from {n_files} file(s), {n_toks} tokens ({} entries after pruning {p1}+{p2})",
+                    nc_static.len()
+                );
+            }
+        }
         if pruned > 0 {
             crate::say!(
                 "note: pruned {pruned} out-of-vocabulary entries (n_vocab={}) from ngram lookup cache",
@@ -2719,6 +2812,83 @@ mod tests {
         let mut capped = NgramCacheMap::new();
         assert_eq!(ngram_cache_seed_tokens(&mut capped, &seq, 3), 3);
         assert!(capped.get(&key).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn ngram_cache_preseed_teacher_forced_eval() {
+        // Teacher-forced draft-acceptance eval: walk held-out eval tokens through an
+        // NgramCache drafter (seeded vs unseeded static lookup) and measure acceptance.
+        // Env: RS_REAL_GGUF overrides the tokenizer GGUF (default: workspace model).
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let gguf_path = std::env::var_os("RS_REAL_GGUF").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("../Qwen4-35B-A3B-Q4_0.gguf"));
+        let g = crate::gguf::Gguf::open(&gguf_path).unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+        let eval_path = root.join("src/ngram.rs");
+        let eval_text = std::fs::read_to_string(&eval_path).unwrap();
+        let eval = tok.encode(&eval_text).unwrap();
+        let run = |seed_paths: &[std::path::PathBuf]| -> (usize, usize, usize, usize) {
+            let cfg = NgramConfig {
+                types: vec![SpecType::NgramCache],
+                draft_max: 16,
+                cache_n_draft: 16,
+                cache_p_min: 0.5,
+                seed_paths: seed_paths.to_vec(),
+                seed_max_tokens: 4_000_000,
+                ..Default::default()
+            };
+            let mut d = NgramDrafter::new(cfg, Some(&tok)).unwrap();
+            let warm = 512.min(eval.len().saturating_sub(2));
+            d.begin(&eval[..warm]);
+            let mut pos = warm; // sampled = eval[pos], history = eval[..pos]
+            let (mut verifies, mut proposed, mut accepted) = (0usize, 0usize, 0usize);
+            while pos + 1 < eval.len() {
+                let sampled = eval[pos];
+                let draft = d.draft(sampled, 16);
+                let mut k = 0usize;
+                while k < draft.len() && pos + 1 + k < eval.len() && draft[k] == eval[pos + 1 + k] {
+                    k += 1;
+                }
+                verifies += 1;
+                proposed += draft.len();
+                accepted += k;
+                let mut committed = Vec::with_capacity(1 + k);
+                committed.push(sampled);
+                committed.extend_from_slice(&draft[..k]);
+                d.accept(&committed);
+                pos += 1 + k;
+            }
+            (verifies, proposed, accepted, pos)
+        };
+        let other = vec![root.join("src/klsb/ent.rs"), root.join("src/klsb/packed.rs")];
+        for (label, seeds) in [
+            ("unseeded", Vec::new()),
+            ("seed_other", other),
+            ("seed_self_upper", vec![eval_path.clone()]),
+        ] {
+            let (v, p, a, toks) = run(&seeds);
+            println!(
+                "preseed_eval {label}: verifies={v} tokens={toks} tokens/verify={:.3} accepted={a}/{p} ({:.1}%)",
+                toks as f64 / v.max(1) as f64,
+                100.0 * a as f64 / p.max(1) as f64
+            );
+        }
+    }
+
+    #[test]
+    fn ngram_cache_prune_and_cap() {
+        let mut c = NgramCacheMap::new();
+        ngram_cache_update(&mut c, 1, 4, &[10, 20, 30, 10, 20, 30, 10, 20, 40], 9);
+        let before = c.len();
+        let removed = ngram_cache_prune_min_count(&mut c, 2);
+        assert!(removed > 0 && c.len() < before);
+        assert!(c.values().all(|p| p.values().sum::<i32>() >= 2));
+        assert_eq!(ngram_cache_prune_min_count(&mut c, 1), 0);
+        let removed2 = ngram_cache_cap_entries(&mut c, 2);
+        assert_eq!(c.len(), 2);
+        assert!(removed2 > 0);
+        assert_eq!(ngram_cache_cap_entries(&mut c, 0), 0);
     }
 
     #[test]

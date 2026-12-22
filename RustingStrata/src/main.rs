@@ -257,6 +257,12 @@ struct Engine {
     /// Token budget for --spec-cache-seed (0 = unlimited).
     #[arg(long, default_value_t = 4_000_000)]
     spec_cache_seed_max_tokens: usize,
+    /// Drop preseeded lookup entries with total count below this (0/1 = keep all).
+    #[arg(long, default_value_t = 2)]
+    spec_cache_seed_min_count: i32,
+    /// Cap preseeded lookup entries kept, by total count (0 = unlimited).
+    #[arg(long, default_value_t = 1_000_000)]
+    spec_cache_seed_max_entries: usize,
     /// Enable TreeGraft shared-tree speculative decoding on the CPU reference runner (default keeps the
     /// existing linear chain behavior). Requires a compatible n-gram draft source (auto ngram-mod when none).
     #[arg(long)]
@@ -2526,6 +2532,8 @@ impl Engine {
             lookup_cache_dynamic: self.lookup_cache_dynamic.clone(),
             seed_paths: self.spec_cache_seed.clone(),
             seed_max_tokens: self.spec_cache_seed_max_tokens,
+            seed_min_count: self.spec_cache_seed_min_count,
+            seed_max_entries: self.spec_cache_seed_max_entries,
             n_vocab: 0,
         })
     }
