@@ -220,6 +220,7 @@ pub fn packed_build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts:
 const MAGIC: &[u8; 4] = b"KLSB";
 const VERSION: u32 = 2;
 pub(crate) const VERSION_V4: u32 = 4;
+pub(crate) const VERSION_V6: u32 = 6;
 const HEADER_BYTES: usize = 20;
 const BLOCK_ELEMS: u64 = 256;
 const REC_FIXED: usize = 32 + 256;
@@ -228,6 +229,12 @@ const Q4_0_BLOCK_BYTES: usize = 18;
 const Q4_0_ELEMS: u64 = 32;
 const V4_FLAG_BITMAP_MODE: u64 = 1;
 const V4_FLAG_COMPACT_POOL: u64 = 2;
+const V6_FLAG_QWIDTH: u64 = 4;
+
+/// v6 per-q lo bit widths, indexed by nibble (q + 8). Mirrors
+/// `_KLSB_V6_QWIDTH` in streaming_kaleidoscope.py; any offset that does not
+/// fit its class width is stored as an exception escape by the encoder.
+pub(crate) const V6_QWIDTH: [usize; 16] = [8, 6, 6, 6, 6, 7, 7, 8, 8, 8, 7, 7, 6, 6, 6, 5];
 
 /// Per-tensor v4 index width choice: u32 offsets when the whole record stream fits in 4 GiB,
 /// otherwise fall back to u64 for that tensor only.
@@ -957,11 +964,13 @@ fn prepare_v4_block_raw(
     rec_ptr: *const u8,
     rec_len: usize,
     pool_scratch: &mut [u16; 256],
+    lo_scratch: &mut [u8; 256],
 ) -> V4BlockCtx {
     // SAFETY: callers resolved `rec_ptr..rec_ptr+rec_len` inside the mapped record slice.
     let rec = unsafe { std::slice::from_raw_parts(rec_ptr, rec_len) };
     match validate_v4_record(
-        path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode, e.v4_compact_pool, rec, pool_scratch,
+        path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth,
+        rec, pool_scratch, lo_scratch,
     ) {
         Ok(ctx) => ctx,
         Err(msg) => panic!("{msg}"),
@@ -1625,6 +1634,9 @@ pub struct KlsbEntry {
     pub v4_bitmap_mode: bool,
     /// v4 entry flag bit1: per-block compact escape pool payload instead of raw u16 LE values.
     pub v4_compact_pool: bool,
+    /// v6 entry flag bit2: records carry per-q-width bit-packed lo offsets
+    /// (`[nexc u16][exc_pos][lo packed][compact pool]`); always with compact pools.
+    pub v6_qwidth: bool,
     /// Position of this entry in `Klsb::entries`.
     pub entry_index: usize,
 }
@@ -1914,6 +1926,113 @@ fn decode_compact_pool(
     Ok(n_esc)
 }
 
+/// Per-q lo bit width for one element of a real (non-padding) block position.
+#[inline]
+fn v6_width_at(q4: &[u8], block: u64, local: usize) -> usize {
+    let g = local >> 5;
+    let p = local & 31;
+    let base = block as usize * (8 * Q4_0_BLOCK_BYTES) + g * Q4_0_BLOCK_BYTES + 2 + (p & 15);
+    let nib = (q4[base] >> ((p >> 4) * 4)) & 0x0f;
+    V6_QWIDTH[nib as usize]
+}
+
+/// Validate one v6 record (q0-derived escapes, compact pool always) and unpack
+/// its per-q-width bit-packed lo offsets into `lo_scratch` (256 - n_esc bytes
+/// in ascending non-escape order), so downstream kernels see the same ctx
+/// shape as v4. Layout: `[nexc u16 LE][exc_pos][lo packed LSB-first][pool]`.
+#[allow(clippy::too_many_arguments)]
+fn validate_v6_record(
+    path: &Path,
+    name: &str,
+    block: u64,
+    q4: &[u8],
+    mut esc_bmp: [u8; 32],
+    q0_count: usize,
+    real_in_block: usize,
+    rec: &[u8],
+    pool_scratch: &mut [u16; 256],
+    lo_scratch: &mut [u8; 256],
+) -> Result<V4BlockCtx, String> {
+    let err = |m: String| {
+        format!(
+            "{}: KLSB tensor {name}: malformed record framing at block {block} (v6: {m})",
+            path.display()
+        )
+    };
+    if rec.len() < 2 {
+        return Err(err(format!("len {} too short for exception count", rec.len())));
+    }
+    let exc_count = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+    if exc_count > 256 - q0_count {
+        return Err(err(format!("exception count {exc_count} + q0 escapes {q0_count} exceed block")));
+    }
+    if rec.len() < 2 + exc_count {
+        return Err(err(format!("len {} too short for {exc_count} exception positions", rec.len())));
+    }
+    let exc_pos = &rec[2..2 + exc_count];
+    for (i, &p) in exc_pos.iter().enumerate() {
+        let pl = p as usize;
+        if i > 0 && p <= exc_pos[i - 1] {
+            return Err(err("exception positions not strictly ascending".to_owned()));
+        }
+        if pl >= real_in_block {
+            return Err(err(format!("exception position {pl} >= real elements {real_in_block}")));
+        }
+        let byte = pl >> 3;
+        let bit = 1u8 << (7 - (pl & 7));
+        if esc_bmp[byte] & bit != 0 {
+            return Err(err(format!("exception position {pl} duplicates a q==0 escape")));
+        }
+        esc_bmp[byte] |= bit;
+    }
+    let esc_count = q0_count + exc_count;
+    let packed = &rec[2 + exc_count..];
+    let mut bitpos = 0usize;
+    let mut lo_off = 0usize;
+    for local in 0..256usize {
+        if esc_bit(&esc_bmp, local) {
+            continue;
+        }
+        let w = if local < real_in_block { v6_width_at(q4, block, local) } else { 8 };
+        let byte = bitpos >> 3;
+        let shift = bitpos & 7;
+        if byte >= packed.len() {
+            return Err(err(format!("packed lo stream truncated at element {local}")));
+        }
+        let mut v = packed[byte] as u32;
+        if shift + w > 8 {
+            if byte + 1 >= packed.len() {
+                return Err(err(format!("packed lo stream truncated at element {local}")));
+            }
+            v |= (packed[byte + 1] as u32) << 8;
+        }
+        lo_scratch[lo_off] = ((v >> shift) & ((1u32 << w) - 1)) as u8;
+        lo_off += 1;
+        bitpos += w;
+    }
+    let pool_start = 2 + exc_count + bitpos.div_ceil(8);
+    if rec.len() < pool_start {
+        return Err(err(format!("len {} shorter than prefix {pool_start}", rec.len())));
+    }
+    let base = rec.as_ptr();
+    let (pool_ptr, pool_len) = if esc_count == 0 {
+        if rec.len() != pool_start {
+            return Err(err(format!("len {} != {} with no escapes", rec.len(), pool_start)));
+        }
+        // SAFETY: pool_start <= rec.len() checked above.
+        (unsafe { base.add(pool_start) }, 0usize)
+    } else {
+        decode_compact_pool(&rec[pool_start..], Some(esc_count), pool_scratch).map_err(err)?;
+        (pool_scratch.as_ptr() as *const u8, 2 * esc_count)
+    };
+    Ok(V4BlockCtx {
+        esc_bmp,
+        lo_ptr: lo_scratch.as_ptr(),
+        pool_ptr,
+        pool_len,
+    })
+}
+
 /// Validate one v4 record against its Q4 block and return a decode view.
 ///
 /// Layout (`n_q0` base escapes from Q4 q==0, `n_exc` sparse non-q0 exceptions):
@@ -1931,8 +2050,10 @@ fn validate_v4_record(
     q4: &[u8],
     bitmap_mode: bool,
     compact_pool: bool,
+    qwidth_pack: bool,
     rec: &[u8],
     pool_scratch: &mut [u16; 256],
+    lo_scratch: &mut [u8; 256],
 ) -> Result<V4BlockCtx, String> {
     if bitmap_mode {
         let block_start = block.checked_mul(BLOCK_ELEMS).ok_or_else(|| "block offset overflow".to_owned())?;
@@ -2019,6 +2140,11 @@ fn validate_v4_record(
     let (mut esc_bmp, q0_count, real_in_block) = v4_q0_mask_count(q4, n_elems, block)
         .map_err(|e| format!("{}: KLSB tensor {name}: block {block}: {e}", path.display()))?;
     let base = rec.as_ptr();
+    if qwidth_pack {
+        return validate_v6_record(
+            path, name, block, q4, esc_bmp, q0_count, real_in_block, rec, pool_scratch, lo_scratch,
+        );
+    }
     if compact_pool {
         let pool_start = V4_REC_FIXED - q0_count;
         let (exc_count, pool_ptr, pool_len) = if q0_count == 0 && rec.len() == V4_REC_FIXED {
@@ -2234,14 +2360,14 @@ fn validate_entry_deep(
                 path.display(), e.name, e.rec_bytes
             );
         }
-        VERSION_V4 => {
+        VERSION_V4 | VERSION_V6 => {
             let q4 = if e.v4_bitmap_mode {
                 &[][..]
             } else {
                 q4.with_context(|| format!("{}: KLSB tensor {}: v4 deep validation requires Q4_0 tensor bytes", path.display(), e.name))?
             };
             let mut cur: u64 = 0;
-            let mut pool_scratch = [0u16; 256];
+            let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
             for b in 0..nblocks {
                 let idx = read_idx_entry(idx_s, b as u64, e.idx_width)
                     .with_context(|| format!("{}: KLSB tensor {}: index entry for block {b} out of range", path.display(), e.name))?;
@@ -2268,7 +2394,7 @@ fn validate_entry_deep(
                 ))?;
                 validate_v4_record(
                     path, &e.name, b as u64, e.n_elems, q4, e.v4_bitmap_mode,
-                    e.v4_compact_pool, rec, &mut pool_scratch,
+                    e.v4_compact_pool, e.v6_qwidth, rec, &mut pool_scratch, &mut lo_scratch,
                 )
                 .map_err(|msg| anyhow::anyhow!(msg))?;
                 cur = next;
@@ -2296,8 +2422,8 @@ impl Klsb {
             bail!("{}: not a KLSB file", path.display());
         }
         let ver = r.u32()?;
-        ensure!(ver == VERSION || ver == VERSION_V4,
-            "{}: unsupported KLSB version {ver} (only v2 and v4 are supported)", path.display());
+        ensure!(ver == VERSION || ver == VERSION_V4 || ver == VERSION_V6,
+            "{}: unsupported KLSB version {ver} (only v2, v4 and v6 are supported)", path.display());
         let n_tensors = r.u32()?;
         let data_off = r.u64()?;
         ensure!(usize::try_from(data_off).is_ok_and(|o| o <= mmap.len()), "{}: KLSB data offset {data_off} past EOF", path.display());
@@ -2325,16 +2451,26 @@ impl Klsb {
                 .with_context(|| format!("{}: KLSB entry {i}: invalid UTF-8 name", path.display()))?
                 .to_owned();
             ensure!(!by_name.contains_key(&name), "{}: duplicate KLSB tensor {name}", path.display());
-            let (idx_width, v4_bitmap_mode, v4_compact_pool) = if ver == VERSION_V4 {
+            let (idx_width, v4_bitmap_mode, v4_compact_pool, v6_qwidth) = if ver == VERSION_V4 || ver == VERSION_V6 {
                 ensure!(f2 == 4 || f2 == 8,
                     "{}: KLSB tensor {name}: invalid v4 index width {f2} (expected 4 or 8)", path.display());
-                ensure!(f3 & !(V4_FLAG_BITMAP_MODE | V4_FLAG_COMPACT_POOL) == 0,
-                    "{}: KLSB tensor {name}: unsupported v4 entry flags 0x{f3:x} (known: bit0 = explicit-bitmap compact records, bit1 = compact escape pool)", path.display());
-                (f2 as u8, f3 & V4_FLAG_BITMAP_MODE != 0, f3 & V4_FLAG_COMPACT_POOL != 0)
+                let allowed = V4_FLAG_BITMAP_MODE | V4_FLAG_COMPACT_POOL
+                    | if ver == VERSION_V6 { V6_FLAG_QWIDTH } else { 0 };
+                ensure!(f3 & !allowed == 0,
+                    "{}: KLSB tensor {name}: unsupported v4 entry flags 0x{f3:x} (known: bit0 = explicit-bitmap compact records, bit1 = compact escape pool, bit2 = v6 per-q-width lo packing)", path.display());
+                let v6_qwidth = f3 & V6_FLAG_QWIDTH != 0;
+                if ver == VERSION_V6 {
+                    ensure!(v6_qwidth, "{}: KLSB tensor {name}: v6 entry without the per-q-width flag", path.display());
+                    ensure!(f3 & V4_FLAG_BITMAP_MODE == 0, "{}: KLSB tensor {name}: v6 bitmap mode unsupported", path.display());
+                    ensure!(f3 & V4_FLAG_COMPACT_POOL != 0, "{}: KLSB tensor {name}: v6 requires compact escape pools", path.display());
+                } else {
+                    ensure!(!v6_qwidth, "{}: KLSB tensor {name}: per-q-width flag on a v4 entry", path.display());
+                }
+                (f2 as u8, f3 & V4_FLAG_BITMAP_MODE != 0, f3 & V4_FLAG_COMPACT_POOL != 0, v6_qwidth)
             } else {
-                (8u8, false, false)
+                (8u8, false, false, false)
             };
-            if ver == VERSION_V4 && idx_width == 4 {
+            if (ver == VERSION_V4 || ver == VERSION_V6) && idx_width == 4 {
                 ensure!(f4 <= u32::MAX as u64,
                     "{}: KLSB tensor {name}: u32 index record stream {f4} bytes exceeds 4 GiB", path.display());
             }
@@ -2359,6 +2495,7 @@ impl Klsb {
                 idx_width,
                 v4_bitmap_mode,
                 v4_compact_pool,
+                v6_qwidth,
                 entry_index: entries.len(),
             };
             by_name.insert(entry.name.clone(), entries.len());
@@ -2422,7 +2559,7 @@ impl Klsb {
             ensure!(prod == e.n_elems, "{}: KLSB tensor {}: n_elems {} != product of dims {prod}", self.path.display(), e.name, e.n_elems);
             ensure!(e.version == self.version, "{}: KLSB tensor {}: entry version {} != sidecar version {}", self.path.display(), e.name, e.version, self.version);
             ensure!(e.idx_width == 4 || e.idx_width == 8, "{}: KLSB tensor {}: invalid index width {}", self.path.display(), e.name, e.idx_width);
-            ensure!(e.version == VERSION_V4 || e.idx_width == 8, "{}: KLSB tensor {}: v2 entry must use an 8-byte index", self.path.display(), e.name);
+            ensure!(e.version == VERSION_V4 || e.version == VERSION_V6 || e.idx_width == 8, "{}: KLSB tensor {}: v2 entry must use an 8-byte index", self.path.display(), e.name);
             let want_blocks = (e.n_elems / BLOCK_ELEMS) + u64::from(e.n_elems % BLOCK_ELEMS != 0);
             ensure!(want_blocks == e.nblocks, "{}: KLSB tensor {}: nblocks {} != {want_blocks}", self.path.display(), e.name, e.nblocks);
             let idx_bytes = e.nblocks.checked_mul(e.idx_width as u64).context("KLSB index size overflow")?;
@@ -2462,7 +2599,7 @@ impl Klsb {
                 .with_context(|| format!("{}: KLSB tensor {}: missing index slice", self.path.display(), e.name))?;
             let rec_s = self.rec_slice(e)
                 .with_context(|| format!("{}: KLSB tensor {}: missing record slice", self.path.display(), e.name))?;
-            let q4 = if e.version == VERSION_V4 && !e.v4_bitmap_mode {
+            let q4 = if (e.version == VERSION_V4 || e.version == VERSION_V6) && !e.v4_bitmap_mode {
                 let t = g.tensors.get(&e.name)
                     .with_context(|| format!("{}: KLSB tensor {} is not in the GGUF", self.path.display(), e.name))?;
                 Some(g.bytes(t))
@@ -2630,7 +2767,7 @@ impl Klsb {
         out_idx_width: Option<u8>,
     ) -> anyhow::Result<KlsbBlockRange<'_>> {
         ensure!(
-            e.version == VERSION || e.version == VERSION_V4,
+            e.version == VERSION || e.version == VERSION_V4 || e.version == VERSION_V6,
             "{}: KLSB tensor {}: KLSB v{} GPU sidecar upload is not supported by this build",
             self.path.display(), e.name, e.version
         );
@@ -2641,11 +2778,11 @@ impl Klsb {
         );
         let out_width = out_idx_width.unwrap_or(8);
         ensure!(
-            out_width == 8 || (e.version == VERSION_V4 && out_width == 4),
+            out_width == 8 || ((e.version == VERSION_V4 || e.version == VERSION_V6) && out_width == 4),
             "{}: KLSB tensor {}: unsupported rebased index width {out_width} for KLSB v{}",
             self.path.display(), e.name, e.version
         );
-        if e.version == VERSION_V4 && !e.v4_bitmap_mode {
+        if (e.version == VERSION_V4 || e.version == VERSION_V6) && !e.v4_bitmap_mode {
             ensure!(
                 q4.is_some(),
                 "{}: KLSB tensor {}: v4 q0 compact block validation requires the paired Q4_0 tensor bytes",
@@ -2697,9 +2834,9 @@ impl Klsb {
                 _ => u64::from_le_bytes(raw.try_into().unwrap()),
             })
         };
-        let mut pool_scratch = [0u16; 256];
+        let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
         let mut check = |block: u64, cur: u64, next: u64| -> anyhow::Result<(usize, usize)> {
-            if e.version == VERSION_V4 {
+            if e.version == VERSION_V4 || e.version == VERSION_V6 {
                 if cur > next || next > e.rec_bytes {
                     bail!(
                         "{}: KLSB tensor {}: malformed record index at block {block} (idx {cur}..{next}, rec_bytes {})",
@@ -2721,7 +2858,7 @@ impl Klsb {
                 let vq4 = if e.v4_bitmap_mode { &[][..] } else { q4.unwrap() };
                 validate_v4_record(
                     &self.path, &e.name, block, e.n_elems, vq4, e.v4_bitmap_mode,
-                    e.v4_compact_pool, &rec_s[rs..re], &mut pool_scratch,
+                    e.v4_compact_pool, e.v6_qwidth, &rec_s[rs..re], &mut pool_scratch, &mut lo_scratch,
                 )
                 .map_err(|msg| anyhow::anyhow!(msg))?;
                 Ok((rs, re))
@@ -2883,7 +3020,7 @@ impl Klsb {
 
     fn block_offset_checked_neighbor(&self, e: &KlsbEntry, block: u64, check_prev: bool) -> &[u8] {
         let (idx_s, rec_s) = self.entry_slices_strict(e);
-        if e.version == VERSION_V4 {
+        if e.version == VERSION_V4 || e.version == VERSION_V6 {
             let raw_idx = |b: u64| -> u64 {
                 read_idx_entry(idx_s, b, e.idx_width).unwrap_or_else(|| panic!(
                     "KLSB sidecar {}: tensor {}: malformed record index at block {b} (index entry out of range, nblocks {})",
@@ -2981,7 +3118,7 @@ impl Klsb {
         #[cfg(target_arch = "x86_64")]
         if elem0 % 32 == 0 && out.len() >= 32 && has_klsb_avx2() {
             unsafe {
-                if self.version == VERSION_V4 {
+                if self.version == VERSION_V4 || self.version == VERSION_V6 {
                     self.reconstruct_bf16_cached_avx2_v4(e, q4, elem0, out);
                 } else {
                     self.reconstruct_bf16_cached_avx2_v2(e, q4, elem0, out);
@@ -2989,7 +3126,7 @@ impl Klsb {
             }
             return;
         }
-        if self.version == VERSION_V4 {
+        if self.version == VERSION_V4 || self.version == VERSION_V6 {
             self.reconstruct_bf16_cached_scalar_v4(e, q4, elem0, out);
         } else {
             self.reconstruct_bf16_cached_scalar_v2(e, q4, elem0, out);
@@ -3013,7 +3150,7 @@ impl Klsb {
             unsafe { self.reconstruct_f32_cached_avx2(e, q4, elem0, out); }
             return;
         }
-        if self.version == VERSION_V4 {
+        if self.version == VERSION_V4 || self.version == VERSION_V6 {
             self.reconstruct_f32_cached_scalar_v4(e, q4, elem0, out);
         } else {
             self.reconstruct_f32_cached_scalar(e, q4, elem0, out);
@@ -3043,7 +3180,7 @@ impl Klsb {
     fn reconstruct_f32_cached_scalar_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
         let end = elem0 + out.len() as u64;
         let mut cur = elem0;
-        let mut pool_scratch = [0u16; 256];
+        let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
         while cur < end {
             let blk = cur / BLOCK_ELEMS;
             let blk_start = blk * BLOCK_ELEMS;
@@ -3051,7 +3188,7 @@ impl Klsb {
             let rec = self.block_offset_checked_neighbor(e, blk, cur == blk_start);
             let ctx = match validate_v4_record(
                 &self.path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode,
-                e.v4_compact_pool, rec, &mut pool_scratch,
+                e.v4_compact_pool, e.v6_qwidth, rec, &mut pool_scratch, &mut lo_scratch,
             ) {
                 Ok(ctx) => ctx,
                 Err(msg) => panic!("{msg}"),
@@ -3075,7 +3212,7 @@ impl Klsb {
     fn reconstruct_bf16_cached_scalar_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
         let end = elem0 + out.len() as u64;
         let mut cur = elem0;
-        let mut pool_scratch = [0u16; 256];
+        let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
         while cur < end {
             let blk = cur / BLOCK_ELEMS;
             let blk_start = blk * BLOCK_ELEMS;
@@ -3083,7 +3220,7 @@ impl Klsb {
             let rec = self.block_offset_checked_neighbor(e, blk, cur == blk_start);
             let ctx = match validate_v4_record(
                 &self.path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode,
-                e.v4_compact_pool, rec, &mut pool_scratch,
+                e.v4_compact_pool, e.v6_qwidth, rec, &mut pool_scratch, &mut lo_scratch,
             ) {
                 Ok(ctx) => ctx,
                 Err(msg) => panic!("{msg}"),
@@ -3129,7 +3266,7 @@ impl Klsb {
     #[target_feature(enable = "avx2,popcnt")]
     unsafe fn reconstruct_f32_cached_avx2(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
         unsafe {
-            if self.version == VERSION_V4 {
+            if self.version == VERSION_V4 || self.version == VERSION_V6 {
                 self.reconstruct_f32_cached_avx2_v4(e, q4, elem0, out);
                 return;
             }
@@ -3349,7 +3486,7 @@ impl Klsb {
             let qbase = qbase as usize;
             let msk = _mm_set1_epi8(0x0f);
             let mut i = 0usize;
-            let mut pool_scratch = [0u16; 256];
+            let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
             let aligned = elem0 % 256 == 0 && len % 256 == 0;
             if aligned {
                 let blocks = len / 256;
@@ -3359,7 +3496,7 @@ impl Klsb {
                     let (rp, rlen) = resolve_block_v4_span_raw(
                         &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
                     );
-                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch);
+                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -3414,7 +3551,7 @@ impl Klsb {
                         let (rp, rlen) = resolve_block_v4_span_raw(
                             &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
                         );
-                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch);
+                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
                         let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
                         rank = r;
                         lo_off = lo;
@@ -3689,7 +3826,7 @@ impl Klsb {
             let nblocks = e.nblocks;
             let msk = _mm_set1_epi8(0x0f);
             let mut i = 0usize;
-            let mut pool_scratch = [0u16; 256];
+            let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
             let aligned = elem0 % 256 == 0 && len % 256 == 0;
             if aligned {
                 let blocks = len / 256;
@@ -3699,7 +3836,7 @@ impl Klsb {
                     let (rp, rlen) = resolve_block_v4_span_raw(
                         &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
                     );
-                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch);
+                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -3750,7 +3887,7 @@ impl Klsb {
                         let (rp, rlen) = resolve_block_v4_span_raw(
                             &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
                         );
-                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch);
+                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
                         let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
                         rank = r;
                         lo_off = lo;
@@ -3987,7 +4124,7 @@ impl Klsb {
                 }
                 return None;
             }
-            if self.version == VERSION_V4 {
+            if self.version == VERSION_V4 || self.version == VERSION_V6 {
                 return self.exact_dot_row_sidecar_v4_avx2(e, q4, elem0, cols, x);
             }
             let (idxp, rec_s, q4p, qbase, ng, _rec_bytes_eff) = self.fused_row_args(e, q4, elem0, cols, x, false)?;
@@ -4181,7 +4318,7 @@ impl Klsb {
             let mut c2 = _mm256_setzero_ps();
             let mut c3 = _mm256_setzero_ps();
             let mut c4 = _mm256_setzero_ps();
-            let mut pool_scratch = [0u16; 256];
+            let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
             if elem0 % 256 == 0 && cols % 256 == 0 {
                 let blocks = cols / 256;
                 let blk0 = elem0 >> 8;
@@ -4190,7 +4327,7 @@ impl Klsb {
                     let (rp, rlen) = resolve_block_v4_span_raw(
                         &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
                     );
-                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch);
+                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -4263,7 +4400,7 @@ impl Klsb {
                         let (rp, rlen) = resolve_block_v4_span_raw(
                             &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
                         );
-                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch);
+                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
                         let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
                         rank = r;
                         lo_off = lo;
@@ -4357,7 +4494,7 @@ impl Klsb {
             let msk = _mm_set1_epi8(0x0f);
             let mut a0 = _mm512_setzero_ps();
             let mut a1 = _mm512_setzero_ps();
-            let mut pool_scratch = [0u16; 256];
+            let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
             let blocks = cols / 256;
             let blk0 = elem0 >> 8;
             for bi in 0..blocks {
@@ -4365,7 +4502,7 @@ impl Klsb {
                 let (rp, rlen) = resolve_block_v4_span_raw(
                     &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
                 );
-                let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch);
+                let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
                 if let Some(pb) = blk.checked_add(32) {
                     let qahead = qbase.saturating_add(
                         (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -4445,7 +4582,7 @@ impl Klsb {
                 }
                 return None;
             }
-            if self.version == VERSION_V4 {
+            if self.version == VERSION_V4 || self.version == VERSION_V6 {
                 if elem0 % 256 == 0 && cols % 256 == 0 {
                     if let Some(dot) = self.exact_dot_row_sidecar_v4_avx512(e, q4, elem0, cols, x) {
                         return Some(dot);
@@ -4767,15 +4904,15 @@ impl Klsb {
         let qblk = elem / Q4_0_ELEMS;
         let qoff = usize::try_from(qblk.checked_mul(Q4_0_BLOCK_BYTES as u64)?).ok()?;
         let qb = q4.get(qoff..qoff.checked_add(Q4_0_BLOCK_BYTES)?)?;
-        if e.version == VERSION_V4 {
+        if e.version == VERSION_V4 || e.version == VERSION_V6 {
             let blk = elem / BLOCK_ELEMS;
             if !e.v4_bitmap_mode && v4_q0_mask_count(q4, e.n_elems, blk).is_err() {
                 return None;
             }
-            let mut pool_scratch = [0u16; 256];
+            let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
             let ctx = match validate_v4_record(
                 &self.path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode,
-                e.v4_compact_pool, rec, &mut pool_scratch,
+                e.v4_compact_pool, e.v6_qwidth, rec, &mut pool_scratch, &mut lo_scratch,
             ) {
                 Ok(c) => c,
                 Err(msg) => panic!("{msg}"),
@@ -6399,7 +6536,8 @@ mod tests {
         let n_elems = dims.iter().product::<u64>() as usize;
         let recs = v4_encode_records(&q4, n_elems, &targets, bitmap_mode, compact_pool);
         write_v4_files(tag, "blk.0.test.weight", dims, q4, targets, recs,
-                       bitmap_mode, force_idx_width, compact_pool)
+                       bitmap_mode, force_idx_width, compact_pool, VERSION_V4,
+                       u64::from(bitmap_mode) | if compact_pool { V4_FLAG_COMPACT_POOL } else { 0 })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6413,6 +6551,8 @@ mod tests {
         bitmap_mode: bool,
         force_idx_width: Option<u8>,
         compact_pool: bool,
+        version: u32,
+        entry_flags: u64,
     ) -> V4Fixture {
         let n_elems = dims.iter().product::<u64>() as usize;
         let nblocks = recs.len();
@@ -6431,11 +6571,11 @@ mod tests {
         let idx_off = align_up(rec_off + rec_stream.len(), 8);
         let total = idx_off + nblocks * idx_width as usize;
         let mut file = vec![0u8; total];
-        let flags = u64::from(bitmap_mode) | if compact_pool { V4_FLAG_COMPACT_POOL } else { 0 };
+        let flags = entry_flags;
         {
             let mut w = &mut file[..];
             w.write_all(MAGIC).unwrap();
-            w.write_all(&VERSION_V4.to_le_bytes()).unwrap();
+            w.write_all(&version.to_le_bytes()).unwrap();
             w.write_all(&1u32.to_le_bytes()).unwrap();
             w.write_all(&(data_off as u64).to_le_bytes()).unwrap();
             w.write_all(&(name.len() as u16).to_le_bytes()).unwrap();
@@ -6467,6 +6607,102 @@ mod tests {
         V4Fixture {
             klsb_path, gguf_path, name, q4, targets, recs, idx_width,
             bitmap_mode, compact_pool,
+        }
+    }
+
+    fn v6_encode_records(q4: &[u8], n_elems: usize, targets: &[u16]) -> Vec<Vec<u8>> {
+        let nblocks = n_elems.div_ceil(256);
+        let mut recs = Vec::with_capacity(nblocks);
+        for blk in 0..nblocks {
+            let blk_start = blk * 256;
+            let real = (n_elems - blk_start).min(256);
+            let mut exc_pos = Vec::new();
+            let mut lo_bits: Vec<(u32, usize)> = Vec::new();
+            let mut pool_vals = Vec::new();
+            for local in 0..256usize {
+                if local >= real {
+                    lo_bits.push((0, 8));
+                    continue;
+                }
+                let global = blk_start + local;
+                let qblk = global / 32;
+                let p = global % 32;
+                let qb = &q4[qblk * 18..(qblk + 1) * 18];
+                let qn = if p < 16 { qb[2 + p] & 0x0f } else { qb[2 + p - 16] >> 4 };
+                let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+                let anchor = bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d);
+                let ll = t_lex16(anchor);
+                let target = targets[global];
+                let off = t_lex16(target) - ll;
+                let is_q0 = qn == 8;
+                let w = V6_QWIDTH[qn as usize];
+                let out = off < 0 || off > 255;
+                let cross = (anchor >> 15) != 0 && (off as u32 > (anchor & 0x7fff) as u32);
+                let overflow = !is_q0 && off >= (1i32 << w);
+                let esc = is_q0 || out || cross || overflow;
+                if esc {
+                    if !is_q0 {
+                        exc_pos.push(local as u8);
+                    }
+                    pool_vals.push(target);
+                } else {
+                    lo_bits.push(((off & 0xff) as u32, w));
+                }
+            }
+            let total_bits: usize = lo_bits.iter().map(|b| b.1).sum();
+            let mut packed = vec![0u8; total_bits.div_ceil(8)];
+            let mut bitpos = 0usize;
+            for &(v, w) in &lo_bits {
+                for j in 0..w {
+                    if (v >> j) & 1 == 1 {
+                        packed[bitpos >> 3] |= 1u8 << (bitpos & 7);
+                    }
+                    bitpos += 1;
+                }
+            }
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&(exc_pos.len() as u16).to_le_bytes());
+            rec.extend_from_slice(&exc_pos);
+            rec.extend_from_slice(&packed);
+            rec.extend_from_slice(&compact_pool_bytes(&pool_vals));
+            recs.push(rec);
+        }
+        recs
+    }
+
+    #[test]
+    fn v6_qwidth_roundtrip_matches_targets() {
+        for (tag, dims, seed, force_w) in [
+            ("v6-full", &[256u64, 12][..], 0x1234u64, None),
+            ("v6-partial", &[544u64][..], 0x5678u64, None),
+            ("v6-w8", &[256u64, 4][..], 0xfeedu64, Some(8)),
+        ] {
+            let (q4, targets) = v4_make_q4_and_targets(dims, seed);
+            let n_elems = targets.len();
+            let recs = v6_encode_records(&q4, n_elems, &targets);
+            let fx = write_v4_files(tag, "blk.0.test.weight", dims, q4, targets, recs,
+                                    false, force_w, true, VERSION_V6,
+                                    V4_FLAG_COMPACT_POOL | V6_FLAG_QWIDTH);
+            let k = Klsb::open(&fx.klsb_path).unwrap();
+            assert_eq!(k.format_version(), VERSION_V6);
+            let e = k.get(fx.name).unwrap();
+            assert_eq!(e.version, VERSION_V6);
+            assert!(e.v6_qwidth && e.v4_compact_pool && !e.v4_bitmap_mode);
+            let g = Gguf::head(&fx.gguf_path).unwrap();
+            k.validate_metadata_against(&g).unwrap();
+            k.validate_deep_against(&g).unwrap();
+            let n = fx.targets.len();
+            let mut bits = vec![0u16; n];
+            k.reconstruct_bf16_into(e, &fx.q4, 0, &mut bits);
+            assert_eq!(bits, fx.targets, "{tag}: reconstruct_bf16_into");
+            let mut bits_old = vec![0u16; n];
+            k.reconstruct_bf16_bits(e, &fx.q4, 0, &mut bits_old);
+            assert_eq!(bits_old, fx.targets, "{tag}: reconstruct_bf16_bits");
+            let mut fs = vec![0f32; n];
+            k.reconstruct_f32_cached_scalar(e, &fx.q4, 0, &mut fs);
+            for (i, &t) in fx.targets.iter().enumerate() {
+                assert_eq!(fs[i].to_bits(), bf16_bits_to_f32(t).to_bits(), "{tag}: scalar f32 {i}");
+            }
         }
     }
 
@@ -7848,7 +8084,7 @@ mod tests {
             let v4_recs = v4_encode_records(&q4, n, &targets, false, false);
             let v4fx = write_v4_files(&format!("edge-v4-{mode}"), "blk.0.test.weight",
                                       &dims, q4.clone(), targets.clone(), v4_recs,
-                                      false, Some(4), false);
+                                      false, Some(4), false, VERSION_V4, 0);
             let k2 = Klsb::open(&v2fx.klsb_path).unwrap();
             let e2 = k2.get(v2fx.name).unwrap();
             let k4 = Klsb::open(&v4fx.klsb_path).unwrap();

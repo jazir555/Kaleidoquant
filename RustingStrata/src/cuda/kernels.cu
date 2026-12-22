@@ -9449,11 +9449,22 @@ __device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const 
 }
 
 // ---- KLSB v4 device decode ----
-// Mode bits match backend::KLSB_KERNEL_*: bit0 v4, bit1 bitmap mode, bit2 compact pool, bit3 u32 index.
+// Mode bits match backend::KLSB_KERNEL_*: bit0 v4, bit1 bitmap mode, bit2 compact pool, bit3 u32 index,
+// bit4 v6 per-q-width bit-packed lo (implies bit0+bit2).
 #define KLSB_F_V4 1u
 #define KLSB_F_BITMAP 2u
 #define KLSB_F_COMPACT 4u
 #define KLSB_F_IDX32 8u
+#define KLSB_F_QWIDTH 16u
+
+// v6 lo bit width indexed by Q4 nibble (q + 8); mirrors V6_QWIDTH in klsb.rs.
+__device__ const u32 KLSB_V6_QW[16] = {8u, 6u, 6u, 6u, 6u, 7u, 7u, 8u, 8u, 8u, 7u, 7u, 6u, 6u, 6u, 5u};
+
+__device__ __forceinline__ u32 klsb_v6_width(const u8* qb, u32 p, u32 local, u32 real_elems) {
+    if (local >= real_elems) return 8u;  // padding positions pack at q==0 width
+    u32 qn = (qb[2u + (p & 15u)] >> ((p >> 4u) * 4u)) & 15u;
+    return KLSB_V6_QW[qn];
+}
 
 __device__ __forceinline__ u64 klsb_idx_read(const u8* idx, u64 b, u32 flags) {
     if (flags & KLSB_F_IDX32) return (u64)((const u32*)idx)[b];
@@ -9481,6 +9492,7 @@ struct KlsbV4Block {
     u32 lo_off, pool_off, sign_off, hi_off, low_off;
     u32 width, base_hi7;
     u32 esc_byte, esc_pref, n_esc;
+    u32 lo_bit_pref, real_elems;
     u32 flags;
     u32 has_pool;
 };
@@ -9516,6 +9528,7 @@ __device__ __forceinline__ void klsb_v4_prepare(KlsbV4Block& b, const u8* rec, c
     b.rp = rec + cur;
     b.flags = flags;
     b.width = 0; b.base_hi7 = 0; b.has_pool = 0;
+    b.lo_bit_pref = 0; b.real_elems = 256u;
     b.sign_off = b.hi_off = b.low_off = 0;
     bool compact = (flags & KLSB_F_COMPACT) != 0;
     if (flags & KLSB_F_BITMAP) {
@@ -9559,7 +9572,37 @@ __device__ __forceinline__ void klsb_v4_prepare(KlsbV4Block& b, const u8* rec, c
         u32 q0_byte = byte;
         u32 q0_count = klsb_warp_sum_u32((u32)klsb_popc(q0_byte));
         u32 n_exc = 0u, n_esc = 0u;
-        if (compact) {
+        u32 esc_byte = q0_byte;
+        if (flags & KLSB_F_QWIDTH) {
+            // v6: [nexc u16][exc_pos][per-q-width bit-packed lo][compact pool]
+            u32 real_elems = real_groups * 32u;
+            b.real_elems = real_elems;
+            n_exc = (u32)b.rp[0] | ((u32)b.rp[1] << 8);
+            n_esc = q0_count + n_exc;
+            b.lo_off = 2u + n_exc;
+            for (u32 i = 0; i < n_exc; i++) {
+                u32 pos = (u32)b.rp[2u + i];
+                if ((pos >> 3) == (u32)lane) esc_byte |= 1u << (7u - (pos & 7u));
+            }
+            u32 my_bits = 0u;
+            u32 base_local = (u32)lane << 3;
+            for (u32 j = 0; j < 8u; j++) {
+                u32 local = base_local + j;
+                if ((esc_byte >> (7u - j)) & 1u) continue;
+                if (local >= real_elems) { my_bits += 8u; continue; }
+                const u8* qb = q4blk + (size_t)(local >> 5) * 18u;
+                my_bits += klsb_v6_width(qb, local & 31u, local, real_elems);
+            }
+            b.lo_bit_pref = klsb_prefix_excl(my_bits, lane);
+            if (idx_blk == 0ull) printf("PREP lane=%d my_bits=%u pref=%u esc_byte=%u q0byte=%u\n", lane, my_bits, b.lo_bit_pref, esc_byte, q0_byte);
+            u32 total_bits = klsb_warp_sum_u32(my_bits);
+            b.pool_off = b.lo_off + ((total_bits + 7u) >> 3);
+            if (n_esc != 0u) {
+                klsb_v4_parse_hdr(b, b.rp, b.pool_off);
+            } else {
+                b.has_pool = 0u; b.n_esc = 0u; b.width = 0; b.base_hi7 = 0;
+            }
+        } else if (compact) {
             u32 po = 256u - q0_count;
             b.pool_off = po;
             if (q0_count == 0u && len == 256ull) {
@@ -9569,18 +9612,22 @@ __device__ __forceinline__ void klsb_v4_prepare(KlsbV4Block& b, const u8* rec, c
                 n_esc = b.n_esc;
                 n_exc = n_esc - q0_count;
             }
+            b.lo_off = n_exc;
+            for (u32 i = 0; i < n_exc; i++) {
+                u32 pos = (u32)b.rp[i];
+                if ((pos >> 3) == (u32)lane) esc_byte |= 1u << (7u - (pos & 7u));
+            }
         } else {
             n_exc = (u32)((len - 256ull - (u64)q0_count) >> 1);
             n_esc = q0_count + n_exc;
             b.pool_off = 256u - q0_count;
             b.n_esc = n_esc;
             b.has_pool = 1u;
-        }
-        b.lo_off = n_exc;
-        u32 esc_byte = q0_byte;
-        for (u32 i = 0; i < n_exc; i++) {
-            u32 pos = (u32)b.rp[i];
-            if ((pos >> 3) == (u32)lane) esc_byte |= 1u << (7u - (pos & 7u));
+            b.lo_off = n_exc;
+            for (u32 i = 0; i < n_exc; i++) {
+                u32 pos = (u32)b.rp[i];
+                if ((pos >> 3) == (u32)lane) esc_byte |= 1u << (7u - (pos & 7u));
+            }
         }
         b.esc_byte = esc_byte;
         u32 pc = (u32)klsb_popc(esc_byte);
@@ -9624,8 +9671,26 @@ __device__ __forceinline__ float klsb_v4_group_lane(const KlsbV4Block& b, const 
     u16 bits;
     if ((eb >> bitpos) & 1u) {
         bits = klsb_v4_pool_word(b, rank_before);
+    } else if (b.flags & KLSB_F_QWIDTH) {
+        u32 pref_bits = __shfl_sync(0xffffffffu, b.lo_bit_pref, (int)bi);
+        u32 bit_off = pref_bits;
+        for (u32 j = bi << 3; j < local; j++) {
+            if (!((eb >> (7u - (j & 7u))) & 1u)) bit_off += klsb_v6_width(qb, j & 31u, j, b.real_elems);
+        }
+        u32 w = klsb_v6_width(qb, p, local, b.real_elems);
+        u32 byte = bit_off >> 3;
+        u32 sh = bit_off & 7u;
+        u32 v = (u32)b.rp[b.lo_off + byte];
+        if (sh + w > 8u) v |= ((u32)b.rp[b.lo_off + byte + 1u]) << 8;
+        int delta = (int)((v >> sh) & ((1u << w) - 1u));
+        int mask = (anchor >> 15) ? -1 : 0;
+        bits = (u16)((int)anchor + ((delta ^ mask) - mask));
+        if (gi == 0u && b.pool_off == 178u && pref_bits == 137u && local >= 24u && local < 32u) {
+            printf("V6DBG local=%u pref=%u bitoff=%u w=%u delta=%d anchor=%u eb=%u real=%u lo_off=%u bits=%u\n",
+                   local, pref_bits, bit_off, w, delta, anchor, eb, b.real_elems, b.lo_off, bits);
+        }
     } else {
-        u32 lo_idx = local - rank_before;
+        int lo_idx = (int)local - (int)rank_before;
         int delta = (int)b.rp[b.lo_off + lo_idx];
         int mask = (anchor >> 15) ? -1 : 0;
         bits = (u16)((int)anchor + ((delta ^ mask) - mask));

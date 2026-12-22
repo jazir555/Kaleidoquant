@@ -106,7 +106,7 @@ fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize) 
     anyhow::ensure!(ks.entry.nblocks == total / 256,
         "klsb: expert tensor blk.{il}.{name} has {} sidecar blocks, expected {}", ks.entry.nblocks, total / 256);
     let idx = ks.klsb.idx_slice(ks.entry).context("klsb: expert index slice unavailable")?;
-    let idx_width = if ks.entry.version == 4 { ks.entry.idx_width } else { 8 };
+    let idx_width = if ks.entry.version == 4 || ks.entry.version == 6 { ks.entry.idx_width } else { 8 };
     anyhow::ensure!(idx_width == 4 || idx_width == 8, "klsb: expert tensor blk.{il}.{name}: invalid index width {idx_width}");
     let mut rec_cap = 0usize;
     for e in 0..n_expert {
@@ -120,7 +120,7 @@ fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize) 
     }
     let idx_bytes = (blocks as usize)
         .checked_mul(idx_width as usize)
-        .and_then(|n| n.checked_add(if ks.entry.version == 4 { idx_width as usize } else { 0 }))
+        .and_then(|n| n.checked_add(if ks.entry.version == 4 || ks.entry.version == 6 { idx_width as usize } else { 0 }))
         .context("klsb: expert index size overflow")?;
     Ok(Some(SideNeed {
         blocks: blocks as usize, idx_bytes, rec_cap,
@@ -249,7 +249,7 @@ pub(crate) fn klsb_validated_upload_info(
     let e = ks.entry;
     let idx_s = ks.klsb.idx_slice(e).with_context(|| format!("klsb: index slice unavailable for {}", e.name))?;
     let rec_s = ks.klsb.rec_slice(e).with_context(|| format!("klsb: record slice unavailable for {}", e.name))?;
-    let out_width = if e.version == 4 { e.idx_width } else { 8 };
+    let out_width = if e.version == 4 || e.version == 6 { e.idx_width } else { 8 };
     let key = KlsbRangeKey {
         idx_ptr: idx_s.as_ptr() as usize,
         idx_len: idx_s.len(),
@@ -294,7 +294,7 @@ pub(crate) fn klsb_validated_upload_info(
     anyhow::ensure!(rec_start <= rec_end && rec_end <= rec_s.len(), "klsb: validated record range out of bounds");
     anyhow::ensure!(range.idx_width == e.idx_width && range.out_idx_width == out_width, "klsb: validated index width mismatch");
     let mut raw_idx = range.idx;
-    if e.version == 4 {
+    if e.version == 4 || e.version == 6 {
         let rec_len = (rec_end - rec_start) as u64;
         if out_width == 4 {
             let v = u32::try_from(rec_len).context("klsb: v4 u32 index record slice exceeds u32")?;
@@ -354,7 +354,7 @@ pub(crate) fn klsb_dense_range(
     let e = ks.entry;
     let elems = (rows as u64).checked_mul(cols as u64).context("KLSB tensor element count overflow")?;
     let mut q4_blocks = None;
-    if e.version == 4 && !e.v4_bitmap_mode {
+    if (e.version == 4 || e.version == 6) && !e.v4_bitmap_mode {
         let end = ks.elem_base.checked_add(elems).context("KLSB slice end overflow")?;
         let aligned_start = ks.elem_base % 256 == 0;
         let aligned_end = end % 256 == 0 || end == e.n_elems;
@@ -392,6 +392,8 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
                                            stage: &mut DmaStage) -> anyhow::Result<()> {
     let whole = m.w.layer(il, name)?;
     let ks = m.klsb_slice(&whole).with_context(|| format!("klsb: sidecar slice missing for blk.{il}.{name}"))?;
+    anyhow::ensure!(!(ks.entry.v6_qwidth && gpu.name() == "vulkan"),
+        "klsb: v6 sidecar experts are not supported on the Vulkan backend (precompiled SPIR-V has no v6 unpack); use a v4 sidecar or the CUDA/HIP backend");
     let elems = (mat.rows as u64).checked_mul(mat.cols as u64).context("klsb: expert matrix size overflow")?;
     anyhow::ensure!(elems > 0 && elems % 256 == 0 && ks.elem_base == 0,
         "klsb: expert {} of blk.{il}.{name} geometry mismatch (elems {elems}, sidecar base {})", e, ks.elem_base);
@@ -467,7 +469,7 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
             let mut gt = GpuTensor::new(GgmlType::Q4_0, mat.rows, mat.cols, q4).with_scale(mat.scale);
             gt.klsb = Some(KlsbSide {
                 rec: view, idx: Buf::new(0, 0, ()), elem_base: 0, block_base: 0,
-                version: ks.entry.version, idx_width: if ks.entry.version == 4 { ks.entry.idx_width } else { 8 },
+                version: ks.entry.version, idx_width: if ks.entry.version == 4 || ks.entry.version == 6 { ks.entry.idx_width } else { 8 },
                 v4_bitmap_mode: ks.entry.v4_bitmap_mode, v4_compact_pool: ks.entry.v4_compact_pool,
                 n_elems: 0, q4_blocks: None,
             });

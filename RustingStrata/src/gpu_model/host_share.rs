@@ -114,20 +114,20 @@ fn stage_klsb_matrix(
     let elems = (t.rows as u64).checked_mul(t.cols as u64).context("klsb host share: matrix size overflow")?;
     anyhow::ensure!(elems > 0 && elems % 256 == 0,
         "klsb host share: {} has {elems} elements (need a positive multiple of 256)", e.name);
-    anyhow::ensure!(e.version == 2 || e.version == 4,
+    anyhow::ensure!(e.version == 2 || e.version == 4 || e.version == 6,
         "klsb host share: {} is unsupported KLSB v{}", e.name, e.version);
     anyhow::ensure!(e.nblocks == elems.checked_mul(n_expert as u64).context("klsb host share: block count overflow")? / 256,
         "klsb host share: {} sidecar blocks {} do not match {} experts of {elems} elements", e.name, e.nblocks, n_expert);
     let rec_s = ks.klsb.rec_slice(e).context("klsb host share: record slice unavailable")?;
     let _idx_s = ks.klsb.idx_slice(e).context("klsb host share: index slice unavailable")?;
-    let out_width = if e.version == 4 { e.idx_width } else { 8 };
+    let out_width = if e.version == 4 || e.version == 6 { e.idx_width } else { 8 };
     // Validate framing/offsets once before registering the streams for the kernel. The whole-entry range starts at
     // block 0 so its rebased index equals the raw entry index, normalized to the device width; v4 gets one trailing
     // sentinel entry holding the record stream length so the kernel can frame its final block.
     let range = ks.klsb.validated_block_range_with(e, Some(ks.q4), 0, e.nblocks, Some(out_width))
         .with_context(|| format!("klsb host share: malformed sidecar entry {}", e.name))?;
     let mut idx_stage = range.idx;
-    if e.version == 4 {
+    if e.version == 4 || e.version == 6 {
         let rec_len = rec_s.len() as u64;
         if out_width == 4 {
             let v = u32::try_from(rec_len).context("klsb host share: v4 u32 index record stream exceeds u32")?;

@@ -64,5 +64,5 @@ lto = false
 opt-level = 2
 debug = 0
 strip = true
-codegen-units = 16
+codegen-units = 8
 incremental = false

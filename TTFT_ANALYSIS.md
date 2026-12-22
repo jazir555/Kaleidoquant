@@ -186,3 +186,33 @@ timeout job) but for the KLSB exact path:
    tier-3 Q12H file; assume same for KLSB, verify in A1 with a hash-compare run).
 4. Does `--moe-cache-mib` interact correctly with KLSB-mode expert tensors at all (it
    caches model-weight tensors; the sidecar reconstruction still happens per row/slab)?
+
+## 7. Addendum — MSVC vs GCC runtime split (found 2026-12-22 during build-speed work)
+
+**Two engram runtimes exist, selected by CMake** (ggml-cpu/CMakeLists.txt:29-36):
+
+- **MSVC (every build on this machine):** `engram_klsb_msvc.c` — a REAL KLSB
+  implementation (registry parse, TLS-hint `ggml_klsb_lookup`, anchor LUTs,
+  `acquire_row` via `klsb_decode_range`, log line `[engram] klsb(msvc) active`).
+  KAL7 tile cache, virtual mode, the Phase-1 prefetch scheduler, the expert
+  segment cache, dense pinning, tracing and counters are **inactive stubs** there
+  (engram.c needs GCC-only `__int128`/`__atomic_*`). Activation logs `klsb(msvc) active`,
+  not `klsb active`.
+- **Non-MSVC (GCC/Clang):** `engram.c` + `kaleido_accel.c` — the full runtime
+  described in sections 1/3 above.
+
+Corrections to this document:
+
+- All engram.c line references in §1/§3 describe the **GCC path**. On this machine the
+  runtime is engram_klsb_msvc.c (241 lines): §3-B1 (sidecar demand paging, zero prefetch)
+  and §3-B3 (GPU sync uploads) hold for BOTH paths; §3-B2/B4/B5 (scheduler, cache knobs,
+  counters) are GCC-path facts — the MSVC path has **no** scheduler, **no** segment cache
+  (KLSB_SEG_CACHE_MB is inert here), **no** trace, **no** counters at all.
+- KAL7 (`KALEIDOSCOPE_ENGRAM`) and virtual modes return -1 under MSVC builds
+  (engram_klsb_msvc.c:228-229) → **KLSB is the only exact mode that runs on this
+  machine**, consistent with the stated real workload.
+- **Phase B prefetch work must target `engram_klsb_msvc.c` + the quants.c fused kernel
+  (+ `klsb-cuda.cuh` for GPU)** on this machine. Alternative: port engram.c to MSVC
+  (blocker is `__int128`; atomics exist as InterlockedXxx intrinsics) to regain the
+  scheduler/cache/observability infrastructure.
+- `ttft_profile.ps1` activation pattern fixed to match `klsb(msvc) active`.

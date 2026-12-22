@@ -1639,6 +1639,8 @@ impl Backend for Vk {
     fn supports_klsb_grouped(&self) -> bool { true }
     fn attach_klsb(&self, gt: &mut GpuTensor, ks: &crate::klsb::KlsbSlice<'_>) -> anyhow::Result<()> {
         if gt.ty != GgmlType::Q4_0 || gt.rows == 0 || gt.cols == 0 { return Ok(()); }
+        anyhow::ensure!(!ks.entry.v6_qwidth,
+            "klsb: v6 sidecar dense tensors are not supported on Vulkan (precompiled SPIR-V has no v6 unpack); use a v4 sidecar or the CUDA/HIP backend");
         let side = klsb_host_side(ks, gt.rows, gt.cols)?;
         crate::backend::klsb_gpu_prof::add_sidecar_upload(side.rec.len() + side.idx.len());
         let rec_buf = self.klsb_alloc(side.rec.len()).context("klsb: dense sidecar record buffer")?;

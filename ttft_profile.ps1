@@ -125,9 +125,10 @@ $promptM = [regex]::Match($content, 'prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*
 $genM    = [regex]::Match($content, '(?m)^\s*eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)[^\r\n]*?([\d.]+)\s*tokens per second')
 $totalM  = [regex]::Match($content, 'total time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)')
 
-$activation = if ($content -match '\[engram\] klsb active' -or $content -match '\[klsb-cuda\] registry') { "ok" } else { "NOT-SEEN" }
+# MSVC builds log "[engram] klsb(msvc) active"; GCC builds log "[engram] klsb active". Match both.
+$activation = if ($content -match '\[engram\] klsb' -or $content -match '\[klsb-cuda\] registry') { "ok" } else { "NOT-SEEN" }
 $warnings = @()
-foreach ($pat in @('unsupported version', '\[klsb\] FATAL', 'slab_budget', 'mmid_entry', 'no sidecar')) {
+foreach ($pat in @('unsupported version', 'need v2', '\[klsb\] FATAL', 'slab_budget', 'mmid_entry', 'no sidecar')) {
     $hits = [regex]::Matches($content, $pat)
     if ($hits.Count -gt 0) { $warnings += "$pat x$($hits.Count)" }
 }

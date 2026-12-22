@@ -1474,6 +1474,7 @@ impl Gpu {
         let skip = ((side.elem_base % 256) / 32) as usize;
         let groups = elems / 32;
         let grid = (groups + skip).div_ceil(8 * 8);
+        crate::say!("TEMPDBG unpack flags={:#x} version={} idx_width={} n_elems={} block_base={}", side.kernel_flags(), side.version, side.idx_width, side.n_elems, side.block_base);
         let Ok(buf) = self.alloc(bytes) else { return Ok(()) };
         let q4b = side.q4_block_addr(gt.ptr);
         launch!(self, "klsb_unpack", cfg((grid as u32, 1), 256, 0), gt.ptr, q4b, side.rec.addr(),
@@ -4091,6 +4092,76 @@ mod tests {
             }
         }
         crate::say!("real v4 gpu matvec dots checked: {checked}");
+    }
+
+    /// Real-file v6 parity: device unpack (dense decode) and forced record-dot
+    /// (`STRATA_KLSB_DENSE=0`) over the Python-written v6 sidecar
+    /// (`%TEMP%/kilo/test_v6.klsb`, blk.35.indexer.q_proj.weight) vs the CPU
+    /// exact reference. Exercises the `KLSB_F_QWIDTH` branch of kernels.cu.
+    #[test]
+    #[ignore = "needs RS_REAL_GGUF + a Python-written v6 sidecar (RS_REAL_V6_KLSB, default %TEMP%/kilo/test_v6.klsb)"]
+    fn real_v6_gpu_matvec_matches_cpu() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_V6_KLSB").unwrap_or_else(|_| {
+            std::env::temp_dir().join("kilo").join("test_v6.klsb").display().to_string()
+        });
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let Ok(k) = crate::klsb::Klsb::open(std::path::Path::new(&klsb_path)) else { crate::say!("skipping: no klsb at {klsb_path}"); return; };
+        let Ok(g) = crate::gguf::Gguf::open(std::path::Path::new(&gguf_path)) else { crate::say!("skipping: no gguf at {gguf_path}"); return; };
+        if let Err(e) = k.validate_against(&g) { crate::say!("skipping: validate_against: {e:#}"); return; }
+        let name = "blk.35.indexer.q_proj.weight";
+        let cols = 2048usize;
+        let t = g.tensors.get(name).expect("v6 test tensor");
+        let bytes = g.bytes(t);
+        let ks = crate::klsb::KlsbSlice::resolve(&k, &g, bytes).expect("resolve v6 slice");
+        assert!(ks.entry.v6_qwidth, "test sidecar must be v6 (flags on entry)");
+        let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width, ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+        assert_eq!(mode & crate::backend::KLSB_KERNEL_QWIDTH, crate::backend::KLSB_KERNEL_QWIDTH,
+            "v6 kernel flags must carry QWIDTH (mode={mode:#x})");
+        let rows = bytes.len() / 18 * 32 / cols;
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let nt = 2usize;
+        let xs: Vec<f32> = (0..nt * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+        let sample: Vec<usize> = (0..16).map(|_| (rnd() as usize) % rows).collect();
+        let mut checked = 0usize;
+        for dense in [true, false] {
+            // Phase 1 (dense=1): attach runs the device unpack kernel. Phase 2
+            // (dense=0): records stay compressed and gemm_dense takes the record-dot kernel.
+            // SAFETY: this ignored test is run alone (--test-threads=1); no other test reads env concurrently.
+            unsafe { std::env::set_var("STRATA_KLSB_DENSE", if dense { "1" } else { "0" }) };
+            let buf = b.alloc(bytes.len()).unwrap();
+            b.htod(bytes, &buf, 0).unwrap();
+            let mut w = GpuTensor::new(GgmlType::Q4_0, rows, cols, buf).with_scale(1.0);
+            b.attach_klsb(&mut w, &ks).unwrap();
+            if dense {
+                // TEMP DEBUG: dump first 512 unpacked elems vs CPU reference.
+                let mut want = vec![0u16; 512];
+                ks.klsb.reconstruct_bf16_bits(ks.entry, ks.q4, ks.elem_base, &mut want);
+                let back: Vec<u16> = b.get(&crate::backend::Buf::new(w.ptr, 1024, ()), 0, 512).unwrap();
+                let bad: Vec<usize> = (0..512).filter(|&i| back[i] != want[i]).collect();
+                crate::say!("v6 unpack dump: {} bad of 512; first: {:?}", bad.len(),
+                    bad.iter().take(12).map(|&i| (i, back[i], want[i])).collect::<Vec<_>>());
+            }
+            let x_buf = b.zeros::<f32>(nt * cols).unwrap();
+            b.put(&xs, &x_buf, 0).unwrap();
+            let y_buf = b.zeros::<f32>(nt * rows).unwrap();
+            b.gemm_dense(&w, nt, x_buf.addr(), cols, y_buf.addr(), rows, 0).unwrap();
+            let y: Vec<f32> = b.get(&y_buf, 0, nt * rows).unwrap();
+            for &r in sample.iter().chain([0, 1, rows - 1].iter()) {
+                for t in 0..nt {
+                    let xr = crate::klsb::bf16_round_vec(&xs[t * cols..(t + 1) * cols]);
+                    let mut wbuf = vec![0f32; cols];
+                    let want = ks.exact_dot_row_bf16(r, cols, &xr, 1.0, &mut wbuf);
+                    let got = y[t * rows + r];
+                    assert_eq!(got.to_bits(), want.to_bits(),
+                        "real v6 gpu matvec dense={dense} r={r} t={t} got={got:?} want={want:?}");
+                    checked += 1;
+                }
+            }
+        }
+        crate::say!("real v6 gpu matvec dots checked: {checked}");
     }
 
     /// Real-sidecar grouped parity: `klsb_gemm_grouped_mode` (the prefill expert kernel, V4 flags) over

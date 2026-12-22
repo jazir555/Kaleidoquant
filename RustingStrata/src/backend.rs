@@ -167,8 +167,14 @@ pub const KLSB_KERNEL_V4: u32 = 1;
 pub const KLSB_KERNEL_BITMAP: u32 = 2;
 pub const KLSB_KERNEL_COMPACT: u32 = 4;
 pub const KLSB_KERNEL_IDX32: u32 = 8;
+/// v6 records: per-q-width bit-packed lo offsets (implies V4 + COMPACT).
+pub const KLSB_KERNEL_QWIDTH: u32 = 16;
 
 pub fn klsb_kernel_flags(version: u32, idx_width: u8, v4_bitmap_mode: bool, v4_compact_pool: bool) -> u32 {
+    if version == 6 {
+        return (KLSB_KERNEL_V4 | KLSB_KERNEL_COMPACT | KLSB_KERNEL_QWIDTH
+            | if idx_width == 4 { KLSB_KERNEL_IDX32 } else { 0 }) as u32;
+    }
     if version != 4 { return 0; }
     (KLSB_KERNEL_V4
         | if v4_bitmap_mode { KLSB_KERNEL_BITMAP } else { 0 }

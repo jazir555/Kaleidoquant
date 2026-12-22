@@ -22,6 +22,9 @@ const KLSB_MAGIC: &[u8; 4] = b"KLSB";
 const KLSB_V1: u32 = 1;
 const KLSB_V2: u32 = 2;
 const KLSB_V4: u32 = 4;
+const KLSB_V6: u32 = 6;
+const V6_FLAG_QWIDTH: u64 = 4;
+const V6_QWIDTH: [usize; 16] = [8, 6, 6, 6, 6, 7, 7, 8, 8, 8, 7, 7, 6, 6, 6, 5];
 const BLOCK_ELEMS: u64 = 256;
 const REC_FIXED: usize = 288; // bmp[32] + lo[256]
 const V4_REC_FIXED: usize = 256;
@@ -45,7 +48,7 @@ Usage:
 
 build defaults to the v4 q==0-aware compact record format (--v2 writes v2).
 --compact-pool compresses each v4 escape pool (flag bit1); default v4 stays untouched.
-verify/info accept v2 and v4 (raw or compact pool). convert defaults to v4 (explicit-bitmap
+verify/info accept v2, v4 (raw or compact pool) and v6 (per-q-width lo). convert defaults to v4 (explicit-bitmap
 compact records, u32 index when the tensor record stream fits in 4 GiB); --v2 keeps the
 historical v1->v2 rewrite.
 ";
@@ -399,9 +402,10 @@ impl KlsbEntry {
     fn v2_idx_off(&self) -> u64 { self.fields[1] }
     fn v2_rec_bytes(&self) -> u64 { self.fields[4] }
     fn v2_crc(&self) -> u32 { (self.fields[5] & 0xffff_ffff) as u32 }
-    fn idx_width(&self, version: u32) -> u64 { if version == KLSB_V4 { self.fields[2] } else { 8 } }
+    fn idx_width(&self, version: u32) -> u64 { if version == KLSB_V4 || version == KLSB_V6 { self.fields[2] } else { 8 } }
     fn bitmap_record_mode(&self) -> bool { (self.fields[3] & V4_FLAG_BITMAP_MODE) != 0 }
     fn compact_pool_mode(&self) -> bool { (self.fields[3] & V4_FLAG_COMPACT_POOL) != 0 }
+    fn qwidth_mode(&self) -> bool { (self.fields[3] & V6_FLAG_QWIDTH) != 0 }
     fn v1_lo_off(&self) -> u64 { self.fields[0] }
     fn v1_bmp_off(&self) -> u64 { self.fields[1] }
     fn v1_idx_off(&self) -> u64 { self.fields[2] }
@@ -422,7 +426,7 @@ fn parse_klsb_header(f: &mut File) -> Result<KlsbHeader> {
     f.read_exact(&mut magic).context("truncated KLSB header")?;
     ensure!(&magic == KLSB_MAGIC, "not a KLSB file (bad magic)");
     let version = read_u32_le(f)?;
-    ensure!(matches!(version, KLSB_V1 | KLSB_V2 | KLSB_V4), "unsupported KLSB version {version}");
+    ensure!(matches!(version, KLSB_V1 | KLSB_V2 | KLSB_V4 | KLSB_V6), "unsupported KLSB version {version}");
     let n = read_u32_le(f)?;
     let data_off = read_u64_le(f)?;
     let mut entries = Vec::with_capacity((n as usize).min(4096));
@@ -442,11 +446,21 @@ fn parse_klsb_header(f: &mut File) -> Result<KlsbHeader> {
         for v in &mut fields {
             *v = read_u64_le(f)?;
         }
-        if version == KLSB_V4 {
+        if version == KLSB_V4 || version == KLSB_V6 {
             ensure!(fields[2] == 4 || fields[2] == 8,
                 "KLSB entry {i}: invalid v4 index width {} (expected 4 or 8)", fields[2]);
-            ensure!(fields[3] & !(V4_FLAG_BITMAP_MODE | V4_FLAG_COMPACT_POOL) == 0,
+            let allowed = V4_FLAG_BITMAP_MODE | V4_FLAG_COMPACT_POOL
+                | if version == KLSB_V6 { V6_FLAG_QWIDTH } else { 0 };
+            ensure!(fields[3] & !allowed == 0,
                 "KLSB entry {i}: unsupported v4 flags 0x{:x}", fields[3]);
+            if version == KLSB_V6 {
+                ensure!(fields[3] & V6_FLAG_QWIDTH != 0 && fields[3] & V4_FLAG_BITMAP_MODE == 0
+                    && fields[3] & V4_FLAG_COMPACT_POOL != 0,
+                    "KLSB entry {i}: malformed v6 flags 0x{:x} (need qwidth+compact, no bitmap)", fields[3]);
+            } else {
+                ensure!(fields[3] & V6_FLAG_QWIDTH == 0,
+                    "KLSB entry {i}: qwidth flag on a v4 entry");
+            }
         }
         let mut name_bytes = vec![0u8; nl];
         f.read_exact(&mut name_bytes)?;
@@ -461,7 +475,9 @@ fn validate_compact_v4_record(
     q4_block: &[u8],
     real_in_block: usize,
     bitmap_mode: bool,
+    qwidth: bool,
     pool_vals: &mut Vec<u16>,
+    lo_scratch: &mut [u8; 256],
 ) -> std::result::Result<(usize, usize, [u8; 32]), String> {
     if bitmap_mode {
         if rec.len() < 32 {
@@ -515,6 +531,82 @@ fn validate_compact_v4_record(
                 q0_count += 1;
             }
         }
+    }
+    if qwidth {
+        // v6: [nexc u16][exc_pos][per-q-width bit-packed lo][compact pool];
+        // unpacked lo bytes land in lo_scratch, returned as (0, lo_count, bmp).
+        if rec.len() < 2 {
+            return Err(format!("v6 record length {} < 2", rec.len()));
+        }
+        let exc_count = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+        if exc_count > 256 - q0_count {
+            return Err(format!("v6 exceptions {exc_count} + q0 escapes {q0_count} exceed block"));
+        }
+        if rec.len() < 2 + exc_count {
+            return Err(format!("v6 record too short for {exc_count} exception positions"));
+        }
+        let exc_pos = &rec[2..2 + exc_count];
+        for (i, &p) in exc_pos.iter().enumerate() {
+            let pl = p as usize;
+            if i > 0 && p <= exc_pos[i - 1] {
+                return Err("exception positions not strictly ascending".to_owned());
+            }
+            if pl >= real_in_block {
+                return Err(format!("exception position {pl} >= real elements {real_in_block}"));
+            }
+            let byte = pl >> 3;
+            let bit = 1u8 << (7 - (pl & 7));
+            if bmp[byte] & bit != 0 {
+                return Err(format!("exception position {pl} duplicates a q==0 escape"));
+            }
+            bmp[byte] |= bit;
+        }
+        let esc_count = q0_count + exc_count;
+        let packed = &rec[2 + exc_count..];
+        let mut bitpos = 0usize;
+        let mut lo_off = 0usize;
+        for local in 0..256usize {
+            if (bmp[local >> 3] >> (7 - (local & 7))) & 1 != 0 {
+                continue;
+            }
+            let w = if local < real_in_block {
+                let g = local >> 5;
+                let p = local & 31;
+                let byte = q4_block[g * Q4_BLOCK_BYTES + 2 + (p & 15)];
+                V6_QWIDTH[((byte >> ((p >> 4) * 4)) & 0x0f) as usize]
+            } else {
+                8
+            };
+            let byte = bitpos >> 3;
+            let shift = bitpos & 7;
+            if byte >= packed.len() {
+                return Err(format!("v6 packed lo truncated at element {local}"));
+            }
+            let mut v = packed[byte] as u32;
+            if shift + w > 8 {
+                if byte + 1 >= packed.len() {
+                    return Err(format!("v6 packed lo truncated at element {local}"));
+                }
+                v |= (packed[byte + 1] as u32) << 8;
+            }
+            lo_scratch[lo_off] = ((v >> shift) & ((1u32 << w) - 1)) as u8;
+            lo_off += 1;
+            bitpos += w;
+        }
+        let pool_start = 2 + exc_count + bitpos.div_ceil(8);
+        if rec.len() < pool_start {
+            return Err(format!("v6 record length {} < prefix {pool_start}", rec.len()));
+        }
+        if esc_count == 0 {
+            pool_vals.clear();
+            if rec.len() != pool_start {
+                return Err(format!("v6 record length {} != {pool_start} with no escapes", rec.len()));
+            }
+        } else {
+            decode_compact_pool(&rec[pool_start..], Some(esc_count), pool_vals)
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok((0, lo_off, bmp));
     }
     let pool_start = V4_REC_FIXED - q0_count;
     let exc_count = if q0_count == 0 && rec.len() == V4_REC_FIXED {
@@ -1313,8 +1405,8 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
     let bf_h = parse_gguf_header(&mut fb).with_context(|| format!("parse {}", a.bf16.display()))?;
     let kh = parse_klsb_header(&mut fk).with_context(|| format!("parse {}", a.klsb.display()))?;
     ensure!(
-        kh.version == KLSB_V2 || kh.version == KLSB_V4,
-        "verify requires a KLSB v2 or v4 sidecar (got version {}); use convert for v1",
+        kh.version == KLSB_V2 || kh.version == KLSB_V4 || kh.version == KLSB_V6,
+        "verify requires a KLSB v2, v4 or v6 sidecar (got version {}); use convert for v1",
         kh.version
     );
 
@@ -1354,8 +1446,9 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
         let want_crc = e.v2_crc();
         let version = kh.version;
         let idx_width = e.idx_width(version);
-        let bitmap_mode = version == KLSB_V4 && e.bitmap_record_mode();
-        let compact_pool = version == KLSB_V4 && e.compact_pool_mode();
+        let bitmap_mode = (version == KLSB_V4 || version == KLSB_V6) && e.bitmap_record_mode();
+        let compact_pool = (version == KLSB_V4 || version == KLSB_V6) && e.compact_pool_mode();
+        let qwidth = version == KLSB_V6 && e.qwidth_mode();
         ensure!(version == KLSB_V2 || idx_width == 4 || idx_width == 8,
             "KLSB v4 entry {}: invalid index width {idx_width}", e.name);
 
@@ -1490,6 +1583,7 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
                 fk.seek(SeekFrom::Start(rec_off + rec_start))?;
                 fk.read_exact(&mut rec_chunk).context("read record chunk")?;
                 let mut compact_pool_vals: Vec<u16> = Vec::new();
+                let mut lo_scratch = [0u8; 256];
 
                 for b in 0..bs as usize {
                     let rec_s = (idxs[b] - rec_start) as usize;
@@ -1500,12 +1594,13 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
                         break;
                     }
                     let rec = &rec_chunk[rec_s..rec_e];
-                    if version == KLSB_V4 && compact_pool {
+                    if (version == KLSB_V4 || version == KLSB_V6) && compact_pool {
                         let real_in_block = ((n - block_global) as usize).min(256);
                         let q4_block_base = b * 8 * Q4_BLOCK_BYTES;
                         let q4_block = q4_chunk.get(q4_block_base..).unwrap_or(&[]);
                         let (lo_off, lo_len, esc_bmp) = match validate_compact_v4_record(
-                            rec, q4_block, real_in_block, bitmap_mode, &mut compact_pool_vals,
+                            rec, q4_block, real_in_block, bitmap_mode, qwidth, &mut compact_pool_vals,
+                            &mut lo_scratch,
                         ) {
                             Ok(v) => v,
                             Err(_) => {
@@ -1513,7 +1608,7 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
                                 break;
                             }
                         };
-                        let lo_slice = &rec[lo_off..lo_off + lo_len];
+                        let lo_slice: &[u8] = if qwidth { &lo_scratch[..lo_len] } else { &rec[lo_off..lo_off + lo_len] };
                         let mut rank = 0usize;
                         let mut lo_idx = 0usize;
                         for g in 0..8usize {
@@ -2485,12 +2580,16 @@ fn cmd_info(args: &[OsString]) -> Result<i32> {
             let rec_bytes = e.v2_rec_bytes();
             let idx_width = e.idx_width(h.version);
             let idx_bytes = nblocks * idx_width;
-                    if h.version == KLSB_V4 {
-                        let mode = match (e.bitmap_record_mode(), e.compact_pool_mode()) {
-                            (false, false) => "q0",
-                            (true, false) => "bitmap",
-                            (false, true) => "q0+compact-pool",
-                            (true, true) => "bitmap+compact-pool",
+                    if h.version == KLSB_V4 || h.version == KLSB_V6 {
+                        let mode = if e.qwidth_mode() {
+                            "q0+qwidth+compact-pool"
+                        } else {
+                            match (e.bitmap_record_mode(), e.compact_pool_mode()) {
+                                (false, false) => "q0",
+                                (true, false) => "bitmap",
+                                (false, true) => "q0+compact-pool",
+                                (true, true) => "bitmap+compact-pool",
+                            }
                         };
                         println!(
                             "  {} dims=[{}] n_elems={} nblocks={} rec_off={} idx_off={} rec_bytes={} idx_bytes={} idx_width={} mode={} crc=0x{:08x}",
