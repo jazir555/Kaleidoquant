@@ -31,6 +31,8 @@ const CHUNK: usize = 4096;
 
 static TIER: OnceLock<Option<&'static PackedTier>> = OnceLock::new();
 static TIER_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Set when the tier arena was allocated with large pages (already non-pageable; no VirtualLock needed).
+static ARENA_LARGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TIER_ROWS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct PackedTier {
@@ -124,6 +126,55 @@ fn alloc_arena(len: usize) -> Option<&'static mut [u8]> {
     Some(Box::leak(buf.into_boxed_slice()))
 }
 
+/// Best-effort `VirtualLock` of the heap tier arena (Windows): locked pages cannot be paged
+/// out, so under fault pressure the OS trims standby/other pages instead of spilling arena
+/// pages to the pagefile (the Pass 42 spill; large-page allocations are already non-pageable
+/// and skip this). Locks in 64 MiB chunks because the process locking quota may refuse the
+/// whole range at once; returns bytes locked before the first refusal.
+#[cfg(windows)]
+fn virtual_lock_arena(bytes: &[u8]) -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualLock(addr: *mut core::ffi::c_void, size: usize) -> i32;
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessWorkingSetSize(h: isize, min: *mut usize, max: *mut usize) -> i32;
+        fn SetProcessWorkingSetSizeEx(h: isize, min: usize, max: usize, flags: u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+    // Best-effort: raise the working-set maximum to the arena size (+2 GiB slack) keeping the
+    // current minimum, so the lock quota admits the arena. Probes (Pass 44) showed agent-token
+    // refusals (err 87/203, max stays ~1.3 MiB); where refused, locking proceeds within the
+    // existing quota and simply stops at the first refused chunk (logged by the caller).
+    unsafe {
+        let h = GetCurrentProcess();
+        let (mut cur_min, mut cur_max) = (0usize, 0usize);
+        let have_cur = GetProcessWorkingSetSize(h, &mut cur_min, &mut cur_max) != 0;
+        let target = bytes.len().saturating_add(2 << 30);
+        let min = if have_cur { cur_min } else { 0 };
+        if SetProcessWorkingSetSizeEx(h, min, target, 0) != 0 || SetProcessWorkingSetSizeEx(h, min, target, 1) != 0 {
+            eprintln!("packed tier: working-set max raised to {} MiB for arena lock", target >> 20);
+        } else {
+            eprintln!("packed tier: working-set max raise refused (err {}); locking within current quota", GetLastError());
+        }
+    }
+    const CHUNK: usize = 64 << 20;
+    let mut locked = 0usize;
+    while locked < bytes.len() {
+        let n = CHUNK.min(bytes.len() - locked);
+        let ok = unsafe { VirtualLock(bytes.as_ptr().add(locked) as *mut _, n) };
+        if ok == 0 {
+            break;
+        }
+        locked += n;
+    }
+    locked
+}
+
+#[cfg(not(windows))]
+fn virtual_lock_arena(_bytes: &[u8]) -> usize {
+    0
+}
+
 #[cfg(windows)]
 fn alloc_large_pages(len: usize) -> Option<&'static mut [u8]> {
     #[repr(C)]
@@ -142,6 +193,7 @@ fn alloc_large_pages(len: usize) -> Option<&'static mut [u8]> {
         fn GetLargePageMinimum() -> usize;
         fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, alloc_type: u32, protect: u32) -> *mut core::ffi::c_void;
         fn GetLastError() -> u32;
+        fn SetLastError(code: u32);
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -162,33 +214,45 @@ fn alloc_large_pages(len: usize) -> Option<&'static mut [u8]> {
     unsafe {
         let page = GetLargePageMinimum();
         if page == 0 {
+            eprintln!("packed tier: large-page minimum unavailable (err {}); using heap arena", GetLastError());
             return None;
         }
         let mut token: isize = 0;
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
+            eprintln!("packed tier: OpenProcessToken failed (err {}); using heap arena", GetLastError());
             return None;
         }
-        let name: Vec<u16> = "SeLockMemoryPrivilege".encode_utf16().collect();
+        // Null-terminated: LookupPrivilegeValueW reads a C string; without the terminator it scans
+        // into trailing heap bytes and fails with ERROR_NO_SUCH_PRIVILEGE (1313) whenever they are
+        // nonzero — the silent large-page failure behind Passes 33/42 heap fallbacks.
+        let name: Vec<u16> = "SeLockMemoryPrivilege".encode_utf16().chain([0]).collect();
         let mut luid: u64 = 0;
+        // SetLastError(0) first: a stale ERROR_NOT_ALL_ASSIGNED from an earlier failed API call in
+        // this (long-lived) process otherwise false-fails the check after a successful adjust (Pass 42).
+        SetLastError(0);
         let ok = LookupPrivilegeValueW(core::ptr::null(), name.as_ptr(), &mut luid) != 0
             && AdjustTokenPrivileges(token, 0, &TokenPrivileges {
                 privilege_count: 1,
                 privileges: [LuidAndAttributes { luid, attributes: SE_PRIVILEGE_ENABLED }],
             }, core::mem::size_of::<TokenPrivileges>() as u32, core::ptr::null_mut(), core::ptr::null_mut()) != 0
             && GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+        let priv_err = GetLastError();
         let _ = CloseHandle(token);
         if !ok {
+            eprintln!("packed tier: SeLockMemoryPrivilege not enabled (err {priv_err}); using heap arena");
             return None;
         }
         let size = large_alloc_size(len, page);
         let ptr = VirtualAlloc(core::ptr::null_mut(), size, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
         if ptr.is_null() {
+            eprintln!("packed tier: large-page allocation of {} MiB failed (err {}); using heap arena", size >> 20, GetLastError());
             return None;
         }
         // SAFETY: freshly committed zeroed pages, `size >= len` bytes, leaked for the process lifetime
         // (never freed, matching the Vec arena contract). The returned slice covers exactly `len` bytes;
         // the tail padding of the last large page simply stays part of the same allocation.
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len) };
+        ARENA_LARGE.store(true, std::sync::atomic::Ordering::Relaxed);
         eprintln!("packed tier: RAM arena uses {} MiB large pages", page >> 20);
         Some(slice)
     }
@@ -241,7 +305,13 @@ impl PackedTier {
                 Err(_) => None,
             });
             match arena {
-                Some(bytes) => (bytes, None),
+                Some(bytes) => {
+                    if !ARENA_LARGE.load(std::sync::atomic::Ordering::Relaxed) {
+                        let locked = virtual_lock_arena(bytes);
+                        eprintln!("packed tier: locked {} MiB of {} MiB heap RAM arena (rest pageable)", locked >> 20, bytes.len() >> 20);
+                    }
+                    (bytes, None)
+                }
                 None => {
                     // Fallback maps the tier for random access: reopen without the sequential hint.
                     #[cfg(windows)]

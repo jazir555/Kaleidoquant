@@ -55,11 +55,14 @@ lto = false
 # profile and rebuilds the whole crate at opt-level 3 / 256 codegen units per edit, ~67 s
 # for one touched file, Pass 34). opt-level 2 compiles materially faster than 3 while
 # keeping overflow checks and exact integer/FP semantics; 16 codegen units keeps the
-# incremental merge and link cheap. Perf probes marked #[ignore] (e.g. v4_vs_packed_ram)
-# still belong on --release for representative numbers.
+# merge and link cheap. incremental is OFF (Pass 45, was on since Pass 34): incremental
+# session files (dep-graph + query-cache, ~590 MiB rewritten per test build) were the
+# large disk-write source seen in Task Manager, and incremental units bypass sccache
+# (Pass 35) — with it off, warm test builds are cache hits instead of session rewrites.
+# Perf probes marked #[ignore] (e.g. v4_vs_packed_ram) still belong on --release.
 [profile.test]
 opt-level = 2
 debug = 0
 strip = true
 codegen-units = 16
-incremental = true
+incremental = false
