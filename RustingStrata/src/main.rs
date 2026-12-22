@@ -250,6 +250,13 @@ struct Engine {
     /// Dynamic lookup cache file loaded at startup and updated/saved across requests. Alias `-lcd`.
     #[arg(long, visible_alias = "lcd")]
     lookup_cache_dynamic: Option<PathBuf>,
+    /// Auto-preseed the ngram-cache static lookup from text files/directories (recursive, sorted;
+    /// UTF-8 text extensions only). Repeatable. Drafting stays proposal-only (verify arbiter).
+    #[arg(long = "spec-cache-seed", value_name = "PATH")]
+    spec_cache_seed: Vec<PathBuf>,
+    /// Token budget for --spec-cache-seed (0 = unlimited).
+    #[arg(long, default_value_t = 4_000_000)]
+    spec_cache_seed_max_tokens: usize,
     /// Enable TreeGraft shared-tree speculative decoding on the CPU reference runner (default keeps the
     /// existing linear chain behavior). Requires a compatible n-gram draft source (auto ngram-mod when none).
     #[arg(long)]
@@ -2517,6 +2524,8 @@ impl Engine {
             cache_ngram_min: rusting_strata::ngram::LLAMA_NGRAM_MIN,
             lookup_cache_static: self.lookup_cache_static.clone(),
             lookup_cache_dynamic: self.lookup_cache_dynamic.clone(),
+            seed_paths: self.spec_cache_seed.clone(),
+            seed_max_tokens: self.spec_cache_seed_max_tokens,
             n_vocab: 0,
         })
     }

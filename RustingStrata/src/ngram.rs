@@ -324,6 +324,11 @@ pub struct NgramConfig {
     pub cache_ngram_min: usize,
     pub lookup_cache_static: Option<PathBuf>,
     pub lookup_cache_dynamic: Option<PathBuf>,
+    /// Files/directories whose text is tokenized and folded into the static lookup cache at startup
+    /// (auto-preseeding; see `ngram_cache_seed_files`). Empty = off.
+    pub seed_paths: Vec<PathBuf>,
+    /// Token budget for preseeding (0 = unlimited). Bounds static-cache growth from corpora.
+    pub seed_max_tokens: usize,
     /// Target model vocabulary size (0 = unchecked). Tokens >= `n_vocab` are filtered from caches and drafts.
     pub n_vocab: usize,
 }
@@ -344,6 +349,8 @@ impl Default for NgramConfig {
             cache_ngram_min: LLAMA_NGRAM_MIN,
             lookup_cache_static: None,
             lookup_cache_dynamic: None,
+            seed_paths: Vec::new(),
+            seed_max_tokens: 4_000_000,
             n_vocab: 0,
         }
     }
@@ -1538,6 +1545,98 @@ pub fn ngram_cache_filter_vocab(cache: &mut NgramCacheMap, n_vocab: usize) -> us
 // Unified Drafter (`NgramDrafter`) owned by `GpuModel`
 // ---------------------------------------------------------------------------
 
+/// Fold one token stream into a lookup cache (auto-preseeding): indexes every position with the
+/// same ngram bounds the decode-time updates use, in windows with a small overlap so chunk
+/// boundaries keep their context. Returns tokens consumed (budget-capped when `max_tokens > 0`).
+pub fn ngram_cache_seed_tokens(cache: &mut NgramCacheMap, toks: &[u32], max_tokens: usize) -> usize {
+    let budget = if max_tokens == 0 { toks.len() } else { max_tokens.min(toks.len()) };
+    let toks = &toks[..budget];
+    const WINDOW: usize = 8192;
+    const OVERLAP: usize = 256;
+    let mut prev_tail: Vec<u32> = Vec::new();
+    let mut done = 0usize;
+    while done < toks.len() {
+        let end = (done + WINDOW).min(toks.len());
+        let mut inp = prev_tail.clone();
+        inp.extend_from_slice(&toks[done..end]);
+        let nnew = end - done;
+        ngram_cache_update(cache, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, &inp, nnew);
+        let tail_start = inp.len().saturating_sub(OVERLAP);
+        prev_tail = inp[tail_start..].to_vec();
+        done = end;
+    }
+    budget
+}
+
+const SEED_TEXT_EXTS: &[&str] = &[
+    "rs", "py", "md", "txt", "toml", "json", "c", "h", "cpp", "cc", "hpp", "js", "ts", "go", "java",
+    "sh", "yaml", "yml", "csv", "log",
+];
+
+fn seed_walk(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return;
+    }
+    if path.is_dir() {
+        let mut entries: Vec<PathBuf> = match std::fs::read_dir(path) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(_) => return,
+        };
+        entries.sort();
+        for p in entries {
+            seed_walk(&p, out);
+        }
+    }
+}
+
+/// Auto-preseed a lookup cache from text files/directories: tokenizes UTF-8 text files (allowlisted
+/// extensions, <= 8 MiB each) in sorted order and folds them in via `ngram_cache_seed_tokens` until
+/// `max_tokens` (0 = unlimited) is exhausted. Returns (files seeded, tokens consumed). Unreadable or
+/// non-UTF-8 files are skipped. Drafting is proposal-only, so a bad seed can only waste verifies.
+pub fn ngram_cache_seed_files(
+    cache: &mut NgramCacheMap,
+    tok: &crate::tokenizer::Tokenizer,
+    paths: &[PathBuf],
+    max_tokens: usize,
+) -> (usize, usize) {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        seed_walk(p, &mut files);
+    }
+    let mut n_files = 0usize;
+    let mut n_toks = 0usize;
+    for f in files {
+        if max_tokens > 0 && n_toks >= max_tokens {
+            break;
+        }
+        let ext_ok = f
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| SEED_TEXT_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+            .unwrap_or(false);
+        if !ext_ok {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&f) else { continue };
+        if meta.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        let Ok(ids) = tok.encode(&text) else { continue };
+        if ids.len() < 2 {
+            continue;
+        }
+        let budget = if max_tokens == 0 { 0 } else { max_tokens - n_toks };
+        let used = ngram_cache_seed_tokens(cache, &ids, budget);
+        if used > 0 {
+            n_files += 1;
+            n_toks += used;
+        }
+    }
+    (n_files, n_toks)
+}
+
 pub struct NgramDrafter {
     pub cfg: NgramConfig,
     pub history: Vec<u32>,
@@ -1570,6 +1669,21 @@ impl NgramDrafter {
             Some(p) if p.exists() => ngram_cache_load(p, tok).unwrap_or_default(),
             _ => NgramCacheMap::new(),
         };
+        if !cfg.seed_paths.is_empty() {
+            match tok {
+                Some(tok) => {
+                    let (n_files, n_toks) =
+                        ngram_cache_seed_files(&mut nc_static, tok, &cfg.seed_paths, cfg.seed_max_tokens);
+                    if n_toks > 0 {
+                        crate::say!(
+                            "ngram-cache: preseeded static lookup from {n_files} file(s), {n_toks} tokens ({} entries)",
+                            nc_static.len()
+                        );
+                    }
+                }
+                None => crate::say!("warning: --spec-cache-seed ignored (no tokenizer available)"),
+            }
+        }
         let pruned = ngram_cache_filter_vocab(&mut nc_static, cfg.n_vocab)
             + ngram_cache_filter_vocab(&mut nc_dynamic, cfg.n_vocab);
         if pruned > 0 {
@@ -2592,6 +2706,19 @@ mod tests {
         ctx.extend_from_slice(&prompt[10..17]);
         let draft = mod_drafter.draft(&ctx, prompt[17], 12);
         assert_eq!(draft, prompt[18..30].to_vec());
+    }
+
+    #[test]
+    fn ngram_cache_seed_tokens_indexes_and_caps() {
+        let mut cache = NgramCacheMap::new();
+        let seq = [10u32, 20, 30, 10, 20, 30, 10, 20, 40];
+        assert_eq!(ngram_cache_seed_tokens(&mut cache, &seq, 0), seq.len());
+        let key = NgramKey::from_slice(&[10, 20, 30]);
+        assert_eq!(cache.get(&key).and_then(|p| p.get(&10)), Some(&2));
+        assert_eq!(cache.get(&NgramKey::from_slice(&[30, 10, 20])).and_then(|p| p.get(&40)), Some(&1));
+        let mut capped = NgramCacheMap::new();
+        assert_eq!(ngram_cache_seed_tokens(&mut capped, &seq, 3), 3);
+        assert!(capped.get(&key).is_none());
     }
 
     #[test]

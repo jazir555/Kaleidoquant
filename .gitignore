@@ -105,3 +105,4 @@ pulsar-revised.pdf
 # The stale caches predate the restored tree and reference dead temp paths.
 llama.cpp/build/
 llama.cpp/build-cuda/
+Qwen4-35B-A3B-engram.v4.klsb.packedtier.big
