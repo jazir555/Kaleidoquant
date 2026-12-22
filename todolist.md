@@ -863,6 +863,16 @@ Verified: `cargo test --release --lib weights -- --test-threads=1` 17 passed; `g
 
 Considered, not flipped (unmeasured opt-in hints): `STRATA_MOE_PREFETCH` / `STRATA_DENSE_PREFETCH` GPU L2 hints. Remaining structural costs unchanged: cold-tail disk reads vs RAM, GPU-dense wait.
 
+## Pass 32 — Short-prompt prefill threshold 32 -> 8 (2026-12-22)
+
+Evidence: prior run logs (p22/p23/p25, 28-token prompt) show prompt processing at 1.34-2.30 tok/s — 12-21 s for 28 tokens — because prompts below `short=32` take the `step` path (nt=1 per token, routed-expert weights re-read every token). Pass 30's chunk raise did not affect sub-32-token prompts.
+
+Fix: `GpuModel.short` default 32 -> 8 (`gpu_model.rs` load_part), with `STRATA_PF_SHORT` env override for A/B. Prompts of 8-31 tokens now use batched/grouped prefill (weight reads amortized over the prompt; chunked-vs-step bitwise equality is covered by the Pass 14 split matrix and the synthetic grouped-prefill exactness tests). Shortlist tracking (`note_short_tokens`) is path-independent and unaffected.
+
+Ruled out this round (already handled): `cpu_frac` prefill split (initializes 0.5 for KLSB, adapts per layer), load-time pool placement (async `DmaStage` with join at table sync).
+
+Verified: `cargo test --release --lib gpu_model -- --test-threads=1` 56 passed. No generation runs; TTFT gain for 8-31-token prompts is unmeasured until a calm-window run.
+
 ### Pass 24 completion — pin arena extended to Q4, verified tiny (2026-12-22)
 - Q4 pinning shipped: `PinRange` carries q4_off/q4_len; `PinArena::lookup` returns `PinHit` (offset idx pointer, rec slice, effective rec_bytes, arena Q4 pointer/length, blk_start); `fused_row_args_common(allow_arena)` rebases qbase for arena hits and the AVX2 V4 kernel consumes the arena Q4 pointer (AVX512 + generic kernels opted out, mmap unchanged; multi-token/prefill paths unchanged this round). `pin_init` copies idx (rebased, dummy prev entry) + rec span + Q4 span per pinned expert tensor.
 - Tests: `pin_slice_copy_rebases_and_spans` + updated `pin_arena_lookup_offsets` pass; klsb suite 32 passed + `cold_row_tiled_dot_matches_cached_and_existing_bits` fails only under parallel execution (global cache-stats race at experts.rs:852; passes solo `--test-threads=1` — pre-existing flake pattern, not pin-related). `cargo check` clean; release build 1m33s.
