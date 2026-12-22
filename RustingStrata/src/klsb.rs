@@ -48,6 +48,7 @@ pub(crate) struct PinRange {
 
 pub(crate) struct PinHit<'a> {
     pub idxp: *const u8,
+    pub idx_s: &'a [u8],
     pub rec_s: &'a [u8],
     pub rec_bytes: u64,
     pub q4p: *const u8,
@@ -74,8 +75,11 @@ impl PinArena {
         let idxp = region.wrapping_sub(((r.blk_start as usize - prepend) * r.idx_width as usize));
         let rec_s = self.bytes.get(r.rec_off as usize..(r.rec_off + r.rec_len) as usize)?;
         let q4p = unsafe { self.bytes.as_ptr().add(r.q4_off as usize) };
+        let idx_base = r.idx_off as usize + prepend * r.idx_width as usize;
+        let idx_s = self.bytes.get(idx_base..idx_base + (r.blk_end - r.blk_start) as usize * r.idx_width as usize)?;
         Some(PinHit {
             idxp,
+            idx_s,
             rec_s,
             rec_bytes: r.rec_len as u64,
             q4p,
@@ -89,6 +93,19 @@ static PIN_ARENA: OnceLock<Option<PinArena>> = OnceLock::new();
 
 pub(crate) fn pin_arena() -> Option<&'static PinArena> {
     PIN_ARENA.get().and_then(|o| o.as_ref())
+}
+
+/// Arena hit for (tensor entry, first block), if that expert span is pinned.
+pub(crate) fn pin_lookup(entry_index: usize, blk: u64) -> Option<PinHit<'static>> {
+    pin_arena().and_then(|a| a.lookup(entry_index, blk).map(|h| PinHit {
+        idxp: h.idxp,
+        idx_s: unsafe { std::slice::from_raw_parts(h.idx_s.as_ptr(), h.idx_s.len()) },
+        rec_s: unsafe { std::slice::from_raw_parts(h.rec_s.as_ptr(), h.rec_s.len()) },
+        rec_bytes: h.rec_bytes,
+        q4p: h.q4p,
+        q4_len: h.q4_len,
+        blk_start: h.blk_start,
+    }))
 }
 
 pub(crate) fn set_pin_arena(a: PinArena) {
@@ -3511,7 +3528,26 @@ impl Klsb {
     unsafe fn reconstruct_bf16_cached_avx2_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
         unsafe {
             let len = out.len();
-            let (idx_s, rec_s) = self.entry_slices_strict(e);
+            let ng_full0 = len / 32;
+            let blk_row = elem0 >> 8;
+            let arena_hit = if e.version == VERSION_V4 {
+                pin_arena().and_then(|a| a.lookup(e.entry_index, blk_row))
+            } else {
+                None
+            };
+            let (idxp, rec_s, q4p, qbase, rec_bytes, q4_avail): (*const u8, &[u8], *const u8, usize, u64, usize) =
+                if let Some(hit) = arena_hit {
+                    let qbase = ((elem0 - hit.blk_start * 256) / 32)
+                        .checked_mul(Q4_0_BLOCK_BYTES as u64)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "KLSB sidecar {}: tensor {}: Q4_0 byte offset overflows for element {elem0}",
+                                self.path.display(), e.name
+                            )
+                        });
+                    (hit.idxp, hit.rec_s, hit.q4p, qbase as usize, hit.rec_bytes, hit.q4_len)
+                } else {
+                    let (idx_s, rec_s) = self.entry_slices_strict(e);
             let idx_need = usize::try_from(e.nblocks.checked_mul(e.idx_width as u64).unwrap_or_else(|| {
                 panic!(
                     "KLSB sidecar {}: tensor {}: index size overflows at block count {}",
@@ -3529,25 +3565,27 @@ impl Klsb {
                     self.path.display(), e.name, idx_s.len(), idx_need
                 );
             }
-            let ng_full = len / 32;
             let qbase = (elem0 / 32).checked_mul(Q4_0_BLOCK_BYTES as u64).unwrap_or_else(|| {
                 panic!(
                     "KLSB sidecar {}: tensor {}: Q4_0 byte offset overflows for element {elem0}",
                     self.path.display(), e.name
                 )
             });
+            (idx_s.as_ptr(), rec_s, q4.as_ptr(), qbase as usize, e.rec_bytes, q4.len())
+                };
+            let ng_full = ng_full0;
             let qend = (ng_full as u64).checked_mul(Q4_0_BLOCK_BYTES as u64)
-                .and_then(|n| qbase.checked_add(n))
+                .and_then(|n| (qbase as u64).checked_add(n))
                 .unwrap_or_else(|| {
                     panic!(
                         "KLSB sidecar {}: tensor {}: Q4_0 byte range overflows for element {elem0} (len {len})",
                         self.path.display(), e.name
                     )
                 });
-            if qend > q4.len() as u64 {
+            if qend > q4_avail as u64 {
                 panic!(
                     "KLSB sidecar {}: tensor {}: Q4_0 data too short for element {elem0}..{} (need {qend} bytes, have {})",
-                    self.path.display(), e.name, elem0 + len as u64, q4.len()
+                    self.path.display(), e.name, elem0 + len as u64, q4_avail
                 );
             }
             let lut = anchor_lut();
@@ -3556,13 +3594,9 @@ impl Klsb {
             let lo_shuf = lut.lo_idx.as_ptr();
             let onehot = lut.onehot.as_ptr();
             let outp = out.as_mut_ptr();
-            let q4p = q4.as_ptr();
-            let idxp = idx_s.as_ptr();
             let rec_base = rec_s.as_ptr();
             let rec_len = rec_s.len();
-            let rec_bytes = e.rec_bytes;
             let nblocks = e.nblocks;
-            let qbase = qbase as usize;
             let msk = _mm_set1_epi8(0x0f);
             let mut i = 0usize;
             let mut pool_scratch = [0u16; 256];
@@ -5267,6 +5301,9 @@ mod tests {
         assert_eq!(hit.blk_start, 2);
         assert_eq!(hit.q4_len, 100);
         assert_eq!(unsafe { std::slice::from_raw_parts(hit.q4p, 100) }, &[9u8; 100]);
+        assert_eq!(hit.idx_s.len(), 16);
+        assert_eq!(u64::from_le_bytes(hit.idx_s[0..8].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(hit.idx_s[8..16].try_into().unwrap()), 160);
         assert_eq!(read_idx(idxp, 1), 0); // dummy prev entry
         assert_eq!(read_idx(idxp, 2), 0); // first pinned block rebased
         assert_eq!(read_idx(idxp, 3), 160);

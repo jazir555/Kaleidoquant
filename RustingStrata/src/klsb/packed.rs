@@ -484,13 +484,13 @@ fn pin_slice_copy(
 
 /// Pin hot v4 idx+rec+Q4 spans into a RAM arena so decode reads resident pages instead of
 /// faulting scattered mmap records all generation (Pass 24). Env: `STRATA_KLSB_PIN_RAM=<expert
-/// count>` (absent/0 = off), `STRATA_KLSB_PIN_SKIP=<rank offset>` (default 2500 ≈ GPU pool +
+/// count>` (absent = 750, 0 = off), `STRATA_KLSB_PIN_SKIP=<rank offset>` (default 2500 ≈ GPU pool +
 /// packed-tier coverage). Arena capped at min(available RAM / 3, 4 GiB); partial arena kept.
 pub(crate) fn pin_init(m: &Model) {
     let want: usize = std::env::var("STRATA_KLSB_PIN_RAM")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(750);
     if want == 0 {
         return;
     }
@@ -597,7 +597,7 @@ pub(crate) fn pin_init(m: &Model) {
     }
     if pinned_experts > 0 {
         eprintln!(
-            "klsb pin: pinned {pinned_experts} experts ({} MiB idx+rec RAM arena, ranks {skip}..{})",
+            "klsb pin: pinned {pinned_experts} experts ({} MiB idx+rec+Q4 RAM arena, ranks {skip}..{})",
             arena.bytes.len() >> 20,
             skip + picks.len()
         );

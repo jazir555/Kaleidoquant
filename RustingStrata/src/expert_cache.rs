@@ -398,6 +398,21 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
     let blocks = elems / 256;
     let b0 = e as u64 * blocks;
     anyhow::ensure!(e < n_expert && mat.side_blocks as u64 == blocks, "klsb: expert {e} geometry mismatch");
+    if ks.entry.version == crate::klsb::VERSION_V4 {
+        if let Some(hit) = crate::klsb::pin_lookup(ks.entry.entry_index, b0) {
+            // Arena copies are byte-identical idx+rec spans checked (bounds + idx monotonicity)
+            // at pin time; idx entries are already rebased to this span, matching the validated
+            // upload form, so staging copies straight from RAM with no mmap faults/revalidation.
+            anyhow::ensure!(hit.rec_s.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds capacity {}", hit.rec_s.len(), mat.side_rec_cap);
+            anyhow::ensure!(hit.idx_s.len() <= mat.side_idx_bytes, "klsb: expert index exceeds capacity");
+            anyhow::ensure!(rec_off.checked_add(hit.rec_s.len()).is_some_and(|e| e <= dst.len()), "klsb: expert record exceeds destination buffer");
+            anyhow::ensure!(idx_off.checked_add(hit.idx_s.len()).is_some_and(|e| e <= dst.len()), "klsb: expert index exceeds destination buffer");
+            stage.copy(gpu, hit.rec_s, dst, rec_off)?;
+            stage.copy(gpu, hit.idx_s, dst, idx_off)?;
+            crate::backend::klsb_gpu_prof::add_sidecar_upload(hit.rec_s.len() + hit.idx_s.len());
+            return Ok(());
+        }
+    }
     let (rec_start, rec_end, idx_buf) = klsb_validated_upload(&ks, b0, blocks)
         .with_context(|| format!("klsb: malformed sidecar for expert {e} of blk.{il}.{name} (blocks {b0}..{})", b0 + blocks))?;
     let rec_s = ks.klsb.rec_slice(ks.entry).context("klsb: record slice unavailable after validation")?;

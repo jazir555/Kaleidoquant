@@ -143,9 +143,20 @@ fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], gr
     let (needs, _) = source_sides(m, il);
     for (mi, (name, mat)) in MATS.iter().zip(mats).enumerate() {
         let w = m.w.layer(il, name)?;
+        let pin_entry = m.klsb_slice(&w).map(|s| s.entry.entry_index);
+        let blocks_per = (mat.rows as u64 * mat.cols as u64) / 256;
         let mut k = 0usize;
         while k < grp.len() {
             let (e0, pos0) = grp[k];
+            if let Some(eidx) = pin_entry {
+                if let Some(hit) = crate::klsb::pin_lookup(eidx, e0 as u64 * blocks_per) {
+                    // SAFETY: arena Q4 span is the expert's verbatim Q4 blocks (pinned copy).
+                    let q4s = unsafe { std::slice::from_raw_parts(hit.q4p, hit.q4_len) };
+                    g.htod(q4s, staging, section + STAGE * mat.off + pos0 * mat.bytes)?;
+                    k += 1;
+                    continue;
+                }
+            }
             let mut end = k + 1;
             while end < grp.len() && grp[end].0 == grp[end - 1].0 + 1 && grp[end].1 == grp[end - 1].1 + 1 { end += 1; }
             let len = end - k;
