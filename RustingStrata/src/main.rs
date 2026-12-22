@@ -2036,6 +2036,7 @@ impl Engine {
         let mut klsb_preload_enabled = false;
         if let Some(side) = m.w.g.klsb() {
             rusting_strata::klsb::packed_init(m);
+            rusting_strata::klsb::pin_init(m);
             // The exact BF16 cache lives in process memory and competes with the page cache that serves the mapped
             // Q4 file and the sidecar. A saved routing profile gets a small profile-hot budget by default; explicit
             // flags still win, and 0 keeps the bypass path.

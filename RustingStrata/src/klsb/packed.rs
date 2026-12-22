@@ -97,20 +97,54 @@ pub(crate) fn active() -> bool {
 
 impl PackedTier {
     fn open(path: &Path, m: &Model) -> Option<&'static PackedTier> {
-        let Ok(file) = std::fs::File::open(path) else { return None };
+        let Ok(mut file) = std::fs::File::open(path) else { return None };
         let len = file.metadata().ok()?.len();
         if len < (HEADER_FIXED + REC_STRIDE) as u64 {
             eprintln!("packed tier: {} is too small ({} B), ignoring", path.display(), len);
             return None;
         }
-        let map = match unsafe { Mmap::map(&file) } {
-            Ok(map) => map,
-            Err(e) => {
-                eprintln!("packed tier: mapping {} failed ({e}), ignoring", path.display());
-                return None;
+        // RAM arena (default on for tiers <= 12 GiB; `STRATA_PACKED_TIER_RAM=0` opts out): copy the tier
+        // into anonymous RAM once at startup so generation reads resident pages instead of faulting random
+        // 4 KiB mmap pages all run (disk-spike/thrash fix, Pass 23). Falls back to mmap on alloc/read failure.
+        let ram_wanted = std::env::var_os("STRATA_PACKED_TIER_RAM")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+            && len <= (12u64 << 30)
+            // Anonymous arena pages must never be the reason the box pages to disk: require the
+            // arena plus 8 GiB headroom to be available, else fall back to the evictable mmap.
+            && crate::memory::available_ram().is_none_or(|a| len + (8u64 << 30) <= a);
+        let load_mmap = |file: &std::fs::File| -> Option<(&'static [u8], Option<&'static Mmap>)> {
+            match unsafe { Mmap::map(file) } {
+                Ok(map) => {
+                    let leaked: &'static Mmap = Box::leak(Box::new(map));
+                    Some((&leaked[..], Some(leaked)))
+                }
+                Err(e) => {
+                    eprintln!("packed tier: mapping {} failed ({e}), ignoring", path.display());
+                    None
+                }
             }
         };
-        let b = &map[..];
+        let (b, map_holder): (&'static [u8], Option<&'static Mmap>) = if ram_wanted {
+            use std::io::Read;
+            let mut buf: Vec<u8> = Vec::new();
+            let arena = if buf.try_reserve_exact(len as usize).is_ok() {
+                buf.resize(len as usize, 0);
+                match file.read_exact(&mut buf) {
+                    Ok(()) => Some(Box::leak(buf.into_boxed_slice()) as &'static [u8]),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            match arena {
+                Some(bytes) => (bytes, None),
+                None => load_mmap(&file)?,
+            }
+        } else {
+            load_mmap(&file)?
+        };
+        let ram = map_holder.is_none();
         let ent = b[0..4] == *MAGIC2;
         if (!ent && b[0..4] != *MAGIC)
             || u32::from_le_bytes(b[4..8].try_into().unwrap()) != if ent { VERSION2 } else { VERSION } {
@@ -176,23 +210,29 @@ impl PackedTier {
         // Sequential read-ahead at open (load time, before token 0): faulting every page in order streams the file
         // at disk speed instead of stalling decode on random 4 KiB faults. Opt-in (`STRATA_PACKED_TIER_PREWARM=1`):
         // on RAM-tight boxes the multi-GB read-ahead evicts the sidecar's hot pages and costs more than it saves.
-        if std::env::var_os("STRATA_PACKED_TIER_PREWARM").is_some_and(|v| v != "0") {
-            let mut sink = 0u8;
-            for i in (0..map.len()).step_by(4096) {
-                sink = sink.wrapping_add(map[i]);
+        if let Some(map) = map_holder {
+            if std::env::var_os("STRATA_PACKED_TIER_PREWARM").is_some_and(|v| v != "0") {
+                let mut sink = 0u8;
+                for i in (0..map.len()).step_by(4096) {
+                    sink = sink.wrapping_add(map[i]);
+                }
+                std::hint::black_box(sink);
+                eprintln!("packed tier: pre-warmed {} MiB sequentially at open", map.len() >> 20);
             }
-            std::hint::black_box(sink);
-            eprintln!("packed tier: pre-warmed {} MiB sequentially at open", map.len() >> 20);
         }
-        // SAFETY: the map is read-only and leaked for the process lifetime, so the u16 view outlives it.
-        let map: &'static Mmap = Box::leak(Box::new(map));
         let (bits, ent_data): (&'static [u16], Option<EntData>) = if ent {
-            (&[], Some(EntData { bytes: &map[..], table: table.unwrap() }))
+            (&[], Some(EntData { bytes: b, table: table.unwrap() }))
         } else {
-            (unsafe { std::slice::from_raw_parts(map.as_ptr() as *const u16, map.len() / 2) }, None)
+            if (b.as_ptr() as usize) % 2 != 0 {
+                eprintln!("packed tier: RAM arena misaligned, ignoring");
+                return None;
+            }
+            // SAFETY: b is a leaked allocation/mapping living for the process lifetime, so the u16 view
+            // outlives it; the alignment check above covers the arena-Vec case.
+            (unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, b.len() / 2) }, None)
         };
         let bytes: u64 = entries.values().map(|e| e.4).sum();
-        eprintln!("packed tier: {} mapped matrices, {} MiB from {}", entries.len(), bytes >> 20, path.display());
+        eprintln!("packed tier: {} mapped matrices, {} MiB from {}{}", entries.len(), bytes >> 20, path.display(), if ram { " (RAM arena)" } else { "" });
         Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data })))
     }
 
@@ -387,4 +427,207 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: boo
     let meta = std::fs::metadata(&out_path)?;
     crate::say!("packed tier: wrote {:.2} GiB to {} (verify it with the generation hash gates)", meta.len() as f64 / (1 << 30) as f64, out_path.display());
     Ok(())
+}
+
+/// Copy one expert's idx+rec span for arena pinning: rebases idx entries to the rec span
+/// [idx[blk_start], idx[blk_end]) and prepends a zero dummy entry when blk_start > 0 (the
+/// kernel's prev-block check reads blk_start-1). Returns (idx_copy, rec_span); None on
+/// malformed/out-of-range input. Records are stored in block order (idx monotonic), so the
+/// span is contiguous.
+fn pin_slice_copy(
+    idx_s: &[u8],
+    rec_s: &[u8],
+    blk_start: u64,
+    blk_end: u64,
+    width: u8,
+    rec_bytes: u64,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let w = width as usize;
+    if w != 4 && w != 8 {
+        return None;
+    }
+    let read = |b: u64| -> Option<u64> {
+        let at = (b as usize).checked_mul(w)?;
+        let bytes = idx_s.get(at..at + w)?;
+        Some(if w == 4 {
+            u32::from_le_bytes(bytes.try_into().ok()?) as u64
+        } else {
+            u64::from_le_bytes(bytes.try_into().ok()?)
+        })
+    };
+    if blk_end <= blk_start {
+        return None;
+    }
+    let base = read(blk_start)?;
+    let span_end = if blk_end * (w as u64) < idx_s.len() as u64 {
+        read(blk_end)?
+    } else {
+        rec_bytes
+    };
+    if span_end < base || span_end as usize > rec_s.len() {
+        return None;
+    }
+    let mut idx_copy = Vec::with_capacity(((blk_end - blk_start) as usize + 2) * w);
+    if blk_start > 0 {
+        idx_copy.extend_from_slice(&[0u8; 8][..w]);
+    }
+    for b in blk_start..blk_end {
+        let v = read(b)?;
+        if v < base {
+            return None;
+        }
+        idx_copy.extend_from_slice(&(v - base).to_le_bytes()[..w]);
+    }
+    idx_copy.extend_from_slice(&(span_end - base).to_le_bytes()[..w]);
+    Some((idx_copy, rec_s[base as usize..span_end as usize].to_vec()))
+}
+
+/// Pin hot v4 idx+rec+Q4 spans into a RAM arena so decode reads resident pages instead of
+/// faulting scattered mmap records all generation (Pass 24). Env: `STRATA_KLSB_PIN_RAM=<expert
+/// count>` (absent/0 = off), `STRATA_KLSB_PIN_SKIP=<rank offset>` (default 2500 ≈ GPU pool +
+/// packed-tier coverage). Arena capped at min(available RAM / 3, 4 GiB); partial arena kept.
+pub(crate) fn pin_init(m: &Model) {
+    let want: usize = std::env::var("STRATA_KLSB_PIN_RAM")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if want == 0 {
+        return;
+    }
+    let skip: usize = std::env::var("STRATA_KLSB_PIN_SKIP")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2500);
+    let Some(ks) = m.w.g.klsb() else { return };
+    let Ok(pbytes) = std::fs::read(profile_path(m)) else {
+        eprintln!("klsb pin: no routing profile, skipping");
+        return;
+    };
+    let Some(profile) = RoutingProfile::parse(&pbytes, m.cfg.n_layer, m.cfg.n_expert) else {
+        eprintln!("klsb pin: routing profile does not match model geometry, skipping");
+        return;
+    };
+    let picks: Vec<(usize, usize)> = profile
+        .ranked()
+        .into_iter()
+        .skip(skip)
+        .take(want)
+        .map(|(il, e, _)| (il, e))
+        .collect();
+    let cap: u64 = crate::memory::available_ram()
+        .map(|a| (a / 3).min(4u64 << 30))
+        .unwrap_or(1u64 << 30);
+    let mut arena = crate::klsb::PinArena {
+        bytes: Vec::new(),
+        index: std::collections::HashMap::new(),
+    };
+    let mut pinned_experts = 0usize;
+    'outer: for &(il, e) in &picks {
+        let mut ok = true;
+        for name in MATS {
+            let Ok(layer) = m.w.layer(il, name) else {
+                ok = false;
+                break;
+            };
+            let t = layer.expert(e, m.cfg.n_expert);
+            let Some(s) = m.klsb_slice(&t) else {
+                ok = false;
+                break;
+            };
+            if s.entry.version != crate::klsb::VERSION_V4 {
+                ok = false;
+                break;
+            }
+            let (idx_s, rec_s) = ks.entry_slices_strict(s.entry);
+            let blk_start = s.elem_base / 256;
+            let blk_end = blk_start + (t.rows * t.cols) as u64 / 256;
+            let Some((idx_copy, rec_span)) = pin_slice_copy(
+                idx_s,
+                rec_s,
+                blk_start,
+                blk_end,
+                s.entry.idx_width,
+                s.entry.rec_bytes,
+            ) else {
+                ok = false;
+                break;
+            };
+            let q4_lo = ((s.elem_base / 32) * 18) as usize;
+            let q4_hi = (((s.elem_base + (t.rows * t.cols) as u64) / 32) * 18) as usize;
+            let Some(q4_span) = s.q4.get(q4_lo..q4_hi) else {
+                ok = false;
+                break;
+            };
+            if (arena.bytes.len() + idx_copy.len() + rec_span.len() + q4_span.len()) as u64 > cap {
+                eprintln!(
+                    "klsb pin: arena cap reached ({} MiB), stopping at {pinned_experts} experts",
+                    arena.bytes.len() >> 20
+                );
+                break 'outer;
+            }
+            let idx_off = arena.bytes.len() as u32;
+            arena.bytes.extend_from_slice(&idx_copy);
+            let rec_off = arena.bytes.len() as u32;
+            let rec_len = rec_span.len() as u32;
+            arena.bytes.extend_from_slice(&rec_span);
+            let q4_off = arena.bytes.len() as u32;
+            let q4_len = q4_span.len() as u32;
+            arena.bytes.extend_from_slice(q4_span);
+            arena
+                .index
+                .entry(s.entry.entry_index)
+                .or_default()
+                .push(crate::klsb::PinRange {
+                    blk_start,
+                    blk_end,
+                    idx_off,
+                    rec_off,
+                    rec_len,
+                    q4_off,
+                    q4_len,
+                    idx_width: s.entry.idx_width,
+                });
+        }
+        if ok {
+            pinned_experts += 1;
+        }
+    }
+    for ranges in arena.index.values_mut() {
+        ranges.sort_by_key(|r| r.blk_start);
+    }
+    if pinned_experts > 0 {
+        eprintln!(
+            "klsb pin: pinned {pinned_experts} experts ({} MiB idx+rec RAM arena, ranks {skip}..{})",
+            arena.bytes.len() >> 20,
+            skip + picks.len()
+        );
+        crate::klsb::set_pin_arena(arena);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_slice_copy_rebases_and_spans() {
+        let mut idx = Vec::new();
+        for v in [0u64, 100, 260, 900] {
+            idx.extend_from_slice(&v.to_le_bytes());
+        }
+        let rec: Vec<u8> = (0..900u32).map(|i| (i % 251) as u8).collect();
+        let (idx_copy, rec_span) = pin_slice_copy(&idx, &rec, 1, 3, 8, 900).unwrap();
+        assert_eq!(rec_span.len(), 800);
+        assert_eq!(&rec_span[..4], &rec[100..104]);
+        let read = |at: usize| u64::from_le_bytes(idx_copy[at..at + 8].try_into().unwrap());
+        assert_eq!(read(0), 0); // dummy prev entry
+        assert_eq!(read(8), 0); // blk1 rebased
+        assert_eq!(read(16), 160); // blk2 rebased
+        assert_eq!(read(24), 800); // end entry
+        let (idx0, span0) = pin_slice_copy(&idx, &rec, 0, 2, 8, 900).unwrap();
+        assert_eq!(span0.len(), 260);
+        assert_eq!(u64::from_le_bytes(idx0[0..8].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(idx0[8..16].try_into().unwrap()), 100);
+        assert_eq!(u64::from_le_bytes(idx0[16..24].try_into().unwrap()), 260);
+    }
 }
