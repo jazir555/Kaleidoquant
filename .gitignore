@@ -100,3 +100,8 @@ RustingStrata/track2_vram_expand.txt
 Qwen4-35B-A3B-engram.v4.klsb.packedtier
 Qwen4-35B-A3B-engram.v4.klsb.packedtier2
 pulsar-revised.pdf
+
+# llama.cpp fork: build artifacts only (source is tracked; rebuild on demand).
+# The stale caches predate the restored tree and reference dead temp paths.
+llama.cpp/build/
+llama.cpp/build-cuda/
