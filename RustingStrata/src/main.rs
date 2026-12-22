@@ -53,8 +53,9 @@ fn auto_max_chunk() -> usize {
     std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
 }
 
-/// KLSB exact runs keep the GPU prefill scratch small by default so more expert slots fit in VRAM.
-const KLSB_DEFAULT_CHUNK: usize = 64;
+/// KLSB exact runs rest at 256 tokens: long prompts stage routed experts once per chunk instead of once per
+/// 64 tokens, while the prefill scratch stays tens of MiB against the multi-GiB expert pool (Pass 30; was 64).
+const KLSB_DEFAULT_CHUNK: usize = 256;
 /// Without a saved routing profile the exact BF16 CPU expert cache is off. With one, the default budget is
 /// conservative (at most 1 GiB, an eighth of available RAM, and only when at least 4 GiB is available), so the
 /// anonymous cache cannot starve the OS page cache that serves a Q4+KLSB pair larger than RAM.
@@ -113,7 +114,7 @@ fn resolve_klsb_cache_mb(
     Ok(mb.min(room_bytes >> 20))
 }
 
-/// The prefill chunk a run starts with: an explicit `--chunk` always wins; KLSB exact runs default to 64 tokens
+/// The prefill chunk a run starts with: an explicit `--chunk` always wins; KLSB exact runs default to 256 tokens
 /// (unless calibration already chose a smaller value); other runs use the calibrated chunk else 4096.
 /// Returns the chunk and whether the calibrated value was used.
 fn resolve_chunk_arg(arg: Option<ChunkArg>, calibrated: Option<usize>, klsb_exact: bool) -> (ChunkArg, bool) {
@@ -10366,10 +10367,10 @@ mod spec_cli_tests {
     }
 
     #[test]
-    fn klsb_chunk_defaults_to_64_and_explicit_or_small_calibration_wins() {
+    fn klsb_chunk_defaults_to_256_and_explicit_or_small_calibration_wins() {
         use super::ChunkArg;
-        assert_eq!(super::resolve_chunk_arg(None, None, true), (ChunkArg::Fixed(64), false));
-        assert_eq!(super::resolve_chunk_arg(None, Some(4096), true), (ChunkArg::Fixed(64), false));
+        assert_eq!(super::resolve_chunk_arg(None, None, true), (ChunkArg::Fixed(256), false));
+        assert_eq!(super::resolve_chunk_arg(None, Some(4096), true), (ChunkArg::Fixed(256), false));
         assert_eq!(super::resolve_chunk_arg(None, Some(32), true), (ChunkArg::Fixed(32), true));
         assert_eq!(super::resolve_chunk_arg(None, Some(4096), false), (ChunkArg::Fixed(4096), true));
         assert_eq!(super::resolve_chunk_arg(None, None, false), (ChunkArg::Fixed(4096), false));

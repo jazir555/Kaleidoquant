@@ -559,9 +559,7 @@ impl<'a> Matrix<'a> {
         slot.get_or_init(|| {
             let s = &self.slice;
             assert!(s.elem_base.checked_add(self.len as u64).is_some_and(|e| e <= s.entry.n_elems));
-            if let Some(rec) = s.expert_records(self.len) {
-                prefetch_records(rec);
-            }
+            prefetch_expert(s, self.len);
             let t0 = Instant::now();
             let mut bits = vec![0u16; self.len];
             const CHUNK: usize = 4096;
@@ -665,22 +663,61 @@ impl<'a> Matrix<'a> {
     }
 }
 
-#[cfg(not(windows))]
-fn prefetch_records(rec: &[u8]) {
-    if !rec.is_empty() {
-        crate::weights::will_need(rec.as_ptr() as usize, rec.len());
+/// Queue read-ahead ranges `(address, bytes)` to the shared background thread. PrefetchVirtualMemory stalls
+/// the calling thread even for resident pages, so it stays off expert/staging workers; the bounded queue drops
+/// batches when behind (hint semantics). Ranges must name bytes the caller is about to read, so the issued
+/// reads are never wasted work.
+pub(crate) fn prefetch_ranges(ranges: Vec<(usize, usize)>) {
+    #[cfg(windows)]
+    {
+        use std::sync::{Mutex, OnceLock};
+        if ranges.is_empty() { return; }
+        static QUEUE: OnceLock<Mutex<crate::weights::Prefetch>> = OnceLock::new();
+        let q = QUEUE.get_or_init(|| Mutex::new(crate::weights::Prefetch::start()));
+        q.lock().unwrap().send(ranges);
+    }
+    #[cfg(not(windows))]
+    {
+        for (p, n) in ranges {
+            if n > 0 {
+                crate::weights::will_need(p, n);
+            }
+        }
     }
 }
 
-#[cfg(windows)]
 fn prefetch_records(rec: &[u8]) {
-    use std::sync::{Mutex, OnceLock};
-    if rec.is_empty() { return; }
-    // PrefetchVirtualMemory stalls the calling thread even for resident pages, so keep it off the
-    // expert worker: queue the record range to the shared background read-ahead thread instead.
-    static QUEUE: OnceLock<Mutex<crate::weights::Prefetch>> = OnceLock::new();
-    let q = QUEUE.get_or_init(|| Mutex::new(crate::weights::Prefetch::start()));
-    q.lock().unwrap().send(vec![(rec.as_ptr() as usize, rec.len())]);
+    if !rec.is_empty() {
+        prefetch_ranges(vec![(rec.as_ptr() as usize, rec.len())]);
+    }
+}
+
+/// Warm idx+rec+Q4 for one expert matrix about to be reconstructed by `fill` (was rec-only: the idx and Q4
+/// faults stayed on the reconstruction path, Pass 30).
+fn prefetch_expert(s: &KlsbSlice<'_>, len: usize) {
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(3);
+    if let Some(rec) = s.expert_records(len) {
+        if !rec.is_empty() {
+            ranges.push((rec.as_ptr() as usize, rec.len()));
+        }
+    }
+    let (idx_s, _) = s.klsb.entry_slices_strict(s.entry);
+    let wdt = s.entry.idx_width as usize;
+    let blk0 = (s.elem_base / 256) as usize;
+    let nblk = len / 256;
+    if let Some(idx) = idx_s.get(blk0 * wdt..(blk0 + nblk) * wdt) {
+        if !idx.is_empty() {
+            ranges.push((idx.as_ptr() as usize, idx.len()));
+        }
+    }
+    let q4_lo = ((s.elem_base / 32) * 18) as usize;
+    let q4_hi = (((s.elem_base + len as u64) / 32) * 18) as usize;
+    if let Some(q4) = s.q4.get(q4_lo..q4_hi) {
+        if !q4.is_empty() {
+            ranges.push((q4.as_ptr() as usize, q4.len()));
+        }
+    }
+    prefetch_ranges(ranges);
 }
 
 pub(crate) fn fill_missing<'a, 'b: 'a>(matrices: impl Iterator<Item = &'a Matrix<'b>>) {

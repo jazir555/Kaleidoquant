@@ -1641,7 +1641,20 @@ pub struct Prefetch { tx: Option<std::sync::mpsc::SyncSender<Vec<(usize, usize)>
 impl Prefetch {
     pub fn start() -> Prefetch {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, usize)>>(64);
-        let th = std::thread::spawn(move || for rs in rx { for (p, n) in rs { will_need(p, n); } });
+        let th = std::thread::spawn(move || {
+            // Read-ahead must never steal a core from the expert dot pool or the driving thread (Pass 31).
+            #[cfg(windows)]
+            unsafe {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetCurrentThread() -> *mut core::ffi::c_void;
+                    fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+                }
+                // THREAD_PRIORITY_BELOW_NORMAL
+                let _ = SetThreadPriority(GetCurrentThread(), -1);
+            }
+            for rs in rx { for (p, n) in rs { will_need(p, n); } }
+        });
         Prefetch { tx: Some(tx), th: Some(th) }
     }
     /// (address, bytes) ranges of mapped weights. Drops the batch when the queue is full (hint only).

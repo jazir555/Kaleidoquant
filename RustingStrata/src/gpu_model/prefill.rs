@@ -135,12 +135,88 @@ fn source_sides(m: &Model, il: usize) -> ([Option<(usize, usize, usize)>; 3], [O
     (needs, needs.map(|o| o.map(|(idx, cap, _)| (idx, cap))))
 }
 
+/// Queue read-ahead for exactly the ranges `stage_group_upload` is about to upload this chunk: each matrix's
+/// contiguous GGUF Q4 run covering the group's experts, plus the sidecar idx/rec span of that run. The faults
+/// then land on the bounded background prefetch thread (Pass 29/30) instead of synchronously in the staging
+/// thread's `htod`s; no bytes are read that the upload would not read anyway.
+fn prefetch_group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
+                         needs: &[Option<(usize, usize, usize)>; 3]) {
+    if grp.is_empty() {
+        return;
+    }
+    // Consecutive-expert runs only: warming the whole [first, last] span would also read gap experts
+    // the upload never touches (Pass 31).
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(4);
+    {
+        let (mut lo, mut hi) = (grp[0].0, grp[0].0);
+        for &(e, _) in &grp[1..] {
+            if e == hi + 1 {
+                hi = e;
+            } else {
+                runs.push((lo, hi));
+                hi = e;
+                lo = e;
+            }
+        }
+        runs.push((lo, hi));
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(9);
+    for (mi, name) in MATS.iter().enumerate() {
+        let Ok(w) = m.w.layer(il, name) else { continue };
+        let mat = &mats[mi];
+        if mat.bytes > 0 {
+            for &(e_lo, e_hi) in &runs {
+                if let Some(s) = w.data.get(e_lo * mat.bytes..(e_hi + 1) * mat.bytes) {
+                    ranges.push((s.as_ptr() as usize, s.len()));
+                }
+            }
+        }
+        if needs[mi].is_some() {
+            if let (Some(ks), Some(s)) = (m.w.g.klsb(), m.klsb_slice(&w)) {
+                let (idx_s, rec_s) = ks.entry_slices_strict(s.entry);
+                let wdt = s.entry.idx_width as usize;
+                let blocks_per = (mat.rows as u64 * mat.cols as u64) / 256;
+                let read = |b: u64| -> Option<u64> {
+                    let at = (b as usize).checked_mul(wdt)?;
+                    let bytes = idx_s.get(at..at + wdt)?;
+                    Some(if wdt == 4 {
+                        u32::from_le_bytes(bytes.try_into().ok()?) as u64
+                    } else {
+                        u64::from_le_bytes(bytes.try_into().ok()?) as u64
+                    })
+                };
+                for &(e_lo, e_hi) in &runs {
+                    let b0 = (e_lo as u64) * blocks_per;
+                    let b1 = (e_hi as u64 + 1) * blocks_per;
+                    if let Some(idx) = idx_s.get((b0 as usize) * wdt..(b1 as usize) * wdt) {
+                        if !idx.is_empty() {
+                            ranges.push((idx.as_ptr() as usize, idx.len()));
+                        }
+                    }
+                    if let Some(base) = read(b0) {
+                        let end = read(b1).unwrap_or(s.entry.rec_bytes);
+                        if end > base {
+                            if let Some(rec) = rec_s.get(base as usize..end as usize) {
+                                if !rec.is_empty() {
+                                    ranges.push((rec.as_ptr() as usize, rec.len()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::klsb::experts::prefetch_ranges(ranges);
+}
+
 /// Copy one staged group `(expert, slot position)` into a staging section: Q4 runs stay one `htod` each, and each
 /// sidecar-backed matrix uploads the expert's record slice and rebased index at its slot position.
 #[allow(clippy::too_many_arguments)]
 fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)], section: usize,
                       staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3]) -> anyhow::Result<()> {
     let (needs, _) = source_sides(m, il);
+    prefetch_group_ranges(m, il, mats, grp, &needs);
     for (mi, (name, mat)) in MATS.iter().zip(mats).enumerate() {
         let w = m.w.layer(il, name)?;
         let pin_entry = m.klsb_slice(&w).map(|s| s.entry.entry_index);

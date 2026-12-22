@@ -839,6 +839,30 @@ Verified: `cargo test --release --lib pin -- --test-threads=1` 11 passed; `klsb`
 
 Residual (structural, not fixed here): the v4 tail working set (61.9 GiB sidecar) still exceeds RAM, so cold-tail decode will show real disk reads; the fixes remove the 10x duration multiplier and speculative-read competition. Any resumed A/B still needs a calm window, RAM gate, and single runs.
 
+## Pass 30 — More performance fixes: resting chunk 256 + staging/fill read-ahead (2026-12-22)
+
+Code-only; no generation runs. All three preserve exact bytes/order (chunk-size exactness proven Pass 14; prefetches are read-only hints over bytes the caller reads anyway):
+
+- **KLSB resting prefill chunk 64 -> 256** (`KLSB_DEFAULT_CHUNK`, `main.rs`): long prompts re-stage every routed expert per chunk, so 64-token chunks paid staging + GEMM launch overhead up to 4x more often. Scratch cost stays tens of MiB vs the multi-GiB expert pool; explicit `--chunk` and smaller calibrated values still win. Test renamed/updated: `klsb_chunk_defaults_to_256_and_explicit_or_small_calibration_wins`.
+- **`Matrix::fill` prefetches idx+rec+Q4** (`klsb/experts.rs`): was rec-only, leaving idx/Q4 faults on the reconstruction path. New `prefetch_ranges` (shared bounded background queue, Pass 29) + `prefetch_expert` ranges.
+- **`stage_group_upload` group read-ahead** (`gpu_model/prefill.rs`): queues the exact GGUF Q4 run + sidecar idx/rec span of the group before the sequential `htod` loop, moving faults to the bounded background thread. Rec span bounded by the group's first/last idx entries (no tensor-start over-read).
+
+Verified: bin chunk test 1 passed; `cargo test --release --lib klsb -- --test-threads=1` 63 passed/5 ignored; `gpu_model` 56 passed.
+
+Not retried (measured neutral-or-worse before): tier coverage expansion, large CPU cache, v4 dot-path prefetch tuning, PKT1 layout rebuild, margin/fit scaling. Remaining structural costs unchanged: cold-tail disk reads (sidecar >> RAM), `wait` ~84 ms/tok GPU-dense side.
+
+## Pass 31 — Prefetch thread priority + run-split staging read-ahead (2026-12-22)
+
+Code-only; no generation runs. Investigated and ruled out as already-handled: default thread count (physical/P-core aware, `main.rs`), validated-idx caching (`KLSB_UPLOAD_CACHE`), CPU-worker bounded spin + broadcast hot-wait (`cpu_worker.rs`), decode-time placement adaptation (`adapt_every`/`cache.adapt`), staging stream overlap (`copy_beside`/`beside` in prefill), Windows `madvise` no-op (`cold()`/`random_access()` — discarding CUDA-registered GGUF pages would be unsafe; left as-is).
+
+Shipped:
+- **Prefetch thread below-normal priority (Windows)** (`weights::Prefetch::start`): the read-ahead thread no longer competes with the 8-thread dot pool/driving thread for P-cores.
+- **Run-split staging prefetches** (`prefetch_group_ranges`, `gpu_model/prefill.rs`): read-ahead ranges now cover consecutive-expert runs only, instead of the whole [first, last] span including gap experts the upload never touches.
+
+Verified: `cargo test --release --lib weights -- --test-threads=1` 17 passed; `gpu_model` 56 passed.
+
+Considered, not flipped (unmeasured opt-in hints): `STRATA_MOE_PREFETCH` / `STRATA_DENSE_PREFETCH` GPU L2 hints. Remaining structural costs unchanged: cold-tail disk reads vs RAM, GPU-dense wait.
+
 ### Pass 24 completion — pin arena extended to Q4, verified tiny (2026-12-22)
 - Q4 pinning shipped: `PinRange` carries q4_off/q4_len; `PinArena::lookup` returns `PinHit` (offset idx pointer, rec slice, effective rec_bytes, arena Q4 pointer/length, blk_start); `fused_row_args_common(allow_arena)` rebases qbase for arena hits and the AVX2 V4 kernel consumes the arena Q4 pointer (AVX512 + generic kernels opted out, mmap unchanged; multi-token/prefill paths unchanged this round). `pin_init` copies idx (rebased, dummy prev entry) + rec span + Q4 span per pinned expert tensor.
 - Tests: `pin_slice_copy_rebases_and_spans` + updated `pin_arena_lookup_offsets` pass; klsb suite 32 passed + `cold_row_tiled_dot_matches_cached_and_existing_bits` fails only under parallel execution (global cache-stats race at experts.rs:852; passes solo `--test-threads=1` — pre-existing flake pattern, not pin-related). `cargo check` clean; release build 1m33s.
