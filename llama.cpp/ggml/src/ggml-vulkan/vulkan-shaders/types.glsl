@@ -926,6 +926,30 @@ struct block_nvfp4_packed32
 #define A_TYPE_PACKED32 block_nvfp4_packed32
 #endif
 
+// Q12H: lossless 12.875-bit storage for bf16 weights. 256 weights / 412 bytes.
+// lut[16]  - the block's 16 most frequent bf16 exponent bytes
+// epos[4]  - exception positions (0..255), 0xFF = empty slot (and all later slots empty)
+// eval[4]  - exception values, raw bf16 bit patterns
+// nib[128] - 4-bit lut indices, two per byte, EVEN index in the LOW nibble
+// sm[256]  - sign(1) << 7 | mantissa(7)
+#define QUANT_K_Q12H 256
+#define QUANT_R_Q12H 1
+
+struct block_q12h
+{
+    uint8_t  lut[16];
+    uint8_t  epos[4];
+    uint16_t eval[4];
+    uint8_t  nib[QUANT_K_Q12H/2];
+    uint8_t  sm[QUANT_K_Q12H];
+};
+
+#if defined(DATA_A_Q12H)
+#define QUANT_K QUANT_K_Q12H
+#define QUANT_R QUANT_R_Q12H
+#define A_TYPE block_q12h
+#endif
+
 #if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS)
 const int8_t kvalues_iq4nl_const[16] = {
     int8_t(-127), int8_t(-104), int8_t(-83), int8_t(-65), int8_t(-49), int8_t(-35), int8_t(-22), int8_t(-10),

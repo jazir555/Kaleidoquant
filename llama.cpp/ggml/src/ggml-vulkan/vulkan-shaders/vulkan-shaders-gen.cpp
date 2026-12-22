@@ -74,8 +74,8 @@ const std::vector<std::string> type_names = {
     "nvfp4",
     "tq1_0",
     "tq2_0",
+    "q12h",
     "bf16",
-    "f8_e4m3",
 };
 
 enum MatMulIdType {

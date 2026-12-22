@@ -564,6 +564,47 @@ vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_Q12H)
+// Rebuild one bf16 bit pattern out of the block. The <=4 exception slots are filled in
+// order and 0xFF terminates the list, so the loop breaks there exactly like
+// dequantize_row_q12h() on the CPU does.
+uint q12h_bits(uint ibi, uint j) {
+    const uint sm = uint(data_a[ibi].sm[j]);
+    const uint nb = uint(data_a[ibi].nib[j >> 1]);
+    const uint ix = ((j & 1) != 0) ? (nb >> 4) : (nb & 0xF);
+    uint bits = ((sm >> 7) << 15) | (uint(data_a[ibi].lut[ix]) << 7) | (sm & 0x7F);
+    for (uint s = 0; s < 4; ++s) {
+        const uint p = uint(data_a[ibi].epos[s]);
+        if (p == 0xFF) {
+            break;
+        }
+        if (p == j) {
+            bits = uint(data_a[ibi].eval[s]);
+        }
+    }
+    return bits;
+}
+// bf16 -> f32 is a 16-bit left shift
+float q12h_dequant1(uint ibi, uint j) {
+    return uintBitsToFloat(q12h_bits(ibi, j) << 16);
+}
+FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
+    return FLOAT_TYPE(q12h_dequant1(a_offset + ib, iqs));
+}
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint ibi = a_offset + ib;
+    return vec2(q12h_dequant1(ibi, iqs), q12h_dequant1(ibi, iqs + 1));
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint ibi = a_offset + ib;
+    return vec4(q12h_dequant1(ibi, iqs    ), q12h_dequant1(ibi, iqs + 1),
+                q12h_dequant1(ibi, iqs + 2), q12h_dequant1(ibi, iqs + 3));
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1.0, 0.0);
+}
+#endif
+
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(0, 0);
