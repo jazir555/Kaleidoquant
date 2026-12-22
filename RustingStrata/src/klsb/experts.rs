@@ -590,8 +590,18 @@ impl<'a> Matrix<'a> {
             bump(&G_BYPASS_ROWS, 1);
             bump(&G_BYPASS_CALLS, 1);
             if let Some(row) = super::packed::tier_row(&self.slice, r, cols) {
-                for (v, &t) in out.iter_mut().zip(tokens) {
-                    *v = packed_dot(&row, &xs[t * stride..t * stride + cols]) * scale;
+                // Indexed access keeps the per-token bounds check; chunks_exact over the flat
+                // range is the same slice when token indices are consecutive (the common case).
+                let first = tokens.first().copied().unwrap_or(0);
+                let last = tokens.last().copied().unwrap_or(0);
+                if last == first + tokens.len().saturating_sub(1) {
+                    for (v, x) in out.iter_mut().zip(xs[first * stride..].chunks_exact(stride).take(tokens.len())) {
+                        *v = packed_dot(&row, &x[..cols]) * scale;
+                    }
+                } else {
+                    for (v, &t) in out.iter_mut().zip(tokens) {
+                        *v = packed_dot(&row, &xs[t * stride..t * stride + cols]) * scale;
+                    }
                 }
                 super::packed::add_rows(tokens.len());
                 if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
@@ -602,8 +612,16 @@ impl<'a> Matrix<'a> {
             return;
         };
         let row = &bits[r * cols..(r + 1) * cols];
-        for (v, &t) in out.iter_mut().zip(tokens) {
-            *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
+        let first = tokens.first().copied().unwrap_or(0);
+        let last = tokens.last().copied().unwrap_or(0);
+        if last == first + tokens.len().saturating_sub(1) {
+            for (v, x) in out.iter_mut().zip(xs[first * stride..].chunks_exact(stride).take(tokens.len())) {
+                *v = packed_dot(row, &x[..cols]) * scale;
+            }
+        } else {
+            for (v, &t) in out.iter_mut().zip(tokens) {
+                *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
+            }
         }
         if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
     }
