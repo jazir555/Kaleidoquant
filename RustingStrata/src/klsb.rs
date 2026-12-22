@@ -30,10 +30,13 @@ pub fn packed_active() -> bool {
 /// AVX2 fused path in `fused_row_args_common`. Arena idx entries are rebased to the copied rec
 /// span; the returned idx pointer is offset so the kernels' absolute block indexing is unchanged.
 ///
-/// Storage is either an anonymous RAM copy (`Ram`, opt-in) or a read-only mmap of the cache file
-/// `pin_init` streamed the spans into (`File`). File pages are clean and OS-evictable: under RAM
+/// Storage is either an anonymous RAM copy (`Ram`, opt-in) or a writable mmap of the cache file
+/// (`File`, `%TEMP%\strata-pin.dat` by default). File pages are clean and OS-evictable: under RAM
 /// pressure the OS trims cold pinned experts back to the cache file instead of paging anonymous
 /// memory to `pagefile.sys`, which is what froze the box when the anon arena grew (Pass 25/28).
+/// `pin_init` writes only the small rebased idx regions; each expert's rec/Q4 spans materialize
+/// on first lookup (Pass 38) — the eager full copy at startup faulted ~3.9 GiB of scattered
+/// sidecar spans and wrote a 3.9 GiB file while the tier arena was resident (Pass 36 abort).
 pub(crate) enum PinStorage {
     Ram(Vec<u8>),
     File(&'static [u8]),
@@ -46,12 +49,52 @@ impl PinStorage {
             PinStorage::File(b) => b,
         }
     }
+
+    /// Mutable view for init-time idx writes and lazy span materialization (always under the
+    /// arena state lock). SAFETY contract for `File`: the slice backs a leaked `MmapMut`
+    /// exclusively owned by this arena, sized at init and never resized or aliased.
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            PinStorage::Ram(v) => v.as_mut_slice(),
+            PinStorage::File(b) => unsafe { std::slice::from_raw_parts_mut(b.as_ptr() as *mut u8, b.len()) },
+        }
+    }
 }
 
 pub(crate) struct PinArena {
-    pub(crate) storage: PinStorage,
     pub(crate) index: std::collections::HashMap<usize, Vec<PinRange>>,
+    state: std::sync::Mutex<PinState>,
 }
+
+struct PinState {
+    storage: PinStorage,
+    ready: std::collections::HashSet<(usize, u64)>,
+}
+
+impl PinArena {
+    pub(crate) fn new(storage: PinStorage, index: std::collections::HashMap<usize, Vec<PinRange>>) -> Self {
+        PinArena { index, state: std::sync::Mutex::new(PinState { storage, ready: std::collections::HashSet::new() }) }
+    }
+
+    /// Anonymous bytes committed by a RAM-backed arena (0 for file-backed/off) — for the
+    /// working-set trim gate (Pass 38).
+    pub(crate) fn ram_bytes(&self) -> u64 {
+        match &self.state.lock().unwrap().storage {
+            PinStorage::Ram(v) => v.len() as u64,
+            PinStorage::File(_) => 0,
+        }
+    }
+}
+
+/// Process-lifetime source pointer into the sidecar/GGUF mmaps. Sync/Send because the pointee
+/// mmaps are read-only and outlive the arena (published once via `OnceLock`, never unmapped
+/// while pinned ranges exist); all writes go to the arena slots under the state lock.
+#[derive(Clone, Copy)]
+pub(crate) struct SrcPtr(pub(crate) *const u8);
+// SAFETY: see type doc — pointee mmaps are read-only process-lifetime allocations.
+unsafe impl Send for SrcPtr {}
+// SAFETY: see type doc — pointee mmaps are read-only process-lifetime allocations.
+unsafe impl Sync for SrcPtr {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct PinRange {
@@ -63,6 +106,10 @@ pub(crate) struct PinRange {
     pub(crate) q4_off: u32,
     pub(crate) q4_len: u32,
     pub(crate) idx_width: u8,
+    /// Source spans in the sidecar rec stream / GGUF Q4 mmap, copied into the arena lazily on
+    /// first lookup (Pass 38). Both mmaps are process-lifetime (owned by the loaded `Model`).
+    pub(crate) rec_src: SrcPtr,
+    pub(crate) q4_src: SrcPtr,
 }
 
 pub(crate) struct PinHit<'a> {
@@ -85,11 +132,28 @@ impl PinArena {
         if i == 0 {
             return None;
         }
-        let r = &ranges[i - 1];
+        let r = ranges[i - 1];
         if blk >= r.blk_end {
             return None;
         }
-        let bytes = self.storage.bytes();
+        let mut st = self.state.lock().unwrap();
+        let key = (entry_index, r.blk_start);
+        if !st.ready.contains(&key) {
+            // SAFETY: rec_src/q4_src name validated spans in process-lifetime mmaps; the arena
+            // slots are pre-sized disjoint ranges written only here, under the lock, before the
+            // ready flag publishes them to other lookups.
+            unsafe {
+                let rec = std::slice::from_raw_parts(r.rec_src.0, r.rec_len as usize);
+                let q4 = std::slice::from_raw_parts(r.q4_src.0, r.q4_len as usize);
+                let b = st.storage.bytes_mut();
+                b[r.rec_off as usize..(r.rec_off + r.rec_len) as usize].copy_from_slice(rec);
+                b[r.q4_off as usize..(r.q4_off + r.q4_len) as usize].copy_from_slice(q4);
+            }
+            st.ready.insert(key);
+        }
+        // SAFETY: the storage allocation is fixed-size from init and never moved or resized after
+        // the arena is published, so slices into it outlive this lock for `&self`'s lifetime.
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(st.storage.bytes().as_ptr(), st.storage.bytes().len()) };
         let prepend = usize::from(r.blk_start > 0);
         let region = unsafe { bytes.as_ptr().add(r.idx_off as usize) };
         let idxp = region.wrapping_sub(((r.blk_start as usize - prepend) * r.idx_width as usize));
@@ -113,6 +177,12 @@ static PIN_ARENA: OnceLock<Option<PinArena>> = OnceLock::new();
 
 pub(crate) fn pin_arena() -> Option<&'static PinArena> {
     PIN_ARENA.get().and_then(|o| o.as_ref())
+}
+
+/// Anonymous bytes committed by a RAM-backed pin arena (0 when off or file-backed) — for the
+/// working-set trim gate (Pass 38).
+pub(crate) fn pin_ram_bytes() -> u64 {
+    pin_arena().map_or(0, |a| a.ram_bytes())
 }
 
 /// Arena hit for (tensor entry, first block), if that expert span is pinned.
@@ -5300,16 +5370,18 @@ mod tests {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         let rec_off = bytes.len() as u32;
-        bytes.extend_from_slice(&[7u8; 800]);
+        bytes.extend_from_slice(&[0u8; 800]); // rec/Q4 land here lazily on first lookup (Pass 38)
         let q4_off = bytes.len() as u32;
-        bytes.extend_from_slice(&[9u8; 100]);
-        let arena = PinArena {
-            storage: PinStorage::Ram(bytes),
-            index: std::collections::HashMap::from([(
+        bytes.extend_from_slice(&[0u8; 100]);
+        let rec_src: &'static [u8] = Box::leak(vec![7u8; 800].into_boxed_slice());
+        let q4_src: &'static [u8] = Box::leak(vec![9u8; 100].into_boxed_slice());
+        let arena = PinArena::new(
+            PinStorage::Ram(bytes),
+            std::collections::HashMap::from([(
                 7usize,
-                vec![PinRange { blk_start: 2, blk_end: 4, idx_off, rec_off, rec_len: 800, q4_off, q4_len: 100, idx_width: 8 }],
+                vec![PinRange { blk_start: 2, blk_end: 4, idx_off, rec_off, rec_len: 800, q4_off, q4_len: 100, idx_width: 8, rec_src: SrcPtr(rec_src.as_ptr()), q4_src: SrcPtr(q4_src.as_ptr()) }],
             )]),
-        };
+        );
         let read_idx = |idxp: *const u8, blk: u64| -> u64 {
             let at = unsafe { idxp.add((blk as usize) * 8) };
             u64::from_le_bytes(unsafe { std::slice::from_raw_parts(at, 8) }.try_into().unwrap())
@@ -5342,17 +5414,19 @@ mod tests {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         let rec_off = bytes.len() as u32;
-        bytes.extend_from_slice(&[7u8; 800]);
+        bytes.extend_from_slice(&[0u8; 800]); // rec/Q4 land here lazily on first lookup (Pass 38)
         let q4_off = bytes.len() as u32;
-        bytes.extend_from_slice(&[9u8; 100]);
+        bytes.extend_from_slice(&[0u8; 100]);
+        let rec_src: &'static [u8] = Box::leak(vec![7u8; 800].into_boxed_slice());
+        let q4_src: &'static [u8] = Box::leak(vec![9u8; 100].into_boxed_slice());
         let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-        let arena = PinArena {
-            storage: PinStorage::File(leaked),
-            index: std::collections::HashMap::from([(
+        let arena = PinArena::new(
+            PinStorage::File(leaked),
+            std::collections::HashMap::from([(
                 7usize,
-                vec![PinRange { blk_start: 2, blk_end: 4, idx_off, rec_off, rec_len: 800, q4_off, q4_len: 100, idx_width: 8 }],
+                vec![PinRange { blk_start: 2, blk_end: 4, idx_off, rec_off, rec_len: 800, q4_off, q4_len: 100, idx_width: 8, rec_src: SrcPtr(rec_src.as_ptr()), q4_src: SrcPtr(q4_src.as_ptr()) }],
             )]),
-        };
+        );
         let hit = arena.lookup(7, 3).unwrap();
         assert_eq!(hit.rec_s, &[7u8; 800]);
         assert_eq!(hit.idx_s.len(), 16);

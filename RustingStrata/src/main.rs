@@ -491,7 +491,7 @@ struct Engine {
     /// Run the first layers on RustingStrata workers at HOST:PORT (see docs/RPC.md).
     #[arg(long, value_delimiter = ',')]
     rpc: Vec<String>,
-    /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
+    /// Prompts shorter than this skip the batched prefill [default: `STRATA_PF_SHORT`, else from `strata calibrate`, else 8].
     #[arg(long)]
     short: Option<usize>,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
@@ -2173,7 +2173,10 @@ impl Engine {
             self.mtp = Some(cal_mtp.unwrap_or(0));
             mtp_cal = cal_mtp.is_some();
         }
-        let short = self.short.unwrap_or_else(|| get("short").unwrap_or(32));
+        // --short flag > STRATA_PF_SHORT > calibration > 8 (the engine default in gpu_model.rs).
+        // Was else-32 here, which silently overrode the engine default on the CLI path (Passes 36/37).
+        let short_env = std::env::var("STRATA_PF_SHORT").ok().and_then(|v| v.trim().parse().ok());
+        let short = self.short.or(short_env).unwrap_or_else(|| get("short").unwrap_or(8));
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
         // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread

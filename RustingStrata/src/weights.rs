@@ -509,7 +509,9 @@ pub fn munlock(_: usize, _: usize) {}
 
 /// Windows counts the file pages a process has touched as its memory, so a model on the card looked loaded twice in
 /// Task Manager. Emptying the working set after the upload leaves the pages in the file cache; the ones the CPU still
-/// reads come back on use (issue #100).
+/// reads come back on use (issue #100). Callers must not call this while anonymous process-lifetime arenas (the
+/// packed-tier RAM arena, a RAM pin arena) are resident: their dirty private pages would be written to the
+/// pagefile and refaulted on next touch (Pass 38).
 pub fn trim_working_set() {
     #[cfg(windows)]
     {

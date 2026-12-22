@@ -9,7 +9,7 @@ use super::{Klsb, KlsbSlice};
 use crate::expert_cache::MATS;
 use crate::model::Model;
 use anyhow::{bail, Context};
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapMut};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -522,19 +522,19 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: boo
     Ok(())
 }
 
-/// Copy one expert's idx+rec span for arena pinning: rebases idx entries to the rec span
-/// [idx[blk_start], idx[blk_end]) and prepends a zero dummy entry when blk_start > 0 (the
-/// kernel's prev-block check reads blk_start-1). Returns (idx_copy, rec_span); None on
-/// malformed/out-of-range input. Records are stored in block order (idx monotonic), so the
-/// span is contiguous.
-fn pin_slice_copy(
+/// Rebase one expert's idx entries to its rec span [idx[blk_start], idx[blk_end]) and prepend a
+/// zero dummy entry when blk_start > 0 (the kernel's prev-block check reads blk_start-1).
+/// Returns (idx_copy, base, span_end); None on malformed/out-of-range input. Records are stored
+/// in block order (idx monotonic), so the span is contiguous. Reads only the small idx region —
+/// the rec span itself copies lazily on first pin use (Pass 38).
+fn pin_idx_parts(
     idx_s: &[u8],
-    rec_s: &[u8],
+    rec_len: usize,
     blk_start: u64,
     blk_end: u64,
     width: u8,
     rec_bytes: u64,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+) -> Option<(Vec<u8>, usize, usize)> {
     let w = width as usize;
     if w != 4 && w != 8 {
         return None;
@@ -557,7 +557,7 @@ fn pin_slice_copy(
     } else {
         rec_bytes
     };
-    if span_end < base || span_end as usize > rec_s.len() {
+    if span_end < base || span_end as usize > rec_len {
         return None;
     }
     let mut idx_copy = Vec::with_capacity(((blk_end - blk_start) as usize + 2) * w);
@@ -572,7 +572,20 @@ fn pin_slice_copy(
         idx_copy.extend_from_slice(&(v - base).to_le_bytes()[..w]);
     }
     idx_copy.extend_from_slice(&(span_end - base).to_le_bytes()[..w]);
-    Some((idx_copy, rec_s[base as usize..span_end as usize].to_vec()))
+    Some((idx_copy, base as usize, span_end as usize))
+}
+
+/// Copy one expert's idx+rec span for arena pinning (eager; tests). Returns (idx_copy, rec_span).
+fn pin_slice_copy(
+    idx_s: &[u8],
+    rec_s: &[u8],
+    blk_start: u64,
+    blk_end: u64,
+    width: u8,
+    rec_bytes: u64,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (idx_copy, base, span_end) = pin_idx_parts(idx_s, rec_s.len(), blk_start, blk_end, width, rec_bytes)?;
+    Some((idx_copy, rec_s[base..span_end].to_vec()))
 }
 
 const PIN_CAP_MAX: u64 = 4 << 30;
@@ -601,31 +614,13 @@ fn pin_cap(avail: Option<u64>, tier_bytes: u64, headroom: u64, file_backed: bool
     }
 }
 
-/// Streaming destination for pinned spans: anonymous RAM (opt-in) or the cache file `pin_init`
-/// mmaps read-only afterwards. The file path never materializes the arena anonymously.
-enum PinSink {
-    Ram(Vec<u8>),
-    File(std::io::BufWriter<std::fs::File>),
-}
-
-impl PinSink {
-    fn extend(&mut self, bytes: &[u8]) {
-        use std::io::Write;
-        match self {
-            PinSink::Ram(v) => v.extend_from_slice(bytes),
-            // A failed write surfaces as a size mismatch at the end (pin disabled, never halved).
-            PinSink::File(w) => {
-                let _ = w.write_all(bytes);
-            }
-        }
-    }
-}
-
 /// Pin hot v4 idx+rec+Q4 spans so decode reads contiguous resident pages instead of faulting
 /// scattered mmap records all generation (Pass 24). Default storage is Pass 28's file-backed
-/// cache (`%TEMP%\strata-pin.dat`, `STRATA_KLSB_PIN_FILE=<path>` to override): the spans are
-/// streamed to disk once and mmap'd read-only, so the OS evicts cold pinned experts under
-/// pressure instead of paging anonymous memory (the Pass 25 `pagefile.sys` freeze). Env:
+/// cache (`%TEMP%\strata-pin.dat`, `STRATA_KLSB_PIN_FILE=<path>` to override): storage is
+/// pre-sized and only the small rebased idx regions are written at init; rec/Q4 spans copy in
+/// on first use (Pass 38 — the eager copy faulted ~3.9 GiB of scattered spans at startup and
+/// thrashed, Pass 36), so the OS evicts cold pinned experts under pressure instead of paging
+/// anonymous memory (the Pass 25 `pagefile.sys` freeze). Env:
 /// `STRATA_KLSB_PIN_RAM=<expert count>` (absent/0 = off), `STRATA_KLSB_PIN_SKIP=<rank offset>`
 /// (default 2500 ≈ GPU pool + packed-tier coverage), `STRATA_KLSB_PIN_FILE=0` for the legacy
 /// anonymous arena (commit-budgeted against the packed tier, see `pin_cap`). Partial arena kept.
@@ -673,16 +668,7 @@ pub(crate) fn pin_init(m: &Model) {
         eprintln!("klsb pin: no commit budget for an anonymous arena (tier {} MiB + headroom), skipping", arena_bytes() >> 20);
         return;
     }
-    let mut sink = match &file_path {
-        Some(p) => match std::fs::File::create(p) {
-            Ok(f) => PinSink::File(std::io::BufWriter::with_capacity(1 << 20, f)),
-            Err(e) => {
-                eprintln!("klsb pin: cannot create {} ({e}); pin disabled", p.display());
-                return;
-            }
-        },
-        None => PinSink::Ram(Vec::new()),
-    };
+    let mut idx_writes: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut index: std::collections::HashMap<usize, Vec<crate::klsb::PinRange>> = std::collections::HashMap::new();
     let mut used: u64 = 0;
     let mut pinned_experts = 0usize;
@@ -705,9 +691,9 @@ pub(crate) fn pin_init(m: &Model) {
             let (idx_s, rec_s) = ks.entry_slices_strict(s.entry);
             let blk_start = s.elem_base / 256;
             let blk_end = blk_start + (t.rows * t.cols) as u64 / 256;
-            let Some((idx_copy, rec_span)) = pin_slice_copy(
+            let Some((idx_copy, base, span_end)) = pin_idx_parts(
                 idx_s,
-                rec_s,
+                rec_s.len(),
                 blk_start,
                 blk_end,
                 s.entry.idx_width,
@@ -722,7 +708,9 @@ pub(crate) fn pin_init(m: &Model) {
                 ok = false;
                 break;
             };
-            if used + (idx_copy.len() + rec_span.len() + q4_span.len()) as u64 > cap {
+            let rec_len = (span_end - base) as u32;
+            let q4_len = q4_span.len() as u32;
+            if used + (idx_copy.len() + rec_len as usize + q4_len as usize) as u64 > cap {
                 eprintln!(
                     "klsb pin: arena cap reached ({} MiB), stopping at {pinned_experts} experts",
                     used >> 20
@@ -730,16 +718,13 @@ pub(crate) fn pin_init(m: &Model) {
                 break 'outer;
             }
             let idx_off = used as u32;
-            sink.extend(&idx_copy);
-            used += idx_copy.len() as u64;
+            let idx_len = idx_copy.len() as u64;
+            idx_writes.push((idx_off, idx_copy));
+            used += idx_len;
             let rec_off = used as u32;
-            let rec_len = rec_span.len() as u32;
-            sink.extend(&rec_span);
-            used += rec_span.len() as u64;
+            used += rec_len as u64;
             let q4_off = used as u32;
-            let q4_len = q4_span.len() as u32;
-            sink.extend(q4_span);
-            used += q4_span.len() as u64;
+            used += q4_len as u64;
             index
                 .entry(s.entry.entry_index)
                 .or_default()
@@ -752,6 +737,10 @@ pub(crate) fn pin_init(m: &Model) {
                     q4_off,
                     q4_len,
                     idx_width: s.entry.idx_width,
+                    // SAFETY: rec_s/q4 slices name process-lifetime mmaps owned by the loaded
+                    // Model; spans bounds-validated above. Copied into the arena on first use.
+                    rec_src: crate::klsb::SrcPtr(unsafe { rec_s.as_ptr().add(base) }),
+                    q4_src: crate::klsb::SrcPtr(unsafe { s.q4.as_ptr().add(q4_lo) }),
                 });
         }
         if ok {
@@ -764,48 +753,50 @@ pub(crate) fn pin_init(m: &Model) {
     if pinned_experts == 0 {
         return;
     }
-    let storage = match sink {
-        PinSink::Ram(bytes) => crate::klsb::PinStorage::Ram(bytes),
-        PinSink::File(mut w) => {
-            use std::io::Write as _;
-            let Some(path) = file_path.as_ref() else { return };
-            if w.flush().is_err() {
-                eprintln!("klsb pin: flushing {} failed; pin disabled", path.display());
-                return;
-            }
-            drop(w);
-            let Ok(file) = std::fs::File::open(path) else {
-                eprintln!("klsb pin: reopening {} failed; pin disabled", path.display());
+    // Storage is pre-sized now; only the small rebased idx regions are written at init. Rec/Q4
+    // spans copy in lazily on first lookup, so enabling pin faults no scattered sidecar/GGUF
+    // spans and writes no multi-GiB file at startup (the Pass 36 thrash abort).
+    let mut storage = match &file_path {
+        Some(p) => {
+            let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(p) else {
+                eprintln!("klsb pin: cannot create {}; pin disabled", p.display());
                 return;
             };
-            if !matches!(file.metadata(), Ok(m) if m.len() == used) {
-                eprintln!("klsb pin: {} size mismatch (expected {used} B); pin disabled", path.display());
+            if f.set_len(used).is_err() {
+                eprintln!("klsb pin: sizing {} failed; pin disabled", p.display());
                 return;
             }
-            match unsafe { Mmap::map(&file) } {
+            match unsafe { MmapMut::map_mut(&f) } {
                 Ok(map) => {
-                    let leaked: &'static Mmap = Box::leak(Box::new(map));
+                    let leaked: &'static mut MmapMut = Box::leak(Box::new(map));
                     crate::klsb::PinStorage::File(&leaked[..used as usize])
                 }
                 Err(e) => {
-                    eprintln!("klsb pin: mapping {} failed ({e}); pin disabled", path.display());
+                    eprintln!("klsb pin: mapping {} failed ({e}); pin disabled", p.display());
                     return;
                 }
             }
         }
+        None => crate::klsb::PinStorage::Ram(vec![0u8; used as usize]),
     };
+    {
+        let b = storage.bytes_mut();
+        for (off, idx_copy) in &idx_writes {
+            b[*off as usize..*off as usize + idx_copy.len()].copy_from_slice(idx_copy);
+        }
+    }
     let detail = match (&storage, &file_path) {
         (crate::klsb::PinStorage::File(_), Some(p)) => format!(" at {}", p.display()),
         _ => String::new(),
     };
     eprintln!(
-        "klsb pin: pinned {pinned_experts} experts ({} MiB idx+rec+Q4 {}{}, ranks {skip}..{})",
+        "klsb pin: pinned {pinned_experts} experts ({} MiB idx+rec+Q4 {} pin arena{}, ranks {skip}..{}; rec/Q4 materialize on first use)",
         used >> 20,
-        if matches!(storage, crate::klsb::PinStorage::File(_)) { "file-backed pin arena" } else { "RAM arena" },
+        if matches!(storage, crate::klsb::PinStorage::File(_)) { "file-backed" } else { "RAM" },
         detail,
         skip + picks.len()
     );
-    crate::klsb::set_pin_arena(crate::klsb::PinArena { storage, index });
+    crate::klsb::set_pin_arena(crate::klsb::PinArena::new(storage, index));
 }
 
 #[cfg(test)]

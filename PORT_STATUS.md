@@ -4,6 +4,10 @@ Recorded 2026-12-22. Authoritative patch record: `q12h/patches/` (0001–0015, p
 This document tracks what has landed in the llama.cpp fork, what remains to be ported, and the
 constraints every remaining port must respect.
 
+Related (same day): `TTFT_ANALYSIS.md` — exact-path bottleneck map + optimization plan;
+`ttft_profile.ps1` — TTFT measurement harness. Notable finding there: the CUDA exact path
+silently falls through to lossy kernels when an exact op fails (exactness hazard, §3 B6).
+
 ## Reference tree
 
 - **Base:** `3808295 dec8-cuda-restore+buildable` (Dec-8 tree). All port work continues on top of it.
@@ -46,6 +50,7 @@ constraints every remaining port must respect.
 4. **0005 (coopmat1 Intel Xe FA)** — only valuable on Intel Xe; unverifiable here.
 5. **0004 (GGML_META_PROFILE=2)** — only if the profiling substrate is ported first.
 6. **Master-spec (todolist.md) features not yet in the llama.cpp tree:** Pass 14/15 canonical exactness items (mirrored `exp_rn` silu, canonical routed-order combine), entropy-coded packed tier PKT2, speculation lanes, predictive scheduler. **Caveat:** several of these are RustingStrata engine features (the other agent's scope) — confirm per-item which side owns it before porting.
+7. **v4 sidecar runtime support (new work, outside the Carson series)** — `ggml_engram_init_klsb` (engram.c:551) and `klsb_cuda::init_from_env` (klsb-cuda.cuh:154, silent disable) accept sidecar version **2** only; the current producer default is v4 (q==0-aware compact records ~278 B/block vs v2 332.4 B/block, 4 B vs 8 B index). Headers verified on disk 2026-12-22: `engram.klsb`=ver1 (rejected), `engram.v2.klsb`=ver2, 70.4 GB (**what llama.cpp runs today**), `engram.v4.klsb`=ver4, 63.3 GB (rejected). v4 record decode in engram.c + quants.c + klsb-cuda.cuh is net-new implementation; `ttft_profile.ps1` pre-flight rejects v1/v4 with guidance. Details: TTFT_ANALYSIS.md §2.
 
 All deferred/blocked patches remain preserved in `q12h/patches/` — nothing is lost by deferral.
 
