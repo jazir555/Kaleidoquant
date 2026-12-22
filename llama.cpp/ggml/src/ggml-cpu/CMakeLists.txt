@@ -359,6 +359,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 # Kaleidoscope patch: AVX kernel TUs assume 32B stack alignment
                 # at entry (aligned YMM spills fault otherwise when callers
                 # only maintain 16B). Force 32B preferred stack boundary.
+                list(APPEND ARCH_FLAGS -mpreferred-stack-boundary=5)
             else ()
                 if (GGML_SSE42)
                     list(APPEND ARCH_FLAGS -msse4.2)

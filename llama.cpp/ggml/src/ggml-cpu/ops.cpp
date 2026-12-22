@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "engram.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -5432,6 +5433,25 @@ static void ggml_compute_forward_get_rows_q(
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+        // Kaleidoscope engram interception: for engram-backed Q4_0/Q12H rows the
+        // exact BF16 content lives in the sidecar, so the lossy dequantize below
+        // would silently drop it. Materialize the exact row instead (bf16 -> f32
+        // is a 16-bit left shift); fall through to the stock dequantize when the
+        // runtime is inactive or the row is not sidecar-covered.
+        if (ggml_engram_active() && (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q12H)) {
+            const uint16_t * row = ggml_engram_acquire_row(
+                    (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03), nc);
+            if (row) {
+                float * dst_row = (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+                for (int64_t j = 0; j < nc; j++) {
+                    const uint32_t u = (uint32_t) row[j] << 16;
+                    memcpy(&dst_row[j], &u, sizeof(float));
+                }
+                ggml_engram_release_row(row);
+                continue;
+            }
+        }
 
         dequantize_row_q(
                 (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
