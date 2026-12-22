@@ -1,4 +1,8 @@
 [build]
+# Cache rustc invocations in sccache (winget: Mozilla.sccache; Pass 35). Release-profile
+# builds (incremental off) hit the cache on clean rebuilds / dep rebuilds; the test
+# profile stays incremental and bypasses the cache. Remove this line if sccache is absent.
+rustc-wrapper = "sccache"
 # Compile-time AVX2/AVX-512 kernel selection (fused KLSB dot, GEMMs) needs target-cpu=native;
 # without it a plain `cargo build --release` silently falls back to ~10x slower generic CPU
 # paths while generation faults the sidecar for minutes (Pass 29). An env RUSTFLAGS overrides
