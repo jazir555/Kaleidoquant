@@ -46,9 +46,13 @@ indexmap = "2"
 
 [profile.release]
 opt-level = 3
-debug = 1
-codegen-units = 1
-lto = "thin"
+debug = 0
+strip = true
+codegen-units = 256
+lto = false
 
 [profile.test]
 opt-level = 3
+debug = 0
+codegen-units = 256
+incremental = true
