@@ -565,16 +565,17 @@ vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_Q12H)
-// Rebuild one bf16 bit pattern out of the block. The <=4 exception slots are filled in
-// order and 0xFF terminates the list, so the loop breaks there exactly like
-// dequantize_row_q12h() on the CPU does.
-uint q12h_bits(uint ibi, uint j) {
-    const uint sm = uint(data_a[ibi].sm[j]);
-    const uint nb = uint(data_a[ibi].nib[j >> 1]);
-    const uint ix = ((j & 1) != 0) ? (nb >> 4) : (nb & 0xF);
-    uint bits = ((sm >> 7) << 15) | (uint(data_a[ibi].lut[ix]) << 7) | (sm & 0x7F);
+// Apply the block's exception slots to weight j. The slots are filled in order and
+// 0xFF terminates the list, so the scan breaks there exactly like
+// dequantize_row_q12h() on the CPU does. All four slots empty reads as 0xFFFFFFFF,
+// which is the common case by far and is uniform across the whole block.
+uint q12h_except(uint ibi, uint j, uint bits) {
+    const uint ep = data_a_packed32[ibi].epos;
+    if (ep == 0xFFFFFFFF) {
+        return bits;
+    }
     for (uint s = 0; s < 4; ++s) {
-        const uint p = uint(data_a[ibi].epos[s]);
+        const uint p = (ep >> (8 * s)) & 0xFF;
         if (p == 0xFF) {
             break;
         }
@@ -584,21 +585,52 @@ uint q12h_bits(uint ibi, uint j) {
     }
     return bits;
 }
-// bf16 -> f32 is a 16-bit left shift
+// sign(1) << 15 | lut[nibble] << 7 | mantissa(7); bf16 -> f32 is a 16-bit left shift
 float q12h_dequant1(uint ibi, uint j) {
-    return uintBitsToFloat(q12h_bits(ibi, j) << 16);
+    const uint sm = uint(data_a[ibi].sm[j]);
+    const uint nb = uint(data_a[ibi].nib[j >> 1]);
+    const uint ix = ((j & 1) != 0) ? (nb >> 4) : (nb & 0xF);
+    uint bits = ((sm & 0x80) << 8) | (uint(data_a[ibi].lut[ix]) << 7) | (sm & 0x7F);
+    bits = q12h_except(ibi, j, bits);
+    return uintBitsToFloat(bits << 16);
 }
 FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
     return FLOAT_TYPE(q12h_dequant1(a_offset + ib, iqs));
 }
+// iqs must be even: one 16-bit sm load and one nibble byte cover both weights
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint ibi = a_offset + ib;
-    return vec2(q12h_dequant1(ibi, iqs), q12h_dequant1(ibi, iqs + 1));
+    const uint sm2 = uint(data_a_packed16[ibi].sm[iqs >> 1]);
+    const uint nb  = uint(data_a[ibi].nib[iqs >> 1]);
+    const uint s0  = sm2 & 0xFF;
+    const uint s1  = sm2 >> 8;
+    uint b0 = ((s0 & 0x80) << 8) | (uint(data_a[ibi].lut[nb & 0xF]) << 7) | (s0 & 0x7F);
+    uint b1 = ((s1 & 0x80) << 8) | (uint(data_a[ibi].lut[nb >> 4 ]) << 7) | (s1 & 0x7F);
+    b0 = q12h_except(ibi, iqs,     b0);
+    b1 = q12h_except(ibi, iqs + 1, b1);
+    return vec2(uintBitsToFloat(b0 << 16), uintBitsToFloat(b1 << 16));
 }
+// iqs must be a multiple of 4: one 32-bit sm load and one 16-bit nibble load cover
+// all four weights, which is what makes this worth doing on a byte-load-shy GPU
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint ibi = a_offset + ib;
-    return vec4(q12h_dequant1(ibi, iqs    ), q12h_dequant1(ibi, iqs + 1),
-                q12h_dequant1(ibi, iqs + 2), q12h_dequant1(ibi, iqs + 3));
+    const uint  sm4 = data_a_packed32[ibi].sm[iqs >> 2];
+    const uint  nb2 = uint(data_a_packed16[ibi].nib[iqs >> 2]);
+    const uvec4 s   = uvec4(sm4, sm4 >> 8, sm4 >> 16, sm4 >> 24) & 0xFF;
+    const uvec4 ix  = uvec4(nb2, nb2 >> 4, nb2 >>  8, nb2 >> 12) & 0xF;
+    uvec4 b = ((s & 0x80) << 8) | (s & 0x7F);
+    b.x |= uint(data_a[ibi].lut[ix.x]) << 7;
+    b.y |= uint(data_a[ibi].lut[ix.y]) << 7;
+    b.z |= uint(data_a[ibi].lut[ix.z]) << 7;
+    b.w |= uint(data_a[ibi].lut[ix.w]) << 7;
+    if (data_a_packed32[ibi].epos != 0xFFFFFFFF) {
+        b.x = q12h_except(ibi, iqs,     b.x);
+        b.y = q12h_except(ibi, iqs + 1, b.y);
+        b.z = q12h_except(ibi, iqs + 2, b.z);
+        b.w = q12h_except(ibi, iqs + 3, b.w);
+    }
+    return vec4(uintBitsToFloat(b.x << 16), uintBitsToFloat(b.y << 16),
+                uintBitsToFloat(b.z << 16), uintBitsToFloat(b.w << 16));
 }
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(1.0, 0.0);

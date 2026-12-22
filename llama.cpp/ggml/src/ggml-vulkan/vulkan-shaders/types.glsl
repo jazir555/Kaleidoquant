@@ -944,10 +944,33 @@ struct block_q12h
     uint8_t  sm[QUANT_K_Q12H];
 };
 
+// Every field starts on a 4-byte boundary (lut 0, epos 16, eval 20, nib 28, sm 156)
+// and the block is 412 bytes, so the 16- and 32-bit views have the same stride as
+// the byte view and the mat-vec can pull four weights' sm and nibbles in two loads.
+struct block_q12h_packed16
+{
+    uint16_t lut[16/2];
+    uint16_t epos[4/2];
+    uint16_t eval[4];
+    uint16_t nib[QUANT_K_Q12H/2/2];
+    uint16_t sm[QUANT_K_Q12H/2];
+};
+
+struct block_q12h_packed32
+{
+    uint32_t lut[16/4];
+    uint32_t epos;
+    uint32_t eval[8/4];
+    uint32_t nib[QUANT_K_Q12H/2/4];
+    uint32_t sm[QUANT_K_Q12H/4];
+};
+
 #if defined(DATA_A_Q12H)
 #define QUANT_K QUANT_K_Q12H
 #define QUANT_R QUANT_R_Q12H
 #define A_TYPE block_q12h
+#define A_TYPE_PACKED16 block_q12h_packed16
+#define A_TYPE_PACKED32 block_q12h_packed32
 #endif
 
 #if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS)
