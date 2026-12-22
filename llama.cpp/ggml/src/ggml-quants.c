@@ -304,6 +304,106 @@ void dequantize_row_q11b(const block_q11b * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+void quantize_row_q12kv_ref(const float * GGML_RESTRICT x, block_q12kv * GGML_RESTRICT y, int64_t k) {
+    GGML_ASSERT(k % QK_Q12KV == 0);
+    const int64_t nb = k / QK_Q12KV;
+    for (int64_t i = 0; i < nb; i++) {
+        uint8_t exp8[QK_Q12KV];
+        uint8_t top0 = 0, top1 = 0, top2 = 0, top3 = 0;
+        for (int j = 0; j < QK_Q12KV; j++) {
+            uint32_t bits;
+            memcpy(&bits, &x[i * QK_Q12KV + j], sizeof(uint32_t));
+            uint32_t u;
+            if ((bits & 0x7F800000u) == 0x7F800000u) {
+                u = (bits & 0x80000000u) ? 0xFEFFu : 0x7EFFu;
+            } else {
+                u = (bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16;
+                if ((u & 0x7F80u) == 0x7F80u) {
+                    u = (u & 0x8000u) | 0x7EFFu;
+                }
+            }
+            const uint8_t e = (uint8_t)((u >> 7) & 0xFFu);
+            exp8[j] = e;
+            y[i].sm[j] = (e == 0) ? (uint8_t)((u >> 8) & 0x80u) : (uint8_t)(((u >> 8) & 0x80u) | (u & 0x7Fu));
+            if (e >= top0)      { top3 = top2; top2 = top1; top1 = top0; top0 = e; }
+            else if (e >= top1) { top3 = top2; top2 = top1; top1 = e; }
+            else if (e >= top2) { top3 = top2; top2 = e; }
+            else if (e >  top3) { top3 = e; }
+        }
+        int n_out = 0;
+        for (int j = 0; j < QK_Q12KV; j++) {
+            if (exp8[j] != 0 && (int)exp8[j] + 13 < (int)top0) {
+                n_out++;
+            }
+        }
+        uint8_t e_base = top0;
+        int tail_budget = 3;
+        if (n_out > 3) {
+            e_base = top3;
+            int n_hi = 0;
+            for (int j = 0; j < QK_Q12KV; j++) {
+                if (exp8[j] > e_base) {
+                    n_hi++;
+                }
+            }
+            tail_budget = 3 - n_hi;
+        }
+        y[i].e_base = e_base;
+        y[i].esc[0] = 0;
+        y[i].esc[1] = 0;
+        y[i].esc[2] = 0;
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        int n_esc = 0;
+        int tail_used = 0;
+        for (int j = 0; j < QK_Q12KV; j++) {
+            const uint8_t e = exp8[j];
+            uint8_t nib;
+            if (e == 0) {
+                nib = 14u;
+            } else if (e <= e_base && (int)e_base - (int)e <= 13) {
+                nib = (uint8_t)(e_base - e);
+            } else if (e > e_base) {
+                y[i].esc[n_esc++] = e;
+                nib = 15u;
+            } else if (tail_used < tail_budget) {
+                y[i].esc[n_esc++] = e;
+                tail_used++;
+                nib = 15u;
+            } else {
+                // RELOM Earth-vs-Sun horizon (< 2^-14 of top3): flush to zero cleanly
+                nib = 14u;
+                y[i].sm[j] &= 0x80u;
+            }
+            y[i].qs[j >> 1] |= (uint8_t)((j & 1) ? (nib << 4) : nib);
+        }
+    }
+}
+
+void dequantize_row_q12kv(const block_q12kv * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    GGML_ASSERT(k % QK_Q12KV == 0);
+    const int64_t nb = k / QK_Q12KV;
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t e_base = x[i].e_base;
+        int rank = 0;
+        for (int j = 0; j < QK_Q12KV; j++) {
+            const uint8_t nib = (x[i].qs[j >> 1] >> ((j & 1) * 4)) & 0xFu;
+            uint8_t exp8;
+            if (nib < 14u) {
+                exp8 = (uint8_t)(e_base - nib);
+            } else if (nib == 14u) {
+                exp8 = 0;
+            } else {
+                exp8 = x[i].esc[rank < 3 ? rank : 2];
+                rank++;
+            }
+            const uint8_t sm = x[i].sm[j];
+            const uint32_t u = (exp8 == 0) ? ((uint32_t)(sm & 0x80u) << 24)
+                                           : (((uint32_t)(sm & 0x80u) << 24) | ((uint32_t)exp8 << 23) | ((uint32_t)(sm & 0x7Fu) << 16));
+            memcpy(&y[i * QK_Q12KV + j], &u, sizeof(float));
+        }
+    }
+}
+
 void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, block_q2_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK2_0;
 
@@ -2393,6 +2493,12 @@ size_t quantize_q11b(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
                    (long long)n_overflow);
     }
     return (size_t)nrow * ggml_row_size(GGML_TYPE_Q11B, n_per_row);
+}
+
+size_t quantize_q12kv(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    UNUSED(quant_weights);
+    quantize_row_q12kv_ref(src, (block_q12kv *)dst, nrow * n_per_row);
+    return (size_t)nrow * ggml_row_size(GGML_TYPE_Q12KV, n_per_row);
 }
 
 size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5906,6 +6012,16 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                             fprintf(stderr, "ggml_validate_row_data: q11b inf/nan exponent in esc_pool at block %zu\n", i);
                             return false;
                         }
+                    }
+                }
+            } break;
+        case GGML_TYPE_Q12KV:
+            {
+                const block_q12kv * q = (const block_q12kv *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (q[i].e_base == 0xFF || q[i].esc[0] == 0xFF || q[i].esc[1] == 0xFF || q[i].esc[2] == 0xFF) {
+                        fprintf(stderr, "ggml_validate_row_data: q12kv inf/nan exponent at block %zu\n", i);
+                        return false;
                     }
                 }
             } break;

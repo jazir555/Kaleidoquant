@@ -262,7 +262,8 @@ extern "C" {
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_Q12H    = 44, // lossless 12.875-bit storage for bf16 weights
         GGML_TYPE_Q11B    = 45, // lossless 11.625-bit Shift-7 + pooled-escape storage for bf16 weights
-        GGML_TYPE_COUNT   = 46,
+        GGML_TYPE_Q12KV   = 46, // 13.0-bit QL + RELOM horizon storage for bf16 KV cache (32 elems / 52 bytes)
+        GGML_TYPE_COUNT   = 47,
     };
 
     // [TAG_GGML_PREC]

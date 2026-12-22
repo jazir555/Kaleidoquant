@@ -236,6 +236,17 @@ typedef struct {
 } block_q11b;
 static_assert(sizeof(block_q11b) == 372, "wrong q11b block size/padding");
 
+// Q12KV: 13.0-bit QL Shift-14 + 3-escape + RELOM horizon storage for bf16 KV cache (32 elems / 52 bytes).
+// Nibbles 0..13 = e_base - nib (16,384x lossless range); 14 = 0.0 (exact zero / RELOM horizon); 15 = esc[rank].
+#define QK_Q12KV 32
+typedef struct {
+    uint8_t e_base;           // [ 0    ] Top exponent of dense 14-octave window [e_base-13 .. e_base]
+    uint8_t esc[3];           // [ 1.. 3] Up to 3 full 8-bit outlier exponents
+    uint8_t qs[QK_Q12KV / 2]; // [ 4..19] 32 x 4-bit exponent codes
+    uint8_t sm[QK_Q12KV];     // [20..51] sign(bit 7) | mantissa(bits 6..0)
+} block_q12kv;
+static_assert(sizeof(block_q12kv) == 52, "wrong q12kv block size/padding");
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta

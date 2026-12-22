@@ -253,6 +253,12 @@ static struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = { // non-c
         .vec_dot_type             = GGML_TYPE_BF16,
         .nrows                    = 1,
     },
+    [GGML_TYPE_Q12KV] = {
+        .from_float               = quantize_row_q12kv,
+        .vec_dot                  = ggml_vec_dot_q12kv_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_Q4_0] = {
         .from_float               = quantize_row_q4_0,
         .vec_dot                  = ggml_vec_dot_q4_0_q8_0,

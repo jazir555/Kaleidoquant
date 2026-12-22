@@ -49,6 +49,10 @@ void quantize_row_q11b(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_q11b_ref(x, y, k);
 }
 
+void quantize_row_q12kv(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_q12kv_ref(x, y, k);
+}
+
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);
 }
@@ -435,6 +439,28 @@ void ggml_vec_dot_q11b_f32(int n, float * GGML_RESTRICT s, size_t bs, const void
     }
 
     ggml_vec_dot_bf16(n, s, bs, scratch, bx, (const ggml_bf16_t *) vy, by, nrc);
+}
+
+void ggml_vec_dot_q12kv_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_Q12KV == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const int nb = n / QK_Q12KV;
+    const block_q12kv * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = (const float * GGML_RESTRICT) vy;
+    double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (int i = 0; i < nb; ++i) {
+        float xb[QK_Q12KV];
+        const float * yb = y + i * QK_Q12KV;
+        dequantize_row_q12kv(&x[i], xb, QK_Q12KV);
+        for (int j = 0; j < QK_Q12KV; j += 4) {
+            acc0 += (double)(xb[j    ] * yb[j    ]);
+            acc1 += (double)(xb[j + 1] * yb[j + 1]);
+            acc2 += (double)(xb[j + 2] * yb[j + 2]);
+            acc3 += (double)(xb[j + 3] * yb[j + 3]);
+        }
+    }
+    *s = (float)(acc0 + acc1 + acc2 + acc3);
 }
 
 // ---- Kaleidoscope structural (.klsb) Q4_0 vec_dot --------------------------
