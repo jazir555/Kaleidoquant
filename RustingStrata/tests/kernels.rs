@@ -1406,7 +1406,7 @@ fn moe_combine_ungated_shared_multitoken() {
         let (dye, dsh, dwh) = (up(gpu, &ye), up(gpu, &sh), up(gpu, &wh));
         let slots = up(gpu, &[0i32, 1, 2, 0, 1, 2, 0, 1, 2]);
         let step = up(gpu, &[0i32, 1]);
-        gpu.moe_combine(dx.addr(), dye.addr(), dwh.addr(), k, dsh.addr(), 0, 0, 0, step.addr(), slots.addr(), n, t).unwrap();
+        gpu.moe_combine(dx.addr(), dye.addr(), dwh.addr(), k, dsh.addr(), 0, 0, 0, t, step.addr(), slots.addr(), n, t).unwrap();
         let got = down::<f32>(gpu, &dx);
         for tk in 0..t {
             for i in 0..n {
@@ -1469,7 +1469,7 @@ fn moe_mailbox_round_trip() {
         };
         let ops = |step: &rusting_strata::backend::Buf| {
             gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
-            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
+                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, t, step.addr(), slots.addr(), n, t)?;
             gpu.sync()
         };
         // Rounds with new activations: stale mailbox reads would show.
@@ -1512,7 +1512,7 @@ fn moe_mailbox_round_trip() {
             let before = unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) };
             gpu.put(&[0i32, 6], &step, 0).unwrap();
             gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), 0, n, lay.h, step.addr(), t, 0, false, 0, 0).unwrap();
-            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, step.addr(), slots.addr(), n, t).unwrap();
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, t, step.addr(), slots.addr(), n, t).unwrap();
             gpu.sync().unwrap();
             let (gi, gs) = (down::<i32>(gpu, &dids), down::<i32>(gpu, &slots));
             for j in 0..k * t { assert_eq!((gi[j], gs[j]), (ids[j], table[ids[j] as usize]), "null-mailbox routing {j}"); }
@@ -1526,7 +1526,7 @@ fn moe_mailbox_round_trip() {
             let t0 = std::time::Instant::now();
             let r = (|| {
                 gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
-                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, t, step.addr(), slots.addr(), n, t)?;
                 gpu.add(dx.addr(), dx.addr(), n)?;
                 gpu.sync()
             })();

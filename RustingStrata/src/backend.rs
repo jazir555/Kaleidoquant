@@ -494,6 +494,10 @@ pub trait Backend: Send {
     /// PLE GPU offload hook (side-stream copies + pinned host tiles). None (default): the caller keeps the existing
     /// synchronous `put_embed`/prefill upload semantics. HIP and Vulkan leave this unimplemented and fall back cleanly.
     fn ple_offload(&self) -> anyhow::Result<Option<std::sync::Arc<dyn PleOffload>>> { Ok(None) }
+    /// Dedicated side-stream staging queue for expert-slot fills: a `PleOffload` instance reserved for cache
+    /// uploads (async four-slot DMA), kept separate from the PLE offload's instance so their event slots can
+    /// never alias. `None` (default): fills stay on the synchronous `htod` path.
+    fn dma_staging(&self) -> anyhow::Result<Option<std::sync::Arc<dyn PleOffload>>> { Ok(None) }
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }

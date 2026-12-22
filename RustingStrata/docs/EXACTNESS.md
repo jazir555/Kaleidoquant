@@ -175,7 +175,11 @@ is why spec lanes appear in the §7 matrix with identical hashes.
   different, tree-ordered kernel and remains (proven bitwise in the backend test).
 - **Fused BF16 down+combine** (`klsb_bf16_down_combine` dispatch): removed from
   `moe_down_combine_klsb_mode`; its internal accumulation differed from §2.5 by ulps (caught by the
-  equivalence test). The two-launch path is the only path.
+  equivalence test). A canonical raw-KLSB fused kernel (`klsb_moe_down_combine`, routed-order rn
+  accumulation, mailbox-spin identical to `moe_combine`) exists as an **opt-in** (`STRATA_FUSED_DOWN_COMBINE=1`,
+  default off — measured slower on the worker-bound decode path, not a correctness gate) and is pinned
+  bit-identical to the two-launch pair by `klsb_moe_down_combine_matches_two_launch_reference`. The
+  two-launch path remains the default.
 - **Partial-sum hybrid combine**: removed (§2.5). The worker's partials region remains only as a
   Vulkan compatibility surface.
 
@@ -196,6 +200,8 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
 | `cuda::tests::klsb_exact_kernels_match_cpu_reference` | `klsb_matvec` (nt=3, subview), `klsb_dequant`, `klsb_moe_gemv`, `klsb_gemv_rows`, `klsb_gemm_grouped` act0/act1/act2 — all bitwise vs CPU `exact_dot_row`, incl. cols=2048 sections |
 | `cuda::tests::swiglu_matches_cpu_silu_sweep` | GPU `swiglu` ≡ CPU `ops::silu` bitwise over 262,144 gate values in [−30, 30] (was 31,950 mismatches pre-fix) |
 | `cuda::tests::moe_combine_mailbox_rows_match_canonical` | `moe_combine` with mailbox rows + concurrent spin protocol ≡ canonical CPU sum, incl. slot `−2` handling |
+| `cuda::tests::klsb_moe_down_combine_matches_two_launch_reference` | fused `klsb_moe_down_combine` (env on) ≡ two-launch pair ≡ CPU routed-order reference, with resident + mailbox-miss + host-share picks and shared term |
+| `klsb::ent::tests::ent_roundtrip_edges_and_random`, `ent_ratio_on_weight_like_data` | PKT2 entropy codec (sign plane + magnitude-triple Huffman + escape pool) round-trips every u16 bit-exactly; ~12.3 bits/elem synthetic, 11.16 bits/elem on real tier data |
 | `cuda::tests::klsb_exact_dense_and_moe_through_gpu_backend` | backend dispatch (`gemm_dense`, `gemvq2`, `gemv_rows_n`, decoded-dense equivalence) vs CPU |
 | `cuda::tests::klsb_verify_reuse_down_combine_host_and_swiglu2_match_exact_reference` | down+combine two-launch ≡ manual reference composition; host-share kernel; swiglu2 ≡ swiglu |
 | `klsb::tests::real_v4_fused_dot_matches_scalar` *(ignored)* | production CPU AVX2 v4 fused dot ≡ scalar walk on the real sidecar (435 dots, cols 2048+512) |

@@ -20,7 +20,7 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 123] = [
+pub(crate) const KERNELS: [&str; 124] = [
     "solospec_topk_part", "solospec_topk_finish", "conv_silu_tree", "solospec_deltanet_tree", "ple_gather_rows",
     "solospec_lt_proj", "solospec_lt_parent_norm", "solospec_lt_hnorm", "solospec_lt_wh", "solospec_lt_ln",
     "solospec_lt_none_qcf", "solospec_lt_prep", "solospec_lt_slots",
@@ -31,7 +31,7 @@ pub(crate) const KERNELS: [&str; 123] = [
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
     "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant", "klsb_gemm_grouped",
-    "swiglu2", "klsb_bf16_moe_gemv_multi", "klsb_moe_gemv_host", "klsb_bf16_down_combine",
+    "swiglu2", "klsb_bf16_moe_gemv_multi", "klsb_moe_gemv_host", "klsb_bf16_down_combine", "klsb_moe_down_combine",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -147,6 +147,8 @@ pub struct Gpu {
     /// Set while `copy_beside` runs (its copies go to `copy`); the event its copies end with.
     in_copy: std::sync::atomic::AtomicBool,
     copy_ev: std::sync::Mutex<Option<CudaEvent>>,
+    /// Lazily built dedicated staging queue for expert-slot fills (see `Backend::dma_staging`).
+    dma_stage: std::sync::Mutex<Option<Arc<dyn PleOffload>>>,
     /// Launches so far in the current `batch` (usize::MAX outside one).
     nb: AtomicUsize,
     fns: HashMap<String, CudaFunction>,
@@ -944,7 +946,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), dma_stage: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1889,6 +1891,7 @@ impl Backend for Gpu {
             copy: self.stream.fork()?,
             in_copy: Default::default(),
             copy_ev: Default::default(),
+            dma_stage: Default::default(),
             stream: self.stream.clone(),
             nb: AtomicUsize::new(usize::MAX),
             fns: self.fns.clone(),
@@ -1959,6 +1962,12 @@ impl Backend for Gpu {
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_to(src, dst, off, &self.side) }
     fn ple_offload(&self) -> anyhow::Result<Option<std::sync::Arc<dyn PleOffload>>> {
         Ok(Some(Arc::new(PleOffloadCuda::new(self)?)))
+    }
+
+    fn dma_staging(&self) -> anyhow::Result<Option<std::sync::Arc<dyn PleOffload>>> {
+        let mut g = self.dma_stage.lock().unwrap();
+        if g.is_none() { *g = Some(Arc::new(PleOffloadCuda::new(self)?)); }
+        Ok(g.clone())
     }
 
     /// `cuMemHostRegister` of the whole pages inside `data` (the mapped model file: read-only where the driver takes
@@ -2525,8 +2534,24 @@ impl Backend for Gpu {
                                   rec0: u64, idx0: u64, slots: u64, k: usize, ge: u64, xout: u64,
                                   ye: u64, scale: f32, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, cap: usize,
                                   step: u64, t: usize, mode: u32) -> anyhow::Result<()> {
-        // No fused BF16 down+combine launch: its internal accumulation order differed from the canonical
-        // two-launch combine (routed order, rn ops), and decoded expert slots are disabled anyway.
+        // Canonically fused down+combine for raw KLSB slots (`klsb_moe_down_combine`): same 32-lane tree dots,
+        // routed-order rn accumulation, shared term last — bit-identical to the two-launch pair below, which is
+        // why the dead BF16 fused kernel's partial-sum scheme stays dead. OPT-IN (`STRATA_FUSED_DOWN_COMBINE=1`,
+        // default off): measured ~40% slower end-to-end on the worker-bound decode path — the pick-sequential
+        // warp loop cannot hide v4 prepare latency the way moe_gemv's pick-major grid does, and the fusible
+        // overhead (ye traffic + one launch) is ~0.2% next to the CPU worker's mailbox wait. Decoded (BF16)
+        // tensors and k > 16 always take the two-launch path.
+        if ty == GgmlType::Q4_0 && k > 0 && k <= 16 && rows > 0 && t > 0 && t <= 64 && cols % 32 == 0
+            && std::env::var_os("STRATA_FUSED_DOWN_COMBINE").is_some_and(|v| v != "0") {
+            const WPB: usize = 8;
+            let lc = LaunchConfig { grid_dim: (rows.div_ceil(WPB) as u32, t as u32, 1), block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
+            launch!(self, "klsb_moe_down_combine", lc,
+                w, stride as i64, rec0, idx0, slots, ge, cols as i32, ye,
+                wh, xout, sh, sg, mb, y_off as i32, cap as i32, step, k as i32,
+                rows as i32, cols as i32, scale, mode);
+            crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * (t as u64) * (k as u64));
+            return Ok(());
+        }
         self.moe_gemv_klsb_mode(ty, rows, cols, w, stride, rec0, idx0, slots, t * k, ge, cols, 1, ye, scale, mode)?;
         self.moe_combine(xout, ye, wh, k, sh, sg, mb, y_off, cap, step, slots, rows, t)
     }
@@ -4801,6 +4826,166 @@ mod tests {
         }
     }
 
+    /// Canonically fused raw-KLSB down+combine (`STRATA_FUSED_DOWN_COMBINE`) must match the two-launch pair
+    /// and the CPU routed-order reference bit-for-bit, with all three pick kinds present (resident, mailbox
+    /// miss, host-share) and the shared term. This is the guard that keeps the dead BF16 fused kernel's
+    /// partial-sum scheme (3 ULP off) from coming back.
+    #[test]
+    fn klsb_moe_down_combine_matches_two_launch_reference() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (rows, cols) = (16usize, 256usize);
+        let (q4a, reca, idxa, wa) = synthetic_klsb(rows, cols, 0xC001);
+        let (q4b, recb, idxb, wb) = synthetic_klsb(rows, cols, 0xC002);
+        let stride = [q4a.len(), reca.len(), idxa.len(), q4b.len(), recb.len(), idxb.len()]
+            .into_iter().max().unwrap().next_multiple_of(256);
+        let mk = |a: &[u8], b2: &[u8]| -> Vec<u8> {
+            let mut v = vec![0u8; 2 * stride];
+            v[..a.len()].copy_from_slice(a);
+            v[stride..stride + b2.len()].copy_from_slice(b2);
+            v
+        };
+        let q4_buf = b.alloc(2 * stride).unwrap(); b.htod(&mk(&q4a, &q4b), &q4_buf, 0).unwrap();
+        let rec_buf = b.alloc(2 * stride).unwrap(); b.htod(&mk(&reca, &recb), &rec_buf, 0).unwrap();
+        let idx_buf = b.alloc(2 * stride).unwrap(); b.htod(&mk(&idxa, &idxb), &idx_buf, 0).unwrap();
+
+        let (t, k) = (2usize, 4usize);
+        let slots: Vec<i32> = vec![0, -1, 1, -2, -1, 1, -2, 0];
+        let slots_buf = b.zeros::<i32>(t * k).unwrap(); b.put(&slots, &slots_buf, 0).unwrap();
+        let ge: Vec<f32> = (0..t * k * cols).map(|i| ((i * 37 % 97) as f32 - 48.0) * 0.011).collect();
+        let ge_buf = b.zeros::<f32>(ge.len()).unwrap(); b.put(&ge, &ge_buf, 0).unwrap();
+        // Device weights are zeroed for CPU picks (as moe_route does); the kernel must read miss weights
+        // from the mailbox weights array instead.
+        let mb_w: Vec<f32> = (0..t * k).map(|j| 0.21 + 0.03 * j as f32).collect();
+        let wh_dev: Vec<f32> = mb_w.iter().zip(&slots).map(|(&w, &s)| if s == -1 { 0.0 } else { w }).collect();
+        let wh_buf = b.zeros::<f32>(t * k).unwrap(); b.put(&wh_dev, &wh_buf, 0).unwrap();
+        let ye: Vec<f32> = (0..t * k * rows).map(|i| (i as f32) * 0.017 - 1.3).collect();
+        let ye_buf = b.zeros::<f32>(ye.len()).unwrap(); b.put(&ye, &ye_buf, 0).unwrap();
+        let x0: Vec<f32> = (0..t * rows).map(|i| (i as f32) * 0.05 - 0.4).collect();
+        let sh: Vec<f32> = (0..t * rows).map(|i| ((i * 7 % 13) as f32) * 0.031 - 0.2).collect();
+        let sg: Vec<f32> = vec![0.3, -0.9];
+        let sh_buf = b.zeros::<f32>(sh.len()).unwrap(); b.put(&sh, &sh_buf, 0).unwrap();
+        let sg_buf = b.zeros::<f32>(t).unwrap(); b.put(&sg, &sg_buf, 0).unwrap();
+        let step_buf = b.zeros::<i32>(2).unwrap(); b.put(&[0i32, 7], &step_buf, 0).unwrap();
+        let scale = 0.5f32;
+
+        // One miss row per token (t0 ord0 = j1, t1 ord0 = j0).
+        let mrows: Vec<f32> = (0..2 * rows).map(|i| (i as f32) * 0.061 - 0.8).collect();
+        let y_off = 1024usize;
+        let total_words = y_off + t * k * rows + 64;
+        let (mem, host) = b.host_mailbox(total_words * 4).unwrap();
+        let hp = host as *mut u32;
+
+        let run = |fused: bool| -> Vec<f32> {
+            let xf = b.zeros::<f32>(t * rows).unwrap();
+            b.put(&x0, &xf, 0).unwrap();
+            b.sync().unwrap();
+            unsafe { std::env::set_var("STRATA_FUSED_DOWN_COMBINE", if fused { "1" } else { "0" }) };
+            b.moe_down_combine_klsb(GgmlType::Q4_0, rows, cols, q4_buf.addr(), stride,
+                rec_buf.addr(), idx_buf.addr(), slots_buf.addr(), k, ge_buf.addr(), xf.addr(),
+                ye_buf.addr(), scale, wh_buf.addr(), sh_buf.addr(), sg_buf.addr(), mem.addr(),
+                y_off, t, step_buf.addr(), t).unwrap();
+            b.get::<f32>(&xf, 0, t * rows).unwrap()
+        };
+        let xf = b.zeros::<f32>(t * rows).unwrap();
+        b.put(&x0, &xf, 0).unwrap();
+        b.sync().unwrap();
+        unsafe { std::env::set_var("STRATA_FUSED_DOWN_COMBINE", "1") };
+        b.moe_down_combine_klsb(GgmlType::Q4_0, rows, cols, q4_buf.addr(), stride,
+            rec_buf.addr(), idx_buf.addr(), slots_buf.addr(), k, ge_buf.addr(), xf.addr(),
+            ye_buf.addr(), scale, wh_buf.addr(), sh_buf.addr(), sg_buf.addr(), mem.addr(),
+            y_off, t, step_buf.addr(), t).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        unsafe {
+            for i in 0..rows { *hp.add(y_off + i) = mrows[i].to_bits(); }
+            for i in 0..rows { *hp.add(y_off + k * rows + i) = mrows[rows + i].to_bits(); }
+            for (idx, &w) in mb_w.iter().enumerate() { *hp.add(32 + t * k + idx) = w.to_bits(); }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            std::ptr::write_volatile(hp.add(16), 7);
+        }
+        b.sync().unwrap();
+        let fused = b.get::<f32>(&xf, 0, t * rows).unwrap();
+        let two = run(false);
+        unsafe { std::env::remove_var("STRATA_FUSED_DOWN_COMBINE") };
+
+        for tt in 0..t {
+            for i in 0..rows {
+                let mut y = 0.0f32;
+                let mut ord = 0usize;
+                for j in 0..k {
+                    let s = slots[tt * k + j];
+                    let ov = match s {
+                        -1 => { let r = mrows[(tt + ord) * rows + i]; ord += 1; r }
+                        -2 => ye[(tt * k + j) * rows + i],
+                        e => {
+                            let w = if e == 0 { &wa } else { &wb };
+                            let xr = crate::klsb::bf16_round_vec(&ge[(tt * k + j) * cols..(tt * k + j + 1) * cols]);
+                            crate::klsb::exact_dot_row(&w[i * cols..(i + 1) * cols], &xr) * scale
+                        }
+                    };
+                    y += mb_w[tt * k + j] * ov;
+                }
+                y += crate::ops::sigmoid(sg[tt]) * sh[tt * rows + i];
+                let want = x0[tt * rows + i] + y;
+                let idx = tt * rows + i;
+                assert_eq!(fused[idx].to_bits(), want.to_bits(), "fused tk={tt} i={i} got={:?} want={want:?}", fused[idx]);
+                assert_eq!(two[idx].to_bits(), want.to_bits(), "two-launch tk={tt} i={i} got={:?} want={want:?}", two[idx]);
+            }
+        }
+    }
+
+    /// Timing probe (informational, asserts nothing): production-shaped down+combine (rows=2048, cols=512)
+    /// all-resident (no mailbox spin) fused vs two-launch, to split kernel-internal cost from worker
+    /// interaction when the fused path measures slow end-to-end.
+    #[test]
+    fn klsb_moe_down_combine_timing_probe() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (rows, cols) = (2048usize, 512usize);
+        let (q4a, reca, idxa, _) = synthetic_klsb(rows, cols, 0xD001);
+        let (q4b, recb, idxb, _) = synthetic_klsb(rows, cols, 0xD002);
+        let stride = [q4a.len(), reca.len(), idxa.len(), q4b.len(), recb.len(), idxb.len()]
+            .into_iter().max().unwrap().next_multiple_of(256);
+        let mk = |a: &[u8], b2: &[u8]| -> Vec<u8> {
+            let mut v = vec![0u8; 2 * stride];
+            v[..a.len()].copy_from_slice(a);
+            v[stride..stride + b2.len()].copy_from_slice(b2);
+            v
+        };
+        let q4_buf = b.alloc(2 * stride).unwrap(); b.htod(&mk(&q4a, &q4b), &q4_buf, 0).unwrap();
+        let rec_buf = b.alloc(2 * stride).unwrap(); b.htod(&mk(&reca, &recb), &rec_buf, 0).unwrap();
+        let idx_buf = b.alloc(2 * stride).unwrap(); b.htod(&mk(&idxa, &idxb), &idx_buf, 0).unwrap();
+        for (t, k) in [(1usize, 8usize), (8usize, 8usize)] {
+            let kt = t * k;
+            let slots: Vec<i32> = (0..kt).map(|j| (j % 2) as i32).collect();
+            let slots_buf = b.zeros::<i32>(kt).unwrap(); b.put(&slots, &slots_buf, 0).unwrap();
+            let ge: Vec<f32> = (0..kt * cols).map(|i| ((i * 37 % 97) as f32 - 48.0) * 0.011).collect();
+            let ge_buf = b.zeros::<f32>(ge.len()).unwrap(); b.put(&ge, &ge_buf, 0).unwrap();
+            let wh: Vec<f32> = (0..kt).map(|j| 0.2 + 0.01 * j as f32).collect();
+            let wh_buf = b.zeros::<f32>(kt).unwrap(); b.put(&wh, &wh_buf, 0).unwrap();
+            let ye_buf = b.zeros::<f32>(kt * rows).unwrap();
+            let xf = b.zeros::<f32>(t * rows).unwrap();
+            let sh_buf = b.zeros::<f32>(t * rows).unwrap();
+            let sg_buf = b.zeros::<f32>(t).unwrap();
+            let step_buf = b.zeros::<i32>(2).unwrap(); b.put(&[0i32, 3], &step_buf, 0).unwrap();
+            for fused in [true, false] {
+                unsafe { std::env::set_var("STRATA_FUSED_DOWN_COMBINE", if fused { "1" } else { "0" }) };
+                let call = |b: &dyn Backend| b.moe_down_combine_klsb(GgmlType::Q4_0, rows, cols, q4_buf.addr(), stride,
+                    rec_buf.addr(), idx_buf.addr(), slots_buf.addr(), k, ge_buf.addr(), xf.addr(),
+                    ye_buf.addr(), 0.5, wh_buf.addr(), sh_buf.addr(), sg_buf.addr(), 0, 0, t,
+                    step_buf.addr(), t);
+                for _ in 0..20 { call(b).unwrap(); }
+                b.sync().unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..200 { call(b).unwrap(); }
+                b.sync().unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
+                crate::say!("down_combine t={t} k={k} fused={fused}: {us:.1} us/iter");
+            }
+        }
+        unsafe { std::env::remove_var("STRATA_FUSED_DOWN_COMBINE") };
+    }
+
     const SRC: &str = "extern \"C\" __global__ void k(float* x){x[0]=1.0f;}";
 
     /// The resolved NVRTC is the host's 12.9; a machine without NVRTC skips (documented, not ignored).
@@ -5088,8 +5273,9 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 608);
-        assert_eq!(sm70.len(), 536);
+        assert_eq!(sm80.len(), 622);
+        assert_eq!(sm70.len(), 550);
+        assert!(sm80.contains(&"klsb_moe_down_combine".to_string()));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -5103,7 +5289,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 584);
+        assert_eq!(tu11x.len(), 598);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

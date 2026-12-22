@@ -11,6 +11,7 @@ use crate::model::Model;
 use anyhow::{bail, Context};
 use memmap2::Mmap;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -18,8 +19,13 @@ use std::sync::OnceLock;
 
 const MAGIC: &[u8; 4] = b"PKT1";
 const VERSION: u32 = 1;
+/// PKT2: same records, but entry payloads are MT12-style entropy segments (`klsb::ent`); the file header
+/// carries the shared Huffman code lengths at offset 40..40+257, records start at `ENT_FIXED`.
+const MAGIC2: &[u8; 4] = b"PKT2";
+const VERSION2: u32 = 2;
 const ALIGN: u64 = 4096;
 const HEADER_FIXED: usize = 40;
+const ENT_FIXED: usize = 552;
 const REC_STRIDE: usize = 64;
 const CHUNK: usize = 4096;
 
@@ -28,9 +34,16 @@ static TIER_CALLS: AtomicU64 = AtomicU64::new(0);
 static TIER_ROWS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct PackedTier {
-    /// (entry_index, elem_base) -> (off_elems, len_elems, rows, cols).
-    entries: HashMap<(usize, u64), (u64, u64, u64, u64)>,
+    /// (entry_index, elem_base) -> (off, len_elems, rows, cols, seg_bytes). PKT1: `off` is in elements
+    /// into `bits`; PKT2: `off` is a byte offset into `ent.bytes` and `seg_bytes` the segment length.
+    entries: HashMap<(usize, u64), (u64, u64, u64, u64, u64)>,
     bits: &'static [u16],
+    ent: Option<EntData>,
+}
+
+struct EntData {
+    bytes: &'static [u8],
+    table: crate::klsb::ent::HuffTable,
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -54,14 +67,23 @@ pub(crate) fn init(m: &Model) {
         let _ = TIER.set(None);
         return;
     }
-    let path = if mode.is_empty() || mode == "1" {
+    let derived = |suffix: &str| {
         let mut p = ks.file_path().as_os_str().to_owned();
-        p.push(".packedtier");
+        p.push(suffix);
         PathBuf::from(p)
-    } else {
-        PathBuf::from(mode)
     };
-    let _ = TIER.set(PackedTier::open(&path, m));
+    // The entropy tier (PKT2) is opt-in: preferred only under `STRATA_ENTROPY_TIER=1`, with the raw PKT1
+    // tier as fallback. An explicit `STRATA_PACKED_TIER=<path>` still wins outright (magic-detected).
+    let opened = if mode.is_empty() || mode == "1" {
+        if std::env::var_os("STRATA_ENTROPY_TIER").is_some_and(|v| v != "0") {
+            PackedTier::open(&derived(".packedtier2"), m).or_else(|| PackedTier::open(&derived(".packedtier"), m))
+        } else {
+            PackedTier::open(&derived(".packedtier"), m)
+        }
+    } else {
+        PackedTier::open(&PathBuf::from(mode), m)
+    };
+    let _ = TIER.set(opened);
 }
 
 fn tier() -> Option<&'static PackedTier> {
@@ -84,15 +106,18 @@ impl PackedTier {
             }
         };
         let b = &map[..];
-        if b[0..4] != *MAGIC || u32::from_le_bytes(b[4..8].try_into().unwrap()) != VERSION {
+        let ent = b[0..4] == *MAGIC2;
+        if (!ent && b[0..4] != *MAGIC)
+            || u32::from_le_bytes(b[4..8].try_into().unwrap()) != if ent { VERSION2 } else { VERSION } {
             eprintln!("packed tier: {} has a bad header, ignoring", path.display());
             return None;
         }
+        let rec_base = if ent { ENT_FIXED } else { HEADER_FIXED };
         let stored_hash = u64::from_le_bytes(b[16..24].try_into().unwrap());
         let n_entries = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
         let header_bytes = u32::from_le_bytes(b[8..12].try_into().unwrap()) as u64;
         if n_entries == 0
-            || header_bytes < (HEADER_FIXED + n_entries * REC_STRIDE) as u64
+            || header_bytes < (rec_base + n_entries * REC_STRIDE) as u64
             || header_bytes % ALIGN != 0
             || (header_bytes as usize) > b.len()
         {
@@ -107,10 +132,22 @@ impl PackedTier {
             eprintln!("packed tier: {} was built for a different routing profile, ignoring", path.display());
             return None;
         }
+        let table = if ent {
+            let mut lengths = [0u8; crate::klsb::ent::NSYM];
+            lengths.copy_from_slice(&b[HEADER_FIXED..HEADER_FIXED + crate::klsb::ent::NSYM]);
+            let t = crate::klsb::ent::HuffTable::from_lengths(lengths);
+            if t.kraft12() > 1 << crate::klsb::ent::MAX_LEN || t.lengths().iter().all(|&l| l == 0) {
+                eprintln!("packed tier: {} has an invalid entropy table, ignoring", path.display());
+                return None;
+            }
+            Some(t)
+        } else {
+            None
+        };
         let total_elems = len / 2;
         let mut entries = HashMap::with_capacity(n_entries);
         for i in 0..n_entries {
-            let at = HEADER_FIXED + i * REC_STRIDE;
+            let at = rec_base + i * REC_STRIDE;
             let r = &b[at..at + REC_STRIDE];
             let entry_index = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
             let elem_base = u64::from_le_bytes(r[8..16].try_into().unwrap());
@@ -118,11 +155,18 @@ impl PackedTier {
             let cols = u64::from_le_bytes(r[24..32].try_into().unwrap());
             let off = u64::from_le_bytes(r[32..40].try_into().unwrap());
             let len_elems = u64::from_le_bytes(r[40..48].try_into().unwrap());
-            if rows == 0 || cols == 0 || rows * cols != len_elems || off.checked_add(len_elems).is_none_or(|e| e > total_elems) {
+            let seg_len = u32::from_le_bytes(r[56..60].try_into().unwrap()) as u64;
+            let flags = u32::from_le_bytes(r[60..64].try_into().unwrap());
+            let bad = if ent {
+                flags & 1 == 0 || seg_len == 0 || off.checked_add(seg_len).is_none_or(|e| e > len)
+            } else {
+                off.checked_add(len_elems).is_none_or(|e| e > total_elems)
+            };
+            if rows == 0 || cols == 0 || rows * cols != len_elems || bad {
                 eprintln!("packed tier: {} entry {i} is out of range, ignoring", path.display());
                 return None;
             }
-            entries.insert((entry_index, elem_base), (off, len_elems, rows, cols));
+            entries.insert((entry_index, elem_base), (off, len_elems, rows, cols, if ent { seg_len } else { len_elems * 2 }));
         }
         // Sequential read-ahead at open (load time, before token 0): faulting every page in order streams the file
         // at disk speed instead of stalling decode on random 4 KiB faults. Opt-in (`STRATA_PACKED_TIER_PREWARM=1`):
@@ -137,26 +181,38 @@ impl PackedTier {
         }
         // SAFETY: the map is read-only and leaked for the process lifetime, so the u16 view outlives it.
         let map: &'static Mmap = Box::leak(Box::new(map));
-        let bits: &'static [u16] = unsafe { std::slice::from_raw_parts(map.as_ptr() as *const u16, map.len() / 2) };
-        let bytes: u64 = entries.values().map(|e| e.1 * 2).sum();
+        let (bits, ent_data): (&'static [u16], Option<EntData>) = if ent {
+            (&[], Some(EntData { bytes: &map[..], table: table.unwrap() }))
+        } else {
+            (unsafe { std::slice::from_raw_parts(map.as_ptr() as *const u16, map.len() / 2) }, None)
+        };
+        let bytes: u64 = entries.values().map(|e| e.4).sum();
         eprintln!("packed tier: {} mapped matrices, {} MiB from {}", entries.len(), bytes >> 20, path.display());
-        Some(Box::leak(Box::new(PackedTier { entries, bits })))
+        Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data })))
     }
 
-    fn row(&self, key: (usize, u64), r: usize, cols: usize) -> Option<&'static [u16]> {
-        let &(off, len, rows, _) = self.entries.get(&key)?;
+    fn row(&self, key: (usize, u64), r: usize, cols: usize) -> Option<Cow<'static, [u16]>> {
+        let &(off, len, rows, _, seg_len) = self.entries.get(&key)?;
         if r >= rows as usize || r * cols + cols > len as usize {
             return None;
         }
-        let at = off as usize + r * cols;
         TIER_CALLS.fetch_add(1, Relaxed);
         TIER_ROWS.fetch_add(1, Relaxed);
-        Some(&self.bits[at..at + cols])
+        if let Some(ent) = &self.ent {
+            // PKT2: decode just this row's 256-element blocks (measured slower per token than raw reads;
+            // the tier's win is file/page-cache footprint — see todolist Pass 15).
+            let seg = ent.bytes.get(off as usize..(off + seg_len) as usize)?;
+            let mut v = vec![0u16; cols];
+            crate::klsb::ent::decode_range(seg, &ent.table, r * cols, &mut v)?;
+            return Some(Cow::Owned(v));
+        }
+        let at = off as usize + r * cols;
+        Some(Cow::Borrowed(&self.bits[at..at + cols]))
     }
 }
 
 /// The tier's BF16 row `r` for this expert slice, or None when the tier is off or does not hold the expert.
-pub(crate) fn tier_row(slice: &KlsbSlice<'_>, r: usize, cols: usize) -> Option<&'static [u16]> {
+pub(crate) fn tier_row(slice: &KlsbSlice<'_>, r: usize, cols: usize) -> Option<Cow<'static, [u16]>> {
     let t = tier()?;
     t.row((slice.entry.entry_index, slice.elem_base), r, cols)
 }
@@ -178,7 +234,7 @@ pub(crate) fn report() {
 /// CLI entry for `build-packed-tier`: ranks the frozen profile's experts the way the runtime does (count
 /// descending, layer then expert on ties), skips the VRAM-resident top ranks, and writes the next `experts`
 /// ranks as BF16 bits, verifying sample rows bitwise against the v4 decode while building.
-pub(crate) fn build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts: usize, out: Option<PathBuf>) -> anyhow::Result<()> {
+pub(crate) fn build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts: usize, out: Option<PathBuf>, entropy: bool) -> anyhow::Result<()> {
     let mut g = crate::gguf::Gguf::open(model)?;
     let kp: PathBuf = klsb.map(PathBuf::from)
         .or_else(|| std::env::var_os("KALEIDOSCOPE_KLSB").filter(|p| !p.is_empty()).map(PathBuf::from))
@@ -187,7 +243,7 @@ pub(crate) fn build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts:
     k.validate_against(&g)?;
     g.attach_klsb(&kp)?;
     let m = Model::load(&g)?;
-    build(&m, skip, experts, out)
+    build(&m, skip, experts, out, entropy)
 }
 
 struct Built {
@@ -198,7 +254,7 @@ struct Built {
     sum: u64,
 }
 
-fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>) -> anyhow::Result<()> {
+fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: bool) -> anyhow::Result<()> {
     let Some(ks_side) = m.w.g.klsb() else { bail!("the model has no KLSB sidecar attached") };
     let n = m.cfg.n_expert;
     let pbytes = std::fs::read(profile_path(m)).context("no routing profile: run a generation with the sidecar first")?;
@@ -248,45 +304,78 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>) -> anyhow::R
             Ok([mats.remove(0), mats.remove(0), mats.remove(0)])
         })
         .collect::<anyhow::Result<Vec<[Built; 3]>>>()?;
+    // Entropy pass (PKT2): one shared Huffman table over every entry's exponent symbols, segments encoded
+    // from the same verified bits the raw tier would store.
+    let (table, segs): (Option<crate::klsb::ent::HuffTable>, Vec<[Vec<u8>; 3]>) = if entropy {
+        let mut freq = [0u64; crate::klsb::ent::NSYM];
+        for m3 in &built { for b in m3 { crate::klsb::ent::freq_of(&b.bits, &mut freq); } }
+        let table = crate::klsb::ent::HuffTable::build(&freq);
+        let segs = built.iter().map(|m3| {
+            let e = |b: &Built| crate::klsb::ent::encode_entry(&b.bits, &table);
+            [e(&m3[0]), e(&m3[1]), e(&m3[2])]
+        }).collect();
+        (Some(table), segs)
+    } else {
+        (None, Vec::new())
+    };
     let out_path = out.unwrap_or_else(|| {
         let mut p = ks_side.file_path().as_os_str().to_owned();
-        p.push(".packedtier");
+        p.push(if entropy { ".packedtier2" } else { ".packedtier" });
         PathBuf::from(p)
     });
-    let header_bytes = ((HEADER_FIXED + built.len() * 3 * REC_STRIDE) as u64).div_ceil(ALIGN) * ALIGN;
-    let total: u64 = header_bytes + built.iter().flat_map(|m3| m3.iter()).map(|b| b.bits.len() as u64 * 2).sum::<u64>();
+    let rec_base = if entropy { ENT_FIXED } else { HEADER_FIXED };
+    let header_bytes = ((rec_base + built.len() * 3 * REC_STRIDE) as u64).div_ceil(ALIGN) * ALIGN;
+    let raw_bytes: u64 = built.iter().flat_map(|m3| m3.iter()).map(|b| b.bits.len() as u64 * 2).sum();
+    let seg_bytes: u64 = segs.iter().flat_map(|m3| m3.iter()).map(|s| s.len() as u64).sum();
+    let total: u64 = header_bytes + if entropy { seg_bytes } else { raw_bytes };
     crate::say!("packed tier: writing {} ({:.2} GiB) to {}", built.len() * 3, total as f64 / (1 << 30) as f64, out_path.display());
+    if entropy {
+        let elems = raw_bytes / 2;
+        crate::say!("packed tier: entropy coding at {:.2} bits/elem (raw 16.00, {:.1}%% of raw bytes)",
+            seg_bytes as f64 * 8.0 / elems.max(1) as f64, 100.0 * seg_bytes as f64 / raw_bytes.max(1) as f64);
+    }
     use std::io::Write;
     let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&out_path)?);
     let mut head = Vec::with_capacity(header_bytes as usize);
-    head.extend_from_slice(MAGIC);
-    head.extend_from_slice(&VERSION.to_le_bytes());
+    head.extend_from_slice(if entropy { MAGIC2 } else { MAGIC });
+    head.extend_from_slice(&(if entropy { VERSION2 } else { VERSION }).to_le_bytes());
     head.extend_from_slice(&(header_bytes as u32).to_le_bytes());
     head.extend_from_slice(&0u32.to_le_bytes());
     head.extend_from_slice(&profile_hash.to_le_bytes());
     head.extend_from_slice(&0u64.to_le_bytes());
     head.extend_from_slice(&(built.len() as u64 * 3).to_le_bytes());
+    if entropy {
+        head.extend_from_slice(table.as_ref().unwrap().lengths());
+        head.resize(ENT_FIXED, 0);
+    }
     let mut off = header_bytes;
-    for m3 in &built {
-        for b in m3 {
+    for (bi, m3) in built.iter().enumerate() {
+        for (mi, b) in m3.iter().enumerate() {
             head.extend_from_slice(&(b.key.0 as u32).to_le_bytes());
             head.extend_from_slice(&0u32.to_le_bytes());
             head.extend_from_slice(&b.key.1.to_le_bytes());
             head.extend_from_slice(&b.rows.to_le_bytes());
             head.extend_from_slice(&b.cols.to_le_bytes());
-            head.extend_from_slice(&(off / 2).to_le_bytes());
+            head.extend_from_slice(&(if entropy { off } else { off / 2 }).to_le_bytes());
             head.extend_from_slice(&(b.bits.len() as u64).to_le_bytes());
             head.extend_from_slice(&b.sum.to_le_bytes());
-            head.extend_from_slice(&[0u8; 8]);
-            off += b.bits.len() as u64 * 2;
+            // Record spare (after sum): [56..60] segment length (PKT2), [60..64] flags (bit 0 = entropy coded).
+            let seg_len = if entropy { segs[bi][mi].len() as u32 } else { 0 };
+            head.extend_from_slice(&seg_len.to_le_bytes());
+            head.extend_from_slice(&(if entropy { 1u32 } else { 0 }).to_le_bytes());
+            off += if entropy { segs[bi][mi].len() as u64 } else { b.bits.len() as u64 * 2 };
         }
     }
     head.resize(header_bytes as usize, 0);
     w.write_all(&head)?;
-    for m3 in &built {
-        for b in m3 {
-            // SAFETY: x86_64 is little-endian; the file format is little-endian u16 words.
-            w.write_all(unsafe { std::slice::from_raw_parts(b.bits.as_ptr() as *const u8, b.bits.len() * 2) })?;
+    for (bi, m3) in built.iter().enumerate() {
+        for (mi, b) in m3.iter().enumerate() {
+            if entropy {
+                w.write_all(&segs[bi][mi])?;
+            } else {
+                // SAFETY: x86_64 is little-endian; the file format is little-endian u16 words.
+                w.write_all(unsafe { std::slice::from_raw_parts(b.bits.as_ptr() as *const u8, b.bits.len() * 2) })?;
+            }
         }
     }
     w.flush()?;

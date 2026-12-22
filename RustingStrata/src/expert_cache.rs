@@ -2,7 +2,7 @@
 //! expert's gate, up and down matrices back to back. A per-layer table maps expert id to slot (-1 = on the CPU).
 //! Routing counts decay over time; `adapt` swaps the coldest resident experts for the hottest missed ones.
 
-use crate::backend::{Backend, Buf, GpuTensor, KlsbSide};
+use crate::backend::{Backend, Buf, GpuTensor, KlsbSide, PleOffload, PLE_OFFLOAD_SLOTS};
 use crate::model::Model;
 use crate::quant::GgmlType;
 use anyhow::Context;
@@ -384,6 +384,12 @@ pub(crate) fn klsb_dense_range(
 /// staging sections). Validation and index rebasing are cached per entry/expert range.
 pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
                                     n_expert: usize, dst: &Buf, idx_off: usize, rec_off: usize) -> anyhow::Result<()> {
+    upload_klsb_expert_at_staged(m, gpu, il, name, mat, e, n_expert, dst, idx_off, rec_off, &mut DmaStage::disabled())
+}
+
+pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
+                                           n_expert: usize, dst: &Buf, idx_off: usize, rec_off: usize,
+                                           stage: &mut DmaStage) -> anyhow::Result<()> {
     let whole = m.w.layer(il, name)?;
     let ks = m.klsb_slice(&whole).with_context(|| format!("klsb: sidecar slice missing for blk.{il}.{name}"))?;
     let elems = (mat.rows as u64).checked_mul(mat.cols as u64).context("klsb: expert matrix size overflow")?;
@@ -400,16 +406,16 @@ pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, nam
     anyhow::ensure!(idx_buf.len() <= mat.side_idx_bytes, "klsb: expert index exceeds capacity");
     anyhow::ensure!(rec_off.checked_add(rec.len()).is_some_and(|e| e <= dst.len()), "klsb: expert record exceeds destination buffer");
     anyhow::ensure!(idx_off.checked_add(idx_buf.len()).is_some_and(|e| e <= dst.len()), "klsb: expert index exceeds destination buffer");
-    gpu.htod(rec, dst, rec_off)?;
-    gpu.htod(&idx_buf, dst, idx_off)?;
+    stage.copy(gpu, rec, dst, rec_off)?;
+    stage.copy(gpu, &idx_buf, dst, idx_off)?;
     crate::backend::klsb_gpu_prof::add_sidecar_upload(rec.len() + idx_buf.len());
     Ok(())
 }
 
 /// Upload one expert's KLSB record slice and rebased index into the sidecar sections of its pool slot.
 fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
-                      n_expert: usize, dst: &Buf, dst_off: usize) -> anyhow::Result<()> {
-    upload_klsb_expert_at(m, gpu, il, name, mat, e, n_expert, dst, dst_off + mat.side_idx_off, dst_off + mat.side_rec_off)
+                      n_expert: usize, dst: &Buf, dst_off: usize, stage: &mut DmaStage) -> anyhow::Result<()> {
+    upload_klsb_expert_at_staged(m, gpu, il, name, mat, e, n_expert, dst, dst_off + mat.side_idx_off, dst_off + mat.side_rec_off, stage)
 }
 
 /// Whether all three sidecar-backed matrices of expert `e` are already decoded in the KLSB CPU exact BF16 cache.
@@ -463,6 +469,73 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
     }
 }
 
+/// Async four-slot DMA staging for pool-slot fills (Pulsar-style): uploads queue on a dedicated side stream
+/// (`Backend::dma_staging`, never the PLE offload instance, so event slots cannot alias) under rotating event
+/// slots. `mark` orders fills after queued main-stream reads; `join` at the table-sync choke point orders
+/// consumers after fills. `STRATA_DMA_STAGE=0` disables; backends without staging and graph capture keep the
+/// synchronous `htod` path. Placement decisions are untouched — staging changes only how bytes move.
+pub(crate) struct DmaStage {
+    enabled: bool,
+    offload: Option<Arc<dyn PleOffload>>,
+    next: usize,
+    used: u32,
+}
+
+impl DmaStage {
+    pub(crate) fn new() -> Self {
+        Self { enabled: std::env::var_os("STRATA_DMA_STAGE").is_none_or(|v| v != "0"), offload: None, next: 0, used: 0 }
+    }
+
+    pub(crate) fn disabled() -> Self { Self { enabled: false, offload: None, next: 0, used: 0 } }
+
+    fn resolve(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if self.enabled && self.offload.is_none() && !gpu.capturing() {
+            self.offload = gpu.dma_staging()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy(&mut self, gpu: &dyn Backend, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        if self.enabled && !gpu.capturing() {
+            self.resolve(gpu)?;
+            if let Some(p) = &self.offload {
+                let s = self.next % PLE_OFFLOAD_SLOTS;
+                if p.copy_host_to_slot(src, dst, off, s)? {
+                    self.next += 1;
+                    self.used |= 1 << s;
+                    return Ok(());
+                }
+            }
+        }
+        gpu.htod(src, dst, off)
+    }
+
+    /// Record main-queue events on every event slot: staged fills wait them on the side stream, so a fill can
+    /// never overwrite a pool slot the main queue is still reading.
+    pub(crate) fn mark(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if self.enabled && !gpu.capturing() {
+            self.resolve(gpu)?;
+            if let Some(p) = &self.offload {
+                for s in 0..PLE_OFFLOAD_SLOTS { p.mark_slot_read(s)?; }
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the main queue wait for every staged fill queued since the last join.
+    pub(crate) fn join(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if self.used != 0 && !gpu.capturing() {
+            if let Some(p) = &self.offload {
+                for s in 0..PLE_OFFLOAD_SLOTS {
+                    if self.used & (1 << s) != 0 { p.wait_slot(s)?; }
+                }
+            }
+            self.used = 0;
+        }
+        Ok(())
+    }
+}
+
 pub struct LayerExperts {
     pub pool: usize,
     pub mats: [Mat; 3],
@@ -478,7 +551,7 @@ struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
 enum Pages { Drop, Cold }
 
 fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: usize, m: &Model, gpu: &dyn Backend,
-            il: usize, e: usize, slot: usize, pages: Pages) -> anyhow::Result<()> {
+            il: usize, e: usize, slot: usize, pages: Pages, stage: &mut DmaStage) -> anyhow::Result<()> {
     let lx = layers[il].as_mut().unwrap();
     let mats = lx.mats;
     let pool = &mut pools[lx.pool];
@@ -491,9 +564,9 @@ fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: u
             place_decoded_expert(m, gpu, il, name, mat, e, n_expert, &pool.buf, base + mat.bf16_off)?;
         } else {
             let o = base + mat.off;
-            gpu.htod(t.data, &pool.buf, o)?;
+            stage.copy(gpu, t.data, &pool.buf, o)?;
             if mat.has_klsb_side() {
-                upload_klsb_expert(m, gpu, il, name, mat, e, n_expert, &pool.buf, base)?;
+                upload_klsb_expert(m, gpu, il, name, mat, e, n_expert, &pool.buf, base, stage)?;
             }
         }
         match pages {
@@ -659,6 +732,8 @@ pub struct ExpertCache {
     arena: bool,
     /// Small device buffer for prefetching swapped-in experts' slots into L2 while the next work queues.
     prefetch_ids: Option<Buf>,
+    /// Async DMA staging for slot fills (`STRATA_DMA_STAGE`); see `DmaStage`.
+    dma: DmaStage,
 }
 
 /// A missed expert must be clearly hotter than a resident to take its slot. The older 1.5x + 2 bias left short
@@ -962,7 +1037,7 @@ impl ExpertCache {
             Some(gpu.zeros::<i32>(n.max(1))?)
         } else { None };
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped, prefetch_ids };
+            arena: arena.is_some() && !mapped, prefetch_ids, dma: DmaStage::new() };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -1008,6 +1083,7 @@ impl ExpertCache {
         // The coldest third stays cached, since `swap` moves those off the card and decode then misses on them.
         // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
         let hot = order.len() * 2 / 3;
+        self.dma.mark(gpu)?;
         for (k, i) in order.into_iter().enumerate() {
             let p = self.layers[i / n].as_ref().unwrap().pool;
             let slot = self.pools[p].owner.len();
@@ -1229,7 +1305,7 @@ impl ExpertCache {
             if let Some(&(off, len)) = ev.at.get(&(il, e)) {
                 let p = self.layers[il].as_ref().unwrap().pool;
                 let stride = self.pools[p].slot_bytes;
-                gpu.htod(&ev.buf[off..off + len], &self.pools[p].buf, slot * stride)?;
+                self.dma.copy(gpu, &ev.buf[off..off + len], &self.pools[p].buf, slot * stride)?;
                 self.layers[il].as_mut().unwrap().table[e] = slot as i32;
                 ev.at.remove(&(il, e));
                 ev.give(off, len);
@@ -1238,12 +1314,16 @@ impl ExpertCache {
             }
         }
         let n = self.n_expert;
-        place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, slot, pages)?;
+        place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, slot, pages, &mut self.dma)?;
         if sync { self.sync_table(gpu, il)?; }
         Ok(())
     }
 
-    fn sync_table(&mut self, gpu: &dyn Backend, il: usize) -> anyhow::Result<()> { sync_table_at(&self.layers, gpu, il) }
+    fn sync_table(&mut self, gpu: &dyn Backend, il: usize) -> anyhow::Result<()> {
+        // Single choke point: no table may point at a slot whose staged fill has not landed yet.
+        self.dma.join(gpu)?;
+        sync_table_at(&self.layers, gpu, il)
+    }
 
     fn sync_dirty(&mut self, gpu: &dyn Backend, dirty: &[bool]) -> anyhow::Result<()> {
         for il in 0..dirty.len() {
@@ -1408,6 +1488,9 @@ impl ExpertCache {
         let n = self.n_expert;
         let (ratio, bias) = swap_thresholds();
         let mut swapped: Vec<Vec<i32>> = vec![Vec::new(); self.layers.len()];
+        // Staged fills below wait these main-queue events on the side stream: they cannot overwrite pool
+        // slots the in-flight step is still reading, and they DMA beside the step's remaining layers.
+        self.dma.mark(gpu)?;
         for p in 0..self.pools.len() {
             let heat = |i: usize, me: &Self| me.counts[i] + 0.01 * me.long[i];
             let mut hot: Vec<usize> = (0..self.counts.len())
@@ -1873,7 +1956,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false, prefetch_ids: None };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled() };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1907,7 +1990,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false, prefetch_ids: None,
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

@@ -3526,6 +3526,9 @@ enum Cmd {
         /// Output file (default: <klsb>.packedtier).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Write the MT12-style entropy-coded tier (PKT2) instead of raw BF16 bits (PKT1).
+        #[arg(long)]
+        entropy: bool,
     },
     /// Encode text to token ids with the model's tokenizer (llama.cpp's POST /tokenize). --text is the literal
     /// text, "-" reads stdin, or a path to a UTF-8 file. Prints {"tokens": [id, ...]} JSON; --plain prints one id
@@ -4504,8 +4507,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
             rusting_strata::klsb::packed_report();
         }
-        Cmd::BuildPackedTier { model, klsb, skip, experts, out } => {
-            rusting_strata::klsb::packed_build_cmd(&model, klsb.as_deref(), skip, experts, out)?;
+        Cmd::BuildPackedTier { model, klsb, skip, experts, out, entropy } => {
+            rusting_strata::klsb::packed_build_cmd(&model, klsb.as_deref(), skip, experts, out, entropy)?;
         }
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, mut engine } => {
             let g = engine.open_model(&model)?;

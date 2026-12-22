@@ -589,7 +589,7 @@ impl<'a> Matrix<'a> {
             bump(&G_BYPASS_CALLS, 1);
             if let Some(row) = super::packed::tier_row(&self.slice, r, cols) {
                 for (v, &t) in out.iter_mut().zip(tokens) {
-                    *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
+                    *v = packed_dot(&row, &xs[t * stride..t * stride + cols]) * scale;
                 }
                 super::packed::add_rows(tokens.len());
                 return;
@@ -609,7 +609,7 @@ impl<'a> Matrix<'a> {
             bump(&G_BYPASS_CALLS, 1);
             if let Some(row) = super::packed::tier_row(&self.slice, r, cols) {
                 for (v, x) in out.iter_mut().zip(xs.chunks_exact(cols)) {
-                    *v = packed_dot(row, x) * scale;
+                    *v = packed_dot(&row, x) * scale;
                 }
                 super::packed::add_rows(out.len());
                 return;

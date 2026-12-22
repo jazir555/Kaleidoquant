@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 
 use crate::gguf::Gguf;
 
+pub(crate) mod ent;
 pub(crate) mod experts;
 pub(crate) mod packed;
 
@@ -26,8 +27,8 @@ pub fn packed_report() {
 }
 
 /// `build-packed-tier`: see `klsb::packed::build_cmd`.
-pub fn packed_build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts: usize, out: Option<PathBuf>) -> anyhow::Result<()> {
-    packed::build_cmd(model, klsb, skip, experts, out)
+pub fn packed_build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts: usize, out: Option<PathBuf>, entropy: bool) -> anyhow::Result<()> {
+    packed::build_cmd(model, klsb, skip, experts, out, entropy)
 }
 
 const MAGIC: &[u8; 4] = b"KLSB";

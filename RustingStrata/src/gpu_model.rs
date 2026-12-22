@@ -129,6 +129,12 @@ fn spec_draft_cap(k: usize, ngram: usize, has_delta: bool, nsnap: usize, tmax: u
     if has_delta { nsnap.min(verify) } else { k.max(ngram).min(verify) }
 }
 
+/// Whether acceptance-adaptive proposal widths are on (`STRATA_SPEC_ADAPT`, default on, mirroring
+/// `STRATA_MTP_ADAPT`). The n-gram, hybrid n-gram branches and ext-draft lane size proposals through a
+/// [`DraftGate`] fed by each verify's (drafted, accepted); the MTP lane keeps its own `adaptive_draft_len`.
+/// Proposal widths only: accepted tokens cannot change because `verify_greedy` remains the sole arbiter.
+fn spec_adapt_on() -> bool { std::env::var_os("STRATA_SPEC_ADAPT").is_none_or(|v| v != "0") }
+
 mod arena;
 mod host_share;
 mod prefill;
@@ -1074,6 +1080,10 @@ pub struct GpuModel<'a> {
     lora_host_deltas: bool,
     /// MTP drafts (made, accepted).
     pub drafts: (usize, usize),
+    /// Acceptance-driven proposal-width controllers (`STRATA_SPEC_ADAPT`): n-gram-sourced proposals (pure
+    /// n-gram lane + hybrid n-gram branches) and external-draft proposals.
+    ngram_gate: DraftGate,
+    ext_gate: DraftGate,
     /// Split model, all parts but the last: seconds from the start of this part's forward until its GPU is done, and
     /// for the copy of its hidden rows to the next part.
     pub split_time: (Duration, Duration),
@@ -2198,7 +2208,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0,
@@ -5933,7 +5943,8 @@ impl<'a> GpuModel<'a> {
 
     pub fn ext_draft_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
-        let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
+        let k_max = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
+        let k_eff = if spec_adapt_on() { self.ext_gate.take(k_max) } else { k_max };
         if k_eff == 0 || self.rope_offset != 0 || self.tail().ext_draft.is_none() {
             let pre = self.pos;
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
@@ -6052,6 +6063,7 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
+        if spec_adapt_on() { self.ext_gate.feedback(k_eff, n, k_max); }
         if n < k_eff {
             self.rollback(start, n + 1)?;
         }
@@ -6167,7 +6179,8 @@ impl<'a> GpuModel<'a> {
     pub fn hybrid_spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let ngram_cap = self.ngram.as_ref().map_or(0, |ng| ngram_draft_cap(&ng.cfg));
         let max_draft = spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.nsnap, self.tmax());
-        let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
+        let room_cap = if spec_adapt_on() && self.ngram.is_some() { self.ngram_gate.take(max_draft) } else { max_draft };
+        let room = self.ctx.saturating_sub(self.pos + 1).min(room_cap);
         if self.tail().dflash.is_some() {
             let (draft, order) = match self.ngram.as_mut() {
                 Some(ng) if room > 0 => ng.draft_with_order(t, room),
@@ -6190,6 +6203,7 @@ impl<'a> GpuModel<'a> {
                 };
                 self.drafts.0 += m;
                 self.drafts.1 += n;
+                if spec_adapt_on() { self.ngram_gate.feedback(m, n, max_draft); }
                 if n < m { self.rollback_tokens(start, n + 1, &toks)?; }
                 toks.truncate(n + 1);
                 if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
@@ -6225,6 +6239,7 @@ impl<'a> GpuModel<'a> {
             };
             self.drafts.0 += m;
             self.drafts.1 += n;
+            if spec_adapt_on() { self.ngram_gate.feedback(m, n, max_draft); }
             if n < m { self.rollback_tokens(start, n + 1, &toks)?; }
             toks.truncate(n + 1);
             let anchored = self.ext_draft_reanchor(start, self.pos).unwrap_or(false);
@@ -6268,6 +6283,7 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += m;
         self.drafts.1 += n;
+        if spec_adapt_on() { self.ngram_gate.feedback(m, n, max_draft); }
         if n < m { self.rollback(start, n + 1)?; }
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
@@ -6292,7 +6308,8 @@ impl<'a> GpuModel<'a> {
             let ngram_cap = self.ngram.as_ref().map_or(0, |ng| ngram_draft_cap(&ng.cfg));
             spec_draft_cap(self.k, ngram_cap, self.has_delta(), self.nsnap, self.tmax())
         };
-        let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
+        let room_cap = if spec_adapt_on() && self.ngram.is_some() { self.ngram_gate.take(max_draft) } else { max_draft };
+        let room = self.ctx.saturating_sub(self.pos + 1).min(room_cap);
         let draft = match self.ngram.as_mut() {
             Some(ng) if room > 0 => ng.draft(t, room),
             _ => Vec::new(),
@@ -6318,6 +6335,7 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += m;
         self.drafts.1 += n;
+        if spec_adapt_on() { self.ngram_gate.feedback(m, n, max_draft); }
         if n < m {
             self.rollback_tokens(start, n + 1, &toks)?;
         }

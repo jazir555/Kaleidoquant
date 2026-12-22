@@ -9955,6 +9955,106 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
     if (lane == 0) y[(size_t)j * rows + row] = klsb_fmul(res, scale);
 }
 
+// Canonically fused exact down + combine over raw KLSB slots (block 256 = 8 warps, one warp per output row):
+// resident picks' down dots use the identical 32-lane tree + BF16 activation rounding as klsb_moe_gemv, host-share
+// picks (-2) read ye, CPU picks (-1) read their mailbox row; accumulation is routed-order with separate rn mul/add
+// and the shared term last, miss weights from the mailbox weights array — bit-identical to the klsb_moe_gemv +
+// moe_combine pair. Resident dots run before the mailbox spin so they overlap the CPU worker. Requires k <= 16.
+extern "C" __global__ __launch_bounds__(256, 4) void klsb_moe_down_combine(const u8* __restrict__ w, long long stride,
+                                                  const u8* __restrict__ rec0, const u8* __restrict__ idx0,
+                                                  const int* __restrict__ slots, const float* __restrict__ ge,
+                                                  int x_stride, const float* __restrict__ ye,
+                                                  const float* __restrict__ wh, float* __restrict__ xout,
+                                                  const float* __restrict__ sh, const float* __restrict__ sg,
+                                                  const unsigned int* __restrict__ mb, int y_off, int cap,
+                                                  const int* __restrict__ step, int k, int rows, int cols,
+                                                  float scale, u32 flags) {
+    (void)cap;  // mailbox weights are request-packed by gridDim.y (t), exactly as in moe_combine
+    __shared__ float outs_sh[8][16];
+    __shared__ int miss;
+    const int tt = (int)blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * KLSB_WPB + warp;
+    const bool ok = row < rows;
+    const int* sl = slots + (size_t)tt * k;
+    if (threadIdx.x == 0) {
+        int m = 0;
+        if (mb) for (int j = 0; j < k; j++) m |= sl[j] == -1;
+        miss = m;
+    }
+    #pragma unroll 1
+    for (int j = 0; j < k; j++) {
+        int slot = sl[j];
+        if (slot >= 0) {
+            float res = 0.0f;
+            if (ok) {
+                size_t s = (size_t)slot * (size_t)stride;
+                const float* xr = ge + (size_t)(tt * k + j) * (size_t)x_stride;
+                const u8* q4mat = w + s;
+                const u8* q4row = q4mat + (size_t)row * (size_t)(cols >> 5) * 18;
+                const u8* rec = rec0 + s;
+                const u8* idx = idx0 + s;
+                if (!(cols & 255)) {
+                    u64 blk0 = (u64)row * (u64)(cols >> 8);
+                    res = klsb_dot_blocks_ext(q4row, rec, idx, blk0, xr, cols >> 8, lane, flags, q4mat, 0);
+                } else {
+                    int ng = cols >> 5;
+                    int prefix = 0;
+                    KlsbV4Cache cache; cache.key = ~0ull;
+                    float acc = 0.0f;
+                    for (int g = 0; g < ng; g++) {
+                        const u8* qb = q4row + (size_t)g * 18;
+                        u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
+                        float wv = klsb_w_lane_ext(cache, qb, rec, idx, sflat, 0, 0, q4mat, 0, flags, lane, g, prefix, lane);
+                        size_t xo = (size_t)g * 32 + lane;
+                        float xv = klsb_round_f32_to_bf16(xr[xo]);
+                        acc = klsb_fadd(klsb_fmul(wv, xv), acc);
+                    }
+                    res = klsb_reduce_tree(acc);
+                }
+            }
+            if (lane == 0) outs_sh[warp][j] = klsb_fmul(res, scale);
+        } else if (slot == -2) {
+            if (lane == 0 && ok) outs_sh[warp][j] = ye[(size_t)(tt * k + j) * rows + (size_t)row];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && miss) {
+        // Per-block spin on this layer's DONE word (seq is per-token, DONE is per-layer: the same condition
+        // moe_combine waits on). Exponential backoff to 20us: with 256 blocks per token polling one PCIe word,
+        // even a 2us period is ~70M small reads/s and saturates the link's request rate, delaying the worker's
+        // own mailbox writes/fences (moe_combine polls from only 8 blocks). Worker times are ms-scale, so a
+        // 20us detection latency is free.
+        unsigned int seq = (unsigned int)step[1];
+        unsigned int spins = 0;
+        while (((volatile const unsigned int*)mb)[16] != seq) {
+            unsigned int ns = spins < 8 ? 100u : (spins < 16 ? 1000u : 20000u);
+            __nanosleep(ns);
+            if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (!ok || lane != 0) return;
+    float y = 0.0f;
+    int mord = 0;
+    const int yo = y_off + tt * k * rows;
+    #pragma unroll 1
+    for (int j = 0; j < k; j++) {
+        float ov, wj;
+        if (sl[j] == -1) {
+            ov = __uint_as_float(((volatile const unsigned int*)mb)[yo + mord++ * rows + row]);
+            wj = __uint_as_float(((volatile const unsigned int*)mb)[32 + k * (int)gridDim.y + tt * k + j]);
+        } else {
+            ov = outs_sh[warp][j];
+            wj = wh[(size_t)tt * k + j];
+        }
+        y = __fadd_rn(y, __fmul_rn(wj, ov));
+    }
+    if (sh) y = __fadd_rn(y, __fmul_rn(sg ? sigmoid(sg[tt]) : 1.0f, sh[(size_t)tt * rows + row]));
+    xout[(size_t)tt * rows + row] = __fadd_rn(xout[(size_t)tt * rows + row], y);
+}
+
 // Exact MoE decode GEMV over BF16-decoded expert slots: `w` + slot * stride addresses the slot's BF16 matrices.
 // blockIdx.z selects a paired second matrix at byte offset w2 and output offset y2 (same scale).
 extern "C" __global__ void klsb_bf16_moe_gemv(const u8* __restrict__ w, long long stride,
