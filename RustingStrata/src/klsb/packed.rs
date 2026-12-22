@@ -212,6 +212,16 @@ impl PackedTier {
             // Anonymous arena pages must never be the reason the box pages to disk: require the
             // arena plus 8 GiB headroom to be available, else fall back to the evictable mmap.
             && crate::memory::available_ram().is_none_or(|a| len + (8u64 << 30) <= a);
+        #[cfg(windows)]
+        if ram_wanted {
+            // The arena fill reads the whole tier exactly once, sequentially: FILE_FLAG_SEQUENTIAL_SCAN
+            // (0x08000000) streams it through larger reads and evicts behind, instead of the one-touch
+            // ~9.5 GiB displacing standby pages the GPU pool upload faults next (Pass 39).
+            use std::os::windows::fs::OpenOptionsExt;
+            if let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(0x0800_0000).open(path) {
+                file = f;
+            }
+        }
         let load_mmap = |file: &std::fs::File| -> Option<(&'static [u8], Option<&'static Mmap>)> {
             match unsafe { Mmap::map(file) } {
                 Ok(map) => {
@@ -232,7 +242,14 @@ impl PackedTier {
             });
             match arena {
                 Some(bytes) => (bytes, None),
-                None => load_mmap(&file)?,
+                None => {
+                    // Fallback maps the tier for random access: reopen without the sequential hint.
+                    #[cfg(windows)]
+                    if let Ok(f) = std::fs::File::open(path) {
+                        file = f;
+                    }
+                    load_mmap(&file)?
+                }
             }
         } else {
             load_mmap(&file)?

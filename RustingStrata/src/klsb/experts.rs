@@ -686,12 +686,6 @@ pub(crate) fn prefetch_ranges(ranges: Vec<(usize, usize)>) {
     }
 }
 
-fn prefetch_records(rec: &[u8]) {
-    if !rec.is_empty() {
-        prefetch_ranges(vec![(rec.as_ptr() as usize, rec.len())]);
-    }
-}
-
 /// Warm idx+rec+Q4 for one expert matrix about to be reconstructed by `fill` (was rec-only: the idx and Q4
 /// faults stayed on the reconstruction path, Pass 30).
 fn prefetch_expert(s: &KlsbSlice<'_>, len: usize) {
