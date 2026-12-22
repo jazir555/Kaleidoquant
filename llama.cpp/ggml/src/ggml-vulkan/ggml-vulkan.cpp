@@ -3782,7 +3782,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_IQ4_NL],  "dequant_iq4_nl",  dequant_iq4_nl_len,  dequant_iq4_nl_data,  "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_MXFP4],   "dequant_mxfp4",   dequant_mxfp4_len,   dequant_mxfp4_data,   "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_NVFP4],   "dequant_nvfp4",   dequant_nvfp4_len,   dequant_nvfp4_data,   "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q12H],    "dequant_q12h",    dequant_q12h_len,    dequant_q12h_data,    "main", 2, 5 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q12H],    "dequant_q12h",    dequant_q12h_len,    dequant_q12h_data,    "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_F8_E4M3],   "dequant_f8_e4m3",   dequant_f8_e4m3_len,   dequant_f8_e4m3_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
 
     // get_rows
@@ -7632,9 +7632,15 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool qy_needs_dequant = y_needs_reformat;
 
     if (qx_needs_dequant) {
-        // dequant src0 to f16
+        // dequant src0 to f16.
+        // Q12H is a LOSSLESS format - bit-faithful weights are its entire point -
+        // so force f32 accumulation for it. With f16 accumulation the GEMM sums
+        // thousands of products per output in half precision, measured at ~0.17%
+        // perplexity against an f32 ground truth. (bf16 already gets f32 accumulate
+        // by name in ggml_vk_get_mul_mat_mat_f16acc; this gives Q12H the same.)
         mmp_type_a = f16_type;
-        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
+        const ggml_prec acc_prec = (src0->type == GGML_TYPE_Q12H) ? GGML_PREC_F32 : ggml_prec_get_acc(dst);
+        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, acc_prec);
     }
 
     GGML_ASSERT(mmp_map != nullptr);

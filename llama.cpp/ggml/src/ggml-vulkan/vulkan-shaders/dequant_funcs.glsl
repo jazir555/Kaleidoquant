@@ -585,11 +585,24 @@ uint q12h_except(uint ibi, uint j, uint bits) {
     }
     return bits;
 }
+// Which of the two block modes this is. lut[0] == 0xFF means shift-offset: the
+// nibble is a shift amount, not a LUT index, so the fast path never reads the
+// lut region at all. One broadcast byte load per call, and the answer is uniform
+// across the whole block, so the branch is uniform across every lane.
+bool q12h_is_shift(uint ibi) {
+    return uint(data_a[ibi].lut[0]) == 0xFF;
+}
+
 // sign(1) << 15 | lut[nibble] << 7 | mantissa(7); bf16 -> f32 is a 16-bit left shift
 float q12h_dequant1(uint ibi, uint j) {
     const uint sm = uint(data_a[ibi].sm[j]);
     const uint nb = uint(data_a[ibi].nib[j >> 1]);
     const uint ix = ((j & 1) != 0) ? (nb >> 4) : (nb & 0xF);
+    if (q12h_is_shift(ibi)) {
+        // ((128+m) << offset), signed; the 2^(base-134) scale comes from get_dm
+        const float mag = float((128 + (sm & 0x7F)) << ix);
+        return (sm & 0x80) != 0 ? -mag : mag;
+    }
     uint bits = ((sm & 0x80) << 8) | (uint(data_a[ibi].lut[ix]) << 7) | (sm & 0x7F);
     bits = q12h_except(ibi, j, bits);
     return uintBitsToFloat(bits << 16);
@@ -602,10 +615,14 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint ibi = a_offset + ib;
     const uint sm2 = uint(data_a_packed16[ibi].sm[iqs >> 1]);
     const uint nb  = uint(data_a[ibi].nib[iqs >> 1]);
-    const uint s0  = sm2 & 0xFF;
-    const uint s1  = sm2 >> 8;
-    uint b0 = ((s0 & 0x80) << 8) | (uint(data_a[ibi].lut[nb & 0xF]) << 7) | (s0 & 0x7F);
-    uint b1 = ((s1 & 0x80) << 8) | (uint(data_a[ibi].lut[nb >> 4 ]) << 7) | (s1 & 0x7F);
+    const uvec2 s  = uvec2(sm2, sm2 >> 8) & 0xFF;
+    const uvec2 ix = uvec2(nb, nb >> 4)   & 0xF;
+    if (q12h_is_shift(ibi)) {
+        const uvec2 mag = floatBitsToUint(vec2((128 + (s & 0x7F)) << ix));
+        return uintBitsToFloat(mag | ((s & 0x80) << 24));
+    }
+    uint b0 = ((s.x & 0x80) << 8) | (uint(data_a[ibi].lut[ix.x]) << 7) | (s.x & 0x7F);
+    uint b1 = ((s.y & 0x80) << 8) | (uint(data_a[ibi].lut[ix.y]) << 7) | (s.y & 0x7F);
     b0 = q12h_except(ibi, iqs,     b0);
     b1 = q12h_except(ibi, iqs + 1, b1);
     return vec2(uintBitsToFloat(b0 << 16), uintBitsToFloat(b1 << 16));
@@ -618,6 +635,15 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint  nb2 = uint(data_a_packed16[ibi].nib[iqs >> 2]);
     const uvec4 s   = uvec4(sm4, sm4 >> 8, sm4 >> 16, sm4 >> 24) & 0xFF;
     const uvec4 ix  = uvec4(nb2, nb2 >> 4, nb2 >>  8, nb2 >> 12) & 0xF;
+    if (q12h_is_shift(ibi)) {
+        // The whole point of v2: an integer shift instead of four lut[] gathers.
+        // The sign is OR'd straight into bit 31 (sm bit 7 << 24) rather than
+        // selected - in GLSL `uvec4 != uvec4` collapses to a SCALAR bool, so a
+        // mix()/bvec4 selector would negate all four lanes whenever any one of
+        // them was negative. The 2^(base-134) scale comes out through get_dm.
+        const uvec4 mag = floatBitsToUint(vec4((128 + (s & 0x7F)) << ix));
+        return uintBitsToFloat(mag | ((s & 0x80) << 24));
+    }
     uvec4 b = ((s & 0x80) << 8) | (s & 0x7F);
     b.x |= uint(data_a[ibi].lut[ix.x]) << 7;
     b.y |= uint(data_a[ibi].lut[ix.y]) << 7;
@@ -632,7 +658,15 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(uintBitsToFloat(b.x << 16), uintBitsToFloat(b.y << 16),
                 uintBitsToFloat(b.z << 16), uintBitsToFloat(b.w << 16));
 }
+// In shift mode the block's 2^(base-134) comes out here and mul_mat_vec applies it
+// once per 8 weights - which never cross a block - after the dot product. Scaling
+// by a power of two is exact and commutes with rounding, so pulling it out of the
+// inner loop keeps the result bit-identical to multiplying each weight by it.
 vec2 get_dm(uint ib, uint a_offset) {
+    const uint ibi = a_offset + ib;
+    if (q12h_is_shift(ibi)) {
+        return vec2(uintBitsToFloat((uint(data_a[ibi].lut[1]) - 7) << 23), 0.0);
+    }
     return vec2(1.0, 0.0);
 }
 #endif
