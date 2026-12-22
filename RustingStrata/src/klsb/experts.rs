@@ -584,6 +584,8 @@ impl<'a> Matrix<'a> {
 
     pub(crate) fn dot(&self, r: usize, cols: usize, xs: &[f32], stride: usize,
                       tokens: &[usize], out: &mut [f32], scale: f32) {
+        let prof_t0 = crate::model::klsb_prof::enabled().then(std::time::Instant::now);
+        let prof_elems = cols * tokens.len();
         let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
             bump(&G_BYPASS_ROWS, 1);
             bump(&G_BYPASS_CALLS, 1);
@@ -592,18 +594,24 @@ impl<'a> Matrix<'a> {
                     *v = packed_dot(&row, &xs[t * stride..t * stride + cols]) * scale;
                 }
                 super::packed::add_rows(tokens.len());
+                if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
                 return;
             }
-            return self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, out, scale);
+            self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, out, scale);
+            if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_v4(prof_elems, t0.elapsed()); }
+            return;
         };
         let row = &bits[r * cols..(r + 1) * cols];
         for (v, &t) in out.iter_mut().zip(tokens) {
             *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
         }
+        if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
     }
 
     pub(crate) fn dot_flat(&self, r: usize, cols: usize, xs: &[f32], out: &mut [f32], scale: f32) {
         assert_eq!(xs.len(), out.len() * cols);
+        let prof_t0 = crate::model::klsb_prof::enabled().then(std::time::Instant::now);
+        let prof_elems = cols * out.len();
         let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
             bump(&G_BYPASS_ROWS, 1);
             bump(&G_BYPASS_CALLS, 1);
@@ -612,14 +620,18 @@ impl<'a> Matrix<'a> {
                     *v = packed_dot(&row, x) * scale;
                 }
                 super::packed::add_rows(out.len());
+                if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
                 return;
             }
-            return self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, out.len(), out, scale);
+            self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, out.len(), out, scale);
+            if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_v4(prof_elems, t0.elapsed()); }
+            return;
         };
         let row = &bits[r * cols..(r + 1) * cols];
         for (v, x) in out.iter_mut().zip(xs.chunks_exact(cols)) {
             *v = packed_dot(row, x) * scale;
         }
+        if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
     }
 
     /// Deterministic probe of the reconstructed BF16 slot (the reconstruct / validated-cache path): hashes the

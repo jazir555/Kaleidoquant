@@ -54,6 +54,10 @@ pub mod klsb_prof {
     pub static FILL_WALL_NS: AtomicU64 = AtomicU64::new(0);
     pub static MOE_DOT_NS: AtomicU64 = AtomicU64::new(0);
     pub static MOE_SPIN_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_DOT_PACKED_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_DOT_V4_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_ELEMS_PACKED: AtomicU64 = AtomicU64::new(0);
+    pub static MOE_ELEMS_V4: AtomicU64 = AtomicU64::new(0);
     pub static CPU_WALL_NS: AtomicU64 = AtomicU64::new(0);
     pub static CPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
     pub static SIDECAR_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -103,6 +107,14 @@ pub mod klsb_prof {
     #[inline] pub fn add_fill_wall(d: Duration) { FILL_WALL_NS.fetch_add(d.as_nanos() as u64, Relaxed); }
     #[inline] pub fn add_moe_dot(d: Duration) { MOE_DOT_NS.fetch_add(d.as_nanos() as u64, Relaxed); }
     #[inline] pub fn add_moe_spin(d: Duration) { MOE_SPIN_NS.fetch_add(d.as_nanos() as u64, Relaxed); }
+    #[inline] pub fn add_moe_dot_packed(elems: usize, d: Duration) {
+        MOE_DOT_PACKED_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+        MOE_ELEMS_PACKED.fetch_add(elems as u64, Relaxed);
+    }
+    #[inline] pub fn add_moe_dot_v4(elems: usize, d: Duration) {
+        MOE_DOT_V4_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+        MOE_ELEMS_V4.fetch_add(elems as u64, Relaxed);
+    }
     pub fn set_run(wall: Duration, busy: Duration) {
         CPU_WALL_NS.store(wall.as_nanos() as u64, Relaxed);
         CPU_BUSY_NS.store(busy.as_nanos() as u64, Relaxed);
@@ -155,6 +167,12 @@ pub mod klsb_prof {
         let dot_pt = moe_dot_ms / threads_f;
         let spin_pt = moe_spin_ms / threads_f;
         let unaccounted_ms = moe_wall_ms - (dot_pt + spin_pt);
+        let packed_ns = MOE_DOT_PACKED_NS.load(Relaxed);
+        let v4_ns = MOE_DOT_V4_NS.load(Relaxed);
+        let packed_elems = MOE_ELEMS_PACKED.load(Relaxed);
+        let v4_elems = MOE_ELEMS_V4.load(Relaxed);
+        let packed_gelem_s = if packed_ns > 0 { packed_elems as f64 / ((packed_ns as f64 / threads_f) / 1e9) / 1e9 } else { 0.0 };
+        let v4_gelem_s = if v4_ns > 0 { v4_elems as f64 / ((v4_ns as f64 / threads_f) / 1e9) / 1e9 } else { 0.0 };
         let fill_wall_ms = ms(FILL_WALL_NS.load(Relaxed));
         let hit_rate = if cs.hits + cs.misses == 0 { 0.0 } else { cs.hits as f64 / (cs.hits + cs.misses) as f64 };
         format!(
@@ -165,6 +183,7 @@ pub mod klsb_prof {
              reconstruct all_rows={} all_elems={} all_time_ms={:.3} | moe_rows={} moe_elems={} moe_time_ms={:.3}\n\
              fill calls={} elems={} time_ms={:.3}\n\
              moe busy-split dot_sum_ms={:.3} spin_sum_ms={:.3} dot_per_thread_ms={:.3} spin_per_thread_ms={:.3} unaccounted_ms={:.3}\n\
+             moe dot-split packed_ns={} packed_elems={} packed_Gelem_s={:.3} | v4_ns={} v4_elems={} v4_Gelem_s={:.3}\n\
              fill wall_ms={:.3} fill_sum_ms={:.3} cache_hit_rate={:.4}\n\
              timers dot_ms={:.3} reconstruct_ms={:.3} fill_ms={:.3} exact_share={:.4} cpu_busy_share={:.4}\n\
              cpu wall_ms={:.3} busy_ms={:.3} wait_ms={:.3} sidecar_mb={} cache_budget_mb={} cache_hits={} cache_misses={}\n\
@@ -177,6 +196,7 @@ pub mod klsb_prof {
             RECONSTRUCT_ROWS_MOE.load(Relaxed), RECONSTRUCT_ELEMS_MOE.load(Relaxed), ms(RECONSTRUCT_NS_MOE.load(Relaxed)),
             FILL_CALLS.load(Relaxed), FILL_ELEMS.load(Relaxed), ms(fill_ns),
             moe_dot_ms, moe_spin_ms, dot_pt, spin_pt, unaccounted_ms,
+            packed_ns, packed_elems, packed_gelem_s, v4_ns, v4_elems, v4_gelem_s,
             fill_wall_ms, ms(fill_ns), hit_rate,
             ms(dot_ns), ms(reconstruct_ns), ms(fill_ns), exact_share, busy_share,
             wall_ms, busy_ms, wait_ms,
@@ -193,6 +213,7 @@ pub mod klsb_prof {
                   &MOE_CALLS, &MOE_GROUPS, &MOE_PAIRS, &MOE_TOKENS, &MOE_ROWS, &MOE_ELEMS, &MOE_NS,
                   &RECONSTRUCT_ROWS_MOE, &RECONSTRUCT_ELEMS_MOE, &RECONSTRUCT_NS_MOE, &FILL_CALLS, &FILL_ELEMS, &FILL_NS,
                   &FILL_WALL_NS, &MOE_DOT_NS, &MOE_SPIN_NS,
+                  &MOE_DOT_PACKED_NS, &MOE_DOT_V4_NS, &MOE_ELEMS_PACKED, &MOE_ELEMS_V4,
                   &CPU_WALL_NS, &CPU_BUSY_NS, &SIDECAR_BYTES, &CACHE_BUDGET_BYTES, &THREADS_MAX] {
             c.store(0, Relaxed);
         }
