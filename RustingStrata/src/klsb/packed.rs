@@ -499,36 +499,40 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: boo
         .map(|(il, e, _)| (il, e))
         .collect();
     crate::say!("packed tier: building {} experts (ranks {}..{})", picks.len(), skip, skip + picks.len());
-    let built: Vec<[Built; 3]> = picks
-        .par_iter()
-        .map(|&(il, e)| -> anyhow::Result<[Built; 3]> {
-            let mut mats = Vec::with_capacity(3);
-            for name in MATS {
-                let t = m.w.layer(il, name)?.expert(e, n);
-                let Some(s) = m.klsb_slice(&t) else { bail!("{} of blk.{il}.{name} has no sidecar slice", e) };
-                let len = t.rows * t.cols;
-                let cols = t.cols;
-                let mut bits = vec![0u16; len];
-                bits.par_chunks_mut(CHUNK)
-                    .enumerate()
-                    .for_each(|(ci, dst)| ks_side.reconstruct_bf16_bits(s.entry, s.q4, s.elem_base + (ci * CHUNK) as u64, dst));
-                // Sample rows must agree with the v4 decode bitwise: the tier only pays off if it never
-                // changes a bit.
-                let x: Vec<f32> = (0..cols).map(|i| ((i as u64).wrapping_mul(0x9e37_79b9) >> 40) as f32 / 1e6 - 500.0).collect();
-                let mut y = vec![0f32; t.rows];
-                s.exact_matvec(t.rows, cols, &x, &mut y, 1.0);
-                for &r in &[0usize, t.rows / 2, t.rows - 1] {
-                    let p = super::experts::packed_dot(&bits[r * cols..(r + 1) * cols], &x);
-                    anyhow::ensure!(
-                        p.to_bits() == y[r].to_bits(),
-                        "packed tier: blk.{il}.{name} expert {e} row {r} diverges from the v4 decode"
-                    );
-                }
-                mats.push(Built { key: (s.entry.entry_index, s.elem_base), rows: t.rows as u64, cols: cols as u64, sum: fnv(unsafe { std::slice::from_raw_parts(bits.as_ptr() as *const u8, bits.len() * 2) }), bits });
+    let build_expert = |il: usize, e: usize| -> anyhow::Result<[Built; 3]> {
+        let mut mats = Vec::with_capacity(3);
+        for name in MATS {
+            let t = m.w.layer(il, name)?.expert(e, n);
+            let Some(s) = m.klsb_slice(&t) else { bail!("{} of blk.{il}.{name} has no sidecar slice", e) };
+            let len = t.rows * t.cols;
+            let cols = t.cols;
+            let mut bits = vec![0u16; len];
+            bits.par_chunks_mut(CHUNK)
+                .enumerate()
+                .for_each(|(ci, dst)| ks_side.reconstruct_bf16_bits(s.entry, s.q4, s.elem_base + (ci * CHUNK) as u64, dst));
+            // Sample rows must agree with the exact decode bitwise: the tier only pays off if it never
+            // changes a bit.
+            let x: Vec<f32> = (0..cols).map(|i| ((i as u64).wrapping_mul(0x9e37_79b9) >> 40) as f32 / 1e6 - 500.0).collect();
+            let mut y = vec![0f32; t.rows];
+            s.exact_matvec(t.rows, cols, &x, &mut y, 1.0);
+            for &r in &[0usize, t.rows / 2, t.rows - 1] {
+                let p = super::experts::packed_dot(&bits[r * cols..(r + 1) * cols], &x);
+                anyhow::ensure!(
+                    p.to_bits() == y[r].to_bits(),
+                    "packed tier: blk.{il}.{name} expert {e} row {r} diverges from the exact decode"
+                );
             }
-            Ok([mats.remove(0), mats.remove(0), mats.remove(0)])
-        })
-        .collect::<anyhow::Result<Vec<[Built; 3]>>>()?;
+            mats.push(Built { key: (s.entry.entry_index, s.elem_base), rows: t.rows as u64, cols: cols as u64, sum: fnv(unsafe { std::slice::from_raw_parts(bits.as_ptr() as *const u8, bits.len() * 2) }), bits });
+        }
+        Ok([mats.remove(0), mats.remove(0), mats.remove(0)])
+    };
+    // PKT1 streams in batches below (bounded RAM even for full-coverage builds, Pass 61);
+    // PKT2 entropy still collects everything first (shared Huffman table over all entries).
+    let built: Vec<[Built; 3]> = if entropy {
+        picks.par_iter().map(|&(il, e)| build_expert(il, e)).collect::<anyhow::Result<Vec<[Built; 3]>>>()?
+    } else {
+        Vec::new()
+    };
     // Entropy pass (PKT2): one shared Huffman table over every entry's exponent symbols, segments encoded
     // from the same verified bits the raw tier would store.
     let (table, segs): (Option<crate::klsb::ent::HuffTable>, Vec<[Vec<u8>; 3]>) = if entropy {
@@ -549,59 +553,99 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: boo
         PathBuf::from(p)
     });
     let rec_base = if entropy { ENT_FIXED } else { HEADER_FIXED };
-    let header_bytes = ((rec_base + built.len() * 3 * REC_STRIDE) as u64).div_ceil(ALIGN) * ALIGN;
-    let raw_bytes: u64 = built.iter().flat_map(|m3| m3.iter()).map(|b| b.bits.len() as u64 * 2).sum();
+    let header_bytes = ((rec_base + picks.len() * 3 * REC_STRIDE) as u64).div_ceil(ALIGN) * ALIGN;
+    let raw_bytes: u64 = if entropy {
+        built.iter().flat_map(|m3| m3.iter()).map(|b| b.bits.len() as u64 * 2).sum()
+    } else {
+        // Per expert: gate+up (n_ff_exp × n_embd each) + down (n_embd × n_ff_exp), ×2 bytes.
+        picks.len() as u64 * 3 * m.cfg.n_embd as u64 * m.cfg.n_ff_exp as u64 * 2
+    };
     let seg_bytes: u64 = segs.iter().flat_map(|m3| m3.iter()).map(|s| s.len() as u64).sum();
     let total: u64 = header_bytes + if entropy { seg_bytes } else { raw_bytes };
-    crate::say!("packed tier: writing {} ({:.2} GiB) to {}", built.len() * 3, total as f64 / (1 << 30) as f64, out_path.display());
+    crate::say!("packed tier: writing {} ({:.2} GiB) to {}", picks.len() * 3, total as f64 / (1 << 30) as f64, out_path.display());
     if entropy {
         let elems = raw_bytes / 2;
         crate::say!("packed tier: entropy coding at {:.2} bits/elem (raw 16.00, {:.1}%% of raw bytes)",
             seg_bytes as f64 * 8.0 / elems.max(1) as f64, 100.0 * seg_bytes as f64 / raw_bytes.max(1) as f64);
     }
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&out_path)?);
-    let mut head = Vec::with_capacity(header_bytes as usize);
-    head.extend_from_slice(if entropy { MAGIC2 } else { MAGIC });
-    head.extend_from_slice(&(if entropy { VERSION2 } else { VERSION }).to_le_bytes());
-    head.extend_from_slice(&(header_bytes as u32).to_le_bytes());
-    head.extend_from_slice(&0u32.to_le_bytes());
-    head.extend_from_slice(&profile_hash.to_le_bytes());
-    head.extend_from_slice(&0u64.to_le_bytes());
-    head.extend_from_slice(&(built.len() as u64 * 3).to_le_bytes());
     if entropy {
+        let mut head = Vec::with_capacity(header_bytes as usize);
+        head.extend_from_slice(MAGIC2);
+        head.extend_from_slice(&VERSION2.to_le_bytes());
+        head.extend_from_slice(&(header_bytes as u32).to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        head.extend_from_slice(&profile_hash.to_le_bytes());
+        head.extend_from_slice(&0u64.to_le_bytes());
+        head.extend_from_slice(&(built.len() as u64 * 3).to_le_bytes());
         head.extend_from_slice(table.as_ref().unwrap().lengths());
         head.resize(ENT_FIXED, 0);
-    }
-    let mut off = header_bytes;
-    for (bi, m3) in built.iter().enumerate() {
-        for (mi, b) in m3.iter().enumerate() {
+        let mut off = header_bytes;
+        for (bi, m3) in built.iter().enumerate() {
+            for (mi, b) in m3.iter().enumerate() {
+                head.extend_from_slice(&(b.key.0 as u32).to_le_bytes());
+                head.extend_from_slice(&0u32.to_le_bytes());
+                head.extend_from_slice(&b.key.1.to_le_bytes());
+                head.extend_from_slice(&b.rows.to_le_bytes());
+                head.extend_from_slice(&b.cols.to_le_bytes());
+                head.extend_from_slice(&off.to_le_bytes());
+                head.extend_from_slice(&(b.bits.len() as u64).to_le_bytes());
+                head.extend_from_slice(&b.sum.to_le_bytes());
+                // Record spare (after sum): [56..60] segment length (PKT2), [60..64] flags (bit 0 = entropy coded).
+                head.extend_from_slice(&(segs[bi][mi].len() as u32).to_le_bytes());
+                head.extend_from_slice(&1u32.to_le_bytes());
+                off += segs[bi][mi].len() as u64;
+            }
+        }
+        head.resize(header_bytes as usize, 0);
+        w.write_all(&head)?;
+        for (bi, m3) in built.iter().enumerate() {
+            for mi in 0..3 {
+                let _ = m3[mi].rows;
+                w.write_all(&segs[bi][mi])?;
+            }
+        }
+    } else {
+        // PKT1 streaming: payload first (batched, bounded RAM), index collected, header last.
+        w.seek(SeekFrom::Start(header_bytes))?;
+        struct IdxMeta { key: (usize, u64), rows: u64, cols: u64, off_elems: u64, len_elems: u64, sum: u64 }
+        let mut index: Vec<IdxMeta> = Vec::with_capacity(picks.len() * 3);
+        let mut off_elems = header_bytes / 2;
+        for batch in picks.chunks(128) {
+            let built_batch: Vec<[Built; 3]> = batch.par_iter().map(|&(il, e)| build_expert(il, e)).collect::<anyhow::Result<Vec<[Built; 3]>>>()?;
+            for m3 in built_batch {
+                for b in m3 {
+                    // SAFETY: x86_64 is little-endian; the file format is little-endian u16 words.
+                    w.write_all(unsafe { std::slice::from_raw_parts(b.bits.as_ptr() as *const u8, b.bits.len() * 2) })?;
+                    index.push(IdxMeta { key: b.key, rows: b.rows, cols: b.cols, off_elems, len_elems: b.bits.len() as u64, sum: b.sum });
+                    off_elems += b.bits.len() as u64;
+                }
+            }
+        }
+        let mut head = Vec::with_capacity(header_bytes as usize);
+        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(&VERSION.to_le_bytes());
+        head.extend_from_slice(&(header_bytes as u32).to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        head.extend_from_slice(&profile_hash.to_le_bytes());
+        head.extend_from_slice(&0u64.to_le_bytes());
+        head.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        for b in &index {
             head.extend_from_slice(&(b.key.0 as u32).to_le_bytes());
             head.extend_from_slice(&0u32.to_le_bytes());
             head.extend_from_slice(&b.key.1.to_le_bytes());
             head.extend_from_slice(&b.rows.to_le_bytes());
             head.extend_from_slice(&b.cols.to_le_bytes());
-            head.extend_from_slice(&(if entropy { off } else { off / 2 }).to_le_bytes());
-            head.extend_from_slice(&(b.bits.len() as u64).to_le_bytes());
+            head.extend_from_slice(&b.off_elems.to_le_bytes());
+            head.extend_from_slice(&b.len_elems.to_le_bytes());
             head.extend_from_slice(&b.sum.to_le_bytes());
-            // Record spare (after sum): [56..60] segment length (PKT2), [60..64] flags (bit 0 = entropy coded).
-            let seg_len = if entropy { segs[bi][mi].len() as u32 } else { 0 };
-            head.extend_from_slice(&seg_len.to_le_bytes());
-            head.extend_from_slice(&(if entropy { 1u32 } else { 0 }).to_le_bytes());
-            off += if entropy { segs[bi][mi].len() as u64 } else { b.bits.len() as u64 * 2 };
+            head.extend_from_slice(&0u32.to_le_bytes());
+            head.extend_from_slice(&0u32.to_le_bytes());
         }
-    }
-    head.resize(header_bytes as usize, 0);
-    w.write_all(&head)?;
-    for (bi, m3) in built.iter().enumerate() {
-        for (mi, b) in m3.iter().enumerate() {
-            if entropy {
-                w.write_all(&segs[bi][mi])?;
-            } else {
-                // SAFETY: x86_64 is little-endian; the file format is little-endian u16 words.
-                w.write_all(unsafe { std::slice::from_raw_parts(b.bits.as_ptr() as *const u8, b.bits.len() * 2) })?;
-            }
-        }
+        head.resize(header_bytes as usize, 0);
+        w.seek(SeekFrom::Start(0))?;
+        w.write_all(&head)?;
     }
     w.flush()?;
     let meta = std::fs::metadata(&out_path)?;
@@ -771,7 +815,10 @@ pub(crate) fn pin_init(m: &Model) {
                 ok = false;
                 break;
             };
-            if s.entry.version != crate::klsb::VERSION_V4 {
+            // Pin spans are opaque record/idx bytes + rebased index; the idx layout is
+            // identical for v4/v6 and GPU kernels unpack v6 records from pinned spans
+            // exactly as from mmap (Pass 60 — lifted from the Pass-49 v4-only gate).
+            if s.entry.version != crate::klsb::VERSION_V4 && s.entry.version != crate::klsb::VERSION_V6 {
                 ok = false;
                 break;
             }

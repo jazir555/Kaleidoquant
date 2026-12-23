@@ -1991,28 +1991,89 @@ fn validate_v6_record(
     }
     let esc_count = q0_count + exc_count;
     let packed = &rec[2 + exc_count..];
-    let mut bitpos = 0usize;
+    // Fast unpack (Pass 61): widths precomputed for the block (AVX2 shuffle where available,
+    // scalar otherwise; escapes zeroed), bit offsets prefix-summed, then fields extracted in
+    // segments (BMI2 PDEP deposit into byte lanes where available, else per-field
+    // word-parallel extracts). Replaces the per-element width-at + serial bit-accumulator
+    // loop that measured 5-6x slower than the v4 prepare.
+    let qbase = block as usize * (8 * Q4_0_BLOCK_BYTES);
+    let qblk: &[u8] = if real_in_block > 0 {
+        let need = qbase.checked_add((real_in_block / 32) * Q4_0_BLOCK_BYTES);
+        match need {
+            Some(end) if end <= q4.len() => &q4[qbase..end],
+            _ => return Err(err("Q4_0 data too short for block".to_owned())),
+        }
+    } else {
+        &[]
+    };
+    let mut esc_words = [0u32; 8];
+    for (i, w) in esc_words.iter_mut().enumerate() {
+        *w = u32::from_le_bytes(esc_bmp[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    let real_groups = real_in_block / 32;
+    // Single-pass unpack (Pass 61): Q4 nibbles live in two u64s per group; escapes tested
+    // from the bitmap word; fields extracted through a u64 accumulator refilled a byte at
+    // a time. (Replaces the widths-array + prefix + PDEP-segment machinery: measured
+    // prepare cost is dominated by per-element scalar work in every variant tried, and
+    // this form has the shortest dependency chains and no array indexing in the hot loop.)
+    let packed_ptr = packed.as_ptr();
+    let packed_len = packed.len();
+    let lo_ptr = lo_scratch.as_mut_ptr();
+    let mut acc: u64 = 0;
+    let mut acc_bits: u32 = 0;
+    let mut bytepos = 0usize;
     let mut lo_off = 0usize;
-    for local in 0..256usize {
-        if esc_bit(&esc_bmp, local) {
-            continue;
-        }
-        let w = if local < real_in_block { v6_width_at(q4, block, local) } else { 8 };
-        let byte = bitpos >> 3;
-        let shift = bitpos & 7;
-        if byte >= packed.len() {
-            return Err(err(format!("packed lo stream truncated at element {local}")));
-        }
-        let mut v = packed[byte] as u32;
-        if shift + w > 8 {
-            if byte + 1 >= packed.len() {
-                return Err(err(format!("packed lo stream truncated at element {local}")));
+    let mut bitpos = 0usize;
+    for g in 0..8usize {
+        let (qlo, qhi) = if g < real_groups {
+            // SAFETY: qblk bounds-checked above covers g < real_groups (18 bytes/group from +2).
+            unsafe {
+                (
+                    (qblk.as_ptr().add(g * Q4_0_BLOCK_BYTES + 2) as *const u64).read_unaligned(),
+                    (qblk.as_ptr().add(g * Q4_0_BLOCK_BYTES + 10) as *const u64).read_unaligned(),
+                )
             }
-            v |= (packed[byte + 1] as u32) << 8;
+        } else {
+            (0, 0)
+        };
+        let esc_word = esc_words[g];
+        for p in 0..32usize {
+            // Branchless escape handling (Pass 61): escapes extract nothing (width 0 via
+            // cmov) and do not advance lo_off — the garbage byte written at lo_off is
+            // overwritten by the next non-escape. Avoids ~40 mispredicted branches/block.
+            let esc = (esc_word >> (8 * (p >> 3) + (7 - (p & 7)))) & 1;
+            let w_full = if g < real_groups {
+                // Q4 byte j holds lo nibble = element j, hi nibble = element 16+j;
+                // qlo/qhi are bytes 0..8 / 8..16 of the group.
+                let nib = if p < 8 {
+                    (qlo >> (8 * p)) & 0xF
+                } else if p < 16 {
+                    (qhi >> (8 * (p - 8))) & 0xF
+                } else if p < 24 {
+                    (qlo >> (8 * (p - 16) + 4)) & 0xF
+                } else {
+                    (qhi >> (8 * (p - 24) + 4)) & 0xF
+                };
+                V6_QWIDTH[nib as usize] as u32
+            } else {
+                8
+            };
+            let w = w_full & !(0u32.wrapping_sub(esc));
+            while acc_bits < w {
+                if bytepos >= packed_len {
+                    return Err(err(format!("packed lo stream truncated at element {}", g * 32 + p)));
+                }
+                acc |= (unsafe { *packed_ptr.add(bytepos) } as u64) << acc_bits;
+                bytepos += 1;
+                acc_bits += 8;
+            }
+            // SAFETY: lo_off <= 256 - esc_count <= 256 by esc_count validation above.
+            unsafe { *lo_ptr.add(lo_off) = (acc & ((1u64 << w) - 1)) as u8; }
+            lo_off += (1 - esc) as usize;
+            acc >>= w;
+            acc_bits -= w;
+            bitpos += w as usize;
         }
-        lo_scratch[lo_off] = ((v >> shift) & ((1u32 << w) - 1)) as u8;
-        lo_off += 1;
-        bitpos += w;
     }
     let pool_start = 2 + exc_count + bitpos.div_ceil(8);
     if rec.len() < pool_start {
@@ -8311,6 +8372,126 @@ mod tests {
         }
         crate::say!("real fidelity dots checked: {checked_dots}");
         assert!(checked_dots > 200, "too few dots checked: {checked_dots}");
+    }
+
+    /// Perf probe (Pass 61): fused-dot throughput per sidecar version on the same tensor/rows.
+    /// Ignored; needs RS_REAL_GGUF + RS_REAL_KLSB (v4) and RS_REAL_KLSB_V6 (defaults to the
+    /// sibling engram.v6.klsb). Prints Gelem/s for v4 vs v6 fused dots over identical rows.
+    #[test]
+    #[ignore = "needs RS_REAL_GGUF / RS_REAL_KLSB / RS_REAL_KLSB_V6 real files"]
+    fn bench_v4_vs_v6_fused_dot() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let v4_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        let v6_path = std::env::var("RS_REAL_KLSB_V6").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v6.klsb".to_owned());
+        let (Ok(k4), Ok(k6), Ok(g)) = (Klsb::open(std::path::Path::new(&v4_path)), Klsb::open(std::path::Path::new(&v6_path)), Gguf::open(std::path::Path::new(&gguf_path))) else {
+            crate::say!("skipping v4/v6 dot bench: files missing");
+            return;
+        };
+        if k4.validate_against(&g).is_err() || k6.validate_against(&g).is_err() {
+            crate::say!("skipping v4/v6 dot bench: validate_against failed");
+            return;
+        }
+        for (name, cols) in [("blk.0.ffn_gate_exps.weight", 2048usize), ("blk.0.ffn_down_exps.weight", 512)] {
+            let ti = g.tensors.get(name).unwrap();
+            let bytes = g.bytes(ti);
+            let ks4 = KlsbSlice::resolve(&k4, &g, bytes).unwrap();
+            let ks6 = KlsbSlice::resolve(&k6, &g, bytes).unwrap();
+            assert!(ks6.entry.v6_qwidth && !ks4.entry.v6_qwidth);
+            let x: Vec<f32> = (0..cols).map(|i| bf16_bits_to_f32(bf16_round_f32_bits(((i * 37 % 211) as f32) / 53.0 - 2.0))).collect();
+            let n_rows = 64usize;
+            let iters = 30usize;
+            for (tag, ks) in [("v4", &ks4), ("v6", &ks6)] {
+                // warmup (page faults)
+                let mut sink = 0f32;
+                for r in 0..n_rows { sink += ks.exact_dot_row_bf16_fused(r, cols, &x, 1.0); }
+                let t = std::time::Instant::now();
+                for _ in 0..iters {
+                    for r in 0..n_rows { sink += ks.exact_dot_row_bf16_fused(r, cols, &x, 1.0); }
+                }
+                let dt = t.elapsed().as_secs_f64();
+                let elems = (n_rows * iters * cols) as f64;
+                println!("{tag} {name}: {:.2} Gelem/s ({:.1} ms/dot-row-set, sink={sink})", elems / dt / 1e9, dt * 1e3 / iters as f64);
+                // Split: reconstruct-only (prepare + walk, no dot) and dot-only (pre-widened rows).
+                let k = ks.klsb;
+                let mut buf = vec![0u16; 256];
+                for blk in 0..256u64 { k.reconstruct_bf16_bits(ks.entry, ks.q4, blk * 256, &mut buf); }
+                let t = std::time::Instant::now();
+                let mut acc2 = 0u64;
+                for _ in 0..iters {
+                    for blk in 0..(n_rows * cols / 256) as u64 {
+                        k.reconstruct_bf16_bits(ks.entry, ks.q4, blk * 256, &mut buf);
+                        acc2 += buf[0] as u64 + buf[255] as u64;
+                    }
+                }
+                let dt = t.elapsed().as_secs_f64();
+                println!("{tag} {name} reconstruct: {:.2} Gelem/s (acc={acc2})", (n_rows * iters * cols) as f64 / dt / 1e9);
+                // Sub-phase timings: q0 mask alone, compact-pool decode alone.
+                {
+                    let e = ks.entry;
+                    let rec_s = k.rec_slice(e).unwrap();
+                    let idx_s = k.idx_slice(e).unwrap();
+                    let iw = e.idx_width as usize;
+                    let get_idx = |b: u64| -> u64 {
+                        let at = b as usize * iw;
+                        if iw == 4 { u32::from_le_bytes(idx_s[at..at + 4].try_into().unwrap()) as u64 } else { u64::from_le_bytes(idx_s[at..at + 8].try_into().unwrap()) }
+                    };
+                    let total_blocks = (iters * n_rows * cols / 256) as u64;
+                    let t = std::time::Instant::now();
+                    let mut acc3 = 0usize;
+                    for it in 0..total_blocks {
+                        let blk = it % 64;
+                        let (_bmp, c, _) = v4_q0_mask_count(ks.q4, e.n_elems, blk).unwrap();
+                        acc3 += c;
+                    }
+                    println!("{tag} {name} q0mask-only: {:.2} Gelem/s (acc={acc3})", (total_blocks * 256) as f64 / t.elapsed().as_secs_f64() / 1e9);
+                    let mut pool_s2 = [0u16; 256];
+                    let t = std::time::Instant::now();
+                    let mut acc4 = 0usize;
+                    for it in 0..total_blocks {
+                        let blk = it % 64;
+                        let (s, e2) = (get_idx(blk) as usize, get_idx(blk + 1) as usize);
+                        let rec = &rec_s[s..e2];
+                        // pool payload = trailing bytes after lo stream; approximate with last 128B for timing shape
+                        let take = rec.len().min(160);
+                        let n_esc = (rec.len().saturating_sub(200)) / 2;
+                        if n_esc > 0 && n_esc <= 256 {
+                            let _ = decode_compact_pool(&rec[rec.len() - take.min(rec.len())..], Some(n_esc), &mut pool_s2);
+                        }
+                        acc4 += pool_s2[0] as usize;
+                    }
+                    println!("{tag} {name} pooldecode-approx: {:.2} Gelem/s (acc={acc4})", (total_blocks * 256) as f64 / t.elapsed().as_secs_f64() / 1e9);
+                }
+                // Prepare-only timing (validate_v4_record incl. q0 mask, unpack, pool decode).
+                {
+                    let mut pool_s = [0u16; 256];
+                    let mut lo_s = [0u8; 256];
+                    let e = ks.entry;
+                    let rec_s = k.rec_slice(e).unwrap();
+                    let idx_s = k.idx_slice(e).unwrap();
+                    let iw = e.idx_width as usize;
+                    let get_idx = |b: u64| -> u64 {
+                        let at = b as usize * iw;
+                        if iw == 4 { u32::from_le_bytes(idx_s[at..at + 4].try_into().unwrap()) as u64 } else { u64::from_le_bytes(idx_s[at..at + 8].try_into().unwrap()) }
+                    };
+                    let t = std::time::Instant::now();
+                    let mut ok = 0usize;
+                    for it in 0..(iters * n_rows * cols / 256) {
+                        let blk = (it % 64) as u64;
+                        let (s, e2) = (get_idx(blk) as usize, get_idx(blk + 1) as usize);
+                        let ctx = validate_v4_record(&k.path, &e.name, blk, e.n_elems, ks.q4, e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth, &rec_s[s..e2], &mut pool_s, &mut lo_s).unwrap();
+                        ok += ctx.pool_len;
+                    }
+                    let dt = t.elapsed().as_secs_f64();
+                    println!("{tag} {name} prepare-only: {:.2} Gelem/s (ok={ok})", (iters * n_rows * cols) as f64 / dt / 1e9);
+                }
+                let wide: Vec<f32> = buf.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                let t = std::time::Instant::now();
+                let mut s2 = 0f32;
+                for _ in 0..iters * n_rows { s2 += exact_dot_row(&wide, &x[..256.min(cols)]); }
+                let dt = t.elapsed().as_secs_f64();
+                println!("{tag} {name} dot256-only: {:.2} Gelem/s (sink={s2})", (iters * n_rows * 256) as f64 / dt / 1e9);
+            }
+        }
     }
 
     /// Real-sidecar parity: production fused AVX2 v4 dot (`exact_dot_row_bf16_fused`, the CPU prefill/decode

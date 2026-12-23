@@ -4,6 +4,12 @@ Canonical greedy-output references for regression-checking exactness across
 binary changes. Lock the hashes below: any change to a continuation token
 stream for these prompts/commands is an exactness break until explained.
 
+Note (Pass 61): the file at the `engram.v4.klsb` path now contains **v6-format**
+records (swapped by rename after full verify + parity gates; v4 original kept as
+`engram.v4.klsb.v4bak`). Decoders dispatch on the header version, so all paths and
+anchors below are unchanged. The packed tier beside it is likewise v6-built
+(`.packedtier.v4allbak` / `.packedtier.1620bak` are the v4-era tiers).
+
 ## Hash definition
 
 `h16 = SHA-256(continuation token ids as u32 little-endian)[:16 hex]`.
