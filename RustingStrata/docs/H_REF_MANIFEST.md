@@ -46,6 +46,24 @@ Additional locked lengths:
   Capital-list control (`The capital of France is`, n=128, plain):
   identical between Pass-15 DMA run and Pass-16 profile run.
 
+## n=512 multi-prompt lock (procedure; anchors pending calm-window capture)
+
+Rationale (EXACTNESS.md §7): late near-tie flips need long continuations across several prompts;
+n=64/128 anchors alone under-sample them. Capture once in a calm window (same template above with
+`-n 512`, `--ctx 4096`), then lock `h16` per prompt here; rechecks compare h16 and, on mismatch,
+diff token streams before touching anchors.
+
+| name | prompt | h16 (n=512) | captured |
+|---|---|---|---|
+| prose | (same long prose prompt as above) | *pending* | — |
+| code | (same quicksort prompt as above) | *pending* | — |
+| math | `The derivative of x^3 + 2x is` | *pending* | — |
+| capital | `The capital of France is` | *pending* | — |
+
+Each capture must also record fitted + tok/s. BF16-fidelity at n=512 is covered transitively by
+EXACTNESS.md §2.6/§6 (real-file weight/dot bitwise tests + fixture logits); the manifest locks
+token-stream stability of the production configuration itself.
+
 ## Recheck procedure
 
 Run the template per prompt, compute h16 over the continuation ids, compare.

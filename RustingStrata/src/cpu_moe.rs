@@ -4656,6 +4656,66 @@ fn klsb_experts_active(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor) -> 
     m.klsb_slice(gate).is_some() || m.klsb_slice(up).is_some() || m.klsb_slice(down).is_some()
 }
 
+/// Canonical BF16 experts (EXACTNESS.md §2.6): mode asked, all three expert tensors native
+/// BF16 with 32-multiple row lengths. LoRA deltas are outside the canonical semantics; with any
+/// LoRA loaded this returns false and the generic path runs (fail-closed to previous behavior).
+pub fn canonical_bf16_experts_active(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor) -> bool {
+    crate::model::canonical_bf16_asked()
+        && m.loras.is_empty()
+        && [gate, up, down].iter().all(|t| t.ty == GgmlType::BF16 && t.cols % 32 == 0 && t.data.len() == t.rows * t.row_bytes())
+}
+
+/// One canonical BF16 routed pair (expert `e` on input `h`): `(gate_out, up_out, down_out)`.
+/// BF16-rounds the (rotated) input, tree-dots gate/up through the canonical BF16 source
+/// adapter, `ops::silu` (the §2.4 `exp_rn`) SwiGLU, BF16-rounds the activation, tree-dots
+/// down — the exact mirror of the KLSB batch semantics over native BF16 bytes.
+fn bf16_canonical_pair(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor, e: usize, h: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (ne, ff, n) = (m.cfg.n_embd, m.cfg.n_ff_exp, m.cfg.n_expert);
+    let rot = m.cfg.hadamard.as_ref();
+    let (ge, ue, de) = (gate.expert(e, n), up.expert(e, n), down.expert(e, n));
+    let h_src = rot.map(|r| r.rotated(h));
+    let xb = klslb::bf16_round_vec(h_src.as_deref().unwrap_or(h));
+    let grb = ge.row_bytes();
+    let urb = ue.row_bytes();
+    let mut gate_out = vec![0f32; ff];
+    let mut up_out = vec![0f32; ff];
+    let mut act = vec![0f32; ff];
+    for i in 0..ff {
+        let g = crate::klsb::exact_dot_row_bf16_canonical(&ge.data[i * grb..(i + 1) * grb], &xb) * ge.scale;
+        let u = crate::klsb::exact_dot_row_bf16_canonical(&ue.data[i * urb..(i + 1) * urb], &xb) * ue.scale;
+        gate_out[i] = g;
+        up_out[i] = u;
+        act[i] = ops::silu(g) * u;
+    }
+    let act_src = rot.map(|r| r.rotated(&act));
+    let xb_down = klslb::bf16_round_vec(act_src.as_deref().unwrap_or(&act));
+    let drb = de.row_bytes();
+    let mut out = vec![0f32; ne];
+    for r in 0..ne {
+        out[r] = crate::klsb::exact_dot_row_bf16_canonical(&de.data[r * drb..(r + 1) * drb], &xb_down) * de.scale;
+    }
+    (gate_out, up_out, out)
+}
+
+/// Canonical BF16 routed experts over `pairs`: the per-pair [`bf16_canonical_pair`] outputs in
+/// pair order. Sequential by design (reference mode; every output element is independent).
+fn expert_outputs_bf16_canonical(
+    m: &Model,
+    gate: &Tensor,
+    up: &Tensor,
+    down: &Tensor,
+    hs: &[&[f32]],
+    pairs: &[(usize, usize, f32)],
+) -> Vec<f32> {
+    let ne = m.cfg.n_embd;
+    let mut out = vec![0f32; pairs.len() * ne];
+    for (p, &(tok, e, _)) in pairs.iter().enumerate() {
+        let (_, _, o) = bf16_canonical_pair(m, gate, up, down, e, hs[tok]);
+        out[p * ne..(p + 1) * ne].copy_from_slice(&o);
+    }
+    out
+}
+
 #[allow(dead_code)]
 struct PairDot {
     out: Vec<f32>,
@@ -5143,6 +5203,14 @@ pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32
         }
         return y;
     }
+    if canonical_bf16_experts_active(m, &gate, &up, &down) {
+        let pairs: Vec<(usize, usize, f32)> = sel.iter().map(|&(e, _)| (0, e, 0.0)).collect();
+        let o = expert_outputs_bf16_canonical(m, &gate, &up, &down, &[h], &pairs);
+        for (oj, &(_, w)) in o.chunks_exact(c.n_embd).zip(sel) {
+            for (yy, oo) in y.iter_mut().zip(oj) { *yy += w * oo; }
+        }
+        return y;
+    }
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, sel.len());
     // Gate and up of every expert in one parallel pass (gate and up share a type in all supported files).
     let gu: Vec<Tensor> = sel.iter().flat_map(|&(e, _)| [gate.expert(e, n), up.expert(e, n)]).collect();
@@ -5268,6 +5336,14 @@ impl DecodeExpertScratch {
         if klsb_experts_active(m, &gate, &up, &down) {
             let pairs: Vec<(usize, usize, f32)> = sel.iter().map(|&(e, _)| (0, e, 0.0)).collect();
             let o = expert_outputs_klsb(m, il, &gate, &up, &down, &[h], &pairs, true);
+            for (oj, &(_, w)) in o.chunks_exact(ne).zip(sel) {
+                for (yy, oo) in self.combined.iter_mut().zip(oj) { *yy += w * oo; }
+            }
+            return &self.combined;
+        }
+        if canonical_bf16_experts_active(m, &gate, &up, &down) {
+            let pairs: Vec<(usize, usize, f32)> = sel.iter().map(|&(e, _)| (0, e, 0.0)).collect();
+            let o = expert_outputs_bf16_canonical(m, &gate, &up, &down, &[h], &pairs);
             for (oj, &(_, w)) in o.chunks_exact(ne).zip(sel) {
                 for (yy, oo) in self.combined.iter_mut().zip(oj) { *yy += w * oo; }
             }
@@ -5479,6 +5555,12 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
             let hs_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
             return Some(expert_outputs_klsb(m, il, &gate, &up, &down, &hs_refs, pairs, true));
         }
+        if let (Some(gate), Some(up), Some(down)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"))
+            && canonical_bf16_experts_active(m, &gate, &up, &down)
+        {
+            let hs_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
+            return Some(expert_outputs_bf16_canonical(m, &gate, &up, &down, &hs_refs, pairs));
+        }
     }
     if !fused_experts_supported(m, il) || std::env::var_os("STRATA_PAIR_ROWS").is_some() || m.w.g.moe.no_fused {
         return None;
@@ -5566,6 +5648,21 @@ impl MultiExpertScratch {
                 for r in 0..ne { self.down_out[r * k + p] = out_p[r]; }
                 let gate_p = &res.gate[p * ff..(p + 1) * ff];
                 let up_p = &res.up[p * ff..(p + 1) * ff];
+                for i in 0..ff {
+                    self.gate_up[i * k + p] = gate_p[i];
+                    self.gate_up[(ff + i) * k + p] = up_p[i];
+                }
+            }
+            return;
+        }
+        if canonical_bf16_experts_active(m, &gate, &up, &down) {
+            self.loc.resize(k, (0, k, 0));
+            for (p, loc) in self.loc.iter_mut().take(k).enumerate() { *loc = (0, k, p); }
+            self.down_out.resize(k * ne, 0.0);
+            self.gate_up.resize(2 * ff * k, 0.0);
+            for p in 0..k {
+                let (gate_p, up_p, out_p) = bf16_canonical_pair(m, &gate, &up, &down, pairs[p].1, &hs[pairs[p].0]);
+                for r in 0..ne { self.down_out[r * k + p] = out_p[r]; }
                 for i in 0..ff {
                     self.gate_up[i * k + p] = gate_p[i];
                     self.gate_up[(ff + i) * k + p] = up_p[i];
@@ -5942,6 +6039,10 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
         let hs_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
         return expert_outputs_klsb(m, il, &gate, &up, &down, &hs_refs, pairs, true);
     }
+    if canonical_bf16_experts_active(m, &gate, &up, &down) {
+        let hs_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
+        return expert_outputs_bf16_canonical(m, &gate, &up, &down, &hs_refs, pairs);
+    }
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, pairs.len());
     let gu: Vec<Tensor> = pairs.iter().flat_map(|&(_, e, _)| [gate.expert(e, n), up.expert(e, n)]).collect();
     // Gyro files: the routed experts read rotated inputs (`config::Hadamard`); the LoRA delta below reads `acts`.
@@ -6181,6 +6282,186 @@ pub(crate) mod klsb_test_util {
             }
         }
         std::fs::write(path, &file).unwrap();
+    }
+
+    /// Fidelity pair (EXACTNESS.md §2.6): two GGUFs with identical weights in different
+    /// provenances — native BF16 vs Q4_0 + v2 KLSB sidecar — plus F32 tensors byte-identical in
+    /// both. Writes `<dir>/fid_bf16.gguf`, `<dir>/fid_q4.gguf`, `<dir>/fid.klsb` and returns
+    /// `(bf16_path, q4_path, klsb_path)`. Geometry: 1 layer, n_embd 256, ff_exp 128, 4 experts,
+    /// vocab 32. The sidecar reconstruction of every quantized tensor is exactly the BF16
+    /// target bits by construction (anchor ± fitted magnitude, §2.1).
+    pub(crate) fn make_fidelity_pair(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::io::Write;
+        const N: u64 = 256;
+        const FF: u64 = 128;
+        const NE: u64 = 4;
+        const VOCAB: u64 = 32;
+        const KV: u64 = 128;
+        let quant: [(&str, &[u64]); 9] = [
+            ("blk.0.attn_q.weight", &[N, N]),
+            ("blk.0.attn_k.weight", &[N, KV]),
+            ("blk.0.attn_v.weight", &[N, KV]),
+            ("blk.0.attn_output.weight", &[N, N]),
+            ("blk.0.ffn_gate_inp.weight", &[N, NE]),
+            ("blk.0.ffn_gate_exps.weight", &[N, FF, NE]),
+            ("blk.0.ffn_up_exps.weight", &[N, FF, NE]),
+            ("blk.0.ffn_down_exps.weight", &[FF, N, NE]),
+            ("output.weight", &[N, VOCAB]),
+        ];
+        let mut seed = 0x5eed_1234u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed };
+        // Per quantized tensor: Q4_0 bytes, BF16 target bytes, flat lo magnitudes for the sidecar.
+        struct QT { name: &'static str, dims: &'static [u64], q4: Vec<u8>, bf16: Vec<u8>, lo: Vec<u8> }
+        let mut qts: Vec<QT> = Vec::new();
+        for &(name, dims) in &quant {
+            let cols = dims[0] as usize;
+            let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
+            let n_elems: usize = rows * cols;
+            let mut raw = vec![0u8; rows * (cols / 32 * 18)];
+            for byte in &mut raw { *byte = (next() >> 16) as u8; }
+            for (bi, b) in raw.chunks_exact_mut(18).enumerate() {
+                let d = half::f16::from_f32(0.01 + 0.002 * (bi % 7) as f32).to_le_bytes();
+                b[0..2].copy_from_slice(&d);
+            }
+            let mut bf16 = Vec::with_capacity(n_elems * 2);
+            let mut lo = Vec::with_capacity(n_elems);
+            for global in 0..n_elems {
+                let (qblk, p) = (global / 32, global % 32);
+                let qb = &raw[qblk * 18..(qblk + 1) * 18];
+                let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+                let qn = if p < 16 { qb[2 + p] & 0x0f } else { qb[2 + p - 16] >> 4 };
+                let anchor = crate::klsb::bf16_ceil_bits((qn as f32 - 8.5) * d);
+                let mut mag = ((global * 37 + 13) % 180) as u8;
+                let fits = if anchor & 0x8000 == 0 { anchor.checked_add(mag as u16).is_some() }
+                           else { anchor.checked_sub(mag as u16).is_some() };
+                if !fits { mag = 0; }
+                lo.push(mag);
+                let target = if anchor & 0x8000 == 0 { anchor + mag as u16 } else { anchor - mag as u16 };
+                bf16.extend_from_slice(&target.to_le_bytes());
+            }
+            qts.push(QT { name, dims, q4: raw, bf16, lo });
+        }
+        // F32 tensors, identical in both files.
+        let f32_tensor = |count: usize, scale: f32, next: &mut dyn FnMut() -> u32| -> Vec<u8> {
+            let mut v = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                let x = if scale == 0.0 { 1.0 } else { scale * ((next() >> 8) as f32 / 16777216.0 * 2.0 - 1.0) };
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+            v
+        };
+        let f32s: [(&str, &[u64], Vec<u8>); 6] = [
+            ("token_embd.weight", &[N, VOCAB], f32_tensor((N * VOCAB) as usize, 0.02, &mut next)),
+            ("output_norm.weight", &[N], f32_tensor(N as usize, 0.0, &mut next)),
+            ("blk.0.attn_norm.weight", &[N], f32_tensor(N as usize, 0.0, &mut next)),
+            ("blk.0.ffn_norm.weight", &[N], f32_tensor(N as usize, 0.0, &mut next)),
+            ("blk.0.attn_q_norm.weight", &[64], f32_tensor(64, 0.0, &mut next)),
+            ("blk.0.attn_k_norm.weight", &[64], f32_tensor(64, 0.0, &mut next)),
+        ];
+        let write_gguf = |path: &std::path::Path, bf16_side: bool| {
+            let mut kvs = Vec::new();
+            let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+            let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+            let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+            let u = |b: &mut Vec<u8>, k: &str, v: u32| w_kv(b, k, 4, &v.to_le_bytes());
+            s(&mut kvs, "general.architecture", "qwen3moe");
+            s(&mut kvs, "tokenizer.ggml.model", "gpt2");
+            u(&mut kvs, "qwen3moe.block_count", 1);
+            u(&mut kvs, "qwen3moe.embedding_length", N as u32);
+            u(&mut kvs, "qwen3moe.feed_forward_length", FF as u32);
+            u(&mut kvs, "qwen3moe.attention.head_count", 4);
+            u(&mut kvs, "qwen3moe.attention.head_count_kv", 2);
+            u(&mut kvs, "qwen3moe.attention.key_length", 64);
+            w_kv(&mut kvs, "qwen3moe.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+            u(&mut kvs, "qwen3moe.expert_count", NE as u32);
+            u(&mut kvs, "qwen3moe.expert_used_count", 2);
+            u(&mut kvs, "qwen3moe.expert_feed_forward_length", FF as u32);
+            let mut hdr = Vec::new();
+            let mut body = Vec::new();
+            let mut add = |name: &str, dims: &[u64], ty_id: u32, bytes: &[u8]| {
+                w_s(&mut hdr, name);
+                hdr.extend((dims.len() as u32).to_le_bytes());
+                for &d in dims { hdr.extend(d.to_le_bytes()); }
+                hdr.extend(ty_id.to_le_bytes());
+                hdr.extend((body.len() as u64).to_le_bytes());
+                body.extend_from_slice(bytes);
+                while body.len() % 32 != 0 { body.push(0); }
+            };
+            for (name, dims, bytes) in &f32s { add(name, dims, 0, bytes); }
+            for qt in &qts {
+                if bf16_side { add(qt.name, qt.dims, 30, &qt.bf16); } else { add(qt.name, qt.dims, 2, &qt.q4); }
+            }
+            let mut gg = Vec::new();
+            gg.extend(b"GGUF");
+            gg.extend(3u32.to_le_bytes());
+            gg.extend(15u64.to_le_bytes());
+            gg.extend(12u64.to_le_bytes());
+            gg.extend(kvs);
+            gg.extend(hdr);
+            while gg.len() % 32 != 0 { gg.push(0); }
+            gg.extend(body);
+            std::fs::write(path, &gg).unwrap();
+        };
+        let bf16_path = dir.join("fid_bf16.gguf");
+        let q4_path = dir.join("fid_q4.gguf");
+        let klsb_path = dir.join("fid.klsb");
+        write_gguf(&bf16_path, true);
+        write_gguf(&q4_path, false);
+        // v2 sidecar over the Q4 tensors (32 zero bitmap bytes + 256 lo bytes per record).
+        let align = |v: usize, a: usize| v.div_ceil(a) * a;
+        struct T { name: &'static str, dims: &'static [u64], n_elems: u64, nblocks: u64, recs: Vec<Vec<u8>>, rec_off: u64, idx_off: u64, rec_bytes: u64 }
+        let mut ts: Vec<T> = qts.iter().map(|qt| {
+            let n_elems = qt.lo.len() as u64;
+            let nblocks = n_elems.div_ceil(256);
+            let mut recs = Vec::with_capacity(nblocks as usize);
+            for blk in 0..nblocks as usize {
+                let mut rec = vec![0u8; 32];
+                let lo = &qt.lo[blk * 256..((blk + 1) * 256).min(qt.lo.len())];
+                rec.extend_from_slice(lo);
+                rec.resize(288, 0);
+                recs.push(rec);
+            }
+            let rec_bytes: u64 = recs.iter().map(|r| r.len() as u64).sum();
+            T { name: qt.name, dims: qt.dims, n_elems, nblocks, recs, rec_off: 0, idx_off: 0, rec_bytes }
+        }).collect();
+        let entry_bytes: usize = ts.iter().map(|t| 4 + 8 + 8 * t.dims.len() + 48 + t.name.len()).sum();
+        let data_off = align(20 + entry_bytes, 256);
+        let mut cur = align(data_off, 8);
+        for t in &mut ts { t.rec_off = cur as u64; cur = align(cur + t.rec_bytes as usize, 8); }
+        for t in &mut ts { t.idx_off = cur as u64; cur = align(cur + t.nblocks as usize * 8, 8); }
+        let mut file = vec![0u8; cur];
+        {
+            let mut w = &mut file[..];
+            w.write_all(b"KLSB").unwrap();
+            w.write_all(&2u32.to_le_bytes()).unwrap();
+            w.write_all(&(ts.len() as u32).to_le_bytes()).unwrap();
+            w.write_all(&(data_off as u64).to_le_bytes()).unwrap();
+            for t in &ts {
+                w.write_all(&(t.name.len() as u16).to_le_bytes()).unwrap();
+                w.write_all(&[t.dims.len() as u8, 0]).unwrap();
+                w.write_all(&t.n_elems.to_le_bytes()).unwrap();
+                for &d in t.dims { w.write_all(&d.to_le_bytes()).unwrap(); }
+                w.write_all(&t.rec_off.to_le_bytes()).unwrap();
+                w.write_all(&t.idx_off.to_le_bytes()).unwrap();
+                w.write_all(&0u64.to_le_bytes()).unwrap();
+                w.write_all(&0u64.to_le_bytes()).unwrap();
+                w.write_all(&t.rec_bytes.to_le_bytes()).unwrap();
+                w.write_all(&0u64.to_le_bytes()).unwrap();
+                w.write_all(t.name.as_bytes()).unwrap();
+            }
+        }
+        for t in &ts {
+            let ro = t.rec_off as usize;
+            let mut off = 0usize;
+            for (b, rec) in t.recs.iter().enumerate() {
+                file[ro + off..ro + off + rec.len()].copy_from_slice(rec);
+                let io = t.idx_off as usize + b * 8;
+                file[io..io + 8].copy_from_slice(&(off as u64).to_le_bytes());
+                off += rec.len();
+            }
+        }
+        std::fs::write(&klsb_path, &file).unwrap();
+        (bf16_path, q4_path, klsb_path)
     }
 }
 

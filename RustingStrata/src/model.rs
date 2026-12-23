@@ -334,6 +334,14 @@ fn klsb_matmul_vecs<F: FnOnce(&mut [f32])>(
     klsb_matmul_core(ks, rows, cols, n, scale, fill_xr, move |t, r, v| unsafe { op.write_at(t, r, v) });
 }
 
+/// Canonical BF16 mode (EXACTNESS.md §2.6): native BF16 tensors run through the identical
+/// canonical numerics as KLSB-sourced tensors (BF16-rounded activations, 32-lane tree, rn ops),
+/// differing only in weight provenance. Opt-in via `STRATA_CANONICAL_BF16=1` (any value but
+/// unset/`0`); read per call so tests can toggle it.
+pub(crate) fn canonical_bf16_asked() -> bool {
+    std::env::var_os("STRATA_CANONICAL_BF16").is_some_and(|v| v != "0")
+}
+
 fn klsb_matmul_flat(ks: &crate::klsb::KlsbSlice, rows: usize, cols: usize, xflat: &[f32], n: usize, scale: f32, out: &mut [f32]) {
     assert_eq!(xflat.len(), n * cols);
     assert_eq!(out.len(), n * rows);
@@ -1267,10 +1275,18 @@ impl<'a> Model<'a> {
         self.mv_cached(t, x, &OnceCell::new())
     }
 
+    /// Whether tensor `t` runs through the canonical BF16 source adapter (§2.6): mode asked,
+    /// native BF16, and a 32-multiple row length the canonical tree requires.
+    pub(crate) fn canonical_bf16_tensor(&self, t: &Tensor) -> bool {
+        canonical_bf16_asked() && t.ty == crate::quant::GgmlType::BF16 && t.cols % 32 == 0
+    }
+
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &OnceCell<Vec<Q8K>>) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
-        if let Some(ks) = self.klsb_slice(t) {
+        if self.canonical_bf16_tensor(t) && self.klsb_slice(t).is_none() {
+            t.matvec_canonical_bf16(x, &mut y);
+        } else if let Some(ks) = self.klsb_slice(t) {
             let prof = klsb_prof::enabled();
             let t0 = prof.then(std::time::Instant::now);
             ks.exact_matvec(t.rows, t.cols, x, &mut y, t.scale);
@@ -1308,6 +1324,12 @@ impl<'a> Model<'a> {
             if let Some(t0) = t0 { klsb_prof::record_threads(); klsb_prof::add_dense_mm(t.rows, t.cols, xs.len(), t0.elapsed()); }
             for (x, y) in xs.iter().zip(&mut ys) { self.lora_add(t, x, y); }
             return ys;
+        }
+        if self.canonical_bf16_tensor(t) {
+            // Canonical BF16 batch: per-token canonical matvec (identical bits to the KLSB
+            // `klsb_matmul_vecs` path token-by-token; row grouping in the KLSB path exists only
+            // to decode each weight row once, the dots themselves are independent per token).
+            return xs.iter().map(|x| self.mv(t, x)).collect();
         }
         if !self.fast_matvec || xs.len() <= 1 {
             return xs.iter().map(|x| self.mv(t, x)).collect();
@@ -1903,9 +1925,11 @@ impl<'a> Model<'a> {
             .map(|p| self.route_layer_logits(il, p)).collect();
         let n = c.n_expert;
         let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
-        // Exact KLSB routed experts: one grouped dispatch decodes every weight row once per expert batch.
+        // Exact KLSB routed experts (or canonical BF16 routed experts, §2.6 — `expert_rows`
+        // dispatches either): one grouped dispatch computes every routed expert per token.
         if (self.cfg.hadamard.is_none() || self.rot(il).is_some())
-            && self.klsb_slice(&gate).is_some() && self.klsb_slice(&up).is_some() && self.klsb_slice(&down).is_some() {
+            && ((self.klsb_slice(&gate).is_some() && self.klsb_slice(&up).is_some() && self.klsb_slice(&down).is_some())
+                || cpu_moe::canonical_bf16_experts_active(self, &gate, &up, &down)) {
             let pairs: Vec<(usize, usize, f32)> = routes.iter().enumerate()
                 .flat_map(|(t, route)| route.iter().map(move |&(e, w)| (t, e, w))).collect();
             let o = cpu_moe::expert_rows(self, il, hs, &pairs);
@@ -6065,6 +6089,66 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
         }
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fidelity (EXACTNESS.md §2.6, Pass 57): a native BF16 GGUF run through the canonical
+    /// BF16 source adapters is bit-identical to the same weights as Q4_0 + KLSB sidecar —
+    /// same token sequence, same logits at every position, same KV state. Zero KLD against
+    /// the pinned RS-BF16-canonical reference by construction and here by test.
+    #[test]
+    fn bf16_canonical_matches_klsb_logits_every_position() {
+        use crate::cpu_moe::klsb_test_util;
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("strata-fidelity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bf16_path, q4_path, klsb_path) = klsb_test_util::make_fidelity_pair(&dir);
+        let mut gq = Gguf::open(&q4_path).unwrap();
+        gq.attach_klsb(&klsb_path).unwrap();
+        let mq = Model::load_with_matvec(&gq, None, &[], true).unwrap();
+        let gb = Gguf::open(&bf16_path).unwrap();
+        let had = std::env::var_os("STRATA_CANONICAL_BF16");
+        // SAFETY: serialized by PREFILL_ENV_LOCK; restored below.
+        unsafe { std::env::set_var("STRATA_CANONICAL_BF16", "1") };
+        let mb = Model::load_with_matvec(&gb, None, &[], true).unwrap();
+        assert!(mb.canonical_bf16_tensor(&mb.w.get("blk.0.attn_q.weight").unwrap()), "BF16 fixture tensors must take the canonical path");
+        let run = |m: &Model| -> (Vec<Vec<f32>>, Vec<u32>, Vec<u32>, Vec<u32>) {
+            let mut st = State::new(&m.cfg);
+            let prompt = [1u32, 5, 9, 2, 7, 3, 11, 4];
+            let mut outs = Vec::new();
+            for &tk in &prompt { outs.push(m.step(&mut st, tk)); }
+            let mut toks = Vec::new();
+            for _ in 0..16 {
+                let t = crate::ops::argmax(outs.last().unwrap()) as u32;
+                toks.push(t);
+                outs.push(m.step(&mut st, t));
+            }
+            let (mut kk, mut vv) = (Vec::new(), Vec::new());
+            for ls in &st.layers {
+                if let LayerState::Attn { k, v, .. } = ls {
+                    kk.extend(k.iter().map(|x| x.to_bits()));
+                    vv.extend(v.iter().map(|x| x.to_bits()));
+                }
+            }
+            (outs, toks, kk, vv)
+        };
+        let (lq, tq, kq, vq) = run(&mq);
+        let (lb, tb, kb, vb) = run(&mb);
+        match had {
+            Some(v) => unsafe { std::env::set_var("STRATA_CANONICAL_BF16", v) },
+            None => unsafe { std::env::remove_var("STRATA_CANONICAL_BF16") },
+        }
+        assert_eq!(tq, tb, "greedy token streams diverge: BF16-canonical vs KLSB");
+        assert_eq!(lq.len(), lb.len());
+        for (s, (a, b)) in lq.iter().zip(&lb).enumerate() {
+            assert_eq!(a.len(), b.len(), "logits len at position {s}");
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "logits pos {s} [{i}]: klsb={x} bf16={y}");
+            }
+        }
+        assert_eq!(kq, kb, "KV K state bits diverge");
+        assert_eq!(vq, vb, "KV V state bits diverge");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

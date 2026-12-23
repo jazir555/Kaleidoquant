@@ -447,12 +447,12 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
-        // Exact sidecar mode: chunked prefill kernels (attn_prefill_m_at, gemm_dense
+        // Exact sidecar and canonical-BF16 modes: chunked prefill kernels (attn_prefill_m_at, gemm_dense
         // accumulation, fused residual adds) do not yet bit-match the decode-step
         // tree, so prompts take the step path (Pass 54/55: token divergence from
         // token 2; strict regression chunked_prefill_decode_matches_step_prefill).
         // Re-enable per-stage once chunked == step bit-for-bit in that test.
-        if self.m.w.g.klsb().is_some() { return short(self); }
+        if self.m.w.g.klsb().is_some() || crate::model::canonical_bf16_asked() { return short(self); }
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
@@ -2811,7 +2811,7 @@ mod tests {
         let prompt4: Vec<u32> = vec![1, 2, 3, 4];
         // Both paths are contractually bit-exact vs the CPU reference, hence vs each
         // other: strict bit equality on every decode-step logit.
-        let run = |short: usize, expert_mb_zero: bool, prompt: &[u32], chunk: usize| -> Option<Vec<Vec<f32>>> {
+        let run = |short: usize, expert_mb_zero: bool, prompt: &[u32], chunk: usize| -> Option<(Vec<Vec<f32>>, Vec<Vec<u8>>)> {
             let had = std::env::var_os("STRATA_EXPERT_MB");
             if expert_mb_zero {
                 // SAFETY: this test runs alone via --test-threads=1 in CI runs that set it; env restored below.
@@ -2831,9 +2831,14 @@ mod tests {
                 t = crate::ops::argmax(&l) as u32;
                 outs.push(l);
             }
-            Some(outs)
+            // KV bytes for the written positions (prompt + 4 decode steps), per buffer:
+            // row bytes = buf.len() / capacity rows, prefix = n positions (EXACTNESS §7
+            // `short=1 ≡ short=8` cell: logits AND KV).
+            let n = prompt.len() + 4;
+            let kv: Vec<Vec<u8>> = gm.kv_bufs().iter().map(|(b, r)| gm.gpu.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>().ok()?;
+            Some((outs, kv))
         };
-        let (Some(step_outs), Some(chunk_outs), Some(step4_outs), Some(single_outs), Some(chunk1_outs)) = (
+        let (Some((step_outs, step_kv)), Some((chunk_outs, chunk_kv)), Some((step4_outs, step4_kv)), Some((single_outs, single_kv)), Some((chunk1_outs, chunk1_kv))) = (
             run(100, false, &prompt, 4), run(8, false, &prompt, 4),
             run(100, false, &prompt4, 4), run(1, false, &prompt4, 4), run(1, false, &prompt4, 1),
         ) else {
@@ -2841,22 +2846,78 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
-        for (label, outs) in [("chunk1", &chunk1_outs), ("single-chunk", &single_outs)] {
+        for (label, outs, kv) in [("chunk1", &chunk1_outs, &chunk1_kv), ("single-chunk", &single_outs, &single_kv)] {
             assert_eq!(step4_outs.len(), outs.len(), "{label}: step count");
             for (s, (a, b)) in step4_outs.iter().zip(outs).enumerate() {
                 for (i, (x, y)) in a.iter().zip(b).enumerate() {
                     assert_eq!(x.to_bits(), y.to_bits(), "{label} decode step {s} logits[{i}]: step={x} {label}={y}");
                 }
             }
+            assert_eq!(step4_kv, *kv, "{label}: KV bytes diverge from step prefill");
         }
-        for (label, outs) in [("chunked", &chunk_outs)] {
+        for (label, outs, kv) in [("chunked", &chunk_outs, &chunk_kv)] {
             assert_eq!(step_outs.len(), outs.len(), "{label}: step count");
             for (s, (a, b)) in step_outs.iter().zip(outs).enumerate() {
                 for (i, (x, y)) in a.iter().zip(b).enumerate() {
                     assert_eq!(x.to_bits(), y.to_bits(), "{label} decode step {s} logits[{i}]: step={x} {label}={y}");
                 }
             }
+            assert_eq!(step_kv, *kv, "{label}: KV bytes diverge from step prefill");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fidelity on GPU (EXACTNESS.md §2.6, Pass 57): the BF16 fixture pair loaded through
+    /// `GpuModel` — KLSB sidecar vs native BF16 with `STRATA_CANONICAL_BF16=1` — produces
+    /// bit-identical logits at every position, identical greedy tokens, and identical KV
+    /// bytes. The BF16 run takes the canonical tree kernels for dense (decoded marking) and
+    /// routed experts (BF16 slot kernels); CPU-missed experts take the canonical CPU path.
+    #[test]
+    fn bf16_canonical_gpu_matches_klsb_logits_and_kv() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_fid_gpu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bf16_path, q4_path, klsb_path) = crate::cpu_moe::klsb_test_util::make_fidelity_pair(&dir);
+        let prompt: Vec<u32> = vec![1, 5, 9, 2, 7, 3, 11, 4];
+        let run = |path: &std::path::Path, klsb: Option<&std::path::Path>| -> Option<(Vec<Vec<f32>>, Vec<u32>, Vec<Vec<u8>>)> {
+            let mut gg = Gguf::open_plain(path).ok()?;
+            if let Some(k) = klsb { gg.attach_klsb(k).ok()?; }
+            let m = Model::load(&gg).ok()?;
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            let mut gm = GpuModel::load(&m, gpu, 32, 4, 0, 0).ok()?;
+            let mut outs = vec![gm.prefill(&prompt).ok()?];
+            let mut toks = Vec::new();
+            for _ in 0..8 {
+                let t = crate::ops::argmax(outs.last().unwrap()) as u32;
+                toks.push(t);
+                outs.push(gm.step(t).ok()?);
+            }
+            let n = prompt.len() + 8;
+            let kv: Vec<Vec<u8>> = gm.kv_bufs().iter().map(|(b, r)| gm.gpu.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>().ok()?;
+            Some((outs, toks, kv))
+        };
+        let q4r = run(&q4_path, Some(&klsb_path));
+        let had = std::env::var_os("STRATA_CANONICAL_BF16");
+        // SAFETY: serialized by PREFILL_ENV_LOCK; restored below.
+        unsafe { std::env::set_var("STRATA_CANONICAL_BF16", "1") };
+        let bf16r = run(&bf16_path, None);
+        match had {
+            Some(v) => unsafe { std::env::set_var("STRATA_CANONICAL_BF16", v) },
+            None => unsafe { std::env::remove_var("STRATA_CANONICAL_BF16") },
+        }
+        let (Some((lq, tq, kq)), Some((lb, tb, kb))) = (q4r, bf16r) else {
+            crate::say!("skipping GPU BF16-canonical fidelity test: no CUDA device");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_eq!(tq, tb, "GPU greedy tokens diverge: BF16-canonical vs KLSB");
+        for (s, (a, b)) in lq.iter().zip(&lb).enumerate() {
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "GPU pos {s} logits[{i}]: klsb={x} bf16={y}");
+            }
+        }
+        assert_eq!(kq, kb, "GPU KV bytes diverge: BF16-canonical vs KLSB");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

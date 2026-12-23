@@ -5038,6 +5038,54 @@ fn exact_dot_row_scalar(row: &[f32], x_bf16: &[f32]) -> f32 {
     exact_tree(&acc)
 }
 
+/// Canonical BF16-source dot (EXACTNESS.md §2.6): a native BF16 weight row (u16 bits, row-major)
+/// dotted with an already BF16-rounded activation through the identical 32-lane tree as
+/// [`exact_dot_row`] — the source adapter that lets a BF16 GGUF run through the canonical
+/// numerics differing from the KLSB path only in weight provenance. Bit-identical to
+/// `exact_dot_row(&row.iter().map(|&b| bf16_bits_to_f32(b)).collect::<Vec<_>>(), x_bf16)`.
+pub fn exact_dot_row_bf16_canonical_bits(row: &[u16], x_bf16: &[f32]) -> f32 {
+    assert_eq!(row.len(), x_bf16.len());
+    assert_eq!(row.len() % 32, 0, "canonical BF16 rows are a multiple of 32 elements");
+    let mut acc = [0f32; 32];
+    for (wg, xg) in row.chunks_exact(32).zip(x_bf16.chunks_exact(32)) {
+        for p in 0..32 {
+            let m = bf16_bits_to_f32(wg[p]) * xg[p];
+            acc[p] = acc[p] + m;
+        }
+    }
+    exact_tree(&acc)
+}
+
+/// [`exact_dot_row_bf16_canonical_bits`] over little-endian BF16 bytes
+/// (`row.len() == 2 * x_bf16.len()`), as stored in a BF16 GGUF tensor.
+pub fn exact_dot_row_bf16_canonical(row: &[u8], x_bf16: &[f32]) -> f32 {
+    assert_eq!(row.len(), 2 * x_bf16.len(), "canonical BF16 row byte length");
+    assert_eq!(x_bf16.len() % 32, 0, "canonical BF16 rows are a multiple of 32 elements");
+    let mut acc = [0f32; 32];
+    for (gb, xg) in row.chunks_exact(64).zip(x_bf16.chunks_exact(32)) {
+        for p in 0..32 {
+            let w = bf16_bits_to_f32(u16::from_le_bytes([gb[2 * p], gb[2 * p + 1]]));
+            let m = w * xg[p];
+            acc[p] = acc[p] + m;
+        }
+    }
+    exact_tree(&acc)
+}
+
+/// Canonical BF16 matvec over a whole tensor's little-endian BF16 bytes (`rows x cols`, row-major):
+/// BF16-rounds `x` (§2.2), dots each row through the canonical tree, applies `scale` as a separate
+/// rounded multiply after the tree (§2.3) — the exact mirror of the KLSB dense/expert matvecs.
+pub fn bf16_canonical_matvec(data: &[u8], rows: usize, cols: usize, x: &[f32], scale: f32, out: &mut [f32]) {
+    assert_eq!(x.len(), cols);
+    assert_eq!(out.len(), rows);
+    assert_eq!(data.len(), rows * cols * 2, "canonical BF16 tensor byte length");
+    let xr = bf16_round_vec(x);
+    let rb = cols * 2;
+    for r in 0..rows {
+        out[r] = exact_dot_row_bf16_canonical(&data[r * rb..(r + 1) * rb], &xr) * scale;
+    }
+}
+
 /// A row-aligned tensor slice backed by a KLSB sidecar entry, plus the whole-tensor Q4 bytes and flat element base.
 #[derive(Clone, Copy)]
 pub struct KlsbSlice<'a> {
@@ -6675,6 +6723,53 @@ mod tests {
         recs
     }
 
+    /// Canonical BF16 source adapter (§2.6): native BF16 bits through
+    /// `exact_dot_row_bf16_canonical{,_bits}` are bit-identical to the f32-widened row through
+    /// `exact_dot_row`, on random rows and on BF16 edge bits (subnormals, ±0, infinities,
+    /// NaNs — both sides widen identically and run the identical op sequence).
+    #[test]
+    fn bf16_canonical_dot_matches_exact_dot_row_bits() {
+        let mut seed = 0x2545_f491u64;
+        let mut next = move || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as u32 };
+        let edge: [u16; 12] = [0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x3f80, 0xbf80, 0x7f80, 0xff80, 0x7fc0, 0xffc0, 0x3d00];
+        for rows in [32usize, 256, 2048] {
+            for trial in 0..8 {
+                let bits: Vec<u16> = (0..rows).map(|i| if trial == 7 { edge[i % edge.len()] } else { (next() >> 8) as u16 }).collect();
+                let xraw: Vec<f32> = (0..rows).map(|i| ((next() % 2000) as f32) / 500.0 - 2.0 + (i % 5) as f32 * 0.001).collect();
+                let xb: Vec<f32> = xraw.iter().map(|&v| bf16_bits_to_f32(bf16_round_f32_bits(v))).collect();
+                let wide: Vec<f32> = bits.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                // Scalar reference: the canonical adapter is defined by the scalar op sequence.
+                // (`exact_dot_row`'s AVX2 path is separately proven bit-equal on finite rows —
+                // NaN payload propagation between packed/scalar ops is platform behavior, not
+                // adapter behavior, so it is not compared here.)
+                let want = exact_dot_row_scalar(&wide, &xb);
+                let got_bits = exact_dot_row_bf16_canonical_bits(&bits, &xb);
+                assert_eq!(got_bits.to_bits(), want.to_bits(), "bits rows={rows} trial={trial}");
+                let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+                let got_bytes = exact_dot_row_bf16_canonical(&bytes, &xb);
+                assert_eq!(got_bytes.to_bits(), want.to_bits(), "bytes rows={rows} trial={trial}");
+                if trial < 7 {
+                    // Finite-valued rows (no inf/NaN bit patterns): AVX2 path must agree too.
+                    let finite: Vec<u16> = bits.iter().map(|b| b & 0x007f | (b & 0x8000) | ((((b >> 7) & 0x7f).min(0xfe)) << 7)).collect();
+                    let wide_f: Vec<f32> = finite.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                    assert_eq!(exact_dot_row_bf16_canonical_bits(&finite, &xb).to_bits(), exact_dot_row(&wide_f, &xb).to_bits(), "avx2 finite rows={rows} trial={trial}");
+                }
+            }
+        }
+        // Whole-tensor matvec: canonical BF16 == per-row exact_dot_row over widened rows, scale after tree.
+        let (rows, cols) = (5usize, 256usize);
+        let bits: Vec<u16> = (0..rows * cols).map(|_| (next() >> 8) as u16).collect();
+        let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((next() % 1600) as f32) / 400.0 - 2.0 + (i % 3) as f32 * 0.01).collect();
+        let xb: Vec<f32> = x.iter().map(|&v| bf16_bits_to_f32(bf16_round_f32_bits(v))).collect();
+        let mut out = vec![0f32; rows];
+        bf16_canonical_matvec(&bytes, rows, cols, &x, 0.75, &mut out);
+        for r in 0..rows {
+            let wide: Vec<f32> = bits[r * cols..(r + 1) * cols].iter().map(|&b| bf16_bits_to_f32(b)).collect();
+            assert_eq!(out[r].to_bits(), (exact_dot_row_scalar(&wide, &xb) * 0.75).to_bits(), "matvec row {r}");
+        }
+    }
+
     #[test]
     fn v6_qwidth_roundtrip_matches_targets() {
         for (tag, dims, seed, force_w) in [
@@ -8116,6 +8211,92 @@ mod tests {
             let _ = std::fs::remove_file(&v4fx.klsb_path);
             let _ = std::fs::remove_file(&v4fx.gguf_path);
         }
+    }
+
+    /// Real-file fidelity (§2.6, Pass 57): on the production files, (a) KLSB-reconstructed BF16
+    /// bits equal the native BF16 GGUF bits on sampled blocks of every sidecar entry, and
+    /// (b) the canonical BF16 dot over native BF16 rows is bit-identical to the KLSB exact dot
+    /// on sampled dense/expert rows. Together with the fixture end-to-end logits tests this
+    /// closes fidelity transitively on the real weights: same bits + same ops ⇒ same logits.
+    /// Ignored unless the real files are present (RS_REAL_GGUF / RS_REAL_KLSB / RS_REAL_BF16).
+    #[test]
+    #[ignore = "needs real Q4_0 + BF16 GGUFs + engram.v4.klsb (RS_REAL_GGUF / RS_REAL_KLSB / RS_REAL_BF16)"]
+    fn real_bf16_canonical_matches_klsb_weights_and_dots() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        let bf16_path = std::env::var("RS_REAL_BF16").unwrap_or_else(|_| "../Qwen4-35B-A3B-BF16.gguf".to_owned());
+        let Ok(k) = Klsb::open(std::path::Path::new(&klsb_path)) else { crate::say!("skipping: no klsb at {klsb_path}"); return; };
+        let Ok(g) = Gguf::open(std::path::Path::new(&gguf_path)) else { crate::say!("skipping: no gguf at {gguf_path}"); return; };
+        let Ok(gb) = Gguf::open(std::path::Path::new(&bf16_path)) else { crate::say!("skipping: no bf16 gguf at {bf16_path}"); return; };
+        if let Err(e) = k.validate_against(&g) { crate::say!("skipping: validate_against: {e:#}"); return; }
+        // (a) weight bits on sampled blocks of every entry.
+        let mut checked_elems = 0usize;
+        let mut buf = vec![0u16; 256];
+        for e in &k.entries {
+            let Some(ti) = g.tensors.get(&e.name) else { continue };
+            let Some(bti) = gb.tensors.get(&e.name) else { panic!("BF16 GGUF lacks sidecar tensor {}", e.name) };
+            assert_eq!(bti.dims, ti.dims, "dims diverge for {}", e.name);
+            assert_eq!(crate::quant::GgmlType::from_u32(bti.ty).unwrap(), crate::quant::GgmlType::BF16, "BF16 GGUF tensor {} is not BF16", e.name);
+            let q4 = g.bytes(ti);
+            let bf = gb.bytes(bti);
+            let nblocks = e.nblocks as usize;
+            let stride = (nblocks / 16).max(1);
+            let mut blocks: Vec<usize> = (0..nblocks).step_by(stride).collect();
+            blocks.extend([0, 1, nblocks.saturating_sub(1)]);
+            blocks.sort_unstable();
+            blocks.dedup();
+            for blk in blocks {
+                let elem0 = blk as u64 * 256;
+                let n = ((e.n_elems - elem0).min(256)) as usize;
+                k.reconstruct_bf16_bits(e, q4, elem0, &mut buf[..n]);
+                for i in 0..n {
+                    let got = u16::from_le_bytes([bf[(elem0 as usize + i) * 2], bf[(elem0 as usize + i) * 2 + 1]]);
+                    assert_eq!(buf[i], got, "{} elem {}: klsb {:#06x} vs bf16 {:#06x}", e.name, elem0 as usize + i, buf[i], got);
+                }
+                checked_elems += n;
+            }
+        }
+        crate::say!("real fidelity weight elems checked: {checked_elems}");
+        assert!(checked_elems > 1_000_000, "too few weight elems checked: {checked_elems}");
+        // (b) dots on sampled dense/expert rows.
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut checked_dots = 0usize;
+        let pick = |needle: &str| k.entries.iter().find(|e| e.name.contains(needle)).map(|e| (e.name.clone(), e.dims[0] as usize));
+        let dot_tensors: Vec<(String, usize)> = [
+            pick("blk.0.attn_q"), pick("blk.0.attn_output"), pick("blk.0.ffn_gate_exps"),
+            pick("blk.0.ffn_up_exps"), pick("blk.0.ffn_down_exps"),
+            pick("blk.35.ffn_gate_exps"), pick("blk.35.ffn_down_exps"), pick("output.weight")
+                .filter(|(n, _)| n == "output.weight"),
+        ].into_iter().flatten().collect();
+        for (name, cols) in &dot_tensors {
+            let name = name.as_str();
+            let cols = *cols;
+            let ti = g.tensors.get(name).unwrap_or_else(|| panic!("no tensor {name}"));
+            let bti = gb.tensors.get(name).unwrap_or_else(|| panic!("no bf16 tensor {name}"));
+            let q4 = g.bytes(ti);
+            let bf = gb.bytes(bti);
+            let ks = KlsbSlice::resolve(&k, &g, q4).unwrap_or_else(|| panic!("resolve None for {name}"));
+            let n_rows = (ks.entry.n_elems / cols as u64) as usize;
+            let mut rows: Vec<usize> = (0..16).map(|_| (rnd() as usize) % n_rows).collect();
+            rows.extend([0, 1, n_rows - 1]);
+            for &r in &rows {
+                for kind in 0..2 {
+                    let x: Vec<f32> = (0..cols).map(|i| match kind {
+                        0 => (((rnd() % 2001) as i32 - 1000) as f32) * 0.004,
+                        _ => (((i * 17 + r * 31) % 89) as f32) / 44.0 - 1.0,
+                    }).collect();
+                    let xb = bf16_round_vec(&x);
+                    let want = ks.exact_dot_row_bf16_fused(r, cols, &xb, 1.0);
+                    let row_bytes = &bf[r * cols * 2..(r + 1) * cols * 2];
+                    let got = exact_dot_row_bf16_canonical(row_bytes, &xb) * 1.0;
+                    assert_eq!(got.to_bits(), want.to_bits(), "{name} r={r} kind={kind}: bf16={got} klsb={want}");
+                    checked_dots += 1;
+                }
+            }
+        }
+        crate::say!("real fidelity dots checked: {checked_dots}");
+        assert!(checked_dots > 200, "too few dots checked: {checked_dots}");
     }
 
     /// Real-sidecar parity: production fused AVX2 v4 dot (`exact_dot_row_bf16_fused`, the CPU prefill/decode

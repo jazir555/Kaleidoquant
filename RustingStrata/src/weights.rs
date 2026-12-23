@@ -49,6 +49,14 @@ impl<'a> Tensor<'a> {
         self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
     }
 
+    /// Canonical BF16 matvec (EXACTNESS.md §2.6): BF16-rounded `x`, 32-lane tree per row,
+    /// `scale` applied after the tree — bit-identical to the KLSB exact matvec over the same
+    /// BF16 values. Panics unless the tensor is native BF16.
+    pub fn matvec_canonical_bf16(&self, x: &[f32], y: &mut [f32]) {
+        assert_eq!(self.ty, GgmlType::BF16, "canonical BF16 matvec requires a BF16 tensor");
+        crate::klsb::bf16_canonical_matvec(self.data, self.rows, self.cols, x, self.scale, y);
+    }
+
     fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
         assert_eq!((x.len(), y.len()), (self.cols, self.rows));
         if let Some(w) = self.as_f32() {

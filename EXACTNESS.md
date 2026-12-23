@@ -1,6 +1,7 @@
 # Bit and Token Exactness
 
-Status: **canonical since Pass 14 (2026-12-21)**. This document is the contract. Any change that
+Status: **canonical since Pass 14 (2026-12-21)**; amended Pass 57 (2026-12-23) with §2.6 canonical
+BF16 fidelity, the `short` matrix cell, and the §3.3 chunking bypass. This document is the contract. Any change that
 would alter a generated token for any supported configuration must either preserve every guarantee
 below or explicitly amend this document in the same change, with the hash matrix (§7) re-run.
 
@@ -14,6 +15,9 @@ For KLSB-exact models (`Q4_0` GGUF + `engram.v4.klsb` sidecar) executed by the G
 
 - expert pool fit (`fitted` resident count — any value, including 0),
 - prefill backend split (CPU fraction 0, 0.5, 1, adaptive),
+- prefill chunking (`short` ∈ {1, 8, 32, 256}, chunk sizes {1, 4, 256} — logits **and** KV bytes
+  identical; exact modes take the step path until chunked kernels bit-match, §3.3),
+- weight provenance under canonical BF16 mode (§2.6): native BF16 GGUF ≡ Q4_0+sidecar, bit for bit,
 - draft/verify lane (plain, n-gram spec, external-draft chain, tree/MTP verify),
 - OS thread count (1 vs 12 verified),
 - stream scheduling (`beside` overlap on/off, CUDA graphs on/off),
@@ -115,6 +119,36 @@ Miss weights: `moe_route` zeroes the *device* `wh` entries of CPU picks
 **mailbox weights array** (word `32 + k·gridDim.y + tk·k + j` — request-packed, *not*
 capacity-strided). Reading device `wh` for a miss silently drops its contribution.
 
+### 2.6 Canonical BF16 mode: fidelity to the pinned BF16 reference
+
+Opt-in via `STRATA_CANONICAL_BF16=1`. Semantics: a native BF16 GGUF runs through **the identical
+canonical numerics** as the Q4_0+sidecar form — same §2.2 activation rounding, same §2.3 32-lane
+tree, same §2.4 `exp_rn` silu, same §2.5 combine — differing only in weight provenance (§2.1:
+native BF16 bits widened exactly, `bf16_bits_to_f32`). This defines the pinned BF16 reference
+("RS-BF16-canonical") against which KLSB fidelity is claimed: **zero KLD vs RS-BF16-canonical is
+proven** (§6/§7), because reconstructed weights are bit-equal to the BF16 originals and every
+operation thereafter is the same op sequence.
+
+- CPU reference: `klsb::exact_dot_row_bf16_canonical{,_bits}` + `bf16_canonical_matvec`
+  (`weights::Tensor::matvec_canonical_bf16`), wired through `Model::mv_cached`/`mm` (dense) and
+  `cpu_moe::expert_outputs_bf16_canonical` (routed experts, incl. both scratch dispatches).
+- GPU (CUDA/HIP): native BF16 dense tensors are marked `klsb_decoded` at upload — their bytes
+  are exactly the decoded layout the tree kernels read — so dense GEMV/GEMM take the canonical
+  `klsb_bf16*` kernels; routed BF16 experts take `klsb_bf16_moe_gemv`/`moe_down_combine_klsb_mode`
+  BF16 form (per-lane tree + in-kernel activation rounding); CPU-missed experts take the
+  canonical CPU path; host-share is disabled in this mode (its GEMV is not tree-ordered).
+- Fail-closed edges: BF16 tensors with `cols % 32 != 0` cannot enter the tree (loud warning at
+  GPU upload; CPU paths skip canonical dispatch); any loaded LoRA disables the canonical expert
+  path (LoRA deltas are outside the canonical semantics). `scale` handling is unchanged: a
+  separate rounded multiply after the tree, as in §2.3.
+- Precedence: a sidecar slice always wins (`klsb_slice` checked first); canonical BF16 applies
+  only to tensors with no sidecar entry.
+- Scope: this is fidelity between RS's own two provenances through one numerics. It is **not**
+  a claim of bitwise equality with llama.cpp's BF16 build — that build is a different member of
+  the BF16 family (its `expf` differs from §2.4 `exp_rn` by ≤31 ulp in the tails, and its GEMM
+  reduction orders differ), so token sequences can differ at near-ties. The pinned reference is
+  RS-BF16-canonical, named here so the zero-KLD claim has a definite target.
+
 ## 3. Architecture by path
 
 ### 3.1 Decode (nt=1) and verify (nt>1)
@@ -158,6 +192,13 @@ by request size inside capacity-sized regions. The kernel's weights offset uses 
   ≤ TMAX through the decode machinery) — same kernels, same guarantee.
 - Prefill split (`STRATA_KLSB_PREFILL_CPU_FRAC`, adaptive balancer) only chooses *who* computes an
   expert; §2 makes the choice invisible.
+- **Chunking bypass (Pass 54–57)**: `prefill_with` takes the step path unconditionally for
+  sidecar models and canonical-BF16 mode, because chunked kernels (`attn_prefill_m_at` online
+  softmax, `gemm_dense` accumulation, fused residual adds) reimplement stages with different
+  fusion/accumulation than the step tree and do not yet bit-match it. `short=1 ≡ short=8 ≡
+  chunk=1` on logits **and** KV bytes is pinned by
+  `chunked_prefill_decode_matches_step_prefill`; remove the bypass only when that test passes
+  without it.
 
 ### 3.4 Speculation
 
@@ -172,7 +213,9 @@ is why spec lanes appear in the §7 matrix with identical hashes.
   BF16 reconstructions, but the tensor-core GEMV reduction order differs from §2.3, so outputs
   depended on fit. Raw compressed slots are unconditional (`decoded_requested = false` in
   `ExpertCache::new_in`). The *dense* decoded path (`klsb_decode_dense` for dense tensors) is a
-  different, tree-ordered kernel and remains (proven bitwise in the backend test).
+  different, tree-ordered kernel and remains (proven bitwise in the backend test). (Canonical
+  BF16 mode §2.6 marks *native* BF16 tensors decoded — bytes unchanged, tree kernels; that is
+  not this removed path, which decoded sidecar tensors into slots served by tensor-core GEMV.)
 - **Fused BF16 down+combine** (`klsb_bf16_down_combine` dispatch): removed from
   `moe_down_combine_klsb_mode`; its internal accumulation differed from §2.5 by ulps (caught by the
   equivalence test). A canonical raw-KLSB fused kernel (`klsb_moe_down_combine`, routed-order rn
@@ -212,6 +255,11 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
 | `klsb::tests::v4_compact_pool_roundtrip_and_gpu_host_helpers` | v4 compact pool encode/decode round-trip + upload helpers (cols=256) |
 | `klsb::experts::tests::packed_dot_preserves_reference_order` | packed-tier dot ≡ scalar reference order |
 | `gpu_model::prefill::tests::klsb_moe_gpu_prefill_uses_exact_grouped_path` | end-to-end synthetic prefill takes the exact grouped path; fully-resident vs zero-slot logits bit-identical |
+| `klsb::tests::bf16_canonical_dot_matches_exact_dot_row_bits` | canonical BF16 source adapter (bits + bytes + matvec) ≡ scalar reference bit-for-bit, incl. BF16 edge bits; AVX2 agreement on finite rows |
+| `model::tests::bf16_canonical_matches_klsb_logits_every_position` | CPU whole-model: BF16-canonical vs Q4+KLSB fixture pair — identical greedy tokens, logits at **every** position, and KV state bits (§2.6) |
+| `gpu_model::prefill::tests::bf16_canonical_gpu_matches_klsb_logits_and_kv` | GPU whole-model: same fixture pair through `GpuModel` — identical logits every position, tokens, and KV bytes (§2.6) |
+| `klsb::tests::real_bf16_canonical_matches_klsb_weights_and_dots` *(ignored)* | real files: KLSB-reconstructed bits ≡ native BF16 bits (2,566,656 sampled elems, all entries) + canonical BF16 dots ≡ KLSB dots (228 sampled) |
+| `gpu_model::prefill::tests::chunked_prefill_decode_matches_step_prefill` | `short=1 ≡ short=8`, chunk ∈ {1,4}, single-chunk: logits **and KV bytes** bit-identical to step prefill (gate for removing the §3.3 bypass) |
 | `expert_cache::tests::pool_slot_counts_distribute_leftover_by_remainder` | allocator top-up arithmetic |
 | `cpu_moe` scratch tests (27) | fused scratch ≡ `experts`/`experts_multi` bitwise |
 
@@ -229,6 +277,14 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
 | 64 | fitted {0 (EXPERT_MB=0, TIER=0, FRAC=1), 200 (1200), 720 (3840), 920 (derived)} × FRAC {0, 0.5, 1} × threads {1, 12} | `D0277056` |
 | 256 | fitted {0, 200, 920} | `EE327518` |
 | 128 | ngram-spec fitted 720; chain 300+200; chain 303+226 (post-allocator); plain fitted 920 `STRATA_NO_BESIDE=1` | `186694B9` |
+| fixture | `short` {1, 8} × chunk {1, 4} × single-chunk vs step: logits + KV bytes identical (test above) | — |
+| fixture | fidelity (§2.6): BF16-canonical ≡ KLSB logits every position + tokens + KV, CPU and GPU (tests above) | — |
+| real files | fidelity (§2.6): weight bits + sampled dots bitwise on production files (ignored test above) | — |
+
+Multi-prompt breadth (late near-tie flips a single prompt cannot catch) is locked in
+`H_REF_MANIFEST.md`: prose/code/math at n=64/128 with h16 anchors, n=512 procedure defined there
+(anchors pending a calm-window capture run). BOUNCE_RUNTIME_DESIGN §3.3's "256+ tokens across
+multiple prompts for every phase" bar is tracked by that manifest, not by this table.
 
 Reproduce one cell:
 `STRATA_EXPERT_MB=1200 STRATA_FREEZE_ADAPT=1 rustingstrata generate --model … --klsb … --prompt "The capital of France is" -n 64 --temp 0 --gpu --klsb-cache-mb 0 --threads 12 --ctx 2048 --vram-margin 1024 --no-spec --tok-ids out.json`
@@ -264,12 +320,18 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
 - **Draft models**: proposal-only (§3.4); their internal numerics are unconstrained.
 - **`exp_rn` accuracy**: semantics are *defined* by `exp_rn` (§2.4); it differs from libm `expf`
   by ≤31 ulp in the far tails. This is a deliberate, documented semantics choice, not drift.
+- **Fidelity scope (§2.6)**: the zero-KLD claim is against the pinned RS-BF16-canonical
+  reference (same numerics, BF16 provenance), proven by the §6 fidelity tests. There is no
+  single "the BF16 output": llama.cpp's BF16 build (libm `expf`, its own GEMM orders) is a
+  different family member, and bitwise equality with it is neither claimed nor achievable
+  without bit-matching its libm/GEMM stack. Within RS, BF16-canonical ≡ KLSB exactly.
 
 ## Appendix: key symbols
 
 | concern | CPU | GPU (kernels.cu) |
 |---|---|---|
 | dot tree | `klsb::exact_tree`, `exact_dot_row{,_scalar,_avx2}` | `klsb_reduce_tree`, `klsb_dot_blocks{,_ext}` |
+| canonical BF16 (§2.6) | `klsb::exact_dot_row_bf16_canonical{,_bits}`, `bf16_canonical_matvec`; `cpu_moe::expert_outputs_bf16_canonical` | `klsb_bf16{,_pair,_moe_gemv,_moe_gemv_multi}` (decoded marking at upload) |
 | v4 reconstruction | `walk_v4_block_bits`, `decode_compact_pool`, `exact_dot_row_sidecar_v4_avx2` | `klsb_w_lane_ext`, `klsb_v4_prepare`, `klsb_v4_pool_word`, `klsb_v4_group_lane` |
 | silu/sigmoid | `ops::exp_rn`, `ops::silu`, `ops::sigmoid` | `exp_rn`, `silu`, `sigmoid` |
 | combine | `cpu_moe` routed accumulation; worker partials (Vulkan) | `moe_combine`, `moe_combine_seq` |

@@ -1375,6 +1375,16 @@ impl<'a> GpuModel<'a> {
         let upload_weight = |t: &crate::weights::Tensor| -> anyhow::Result<GpuTensor> {
             let mut gt = arena.upload(&*gpu, t)?;
             if let Some(ks) = m.klsb_slice(t) { gpu.attach_klsb(&mut gt, &ks)?; }
+            // Canonical BF16 mode (§2.6): a native BF16 tensor's bytes are exactly the decoded
+            // BF16 layout the exact tree kernels read, so mark it decoded and every dense GEMV/
+            // GEMM over it runs the canonical 32-lane tree with in-kernel BF16 activation rounding.
+            if crate::model::canonical_bf16_asked() && gpu.supports_klsb() && t.ty == GgmlType::BF16 && t.cols % 32 == 0 {
+                gt.klsb_decoded = true;
+            } else if crate::model::canonical_bf16_asked() && t.ty == GgmlType::BF16 && t.cols % 32 != 0 {
+                // Fail loud, not silent: this tensor stays on the non-canonical kernels (§2.6).
+                static WARN_UNALIGNED: std::sync::Once = std::sync::Once::new();
+                WARN_UNALIGNED.call_once(|| crate::say!("warning: STRATA_CANONICAL_BF16 set but a BF16 tensor has cols not a multiple of 32; it runs non-canonical kernels"));
+            }
             Ok(gt)
         };
         let up = |name: &str| -> anyhow::Result<GpuTensor> { upload_weight(&m.w.get(name)?) };
@@ -7218,6 +7228,14 @@ impl<'a> GpuModel<'a> {
                     let [(rg, ig, _), (ru, iu, _), (rd, id_idx, _)] = cache.side_addrs(lx);
                     let (kl_g, kl_u, kl_d) = (mg.klsb_source(), mu.klsb_source(), md.klsb_source());
                     let (dec_g, dec_u, dec_d) = (mg.decoded_bf16(), mu.decoded_bf16(), md.decoded_bf16());
+                    // Canonical BF16 mode (§2.6): native BF16 expert slots run the exact tree
+                    // kernels over their BF16 bytes, bit-identical to the KLSB sidecar path.
+                    let canon_bf16 = crate::model::canonical_bf16_asked() && g.supports_klsb();
+                    let (can_g, can_u, can_d) = (
+                        canon_bf16 && mg.ty == GgmlType::BF16 && mg.cols % 32 == 0,
+                        canon_bf16 && mu.ty == GgmlType::BF16 && mu.cols % 32 == 0,
+                        canon_bf16 && md.ty == GgmlType::BF16 && md.cols % 32 == 0,
+                    );
                     let slots = self.slots.addr();
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();
@@ -7239,7 +7257,7 @@ impl<'a> GpuModel<'a> {
                     let hx = if rot.is_some() { p("hr") } else { p("h") };
                     let swd = || match rot {
                         Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), c.n_ff_exp, r.block, kt).map(|_| 0),
-                        None => if kl_d {
+                        None => if kl_d || can_d {
                             g.swiglu(p("ge"), p("ue"), kt * c.n_ff_exp).map(|_| 0)
                         } else {
                             sw(md.ty, "ge", "ue", c.n_ff_exp, kt, "ffq")
@@ -7257,7 +7275,7 @@ impl<'a> GpuModel<'a> {
                     // take the exact host path only when their sidecar streams were staged (`HostLayer::klsb`); a
                     // layer without staged sidecar leaves every miss on the CPU exact worker (hs = None, hid/hmin 0).
                     let klsb_layer = kl_g || kl_u || kl_d;
-                    let hs = self.host_exp.as_ref().filter(|_| !fast && !resume && rot.is_none())
+                        let hs = self.host_exp.as_ref().filter(|_| !fast && !resume && rot.is_none() && !canon_bf16)
                         .and_then(|h| h.layers.get(il).copied().flatten()
                             .filter(|l| if klsb_layer { l.klsb.is_some() } else { l.klsb.is_none() })
                             .map(|l| (h.hid.addr(), h.hmin, l)));
@@ -7307,16 +7325,16 @@ impl<'a> GpuModel<'a> {
                     let exact_sw2 = !sh_gemm && rot.is_none() && (kl_d || md.ty.float_x())
                         && shared.as_ref().is_some_and(|s| s.down.has_klsb() || s.down.ty.float_x());
                     g.batch(&mut || {
-                        if kl_g || kl_u {
-                            if dec_g && dec_u && (mg.rows, mg.cols) == (mu.rows, mu.cols)
+                        if kl_g || kl_u || can_g || can_u {
+                            if (dec_g || can_g) && (dec_u || can_u) && (mg.rows, mg.cols) == (mu.rows, mu.cols)
                                 && mg.scale.to_bits() == mu.scale.to_bits()
                             {
                                 let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
                                 g.moe_gemv_klsb(GgmlType::BF16, mg.rows, mg.cols, wg, sg, pair.0 as u64, pair.1 as u64,
                                     slots, kt, hx, ne, k, p("ge"), mg.scale)?;
                             } else {
-                                if kl_g {
-                                    if dec_g {
+                                if kl_g || can_g {
+                                    if dec_g || can_g {
                                         g.moe_gemv_klsb(GgmlType::BF16, mg.rows, mg.cols, wg, sg, 0, 0, slots, kt, hx, ne, k, p("ge"), mg.scale)?;
                                     } else {
                                         g.moe_gemv_klsb_mode(mg.ty, mg.rows, mg.cols, wg, sg, rg, ig, slots, kt, hx, ne, k, p("ge"), mg.scale, mg.klsb_kernel_flags())?;
@@ -7324,8 +7342,8 @@ impl<'a> GpuModel<'a> {
                                 } else {
                                     g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;
                                 }
-                                if kl_u {
-                                    if dec_u {
+                                if kl_u || can_u {
+                                    if dec_u || can_u {
                                         g.moe_gemv_klsb(GgmlType::BF16, mu.rows, mu.cols, wu, su, 0, 0, slots, kt, hx, ne, k, p("ue"), mu.scale)?;
                                     } else {
                                         g.moe_gemv_klsb_mode(mu.ty, mu.rows, mu.cols, wu, su, ru, iu, slots, kt, hx, ne, k, p("ue"), mu.scale, mu.klsb_kernel_flags())?;
@@ -7393,16 +7411,16 @@ impl<'a> GpuModel<'a> {
                     // Hyper-connections: the FFN output collects in "mo" (zero) and goes to the streams from there.
                     let fx = if l.hc.is_some() { p("mo") } else { x };
                     let dense_pf_here = self.dense_pf.is_some() && mb != 0 && nt <= 4;
-                    if kl_d {
+                    if kl_d || can_d {
                         if !dense_pf_here && hs.is_none() {
                             // Exact KLSB down + weighted combine in one launch (decoded BF16 fused kernel; the sidecar
                             // fallback runs the same two exact launches with bit-identical results).
-                            let (rec, idx) = if dec_d { (0, 0) } else { (rd, id_idx) };
-                            let mode = if dec_d { 0 } else { md.klsb_kernel_flags() };
-                            g.moe_down_combine_klsb_mode(if dec_d { GgmlType::BF16 } else { md.ty }, md.rows, md.cols, wd, sd, rec, idx, slots, k,
+                            let (rec, idx) = if dec_d || can_d { (0, 0) } else { (rd, id_idx) };
+                            let mode = if dec_d || can_d { 0 } else { md.klsb_kernel_flags() };
+                            g.moe_down_combine_klsb_mode(if dec_d || can_d { GgmlType::BF16 } else { md.ty }, md.rows, md.cols, wd, sd, rec, idx, slots, k,
                                 p("ge"), fx, p("ye"), md.scale, p("wh"), sh, sg, mb, w.layout.y, w.layout.ntok, step, nt, mode)?;
                         } else {
-                            if dec_d {
+                            if dec_d || can_d {
                                 g.moe_gemv_klsb(GgmlType::BF16, md.rows, md.cols, wd, sd, 0, 0, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale)?;
                             } else {
                                 g.moe_gemv_klsb_mode(md.ty, md.rows, md.cols, wd, sd, rd, id_idx, slots, kt, p("ge"), md.cols, 1, p("ye"), md.scale, md.klsb_kernel_flags())?;
