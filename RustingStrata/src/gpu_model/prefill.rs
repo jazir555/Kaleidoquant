@@ -2748,6 +2748,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Regression (Pass 54): chunked prefill (`prompt.len() >= short`) must leave KV
+    /// state that decode steps read identically to step prefill (`short > len`).
+    /// On the real model the chunked path produced a correct first token but wrong
+    /// tokens from the second on — compute was right, KV placement was not.
+    #[test]
+    fn chunked_prefill_decode_matches_step_prefill() {
+        let dir = std::env::temp_dir().join(format!("strata_chunked_prefill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "chunked");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let prompt: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6];
+        let prompt4: Vec<u32> = vec![1, 2, 3, 4];
+        // Both paths are contractually bit-exact vs the CPU reference, hence vs each
+        // other: strict bit equality on every decode-step logit.
+        let run = |short: usize, expert_mb_zero: bool, prompt: &[u32], chunk: usize| -> Option<Vec<Vec<f32>>> {
+            let had = std::env::var_os("STRATA_EXPERT_MB");
+            if expert_mb_zero {
+                // SAFETY: this test runs alone via --test-threads=1 in CI runs that set it; env restored below.
+                unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
+            }
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            let mut gm = GpuModel::load(&m, gpu, 32, chunk, 0, 0).ok()?;
+            match had {
+                Some(v) => unsafe { std::env::set_var("STRATA_EXPERT_MB", v) },
+                None => unsafe { std::env::remove_var("STRATA_EXPERT_MB") },
+            }
+            gm.short = short;
+            let mut outs = vec![gm.prefill(&prompt).ok()?];
+            let mut t = crate::ops::argmax(&outs[0]) as u32;
+            for _ in 0..4 {
+                let l = gm.step(t).ok()?;
+                t = crate::ops::argmax(&l) as u32;
+                outs.push(l);
+            }
+            Some(outs)
+        };
+        let (Some(step_outs), Some(chunk_outs), Some(miss_outs), Some(step4_outs), Some(single_outs), Some(chunk1_outs)) = (
+            run(100, false, &prompt, 4), run(8, false, &prompt, 4), run(8, true, &prompt, 4),
+            run(100, false, &prompt4, 4), run(1, false, &prompt4, 4), run(1, false, &prompt4, 1),
+        ) else {
+            crate::say!("skipping chunked-vs-step prefill test: no CUDA device");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        for (label, outs) in [("chunk1", &chunk1_outs), ("single-chunk", &single_outs)] {
+            assert_eq!(step4_outs.len(), outs.len(), "{label}: step count");
+            for (s, (a, b)) in step4_outs.iter().zip(outs).enumerate() {
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} decode step {s} logits[{i}]: step={x} {label}={y}");
+                }
+            }
+        }
+        for (label, outs) in [("chunked", &chunk_outs), ("chunked-miss-split", &miss_outs)] {
+            assert_eq!(step_outs.len(), outs.len(), "{label}: step count");
+            for (s, (a, b)) in step_outs.iter().zip(outs).enumerate() {
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} decode step {s} logits[{i}]: step={x} {label}={y}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn prefill_packs_cpu_rows_after_gpu_rows_without_reordering_each_group() {
         let off = [0, 3, 5, 5, 6, 10];

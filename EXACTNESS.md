@@ -1,0 +1,277 @@
+# Bit and Token Exactness
+
+Status: **canonical since Pass 14 (2026-12-21)**. This document is the contract. Any change that
+would alter a generated token for any supported configuration must either preserve every guarantee
+below or explicitly amend this document in the same change, with the hash matrix (§7) re-run.
+
+---
+
+## 1. The guarantee
+
+For KLSB-exact models (`Q4_0` GGUF + `engram.v4.klsb` sidecar) executed by the GPU model on the
+**CUDA** backend (and, by shared kernel source, **HIP** — see §9), the generated token sequence is
+**bitwise independent** of:
+
+- expert pool fit (`fitted` resident count — any value, including 0),
+- prefill backend split (CPU fraction 0, 0.5, 1, adaptive),
+- draft/verify lane (plain, n-gram spec, external-draft chain, tree/MTP verify),
+- OS thread count (1 vs 12 verified),
+- stream scheduling (`beside` overlap on/off, CUDA graphs on/off),
+- allocator version (pool slot distribution changes do not move tokens).
+
+Equivalently: one prompt + one sampling configuration ⇒ one token sequence, on every run, at every
+fit. Fit-dependent output hashes — the norm before Pass 14 — are a bug by definition now.
+
+Sampling itself (temperature, top-k, …) is outside this document; greedy (`--temp 0`) is the
+reference configuration used for the anchors in §7.
+
+## 2. Canonical semantics (the reference definition)
+
+"Exact" is defined by the following fixed semantics. Every execution path (CPU bypass, packed
+tier, GPU decode, grouped prefill, verify) must reproduce them bit-for-bit. Where a choice existed
+(libm `expf` vs a custom exp, FMA vs separate mul/add, summation grouping), the choice below **is**
+the definition — later code must match it, not the other way around.
+
+### 2.1 Weights: exact BF16 reconstruction
+
+Every weight used anywhere is the exact BF16 value reconstructed from Q4_0 + sidecar:
+
+- Anchor per element: `bf16_ceil_bits(((qn − 8) − 0.5) · d)` where `qn` is the Q4_0 nibble and
+  `d` the f16 group scale widened to f32. `bf16_ceil_bits` rounds the magnitude up to the next
+  BF16 grid point for positive values, truncates for negative (identical formula in
+  `klsb.rs::bf16_ceil_bits` and `kernels.cu::klsb_bf16_ceil_bits`).
+- Non-escape elements: `bits = anchor + sign-extended(delta)` with
+  `mask = anchor ≫ 15 ? −1 : 0`, `bits = anchor + ((delta ^ mask) − mask)`.
+- Escape elements: pool word from the v4 record — non-compact: u16 at `288 + 2·rank` (bitmap mode);
+  compact: `(sign ≪ 15) | ((base_hi7 + width-bit delta) ≪ 8) | low`, sign bits and hi deltas packed
+  LSB-first (see `decode_compact_pool` in `klsb.rs` and `klsb_v4_pool_word` in `kernels.cu` —
+  verified identical layouts).
+- Rank of an escape is its order among escapes in the 256-element block (bitmap mode: 32 bitmap
+  bytes; q0 mode: qn==8 nibbles plus the sparse exception table).
+
+Implementations that must agree: CPU scalar walk (`walk_v4_block_bits`), CPU AVX2 fused dot
+(`exact_dot_row_sidecar_v4_avx2`), packed tier, GPU `klsb_w_lane_ext`/`klsb_v4_prepare`/
+`klsb_v4_group_lane` (all kernels), HIP (same `kernels.cu` source).
+
+### 2.2 Activations into expert dots: BF16 rounding
+
+Every expert dot consumes activations rounded to BF16 (round-to-nearest-even,
+`bf16_round_f32_bits` on CPU; `klsb_round_f32_to_bf16` in kernels — same algorithm, including the
+NaN canonicalization). Post-SwiGLU activations are likewise rounded before the down dot on every
+path (CPU: `bf16_round_into`; GPU kernels round internally per element).
+
+### 2.3 Dot reduction: the 32-lane tree, no FMA
+
+All expert dots accumulate identically:
+
+1. 32 partial accumulators; accumulator `p` sums, in ascending group order, the products at
+   columns `p, p+32, p+64, …` (per-lane sequential accumulation).
+2. Final pairing (`klsb.rs::exact_tree`, mirrored by `kernels.cu::klsb_reduce_tree`):
+   `c[k] = (acc[k] + acc[16+k]) + (acc[8+k] + acc[24+k])` for `k < 8`, then
+   `(c[0] + c[4])`-style folds ending in `(g0 + g2) + (g1 + g3)`.
+3. Every multiply and add is a separately rounded IEEE operation. **No FMA contraction anywhere**
+   in dot, silu, or combine paths: Rust uses plain ops (never `mul_add`), CUDA/HIP use
+   `__fmul_rn`/`__fadd_rn`/`__dmul_rn`/`__dsub_rn` intrinsics explicitly. A torch-style
+   `y += w * x` in CUDA source would be a contract violation even if it looks identical.
+
+Scale application: `exact_dot · scale` as a separate rounded multiply after the tree.
+
+### 2.4 Silu/sigmoid: mirrored deterministic exp
+
+`ops::silu(x) = x / (1 + exp_rn(−x))`, `ops::sigmoid(x) = 1 / (1 + exp_rn(−x))`, where `exp_rn`
+(identical algorithm in `ops.rs` and `kernels.cu`) is:
+
+- `x > 88 → +inf`; `x < −87 → 0` (outside these, `silu` is exactly `x` resp. `0` in f32 anyway);
+- `kf = round_ties_even(x · log2e)` in f32 (Rust `round_ties_even`, CUDA `rintf`);
+- residual `r = (f32)((f64)x − (f64)kf · ln2)` (IEEE f64 ops, identical on both sides);
+- degree-8 Horner polynomial in f32 with rn ops: coefficients `1/8!, …, 1/2!, 1, 1`;
+- result scaled by bit-constructed `2^kf`.
+
+Accuracy vs libm `expf` is ~2 ulp typical (≤31 ulp worst measured at |x|≈33 tails, relative
+≈1e-6) — irrelevant to the contract: **CPU and GPU silu are bit-identical by construction**, which
+is what exactness requires. (Pre-fix, CUDA `expf` vs libm `expf` disagreed on 12.2% of inputs —
+the original token-21 divergence. The sweep test in §6 guards this permanently.)
+
+### 2.5 Combine: one routed-order summation
+
+Every MoE output, on every path, is formed as:
+
+```
+y = 0
+for j in 0..k:  y = rn(y + rn(w[j] · out[j]))        // routed order, every pick
+if shared:      y = rn(y + rn(sigmoid(sg) · sh))    // shared term last
+x = rn(x + y)
+```
+
+- Decode/verify (`moe_combine`, kernels.cu): residents and host-share picks read `out[j]` from the
+  `ye` buffer; CPU picks (slot `−1`) read their per-expert **output row from the mailbox** in routed
+  order. There is no device-local partial sum.
+- Prefill (`moe_combine_seq`): same order over the expert-sorted `ye` via the inverse permutation.
+- CPU reference (`cpu_moe.rs`): `combined` accumulates `w * oo` sequentially in routed order with
+  plain (non-contracted) ops — the same sequence.
+
+Miss weights: `moe_route` zeroes the *device* `wh` entries of CPU picks
+(`wh[o] = s >= 0 || lane == host ? w : 0`). The combine therefore reads miss weights from the
+**mailbox weights array** (word `32 + k·gridDim.y + tk·k + j` — request-packed, *not*
+capacity-strided). Reading device `wh` for a miss silently drops its contribution.
+
+## 3. Architecture by path
+
+### 3.1 Decode (nt=1) and verify (nt>1)
+
+- Router (`moe_route`): computes ids/weights/slots on GPU, writes device buffers (`ids`, `wts`,
+  `slots`, `wh`) and the mailbox copy (ids at word 32, weights at `32+kt`, slots at `32+2kt`,
+  `kt = k·T` for this request), then the activation rows at `h`, fence, request flag.
+- Slot encoding: `≥ 0` pool-resident (GPU), `−1` CPU worker, `−2` host-share (GPU reads host
+  memory in place, writes `ye`).
+- Gate/up/down GEMVs: `klsb_moe_gemv` (decode) / grouped (verify/prefill) — §2.1–2.3.
+- CPU worker: computes each kept miss with `cpu_moe::expert_rows` and writes **per-miss output
+  rows** into the mailbox rows region (routed order; zero rows for tail-dropped picks), then the
+  sealed partial (Vulkan compat), fence, DONE flag (word 16).
+- `moe_combine`: spins on DONE (only if any slot is `−1`), fences, then §2.5.
+
+### 3.2 Mailbox layout (`cpu_worker::Mailbox`, word units)
+
+| region | offset | contents |
+|---|---|---|
+| flags | 0,1,2,8,16 | REQ, NTOK, SKIP, VERDICT, DONE |
+| ids | 32 | `ntok·k` expert ids (request-packed `kt = k·nt`) |
+| weights | `32 + ntok·k` | router weights (same packing) |
+| slots | `32 + 2·ntok·k` | slot per pick |
+| `h` | `(32 + 3·ntok·k).align16` | normed activations, `ntok·n` |
+| `y` (rows) | `h + ntok·n` | miss output rows, `ntok·k·n`, token-major |
+| `p` (partials) | `y + ntok·k·n` | per-token miss sums, `ntok·n` (**Vulkan only**) |
+
+`ntok` is the mailbox *capacity* (TMAX or tree-row capacity); ids/weights/slots arrays are packed
+by request size inside capacity-sized regions. The kernel's weights offset uses the request size
+(`gridDim.y`), its rows offset uses per-token stride `k·n` — do not confuse the two.
+
+### 3.3 Prefill
+
+- Chunked grouped GEMM (`klsb_gemm_grouped_mode`): staged experts (traffic through the staging
+  buffer) and pool-resident experts (tiles address pool slots directly) run the same kernel with
+  the same tile format `[q4, rec, idx, m0 | cnt<<32]`; gate act=0, up act=1 (fused silu),
+  down act=0 over the `ge` rows.
+- CPU-assigned missed experts run `expert_rows` on the host (rayon scope beside the GPU steps);
+  their rows land in the same `ye` slots the GPU groups write.
+- `moe_combine_seq` (§2.5) finishes the layer. Short/HC prompts take `step_all` (verify batches of
+  ≤ TMAX through the decode machinery) — same kernels, same guarantee.
+- Prefill split (`STRATA_KLSB_PREFILL_CPU_FRAC`, adaptive balancer) only chooses *who* computes an
+  expert; §2 makes the choice invisible.
+
+### 3.4 Speculation
+
+Drafts (n-gram, MTP, external draft, tree) are **proposal-only**: `verify_greedy`'s argmax chain
+is the sole arbiter of accepted tokens. Draft numerics (including draft-side pool fits) cannot
+change accepted tokens. Verify forwards run the same canonical kernels (§3.1 with `nt > 1`), which
+is why spec lanes appear in the §7 matrix with identical hashes.
+
+## 4. Disabled paths (and why)
+
+- **Decoded BF16 expert slots** (`STRATA_KLSB_EXPERT_BF16`): removed. Slot contents were exact
+  BF16 reconstructions, but the tensor-core GEMV reduction order differs from §2.3, so outputs
+  depended on fit. Raw compressed slots are unconditional (`decoded_requested = false` in
+  `ExpertCache::new_in`). The *dense* decoded path (`klsb_decode_dense` for dense tensors) is a
+  different, tree-ordered kernel and remains (proven bitwise in the backend test).
+- **Fused BF16 down+combine** (`klsb_bf16_down_combine` dispatch): removed from
+  `moe_down_combine_klsb_mode`; its internal accumulation differed from §2.5 by ulps (caught by the
+  equivalence test). A canonical raw-KLSB fused kernel (`klsb_moe_down_combine`, routed-order rn
+  accumulation, mailbox-spin identical to `moe_combine`) exists as an **opt-in** (`STRATA_FUSED_DOWN_COMBINE=1`,
+  default off — measured slower on the worker-bound decode path, not a correctness gate) and is pinned
+  bit-identical to the two-launch pair by `klsb_moe_down_combine_matches_two_launch_reference`. The
+  two-launch path remains the default.
+- **Partial-sum hybrid combine**: removed (§2.5). The worker's partials region remains only as a
+  Vulkan compatibility surface.
+
+## 5. Allocator note
+
+Pool sizing (`pool_slot_counts`) distributes leftover slots by largest fractional remainder, so a
+pinned budget is no longer stranded by per-pool flooring (e.g. chain target 200 → 226 slots at the
+same 1200 MB). Fit changes are output-invisible by §1 — the allocator is free to change under the
+contract, and the matrix in §7 includes a before/after allocator pair proving it.
+
+## 6. Test inventory (what proves what)
+
+Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GPU suites
+(`-- --test-threads=1`); parallel runs of tiny-CUDA tests flake on device contention (pre-existing).
+
+| test | proves |
+|---|---|
+| `cuda::tests::klsb_exact_kernels_match_cpu_reference` | `klsb_matvec` (nt=3, subview), `klsb_dequant`, `klsb_moe_gemv`, `klsb_gemv_rows`, `klsb_gemm_grouped` act0/act1/act2 — all bitwise vs CPU `exact_dot_row`, incl. cols=2048 sections |
+| `cuda::tests::swiglu_matches_cpu_silu_sweep` | GPU `swiglu` ≡ CPU `ops::silu` bitwise over 262,144 gate values in [−30, 30] (was 31,950 mismatches pre-fix) |
+| `cuda::tests::moe_combine_mailbox_rows_match_canonical` | `moe_combine` with mailbox rows + concurrent spin protocol ≡ canonical CPU sum, incl. slot `−2` handling |
+| `cuda::tests::klsb_moe_down_combine_matches_two_launch_reference` | fused `klsb_moe_down_combine` (env on) ≡ two-launch pair ≡ CPU routed-order reference, with resident + mailbox-miss + host-share picks and shared term |
+| `klsb::ent::tests::ent_roundtrip_edges_and_random`, `ent_ratio_on_weight_like_data` | PKT2 entropy codec (sign plane + magnitude-triple Huffman + escape pool) round-trips every u16 bit-exactly; ~12.3 bits/elem synthetic, 11.16 bits/elem on real tier data |
+| `cuda::tests::klsb_exact_dense_and_moe_through_gpu_backend` | backend dispatch (`gemm_dense`, `gemvq2`, `gemv_rows_n`, decoded-dense equivalence) vs CPU |
+| `cuda::tests::klsb_verify_reuse_down_combine_host_and_swiglu2_match_exact_reference` | down+combine two-launch ≡ manual reference composition; host-share kernel; swiglu2 ≡ swiglu |
+| `klsb::tests::real_v4_fused_dot_matches_scalar` *(ignored)* | production CPU AVX2 v4 fused dot ≡ scalar walk on the real sidecar (435 dots, cols 2048+512) |
+| `cuda::tests::real_v4_gpu_matvec_matches_cpu` *(ignored)* | GPU matvec_side over real V4 flags ≡ CPU (76 dots) |
+| `cuda::tests::real_v4_gpu_grouped_matches_cpu` *(ignored)* | GPU grouped (staged tiles) ≡ CPU, gate 2048 + down 512 (196 dots) |
+| `cuda::tests::real_v4_gpu_grouped_pool_matches_cpu` *(ignored)* | grouped from real pool slots ≡ CPU; pool slot contents byte-identical to staged uploads (all 3 mats) |
+| `klsb::tests::avx2_fast_paths_match_scalar_for_all_shapes` | CPU AVX2 reconstruct/dot/round ≡ scalar (v2 fixtures, cols to 2048) |
+| `klsb::tests::v4_compact_pool_roundtrip_and_gpu_host_helpers` | v4 compact pool encode/decode round-trip + upload helpers (cols=256) |
+| `klsb::experts::tests::packed_dot_preserves_reference_order` | packed-tier dot ≡ scalar reference order |
+| `gpu_model::prefill::tests::klsb_moe_gpu_prefill_uses_exact_grouped_path` | end-to-end synthetic prefill takes the exact grouped path; fully-resident vs zero-slot logits bit-identical |
+| `expert_cache::tests::pool_slot_counts_distribute_leftover_by_remainder` | allocator top-up arithmetic |
+| `cpu_moe` scratch tests (27) | fused scratch ≡ `experts`/`experts_multi` bitwise |
+
+Real-file tests are `#[ignore]`d; enable with `-- --ignored` and optionally
+`RS_REAL_GGUF`/`RS_REAL_KLSB` (defaults: `../Qwen4-35B-A3B-Q4_0.gguf`,
+`../Qwen4-35B-A3B-engram.v4.klsb` relative to the crate root; they skip cleanly when absent).
+
+## 7. Verification matrix and anchors
+
+Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
+`STRATA_FREEZE_ADAPT=1`. Hash = SHA-256 (first 8 hex) of the `--tok-ids` file.
+
+| length | configurations (all must match) | hash |
+|---|---|---|
+| 64 | fitted {0 (EXPERT_MB=0, TIER=0, FRAC=1), 200 (1200), 720 (3840), 920 (derived)} × FRAC {0, 0.5, 1} × threads {1, 12} | `D0277056` |
+| 256 | fitted {0, 200, 920} | `EE327518` |
+| 128 | ngram-spec fitted 720; chain 300+200; chain 303+226 (post-allocator); plain fitted 920 `STRATA_NO_BESIDE=1` | `186694B9` |
+
+Reproduce one cell:
+`STRATA_EXPERT_MB=1200 STRATA_FREEZE_ADAPT=1 rustingstrata generate --model … --klsb … --prompt "The capital of France is" -n 64 --temp 0 --gpu --klsb-cache-mb 0 --threads 12 --ctx 2048 --vram-margin 1024 --no-spec --tok-ids out.json`
+then hash `out.json`. (VRAM margin may need lowering under desktop pressure; the hash must not move.)
+
+## 8. Change discipline
+
+Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, `ops.rs`,
+`expert_cache.rs`, `backend.rs` combine/down-combine signatures, or the mailbox layout:
+
+1. Run the §6 suites (single-threaded for GPU tests).
+2. Re-run the §7 matrix (at minimum: fitted {0, 1200 MB, derived} × {plain, one spec lane}).
+3. Never introduce FMA contraction (search your diff for `+= a * b` in kernel or CPU reference
+   code — use `__fmul_rn`/`__fadd_rn` in kernels, plain separate ops in Rust).
+4. Never reintroduce device-partial sums or weight reads from device `wh` for CPU picks.
+5. If a hash anchor moves, the change is a semantics change: update this document's anchors and
+   say so explicitly — do not silently re-baseline.
+
+## 9. Scope limits and residuals
+
+- **Vulkan**: combine shaders (`moe_combine.comp`, `moe_down_combine.comp`,
+  `moe_combine_seq.comp`) are unchanged — FMA + partial-sum semantics, and the backend's lossy
+  GEMM paths were never bitwise. The worker still writes the partials region so Vulkan remains
+  *functional*, but Vulkan output is **not** covered by this guarantee. (SPIR-V cannot be
+  regenerated on the dev box: no glslc/Vulkan SDK; `spirv_is_fresh` is unaffected since shaders
+  are untouched.)
+- **HIP**: shares `kernels.cu`, so the canonical kernels apply by construction; no ROCm device is
+  available here to validate at runtime.
+- **Pure-CPU whole-model path** (`cpu_model`/model.rs CPU-only inference): shares `cpu_moe`
+  expert math and `ops::silu`, but its dense/attention CPU kernels are outside the §7 matrix.
+- **`--tail-skip`**: explicitly lossy opt-in (dropped CPU picks contribute zero rows by design).
+  With it enabled, §1 does not apply. Default off.
+- **Draft models**: proposal-only (§3.4); their internal numerics are unconstrained.
+- **`exp_rn` accuracy**: semantics are *defined* by `exp_rn` (§2.4); it differs from libm `expf`
+  by ≤31 ulp in the far tails. This is a deliberate, documented semantics choice, not drift.
+
+## Appendix: key symbols
+
+| concern | CPU | GPU (kernels.cu) |
+|---|---|---|
+| dot tree | `klsb::exact_tree`, `exact_dot_row{,_scalar,_avx2}` | `klsb_reduce_tree`, `klsb_dot_blocks{,_ext}` |
+| v4 reconstruction | `walk_v4_block_bits`, `decode_compact_pool`, `exact_dot_row_sidecar_v4_avx2` | `klsb_w_lane_ext`, `klsb_v4_prepare`, `klsb_v4_pool_word`, `klsb_v4_group_lane` |
+| silu/sigmoid | `ops::exp_rn`, `ops::silu`, `ops::sigmoid` | `exp_rn`, `silu`, `sigmoid` |
+| combine | `cpu_moe` routed accumulation; worker partials (Vulkan) | `moe_combine`, `moe_combine_seq` |
+| mailbox | `cpu_worker::Mailbox` (`IDS=32`, `DONE=16`) | `moe_route` mailbox writes; `moe_combine` spin |
+| slots | `decoded_requested = false` (`ExpertCache::new_in`) | — |
