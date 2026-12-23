@@ -2243,6 +2243,12 @@ impl<'a> GpuModel<'a> {
         }
         let mtp = mtp_head;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        // Bounded mode (Pass 63): adapt at most every 16 tokens unless the operator
+        // set STRATA_ADAPT_EVERY — each adapt faults whole staged slots (the swap
+        // byte budget in expert_cache::swap bounds the burst itself).
+        let adapt_every = if std::env::var_os("STRATA_ADAPT_EVERY").is_none()
+            && crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes())
+        { adapt_every.max(16) } else { adapt_every };
         // Prompts below this many tokens go through `step` instead of batched prefill. 8 (was 32): the batched
         // path amortizes routed-expert weight reads over the whole prompt, which matters most exactly on the
         // 8..32-token prompts that measured 1.3-2.3 tok/s step-by-step (Pass 32). `STRATA_PF_SHORT` overrides.

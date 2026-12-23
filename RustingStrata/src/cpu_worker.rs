@@ -214,6 +214,14 @@ impl CpuWorker {
                                 if ks.as_ref().is_some_and(|ks| ks.expert_cached(n_elems)) {
                                     return Vec::new();
                                 }
+                                // Tier-served experts are computed from the packed tier;
+                                // prefetching their Q4+sidecar spans too double-faults
+                                // every miss and evicts tier pages (Pass 63).
+                                if ks.as_ref().is_some_and(|ks| {
+                                    crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base)
+                                }) {
+                                    return Vec::new();
+                                }
                                 let mut ranges = vec![(mat.data.as_ptr() as usize, mat.data.len())];
                                 // The sidecar record and index slices are read on every cold matrix too.
                                 if let Some(ks) = &ks

@@ -5226,9 +5226,9 @@ impl<'a> KlsbSlice<'a> {
         // Packed-tier serving (Pass 62): the tier's mmap rows replace random sidecar file
         // reads on every CPU exact path (CpuRunner, GPU CPU-fallback) — without this the
         // CPU-only runner thrashes the page cache over the full sidecar (51 GiB vs 32 GiB RAM).
-        if let Some(row) = packed::tier_row(self, r, cols) {
+        if let Some(v) = packed::tier_row_with(self, r, cols, |row| experts::packed_dot(row, x_bf16) * scale) {
             packed::add_rows(1);
-            return experts::packed_dot(&row, x_bf16) * scale;
+            return v;
         }
         let elem0 = self.elem_base + (r as u64) * (cols as u64);
         self.klsb.exact_dot_bf16(self.entry, self.q4, elem0, cols, x_bf16, scale)
@@ -5258,10 +5258,11 @@ impl<'a> KlsbSlice<'a> {
         scale: f32,
     ) {
         assert_eq!(out.len(), xs_bf16.len());
-        if let Some(row) = packed::tier_row(self, r, cols) {
+        if packed::tier_row_with(self, r, cols, |row| {
             for (v, x) in out.iter_mut().zip(xs_bf16.iter()) {
-                *v = experts::packed_dot(&row, x) * scale;
+                *v = experts::packed_dot(row, x) * scale;
             }
+        }).is_some() {
             packed::add_rows(xs_bf16.len());
             return;
         }
@@ -5280,10 +5281,11 @@ impl<'a> KlsbSlice<'a> {
         scale: f32,
     ) {
         assert_eq!(out.len(), n_tokens);
-        if let Some(row) = packed::tier_row(self, r, cols) {
+        if packed::tier_row_with(self, r, cols, |row| {
             for (v, x) in out.iter_mut().zip(xs_bf16_flat.chunks_exact(cols)) {
-                *v = experts::packed_dot(&row, x) * scale;
+                *v = experts::packed_dot(row, x) * scale;
             }
+        }).is_some() {
             packed::add_rows(n_tokens);
             return;
         }
@@ -5339,11 +5341,12 @@ impl<'a> KlsbSlice<'a> {
             );
             return;
         }
-        if let Some(row) = packed::tier_row(self, r, cols) {
+        if packed::tier_row_with(self, r, cols, |row| {
             for (v, &idx) in out.iter_mut().zip(token_indices.iter()) {
                 let start = idx * stride;
-                *v = experts::packed_dot(&row, &xs_bf16_flat[start..start + cols]) * scale;
+                *v = experts::packed_dot(row, &xs_bf16_flat[start..start + cols]) * scale;
             }
+        }).is_some() {
             packed::add_rows(n);
             return;
         }

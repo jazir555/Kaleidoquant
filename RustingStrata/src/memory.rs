@@ -167,47 +167,94 @@ pub fn bounded_cap(mapped_bytes: u64) -> usize {
     bounded_cap_for(mapped_bytes, available_ram())
 }
 
-/// Spawn the working-set governor (Windows; no-op elsewhere, returns false):
-/// every 4 s, if the process working set exceeds `target_bytes` by 25%, trim it
-/// back toward the target via `SetProcessWorkingSetSizeEx`. Permanent bounded-mode
-/// companion (Pass 63): resident file pages of a 120 GiB mmap universe otherwise
-/// fill RAM until the OS sheds modified/compressed pages to the pagefile in
-/// write bursts. `target_bytes` must include every anonymous arena's committed
-/// RAM (the caller floors it there) so trimming never spills arena pages; what
-/// the governor sheds is clean file-backed pages, dropped free. The thread
-/// lives until process exit.
-pub fn spawn_ws_governor(target_bytes: u64) -> bool {
+/// Spawn the working-set governor (Windows; no-op elsewhere, returns false).
+/// The governor is the SINGLE owner of the WS quota in bounded mode (Pass 63
+/// round-2 audits): `STRATA_WS_CAP_MB` folds into its target instead of a
+/// competing one-shot writer, spawn is once-per-process, and the first tick runs
+/// immediately (re-asserting after any load-time trim reset the quota). Every
+/// 4 s it measures the true working set (`K32GetProcessMemoryInfo` — NOT
+/// `GetProcessWorkingSetSize`, which returns min/max *quotas*) and, when WS
+/// exceeds the live target by 25%, sets the quota toward it with a sanitized
+/// minimum (`SIZE_MAX` sentinel -> 0, clamped <= target; failures logged once).
+/// Target = live anonymous arena RAM (floored there so trimming never spills
+/// arena pages) + `extra_bytes` (baked tensors + expert-cache/parked budgets +
+/// misc pools, supplied by the caller) + 6 GiB file-page room; an env cap can
+/// only tighten it, never below arena + 2 GiB. Backstop only: bounded-mode
+/// `pread` serving keeps file pages out of the WS on the hot path. Thread lives
+/// until process exit.
+pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
+    static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SPAWNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     #[cfg(windows)]
     {
+        #[repr(C)]
+        struct CountersEx {
+            cb: u32,
+            page_fault_count: u32,
+            peak_ws: usize,
+            ws: usize,
+            quota_peak_paged: usize,
+            quota_paged: usize,
+            quota_peak_nonpaged: usize,
+            quota_nonpaged: usize,
+            pagefile_usage: usize,
+            peak_pagefile: usize,
+        }
         let spawn = std::thread::Builder::new().name("strata-ws-governor".into()).spawn(move || {
             #[link(name = "kernel32")]
             unsafe extern "system" {
                 fn GetCurrentProcess() -> *mut core::ffi::c_void;
                 fn GetProcessWorkingSetSize(proc: *mut core::ffi::c_void, min: *mut usize, max: *mut usize) -> i32;
                 fn SetProcessWorkingSetSizeEx(proc: *mut core::ffi::c_void, min: usize, max: usize, flags: u32) -> i32;
+                fn K32GetProcessMemoryInfo(proc: *mut core::ffi::c_void, counters: *mut CountersEx, cb: u32) -> i32;
+                fn GetLastError() -> u32;
             }
+            let mut logged_fail = false;
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(4));
                 unsafe {
                     let proc = GetCurrentProcess();
-                    let (mut cur_min, mut cur_max) = (0usize, 0usize);
-                    if GetProcessWorkingSetSize(proc, &mut cur_min, &mut cur_max) == 0 {
-                        continue;
-                    }
-                    let target = target_bytes as usize;
-                    if cur_max > target + target / 4 {
-                        let _ = SetProcessWorkingSetSizeEx(proc, target, target, 0);
+                    let mut c = CountersEx {
+                        cb: std::mem::size_of::<CountersEx>() as u32,
+                        page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
+                        quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
+                        pagefile_usage: 0, peak_pagefile: 0,
+                    };
+                    if K32GetProcessMemoryInfo(proc, &mut c, c.cb) != 0 {
+                        let arena = crate::klsb::arena_ram_bytes();
+                        let mut target = arena + extra_bytes + (6u64 << 30);
+                        // Env cap folds in as a tightening-only ceiling (floored at
+                        // arena + 2 GiB so it can never spill arena pages).
+                        if let Ok(v) = std::env::var("STRATA_WS_CAP_MB")
+                            && let Ok(mb) = v.trim().parse::<u64>()
+                            && mb > 0
+                        {
+                            target = target.min(((mb << 20).max(arena + (2u64 << 30))).max(arena + (2u64 << 30)));
+                        }
+                        let target = target as usize;
+                        if c.ws > target + target / 4 {
+                            let (mut cur_min, mut _cur_max) = (0usize, 0usize);
+                            if GetProcessWorkingSetSize(proc, &mut cur_min, &mut _cur_max) == 0 {
+                                cur_min = 0;
+                            }
+                            if cur_min == usize::MAX || cur_min > target {
+                                cur_min = 0;
+                            }
+                            if SetProcessWorkingSetSizeEx(proc, cur_min, target, 0) == 0 && !logged_fail {
+                                logged_fail = true;
+                                eprintln!("working-set governor: SetProcessWorkingSetSizeEx to {} MiB refused (err {})", target >> 20, GetLastError());
+                            }
+                        }
                     }
                 }
+                std::thread::sleep(std::time::Duration::from_secs(4));
             }
         });
         spawn.is_ok()
     }
     #[cfg(not(windows))]
-    {
-        let _ = target_bytes;
-        false
-    }
+    false
 }
 
 /// Usable cap in bytes: `max_ram` if nonzero, else `total - margin`. `None` means unlimited (RAM undetectable).

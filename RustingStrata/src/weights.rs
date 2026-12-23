@@ -981,7 +981,7 @@ fn read_span_at(_: &std::fs::File, _: u64, _: &mut [u8]) -> std::io::Result<usiz
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-fn read_span_until_required(
+pub(crate) fn read_span_until_required(
     f: &std::fs::File,
     offset: u64,
     buf: &mut [u8],

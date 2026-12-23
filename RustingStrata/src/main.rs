@@ -2160,18 +2160,22 @@ impl Engine {
                 self.threads = Some(cap);
             }
             if rusting_strata::memory::bounded_mode(mapped) {
-                // Governor target: resident anonymous arenas (floored, never trimmed
-                // into the pagefile) plus 4 GiB of file-page working room.
-                let target = rusting_strata::klsb::arena_ram_bytes() + (4u64 << 30);
-                if rusting_strata::memory::spawn_ws_governor(target) {
-                    say!("bounded mode: working-set governor active (target {} MiB resident; excess file pages trimmed continuously, RAM left open for the OS)", target >> 20);
+                // Governor (single quota owner in bounded mode): live target =
+                // resident anonymous arenas (floored, never trimmed into the
+                // pagefile) + baked/cache budgets + 6 GiB misc/file working room.
+                let extra = m.ram_estimate() as u64 + ((self.cache_ram as u64) << 20);
+                if rusting_strata::memory::spawn_ws_governor(extra) {
+                    say!("bounded mode: working-set governor active (sole quota owner; STRATA_WS_CAP_MB folds into its target)");
                 }
             }
         }
-        // Working-set cap (Pass 63 fix): applied only now that the tier/pin arenas are
-        // resident, floored at their committed RAM — a cap below that trims anonymous
-        // arena pages to the pagefile to be re-faulted all run (disk-spill thrash).
-        if rusting_strata::memory::apply_working_set_cap_with_floor(rusting_strata::klsb::arena_ram_bytes()) {
+        // Working-set cap (env only, non-bounded runs): applied once the tier/pin
+        // arenas are resident, floored at their committed RAM — a cap below that
+        // trims anonymous arena pages to the pagefile. In bounded mode the
+        // governor owns the quota and folds the env value into its target.
+        if !rusting_strata::memory::bounded_mode(rusting_strata::weights::total_mapped_bytes() + rusting_strata::klsb::packed_tier_bytes())
+            && rusting_strata::memory::apply_working_set_cap_with_floor(rusting_strata::klsb::arena_ram_bytes())
+        {
             say!("working-set cap applied (STRATA_WS_CAP_MB, floored at resident arena RAM)");
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
@@ -2232,6 +2236,19 @@ impl Engine {
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
         let (resolved_chunk, chunk_from_cal) = resolve_chunk_arg(self.chunk, get("chunk"), klsb_exact);
+        // Bounded mode (Pass 63): a default 256-token chunk re-stages the same hot
+        // experts every chunk; raising the DEFAULT chunk (operator-set chunks are
+        // untouched) to 1024 amortizes distinct-expert reads ~4x. The prefill
+        // scratch fit still clamps to VRAM at load.
+        let resolved_chunk = if self.chunk.is_none() && !chunk_from_cal
+            && resolved_chunk == ChunkArg::Fixed(KLSB_DEFAULT_CHUNK)
+            && rusting_strata::memory::bounded_mode(rusting_strata::weights::total_mapped_bytes() + rusting_strata::klsb::packed_tier_bytes())
+        {
+            say!("bounded mode: prefill chunk floor {} -> 1024 (amortizes staged expert reads per prompt)", KLSB_DEFAULT_CHUNK);
+            ChunkArg::Fixed(1024)
+        } else {
+            resolved_chunk
+        };
         self.chunk = Some(resolved_chunk);
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
         let aux = self.aux_model_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());

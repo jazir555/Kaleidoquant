@@ -464,7 +464,10 @@ impl GpuModel<'_> {
             return Ok(logits);
         }
         let r = self.prefill_with(tokens, &mut |_| Ok(()));
-        let done = self.pf_end().and_then(|rest| if rest { self.adapt_experts() } else { Ok(()) });
+        // Bounded mode: prefill_with already settled once at its end (128 MiB budget);
+        // the post-pf_end settle would immediately spend a second full budget.
+        let bounded_pf_end = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
+        let done = self.pf_end().and_then(|rest| if rest && !bounded_pf_end { self.adapt_experts() } else { Ok(()) });
         let r = r?;
         if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
         if fresh {
@@ -514,8 +517,14 @@ impl GpuModel<'_> {
         // adapting between chunks (the staged stream is large and re-staging hot experts every chunk dominates);
         // other models keep 0 (off) unless the env requests it.
         let nchunks = tokens.len().div_ceil(chunk);
+        // Bounded mode (Pass 63): no intermediate settles during prefill — each one
+        // stages up to the swap budget again (per-call budget × chunks). The single
+        // end-of-prefill settle below (128 MiB budget) remains.
+        let bounded_pf = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| if self.m.w.g.klsb().is_some() && nchunks > 1 && self.next.is_none() {
+            .unwrap_or_else(|| if bounded_pf {
+                0
+            } else if self.m.w.g.klsb().is_some() && nchunks > 1 && self.next.is_none() {
                 if nchunks <= 4 { 1 } else { 4 }
             } else { 0 });
         if self.pipe_ok(every, nchunks) {
@@ -1068,7 +1077,10 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu || klsb_prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-        let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
+        // Bounded mode (Pass 63): no speculative early staging — mispredicted experts
+        // are pure fault waste (up to 48 experts/layer/chunk).
+        let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps()
+            && !crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
@@ -1679,7 +1691,10 @@ impl GpuModel<'_> {
                         missed.retain(|e| early.binary_search(e).is_err());
                         early_runs.truncate(early_runs.iter().rposition(|grp| !grp.is_empty()).map_or(0, |j| j + 1));
                     }
-                    if let Some(pre) = &pre {
+                    // Bounded mode (Pass 63): no layer prefetch hints — the ranges are
+                    // htod'd immediately below (duplicate faults) and next-layer
+                    // speculation (~3.4 GB/chunk) competes with demand reads.
+                    if let Some(pre) = &pre && !crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
                         let w: Vec<_> = MATS.iter().map(|name| self.m.w.layer(il, name)).collect::<anyhow::Result<_>>()?;
                         let mut rs: Vec<(usize, usize)> = missed.chunks(STAGE).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
                             .map(move |run| (w.data.as_ptr() as usize + run[0] * mat.bytes, run.len() * mat.bytes)))).collect();

@@ -44,6 +44,13 @@ pub(crate) struct PackedTier {
     /// Tier file length when the tier was copied into the anonymous RAM arena at open, else 0 (mmap):
     /// the pin budget subtracts exactly this from any anonymous pin arena (Pass 28).
     arena_len: u64,
+    /// Retained tier file handle for bounded-mode `pread` serving (Pass 63): rows are
+    /// read into thread-local matrix buffers instead of faulting mmap pages into the
+    /// process working set. `None` for arena/entropy backing or when unavailable.
+    src: Option<std::fs::File>,
+    /// Serve PKT1 mmap rows via `pread` (bounded memory mode at open): file pages then
+    /// stay in the system cache (clean, reclaimable) instead of accumulating in-process.
+    pread_ok: bool,
 }
 
 struct EntData {
@@ -217,8 +224,11 @@ fn virtual_lock_arena(bytes: &[u8]) -> usize {
         let (mut cur_min, mut cur_max) = (0usize, 0usize);
         let have_cur = GetProcessWorkingSetSize(h, &mut cur_min, &mut cur_max) != 0;
         let target = bytes.len().saturating_add(2 << 30);
-        let min = if have_cur { cur_min } else { 0 };
-        if SetProcessWorkingSetSizeEx(h, min, target, 0) != 0 || SetProcessWorkingSetSizeEx(h, min, target, 1) != 0 {
+        let min = if have_cur && cur_min != usize::MAX { cur_min.min(target) } else { 0 };
+        // flags=0 (soft max raise) first; HARDWS_MAX_ENABLE=4 retry enforces the
+        // raised max on the fault path — safe here because target >= arena + 2 GiB
+        // exceeds the locked floor. (flags=1 would be HARDWS_MIN_ENABLE: wrong.)
+        if SetProcessWorkingSetSizeEx(h, min, target, 0) != 0 || SetProcessWorkingSetSizeEx(h, min, target, 4) != 0 {
             eprintln!("packed tier: working-set max raised to {} MiB for arena lock", target >> 20);
         } else {
             eprintln!("packed tier: working-set max raise refused (err {}); locking within current quota", GetLastError());
@@ -476,7 +486,16 @@ impl PackedTier {
         };
         let bytes: u64 = entries.values().map(|e| e.4).sum();
         eprintln!("packed tier: {} mapped matrices, {} MiB from {}{}", entries.len(), bytes >> 20, path.display(), if ram { " (RAM arena)" } else { "" });
-        Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 } })))
+        // Bounded-mode pread serving (Pass 63): retain a handle for PKT1 mmap backing
+        // when the footprint dwarfs available RAM; rows then stream through thread-local
+        // buffers instead of faulting into the process working set.
+        let src = if !ram && !ent { file.try_clone().ok() } else { None };
+        let pread_ok = src.is_some()
+            && crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + len);
+        if pread_ok {
+            eprintln!("packed tier: bounded mode — serving rows via pread (no mmap faults into the working set)");
+        }
+        Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok })))
     }
 
     fn row(&self, key: (usize, u64), r: usize, cols: usize) -> Option<Cow<'static, [u16]>> {
@@ -497,12 +516,99 @@ impl PackedTier {
         let at = off as usize + r * cols;
         Some(Cow::Borrowed(&self.bits[at..at + cols]))
     }
+
+    /// Row `r` consumed synchronously by `f` (Pass 63 bounded serving): in bounded
+    /// mode with PKT1 mmap backing, the whole matrix is `pread` into a thread-local
+    /// scratch buffer (single-entry cache keyed by matrix) and the row is sliced from
+    /// there — file pages never enter the process working set, so decode cannot fill
+    /// RAM with tier pages and trigger spill/flush cycles. Any failure (oversized
+    /// matrix, short read) falls back to the mmap slice path with identical bytes.
+    fn row_with<R>(&self, key: (usize, u64), r: usize, cols: usize, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
+        let &(off, len, rows, _, seg_len) = self.entries.get(&key)?;
+        if r >= rows as usize || r * cols + cols > len as usize {
+            return None;
+        }
+        TIER_CALLS.fetch_add(1, Relaxed);
+        TIER_ROWS.fetch_add(1, Relaxed);
+        if self.pread_ok {
+            match self.row_pread(key, off, len, r, cols, f) {
+                RowPread::Hit(v) => return Some(v),
+                RowPread::Miss(f) => return self.row_fallback(off, seg_len, r, cols, f),
+            }
+        }
+        self.row_fallback(off, seg_len, r, cols, f)
+    }
+
+    /// Slice-path row consumption (arena slice, PKT2 decode, or pread fallback):
+    /// identical bytes to `row`, with the closure instead of a `Cow`.
+    fn row_fallback<R>(&self, off: u64, seg_len: u64, r: usize, cols: usize, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
+        if let Some(ent) = &self.ent {
+            let seg = ent.bytes.get(off as usize..(off + seg_len) as usize)?;
+            let mut v = vec![0u16; cols];
+            crate::klsb::ent::decode_range(seg, &ent.table, r * cols, &mut v)?;
+            return Some(f(&v));
+        }
+        let at = off as usize + r * cols;
+        Some(f(&self.bits[at..at + cols]))
+    }
+
+    /// Bounded-mode row source: whole-matrix `pread` into the thread-local cache.
+    /// `off` is an element offset into the whole-file `bits` view, so the matrix
+    /// starts at file byte `off * 2`. Matrices over 32 MiB miss to the slice path.
+    /// The closure is handed back unconsumed on every miss path.
+    fn row_pread<R, F: FnOnce(&[u16]) -> R>(&self, key: (usize, u64), off: u64, len_elems: u64, r: usize, cols: usize, f: F) -> RowPread<R, F> {
+        let Some(src) = self.src.as_ref() else { return RowPread::Miss(f) };
+        let Some(bytes) = len_elems.checked_mul(2) else { return RowPread::Miss(f) };
+        if bytes > (32 << 20) {
+            return RowPread::Miss(f);
+        }
+        thread_local! {
+            static TIER_MATRIX_CACHE: std::cell::RefCell<(Option<(usize, u64)>, Vec<u16>)> =
+                const { std::cell::RefCell::new((None, Vec::new())) };
+        }
+        TIER_MATRIX_CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            if c.0 != Some(key) {
+                c.1.resize(len_elems as usize, 0);
+                let byte_buf: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(c.1.as_mut_ptr() as *mut u8, bytes as usize)
+                };
+                if crate::weights::read_span_until_required(src, off * 2, byte_buf, bytes as usize).is_err() {
+                    return RowPread::Miss(f);
+                }
+                c.0 = Some(key);
+            }
+            let at = r * cols;
+            RowPread::Hit(f(&c.1[at..at + cols]))
+        })
+    }
+}
+
+/// Outcome of a bounded `pread` attempt: the closure's value, or the unconsumed
+/// closure for the slice fallback (Pass 63).
+enum RowPread<R, F> {
+    Hit(R),
+    Miss(F),
 }
 
 /// The tier's BF16 row `r` for this expert slice, or None when the tier is off or does not hold the expert.
 pub(crate) fn tier_row(slice: &KlsbSlice<'_>, r: usize, cols: usize) -> Option<Cow<'static, [u16]>> {
     let t = tier()?;
     t.row((slice.entry.entry_index, slice.elem_base), r, cols)
+}
+
+/// Row `r` consumed synchronously by `f` (bounded-mode `pread` serving; see
+/// `PackedTier::row_with`). Returns the closure's value, or None when the tier is
+/// off or does not hold the expert. Counters are bumped exactly once, as in `row`.
+pub(crate) fn tier_row_with<R>(slice: &KlsbSlice<'_>, r: usize, cols: usize, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
+    let t = tier()?;
+    t.row_with((slice.entry.entry_index, slice.elem_base), r, cols, f)
+}
+
+/// Whether the tier holds this expert slice (the CPU-worker's prefetch skip and
+/// other tier-aware callers; Pass 63).
+pub(crate) fn tier_serves(entry_index: usize, elem_base: u64) -> bool {
+    tier().is_some_and(|t| t.entries.contains_key(&(entry_index, elem_base)))
 }
 
 /// Per-token dot count for [`report`] (one dot per token per served row).
@@ -824,6 +930,13 @@ pub(crate) fn pin_init(m: &Model) {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0);
     if want == 0 {
+        return;
+    }
+    // Bounded memory mode (Pass 63): the file-backed pin materializes spans into a
+    // writable mapping during decode — dirty pages that flush to disk all run. In
+    // deep-bound mode the pin stays off (the tier serves these experts anyway).
+    if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + tier_bytes()) {
+        eprintln!("klsb pin: bounded memory mode — pin disabled (no dirty file-backed spans during decode)");
         return;
     }
     let skip: usize = std::env::var("STRATA_KLSB_PIN_SKIP")

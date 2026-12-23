@@ -498,14 +498,23 @@ pub(crate) struct DmaStage {
     offload: Option<Arc<dyn PleOffload>>,
     next: usize,
     used: u32,
+    /// Bounded mode (Pass 63): force the pinned-ring `htod` path — direct async
+    /// copies from pageable mmap sources stage synchronously in the driver at
+    /// fault×memcpy speed with unbounded in-flight bytes; the ring CPU-copies
+    /// through a bounded 64 MiB pinned buffer, pacing faults to DMA drain.
+    ring_only: bool,
 }
 
 impl DmaStage {
     pub(crate) fn new() -> Self {
-        Self { enabled: std::env::var_os("STRATA_DMA_STAGE").is_none_or(|v| v != "0"), offload: None, next: 0, used: 0 }
+        Self {
+            enabled: std::env::var_os("STRATA_DMA_STAGE").is_none_or(|v| v != "0"),
+            offload: None, next: 0, used: 0,
+            ring_only: crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()),
+        }
     }
 
-    pub(crate) fn disabled() -> Self { Self { enabled: false, offload: None, next: 0, used: 0 } }
+    pub(crate) fn disabled() -> Self { Self { enabled: false, offload: None, next: 0, used: 0, ring_only: false } }
 
     fn resolve(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
         if self.enabled && self.offload.is_none() && !gpu.capturing() {
@@ -515,7 +524,7 @@ impl DmaStage {
     }
 
     pub(crate) fn copy(&mut self, gpu: &dyn Backend, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        if self.enabled && !gpu.capturing() {
+        if self.enabled && !self.ring_only && !gpu.capturing() {
             self.resolve(gpu)?;
             if let Some(p) = &self.offload {
                 let s = self.next % PLE_OFFLOAD_SLOTS;
@@ -1083,31 +1092,49 @@ impl ExpertCache {
             }
             eprintln!("EXPERT_SLOTS layers={} n_expert={} fitted={} hash={h:016x}", self.layers.len(), n, order.len());
         }
-        let pre = crate::weights::Prefetch::start();
-        let mut rs = Vec::new();
-        for &i in &order {
-            for name in MATS {
-                let t = m.w.layer(i / n, name)?.expert(i % n, n);
-                rs.push((t.data.as_ptr() as usize, t.data.len()));
-                if let Some(ks) = m.klsb_slice(&t)
-                    && let Some(rec) = ks.expert_records(t.rows * t.cols)
-                {
-                    rs.push((rec.as_ptr() as usize, rec.len()));
+        // Bounded mode (Pass 63): the whole-fill prefetch batch races demand faults
+        // on the same 5.5 GB and can be trimmed before use — skip it (demand faults
+        // here are already sequential per matrix), and pace placements below.
+        let bounded = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
+        if !bounded {
+            let pre = crate::weights::Prefetch::start();
+            let mut rs = Vec::new();
+            for &i in &order {
+                for name in MATS {
+                    let t = m.w.layer(i / n, name)?.expert(i % n, n);
+                    rs.push((t.data.as_ptr() as usize, t.data.len()));
+                    if let Some(ks) = m.klsb_slice(&t)
+                        && let Some(rec) = ks.expert_records(t.rows * t.cols)
+                    {
+                        rs.push((rec.as_ptr() as usize, rec.len()));
+                    }
                 }
             }
+            pre.send(rs);
         }
-        pre.send(rs);
         // The hottest two thirds leave the page cache once on the card (`drop_cached`): loading a model larger than
         // RAM otherwise pushes out the experts the last prompt read, and the next prompt reads them from disk again.
         // The coldest third stays cached, since `swap` moves those off the card and decode then misses on them.
         // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
         let hot = order.len() * 2 / 3;
         self.dma.mark(gpu)?;
+        // Bounded-mode pacing (Pass 63): token bucket at 512 MiB/s of placed slots
+        // so the fill streams instead of faulting 5.5 GB at memcpy speed in ~3 s.
+        let pace_t0 = std::time::Instant::now();
+        let mut pace_bytes: u64 = 0;
         for (k, i) in order.into_iter().enumerate() {
             let p = self.layers[i / n].as_ref().unwrap().pool;
             let slot = self.pools[p].owner.len();
             self.pools[p].owner.push((i / n, i % n));
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
+            if bounded {
+                pace_bytes += self.pools[p].slot_bytes as u64;
+                let want = std::time::Duration::from_secs_f64(pace_bytes as f64 / (512.0 * 1024.0 * 1024.0));
+                let elapsed = pace_t0.elapsed();
+                if want > elapsed {
+                    std::thread::sleep(want - elapsed);
+                }
+            }
         }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
         if load && std::env::var("STRATA_KLSB_PRELOAD").as_deref() != Ok("0")
@@ -1506,6 +1533,16 @@ impl ExpertCache {
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
         let (ratio, bias) = swap_thresholds();
+        // Bounded mode (Pass 63): cap staged bytes per adapt across all pools —
+        // each place() faults a whole slot across GGUF+sidecar (validation pass
+        // included), and 64 swaps/pool every few tokens is a multi-hundred-MB
+        // read burst. The budget is global here, not per pool.
+        let byte_budget: u64 = if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
+            128 << 20
+        } else {
+            u64::MAX
+        };
+        let mut spent: u64 = 0;
         let mut swapped: Vec<Vec<i32>> = vec![Vec::new(); self.layers.len()];
         // Staged fills below wait these main-queue events on the side stream: they cannot overwrite pool
         // slots the in-flight step is still reading, and they DMA beside the step's remaining layers.
@@ -1519,8 +1556,11 @@ impl ExpertCache {
             let heat_slot = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] + 0.01 * me.long[il * n + e] };
             smallest(&mut cold, max_swaps, |&a, &b| heat_slot(a, self).total_cmp(&heat_slot(b, self)));
             let mut touched = Vec::new();
+            let slot_cost = self.pools[p].slot_bytes as u64;
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
+                if spent + slot_cost > byte_budget { break; }
                 if !swap_wins(heat(h, self), heat_slot(slot, self), ratio, bias) { break; }
+                spent += slot_cost;
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
