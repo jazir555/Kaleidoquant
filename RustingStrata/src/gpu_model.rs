@@ -72,6 +72,11 @@ fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
 /// The decode attention `gq_min` for `nt` tokens from position `pos`. The kernels pick the regime per token; when all
 /// tokens fall on one side of ATT_GQA_MIN, i32::MAX (one head per block) or 0 (GQA) gives the same result and lets the
 /// backend launch only the kernel that works.
+/// Serializes tests that mutate process env (STRATA_EXPERT_MB) or load models whose
+/// sizing reads it, against parallel tests loading models concurrently (Pass 55).
+#[cfg(test)]
+pub(crate) static PREFILL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn gq_min(pos: usize, nt: usize) -> i32 {
     let m = att_gqa_min();
     if pos + nt < m as usize { i32::MAX } else if pos + 1 >= m as usize { 0 } else { m }
@@ -8878,6 +8883,7 @@ mod tests {
     /// PLE upload path (multi-PLE layers 1 and 2, hyper-connections, QSA). Skips cleanly without a CUDA device.
     #[test]
     fn qwen4exp_ple_gpu_offload_prefill_graph_replay_and_legacy_parity() {
+        let _guard = super::PREFILL_ENV_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("strata-ple-gpu-offload-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
