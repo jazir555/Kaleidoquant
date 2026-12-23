@@ -1,13 +1,13 @@
 {
   "format": 1,
-  "klsb": {
-    "file": "Qwen4-35B-A3B-engram.v4.klsb",
-    "bytes": 55147970768,
-    "sha256": "49acf4d13d6dbb16ad0289b8acd050017a78f52cdb472d0ca989012096e78410"
-  },
   "gguf": {
-    "file": "Qwen4-35B-A3B-Q4_0.gguf",
     "bytes": 31318126304,
+    "file": "Qwen4-35B-A3B-Q4_0.gguf",
     "sha256": "2e5c6738fdde9df3386f9ddd64ef12a49dfee206380f638eb86bc5e05df862f8"
+  },
+  "klsb": {
+    "bytes": 55147970768,
+    "file": "Qwen4-35B-A3B-engram.v4.klsb",
+    "sha256": "49acf4d13d6dbb16ad0289b8acd050017a78f52cdb472d0ca989012096e78410"
   }
 }

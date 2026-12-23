@@ -1446,6 +1446,61 @@ fn qsa_head_dot(qh: &[f32], k: &[f32]) -> f32 {
     }
 }
 
+/// One state-row dot in the CUDA `deltanet_seq` kernel's exact accumulation order (Pass 63):
+/// with `L = dk / 16` lane groups, group `s` sequentially sums columns `4*(s + L*i) + c`
+/// (`i`, `c` ascending — the kernel's float4 register layout), then an xor-tree over the `L`
+/// partials (offsets `L/2, L/4, ..., 1`, snapshot semantics like the warp shuffles). Widths
+/// the kernel does not serve (`dk % 16 != 0` or non-power-of-two `L`) keep the sequential sum.
+fn delta_dot_gpu_order(row: &[f32], x: &[f32], dk: usize) -> f32 {
+    debug_assert_eq!(row.len(), dk);
+    debug_assert_eq!(x.len(), dk);
+    let l = dk / 16;
+    if dk % 16 != 0 || l == 0 || !l.is_power_of_two() {
+        return row.iter().zip(x).map(|(a, b)| a * b).sum();
+    }
+    let mut partials = vec![0f32; l];
+    for (s, p) in partials.iter_mut().enumerate() {
+        let mut acc = 0.0f32;
+        for i in 0..4 {
+            for c in 0..4 {
+                let col = 4 * (s + l * i) + c;
+                acc += row[col] * x[col];
+            }
+        }
+        *p = acc;
+    }
+    let mut off = l / 2;
+    while off > 0 {
+        let snap = partials.clone();
+        for s in 0..l {
+            partials[s] = snap[s] + snap[s ^ off];
+        }
+        off >>= 1;
+    }
+    partials[0]
+}
+
+/// One DeltaNet head update in `deltanet_seq` order (Pass 63): decay every state element,
+/// per row `sk` (GPU-order dot against `k`), `d = beta * (v[j] - sk)`, `state += d * k`
+/// elementwise, `out[j] = (GPU-order dot against `q`) * scale`. The scalar CPU delta path
+/// and `delta_avx2::update` both implement exactly this (their equivalence is tested);
+/// the kernel-level parity against `deltanet_seq` is pinned by a CUDA test.
+pub(crate) fn delta_head_update(state: &mut [f32], v: &[f32], k: &[f32], q: &[f32], decay: f32, beta: f32, scale: f32, dk: usize, dv: usize, out: &mut [f32]) {
+    debug_assert_eq!(state.len(), dv * dk);
+    for x in state.iter_mut() {
+        *x *= decay;
+    }
+    for j in 0..dv {
+        let row = &mut state[j * dk..(j + 1) * dk];
+        let sk = delta_dot_gpu_order(row, k, dk);
+        let d = beta * (v[j] - sk);
+        for (r, kk) in row.iter_mut().zip(k) {
+            *r += d * kk;
+        }
+        out[j] = delta_dot_gpu_order(row, q, dk) * scale;
+    }
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn klsb_slice<'b>(&'b self, t: &Tensor) -> Option<crate::klsb::KlsbSlice<'b>> {
         let g: &'b Gguf = self.w.g;
@@ -3798,10 +3853,17 @@ impl<'a> Model<'a> {
                 blocks.truncate(shared / 256);
                 blocks.extend(cpu_moe::quantize_q8k(&tail));
                 cpu_moe::matvec_q8k(proj, &blocks, y, dot);
-            } else if self.fast_matvec {
-                proj.matmul(&tail, 1, y);
+                // mv() parity (Pass 63 triage): the LoRA delta on the full [e, h] input.
+                let mut full = vec![0f32; proj.cols];
+                full[..n].copy_from_slice(e);
+                full[n..].copy_from_slice(h);
+                self.lora_add(proj, &full, y);
             } else {
-                proj.matvec(&tail, y);
+                // mv() parity (Pass 63 triage): the canonical decode-tree dispatch.
+                // The old t.matmul/t.matvec branches accumulated in a different order
+                // (1 ulp vs mv on F32/F16; `cpu_projection_modes` caught it).
+                let r = self.mv(proj, &tail);
+                y.copy_from_slice(&r);
             }
         }
         out
@@ -3888,25 +3950,18 @@ impl<'a> Model<'a> {
             let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk };
             let (qh, khv, vv) = (&q[kh * dk..(kh + 1) * dk], &k[kh * dk..(kh + 1) * dk], &v[vh * dv..(vh + 1) * dv]);
             // sm: row j (value dim) x col i (key dim)
-            let decay = g[vh].exp();
+            let decay = ops::exp_rn(g[vh]);
             #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
             if tiled {
                 let mut o = [0f32; 128];
                 delta_avx2::update(sm, vv, khv, qh, decay, beta[vh], scale, &mut o);
-                ops::rms_norm(&o, &norm_w, c.eps, oh);
+                ops::norm_gate_norm(&o, &norm_w, c.eps, oh);
                 for (x, zz) in oh.iter_mut().zip(&z[vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
                 return;
             }
-            for x in sm.iter_mut() { *x *= decay; }
             let mut o = vec![0f32; dv];
-            for j in 0..dv {
-                let row = &mut sm[j * dk..(j + 1) * dk];
-                let sk: f32 = row.iter().zip(khv).map(|(a, b)| a * b).sum();
-                let d = beta[vh] * (vv[j] - sk);
-                for (r, kk) in row.iter_mut().zip(khv) { *r += d * kk; }
-                o[j] = row.iter().zip(qh.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
-            }
-            ops::rms_norm(&o, &norm_w, c.eps, oh);
+            delta_head_update(sm, vv, khv, qh, decay, beta[vh], scale, dk, dv, &mut o);
+            ops::norm_gate_norm(&o, &norm_w, c.eps, oh);
             for (x, zz) in oh.iter_mut().zip(&z[vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
         });
         if let Some(r) = self.rot(il).filter(|r| r.dense) { r.rotate_ssm_out(&mut out, nk, nv); }
@@ -3934,7 +3989,7 @@ impl<'a> Model<'a> {
         let (dt_bias, a) = (self.f(il, "ssm_dt.bias"), self.f(il, "ssm_a"));
         let betas: Vec<Vec<f32>> = beta.iter().map(|bt| bt.iter().map(|&b| ops::sigmoid(b)).collect()).collect();
         let decays: Vec<Vec<f32>> = alpha.iter().map(|at| {
-            at.iter().enumerate().map(|(i, &al)| (ops::softplus(al + dt_bias[i]) * a[i]).exp()).collect()
+            at.iter().enumerate().map(|(i, &al)| ops::exp_rn(ops::softplus(al + dt_bias[i]) * a[i])).collect()
         }).collect();
 
         let w = self.f(il, "ssm_conv1d.weight");
@@ -3988,19 +4043,12 @@ impl<'a> Model<'a> {
                 if tiled {
                     let mut o = [0f32; 128];
                     delta_avx2::update(sm, vv, khv, qh, decay, bt, scale, &mut o);
-                    ops::rms_norm(&o, &norm_w, c.eps, oh);
+                    ops::norm_gate_norm(&o, &norm_w, c.eps, oh);
                     for (x, zz) in oh.iter_mut().zip(&z[t][vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
                     continue;
                 }
-                for x in sm.iter_mut() { *x *= decay; }
-                for j in 0..dv {
-                    let row = &mut sm[j * dk..(j + 1) * dk];
-                    let sk: f32 = row.iter().zip(khv).map(|(a, b)| a * b).sum();
-                    let d = bt * (vv[j] - sk);
-                    for (r, kk) in row.iter_mut().zip(khv) { *r += d * kk; }
-                    o_vec[j] = row.iter().zip(qh.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
-                }
-                ops::rms_norm(&o_vec, &norm_w, c.eps, oh);
+                delta_head_update(sm, vv, khv, qh, decay, bt, scale, dk, dv, &mut o_vec);
+                ops::norm_gate_norm(&o_vec, &norm_w, c.eps, oh);
                 for (x, zz) in oh.iter_mut().zip(&z[t][vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
             }
             hout

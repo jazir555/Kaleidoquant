@@ -379,7 +379,7 @@ impl<'a> GigaChat4Model<'a> {
                 // v-head vh reads k-head vh / (nv / nk) (ggml repeats each k-head for consecutive v-heads)
                 let kh = vh / (nv / nk);
                 let (qh, khv, vv) = (&q[kh * dk..(kh + 1) * dk], &k[kh * dk..(kh + 1) * dk], &v[vh * dv..(vh + 1) * dv]);
-                let decay = g[vh].exp();
+                let decay = crate::ops::exp_rn(g[vh]);
                 let mut o = vec![0f32; dv];
                 for j in 0..dv {
                     let row = &mut sm[j * dk..(j + 1) * dk];

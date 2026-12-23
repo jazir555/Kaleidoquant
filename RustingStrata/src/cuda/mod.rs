@@ -4841,6 +4841,150 @@ mod tests {
         assert_eq!(mism, 0, "GPU swiglu must mirror CPU ops::silu bit-for-bit (exp_rn)");
     }
 
+    /// GPU `ssm_gates` (sigmoid + softplus gate) vs CPU `ops::sigmoid`/`ops::softplus`
+    /// bitwise over a dense sweep incl. the softplus identity branch (x > 20). Pass 63:
+    /// softplus is now the mirrored `log1p_rn(exp_rn(x))` composition on both sides.
+    #[test]
+    fn ssm_gates_softplus_matches_cpu_sweep() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping softplus sweep: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (nv, n) = (64usize, 1usize << 18);
+        let mut seed = 0x5A17_5EEDu64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let alpha: Vec<f32> = (0..n).map(|_| ((rnd() % 130001) as f32 - 30000.0) * 0.0005).collect();
+        let beta0: Vec<f32> = (0..n).map(|_| ((rnd() % 20001) as f32 - 10000.0) * 0.001).collect();
+        let dtb: Vec<f32> = (0..nv).map(|_| ((rnd() % 10001) as f32 - 5000.0) * 0.001).collect();
+        let a: Vec<f32> = (0..nv).map(|_| ((rnd() % 4001) as f32 - 2000.0) * 0.001).collect();
+        let beta_b = b.zeros::<f32>(n).unwrap();
+        b.put(&beta0, &beta_b, 0).unwrap();
+        let g_b = b.zeros::<f32>(n).unwrap();
+        b.put(&alpha, &g_b, 0).unwrap();
+        let dtb_b = b.zeros::<f32>(nv).unwrap();
+        b.put(&dtb, &dtb_b, 0).unwrap();
+        let a_b = b.zeros::<f32>(nv).unwrap();
+        b.put(&a, &a_b, 0).unwrap();
+        b.ssm_gates(beta_b.addr(), g_b.addr(), dtb_b.addr(), a_b.addr(), n, nv).unwrap();
+        let got_beta: Vec<f32> = b.get(&beta_b, 0, n).unwrap();
+        let got_g: Vec<f32> = b.get(&g_b, 0, n).unwrap();
+        let mut mism = 0usize;
+        for i in 0..n {
+            let wb = crate::ops::sigmoid(beta0[i]);
+            let wg = crate::ops::softplus(alpha[i] + dtb[i % nv]) * a[i % nv];
+            if got_beta[i].to_bits() != wb.to_bits() || got_g[i].to_bits() != wg.to_bits() {
+                mism += 1;
+                if mism <= 5 {
+                    crate::say!("ssm_gates mismatch i={i} alpha={} beta={} got_g={:08x} want_g={:08x} got_b={:08x} want_b={:08x}", alpha[i], beta0[i], got_g[i].to_bits(), wg.to_bits(), got_beta[i].to_bits(), wb.to_bits());
+                }
+            }
+        }
+        crate::say!("ssm_gates softplus sweep: {mism}/{n} mismatched");
+        assert_eq!(mism, 0, "GPU ssm_gates must mirror CPU ops::softplus/sigmoid bit-for-bit");
+    }
+
+    /// GPU `norm_gate` vs CPU `ops::norm_gate_norm` + gate composition bitwise, for head
+    /// widths incl. `dv > 128` (Pass 63: the delta CPU path now uses the 128-thread
+    /// norm_gate order, not rms_norm's 256-thread order).
+    #[test]
+    fn norm_gate_matches_cpu_reference() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping norm_gate test: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let mut seed = 0xB10C_5u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let val = |rnd: &mut dyn FnMut() -> u32| ((rnd() % 4001) as f32 - 2000.0) * 0.001;
+        for n in [64usize, 128, 256, 384] {
+            let heads = 3usize;
+            let total = heads * n;
+            let o0: Vec<f32> = (0..total).map(|_| val(&mut rnd)).collect();
+            let z: Vec<f32> = (0..total).map(|_| val(&mut rnd)).collect();
+            let w: Vec<f32> = (0..n).map(|_| val(&mut rnd) + 1.0).collect();
+            let eps = 1e-6f32;
+            let ob = b.zeros::<f32>(total).unwrap();
+            b.put(&o0, &ob, 0).unwrap();
+            let zb = b.zeros::<f32>(total).unwrap();
+            b.put(&z, &zb, 0).unwrap();
+            let wb = b.zeros::<f32>(n).unwrap();
+            b.put(&w, &wb, 0).unwrap();
+            b.norm_gate(ob.addr(), wb.addr(), zb.addr(), n, heads, eps).unwrap();
+            let got: Vec<f32> = b.get(&ob, 0, total).unwrap();
+            for h in 0..heads {
+                let mut want = vec![0f32; n];
+                crate::ops::norm_gate_norm(&o0[h * n..(h + 1) * n], &w, eps, &mut want);
+                for (x, zz) in want.iter_mut().zip(&z[h * n..(h + 1) * n]) {
+                    *x *= crate::ops::silu(*zz);
+                }
+                for i in 0..n {
+                    assert_eq!(got[h * n + i].to_bits(), want[i].to_bits(), "norm_gate n={n} head {h} i={i}");
+                }
+            }
+        }
+    }
+
+    /// GPU `deltanet_seq` vs the CPU `delta_head_update` scalar mirror (Pass 63):
+    /// softplus gate, `exp_rn` decay, GPU lane-order recurrence dots, two sequential
+    /// tokens; outputs and final recurrent state must be bitwise identical.
+    #[test]
+    fn deltanet_matches_cpu_gpu_order_reference() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping deltanet test: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (nk, nv, dk, dv, t) = (2usize, 4usize, 128usize, 128usize, 2usize);
+        let ych = 2 * nk * dk + nv * dv;
+        let mut seed = 0xDE17_Au64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let val = |rnd: &mut dyn FnMut() -> u32, scale: f32| ((rnd() % 2001) as f32 - 1000.0) * 0.001 * scale;
+        let y: Vec<f32> = (0..t * ych).map(|_| val(&mut rnd, 1.0)).collect();
+        let state0: Vec<f32> = (0..nv * dv * dk).map(|_| val(&mut rnd, 0.01)).collect();
+        let beta0: Vec<f32> = (0..t * nv).map(|_| val(&mut rnd, 3.0)).collect();
+        let g0: Vec<f32> = (0..t * nv).map(|_| val(&mut rnd, 4.0)).collect();
+        let dtb: Vec<f32> = (0..nv).map(|_| val(&mut rnd, 1.0)).collect();
+        let a: Vec<f32> = (0..nv).map(|_| val(&mut rnd, 1.0)).collect();
+        let scale = 1.0 / (dk as f32).sqrt();
+        let yb = b.zeros::<f32>(y.len()).unwrap();
+        b.put(&y, &yb, 0).unwrap();
+        let sb = b.zeros::<f32>(state0.len()).unwrap();
+        b.put(&state0, &sb, 0).unwrap();
+        let bb = b.zeros::<f32>(beta0.len()).unwrap();
+        b.put(&beta0, &bb, 0).unwrap();
+        let gb = b.zeros::<f32>(g0.len()).unwrap();
+        b.put(&g0, &gb, 0).unwrap();
+        let dtb_b = b.zeros::<f32>(nv).unwrap();
+        b.put(&dtb, &dtb_b, 0).unwrap();
+        let a_b = b.zeros::<f32>(nv).unwrap();
+        b.put(&a, &a_b, 0).unwrap();
+        let ob = b.zeros::<f32>(t * nv * dv).unwrap();
+        b.deltanet(yb.addr(), sb.addr(), bb.addr(), gb.addr(), dtb_b.addr(), a_b.addr(), ob.addr(), nk, nv, false, dk, dv, scale, t, ych, 0, 0).unwrap();
+        let got_o: Vec<f32> = b.get(&ob, 0, t * nv * dv).unwrap();
+        let got_s: Vec<f32> = b.get(&sb, 0, state0.len()).unwrap();
+        let mut state = state0.clone();
+        for tok in 0..t {
+            let yt = &y[tok * ych..(tok + 1) * ych];
+            for vh in 0..nv {
+                let kh = vh % nk;
+                let q = &yt[kh * dk..(kh + 1) * dk];
+                let k = &yt[nk * dk + kh * dk..nk * dk + (kh + 1) * dk];
+                let v = &yt[2 * nk * dk + vh * dv..2 * nk * dk + (vh + 1) * dv];
+                let decay = crate::ops::exp_rn(crate::ops::softplus(g0[tok * nv + vh] + dtb[vh]) * a[vh]);
+                let bt = crate::ops::sigmoid(beta0[tok * nv + vh]);
+                let mut out = vec![0f32; dv];
+                crate::model::delta_head_update(&mut state[vh * dv * dk..(vh + 1) * dv * dk], v, k, q, decay, bt, scale, dk, dv, &mut out);
+                for j in 0..dv {
+                    assert_eq!(got_o[(tok * nv + vh) * dv + j].to_bits(), out[j].to_bits(), "deltanet tok {tok} head {vh} row {j}");
+                }
+            }
+        }
+        for i in 0..state.len() {
+            assert_eq!(got_s[i].to_bits(), state[i].to_bits(), "deltanet final state[{i}]");
+        }
+    }
+
     /// Canonical decode combine with mailbox miss rows: residents from ye, slot -1 picks from their
     /// mailbox row in routed order, slot -2 (host share) from ye; routed-order rn sum must match CPU.
     #[test]

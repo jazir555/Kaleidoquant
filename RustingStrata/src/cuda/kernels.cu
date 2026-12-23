@@ -40,7 +40,30 @@ __device__ __forceinline__ float exp_rn(float x) {
 }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + exp_rn(-x)); }
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + exp_rn(-x)); }
-__device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+// ln(1 + y) mirrored bit-for-bit by ops::log1p_rn (Pass 63): z = 1 + y rounded once
+// (z == 1 returns y), exponent by bit surgery, atanh series ascending s..s^17/17, every
+// op rounded separately (__f*_rn; ln2 from identical bits 0x3f317218 on both sides).
+__device__ __forceinline__ float log1p_rn(float y) {
+    float z = __fadd_rn(1.0f, y);
+    if (z == 1.0f) return y;
+    unsigned bits = (unsigned)__float_as_uint(z);
+    int e = (int)((bits >> 23) & 0xff) - 127;
+    float m = __uint_as_float((bits & 0x007fffffu) | (127u << 23));
+    float s = __fdiv_rn(__fsub_rn(m, 1.0f), __fadd_rn(m, 1.0f));
+    float s2 = __fmul_rn(s, s);
+    float sum = s;
+    float p = s;
+    p = __fmul_rn(p, s2); sum = __fadd_rn(sum, __fdiv_rn(p, 3.0f));
+    p = __fmul_rn(p, s2); sum = __fadd_rn(sum, __fdiv_rn(p, 5.0f));
+    p = __fmul_rn(p, s2); sum = __fadd_rn(sum, __fdiv_rn(p, 7.0f));
+    p = __fmul_rn(p, s2); sum = __fadd_rn(sum, __fdiv_rn(p, 9.0f));
+    p = __fmul_rn(p, s2); sum = __fadd_rn(sum, __fdiv_rn(p, 11.0f));
+    p = __fmul_rn(p, s2); sum = __fadd_rn(sum, __fdiv_rn(p, 13.0f));
+    p = __fmul_rn(p, s2); sum = __fadd_rn(sum, __fdiv_rn(p, 15.0f));
+    p = __fmul_rn(p, s2); sum = __fadd_rn(sum, __fdiv_rn(p, 17.0f));
+    return __fadd_rn(__fmul_rn((float)e, __uint_as_float(0x3f317218u)), __fmul_rn(2.0f, sum));
+}
+__device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1p_rn(exp_rn(x)); }
 
 #if STRATA_HIP
 // HIP: the xor reductions are written out (offsets 16, 8, 4, 2, 1, the CUDA loops' order) so xor_lanes<M> gets its mask
@@ -4804,7 +4827,7 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
             const float4* q4 = k4 + h4;
             float ng = gb[u], bt = gb[32 + u], vt = vs[u * rb + j - jb], sk = 0.0f, oq = 0.0f;
             if (dtb) { ng = softplus(ng + dtb[vh]) * ga[vh]; bt = sigmoid(bt); }
-            float decay = expf(ng);
+            float decay = exp_rn(ng);
 #pragma unroll
             for (int i = 0; i < 4; i++) {
                 float4 kv = k4[L * i];
@@ -4889,7 +4912,7 @@ extern "C" __global__ void solospec_deltanet_tree(const float* y, float* stack, 
             const float4* q4 = k4 + h4;
             float ng = gb[0], bt = gb[32], vt = vs[j - jb], sk = 0.0f, oq = 0.0f;
             if (dtb) { ng = softplus(ng + dtb[vh]) * ga[vh]; bt = sigmoid(bt); }
-            float decay = expf(ng);
+            float decay = exp_rn(ng);
 #pragma unroll
             for (int i = 0; i < 4; i++) {
                 float4 kv = k4[L * i];

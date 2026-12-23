@@ -59,9 +59,42 @@ fn fnv(bytes: &[u8]) -> u64 {
     h
 }
 
+/// Whether a tier file of `len` bytes is arena-admissible at `avail` available RAM:
+/// at most 12 GiB, at most a third of available RAM, with 8 GiB to spare (Pass 63).
+/// The fraction bound is the permanent anti-spill guarantee: anonymous arena pages
+/// are dirty and pageable, so when they (plus the file-cache working set of a
+/// 120 GiB mmap universe) squeeze available RAM, the OS trims them to the pagefile
+/// and every tier read re-faults them — the saturation/spill loop the 8 GiB
+/// headroom alone did not prevent on a 32 GiB box (arena 9.5 GiB admitted at
+/// 21 GiB available left 11.8 GiB and spilled). Same avail/3 shape as `pin_cap`.
+fn arena_admissible_for(len: u64, avail: Option<u64>) -> bool {
+    len <= (12u64 << 30)
+        && avail.is_none_or(|a| len <= a / 3 && len + (8u64 << 30) <= a)
+}
+
+/// Whether a tier file of `len` bytes would be admitted to the RAM arena at open
+/// (`STRATA_PACKED_TIER_RAM=0` opts out; undetectable RAM admits, as before).
+fn arena_admissible(len: u64) -> bool {
+    std::env::var_os("STRATA_PACKED_TIER_RAM")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+        && arena_admissible_for(len, crate::memory::available_ram())
+}
+
+/// Largest-first candidate index whose file length is arena-admissible, if any.
+fn pick_admissible(cands: &[(PathBuf, u64)], admissible: impl Fn(u64) -> bool) -> Option<usize> {
+    cands.iter().position(|(_, len)| admissible(*len))
+}
+
 /// Load the tier for this model before any thread spawns (generate only). `STRATA_PACKED_TIER=0` disables,
 /// a path overrides, and the default derives `<klsb>.packedtier` next to the sidecar. A missing file, a bad
 /// header, or a routing-profile mismatch leaves the tier off: every miss then stays on the v4 bypass.
+///
+/// Default selection auto-picks the largest tier whose RAM-arena admission passes (Pass 63): the full
+/// 38.5 GiB tier can never be arena-admitted (12 GiB cap), so on RAM-tight boxes it always fell back to
+/// mmap fault churn while the 9.5 GiB `.packedtier.small` runs resident. Candidates in order: entropy
+/// tier (only under `STRATA_ENTROPY_TIER`), full tier, small tier. With `STRATA_PACKED_TIER_RAM=0`
+/// (explicit arena opt-out) the legacy default applies. An explicit `STRATA_PACKED_TIER=<path>` wins.
 pub(crate) fn init(m: &Model) {
     let mode = std::env::var("STRATA_PACKED_TIER").unwrap_or_default();
     let Some(ks) = m.w.g.klsb() else {
@@ -77,13 +110,41 @@ pub(crate) fn init(m: &Model) {
         p.push(suffix);
         PathBuf::from(p)
     };
-    // The entropy tier (PKT2) is opt-in: preferred only under `STRATA_ENTROPY_TIER=1`, with the raw PKT1
-    // tier as fallback. An explicit `STRATA_PACKED_TIER=<path>` still wins outright (magic-detected).
+    let ram_off = std::env::var_os("STRATA_PACKED_TIER_RAM").is_some_and(|v| v == "0");
     let opened = if mode.is_empty() || mode == "1" {
-        if std::env::var_os("STRATA_ENTROPY_TIER").is_some_and(|v| v != "0") {
-            PackedTier::open(&derived(".packedtier2"), m).or_else(|| PackedTier::open(&derived(".packedtier"), m))
+        let ent_on = std::env::var_os("STRATA_ENTROPY_TIER").is_some_and(|v| v != "0");
+        if ram_off {
+            if ent_on {
+                PackedTier::open(&derived(".packedtier2"), m).or_else(|| PackedTier::open(&derived(".packedtier"), m))
+            } else {
+                PackedTier::open(&derived(".packedtier"), m)
+            }
         } else {
-            PackedTier::open(&derived(".packedtier"), m)
+            let mut cands: Vec<PathBuf> = Vec::new();
+            if ent_on {
+                cands.push(derived(".packedtier2"));
+            }
+            cands.push(derived(".packedtier"));
+            cands.push(derived(".packedtier.small"));
+            let cands: Vec<(PathBuf, u64)> = cands.into_iter()
+                .filter_map(|p| std::fs::metadata(&p).ok().map(|md| (p, md.len())))
+                .collect();
+            match pick_admissible(&cands, arena_admissible) {
+                Some(i) => {
+                    let (p, len) = &cands[i];
+                    eprintln!("packed tier: auto-selected {} ({} MiB, RAM-arena admissible; STRATA_PACKED_TIER overrides)", p.display(), len >> 20);
+                    PackedTier::open(p, m)
+                }
+                None => {
+                    // No arena admission (RAM fraction bound): fall back to the full
+                    // tier as an evictable mmap — clean file pages the OS drops freely,
+                    // no anonymous commit to spill, and the shape whose generation
+                    // runs completed on this 32 GiB box (Pass 58-62).
+                    eprintln!("packed tier: no tier is RAM-arena admissible ({} MiB free; anonymous cap avail/3 + 8 GiB headroom) — using the full tier mmap (evictable, no anonymous commit)",
+                        crate::memory::available_ram().map_or(0, |a| a >> 20));
+                    PackedTier::open(&derived(".packedtier"), m)
+                }
+            }
         }
     } else {
         PackedTier::open(&PathBuf::from(mode), m)
@@ -103,6 +164,12 @@ pub(crate) fn active() -> bool {
 /// Anonymous RAM committed by the tier's RAM arena (0 when the tier is mmap-backed or off).
 pub(crate) fn arena_bytes() -> u64 {
     tier().map_or(0, |t| t.arena_len)
+}
+
+/// Tier file size when active (0 when off): part of the mapped footprint the
+/// bounded-memory mode weighs against available RAM (Pass 63).
+pub(crate) fn tier_bytes() -> u64 {
+    tier().map_or(0, |t| t.bits.len() as u64)
 }
 
 /// Allocation size for a large-page arena of `len` bytes (large pages are whole units).
@@ -269,13 +336,9 @@ impl PackedTier {
         // RAM arena (default on for tiers <= 12 GiB; `STRATA_PACKED_TIER_RAM=0` opts out): copy the tier
         // into anonymous RAM once at startup so generation reads resident pages instead of faulting random
         // 4 KiB mmap pages all run (disk-spike/thrash fix, Pass 23). Falls back to mmap on alloc/read failure.
-        let ram_wanted = std::env::var_os("STRATA_PACKED_TIER_RAM")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-            && len <= (12u64 << 30)
-            // Anonymous arena pages must never be the reason the box pages to disk: require the
-            // arena plus 8 GiB headroom to be available, else fall back to the evictable mmap.
-            && crate::memory::available_ram().is_none_or(|a| len + (8u64 << 30) <= a);
+        // Anonymous arena pages must never be the reason the box pages to disk: admission also requires
+        // the arena plus 8 GiB headroom (see `arena_admissible`, shared with tier auto-selection).
+        let ram_wanted = arena_admissible(len);
         #[cfg(windows)]
         if ram_wanted {
             // The arena fill reads the whole tier exactly once, sequentially: FILE_FLAG_SEQUENTIAL_SCAN
@@ -936,6 +999,37 @@ pub(crate) fn pin_init(m: &Model) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_admission_bounds_anonymous_share() {
+        let gib = 1u64 << 30;
+        // 32 GiB box, ~21 GiB available: the 9.5 GiB small tier exceeds avail/3 -> mmap.
+        assert!(!arena_admissible_for(9 * gib, Some(21 * gib)));
+        // 64 GiB box, ~50 GiB available: small tier admitted, full tier never (12 GiB cap).
+        assert!(arena_admissible_for(9 * gib, Some(50 * gib)));
+        assert!(!arena_admissible_for(38 * gib, Some(50 * gib)));
+        // Headroom binds on small machines even under the fraction.
+        assert!(!arena_admissible_for(2 * gib, Some(9 * gib)));
+        assert!(arena_admissible_for(2 * gib, Some(12 * gib)));
+        // Undetectable RAM admits (legacy policy).
+        assert!(arena_admissible_for(9 * gib, None));
+    }
+
+    #[test]
+    fn tier_pick_selects_largest_admissible() {
+        let gib = 1u64 << 30;
+        let cands: Vec<(PathBuf, u64)> = vec![
+            (PathBuf::from("tier"), 38 * gib),
+            (PathBuf::from("tier.small"), 9 * gib),
+        ];
+        // Full tier inadmissible (over the 12 GiB cap), small admissible: pick small.
+        assert_eq!(pick_admissible(&cands, |l| l <= 12 * gib), Some(1));
+        // Both admissible: largest first.
+        assert_eq!(pick_admissible(&cands, |_| true), Some(0));
+        // Neither: no pick (init falls back to the small mmap / legacy default).
+        assert_eq!(pick_admissible(&cands, |_| false), None);
+        assert_eq!(pick_admissible(&[], |_| true), None);
+    }
 
     #[test]
     fn pin_slice_copy_rebases_and_spans() {

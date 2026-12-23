@@ -1,5 +1,7 @@
 //! Eight independent value rows of the 128-wide recurrent state.
-//! Each SIMD lane follows the original dot products in increasing key order.
+//! Reductions follow the CUDA `deltanet_seq` lane order (Pass 63): per row, 8 lane-group
+//! partials over columns `4*(s + 8*i) + c` ascending, xor-tree offsets 4/2/1 — the same
+//! order as the scalar `delta_head_update` mirror, whose equivalence is tested below.
 use std::arch::x86_64::*;
 
 #[inline(always)]
@@ -23,9 +25,21 @@ fn transpose(v: [__m256; 8]) -> [__m256; 8] {
     }
 }
 
-/// One DeltaNet head. The stored state remains row-major. Transpose only
-/// eight rows at a time (4 KiB) and use separate products and sums, so
-/// rounding matches both scalar dot products and the intervening update.
+/// Xor-tree over 8 lane partials (offsets 4, 2, 1; snapshot per step, like the warp shuffles).
+#[inline(always)]
+unsafe fn xor_tree8(mut v: [__m256; 8]) -> __m256 {
+    for off in [4usize, 2, 1] {
+        let snap = v;
+        for s in 0..8 {
+            v[s] = _mm256_add_ps(snap[s], snap[s ^ off]);
+        }
+    }
+    v[0]
+}
+
+/// One DeltaNet head (dk = dv = 128) in `deltanet_seq` order: decay, per-row GPU-order
+/// `sk` dot, `d = beta * (v - sk)`, elementwise state update, GPU-order `q` dot times
+/// scale. Separate products and sums throughout (no FMA contraction in intrinsics).
 pub(super) fn update(
     state: &mut [f32], v: &[f32], k: &[f32], q: &[f32],
     decay: f32, beta: f32, scale: f32, out: &mut [f32; 128],
@@ -39,29 +53,47 @@ pub(super) fn update(
         let mut cols = [_mm256_setzero_ps(); D];
         for r in (0..D).step_by(8) {
             let tile = state.as_mut_ptr().add(D * r);
-            let mut sk = _mm256_set1_ps(-0.0);
             for i in (0..D).step_by(8) {
                 let a = transpose(std::array::from_fn(|j| {
                     _mm256_mul_ps(_mm256_loadu_ps(tile.add(j * D + i)), _mm256_set1_ps(decay))
                 }));
                 for j in 0..8 {
                     cols[i + j] = a[j];
-                    sk = _mm256_add_ps(sk, _mm256_mul_ps(a[j], _mm256_set1_ps(k[i + j])));
                 }
             }
+            // GPU-order sk: lane group s sums columns 4*(s + 8*i) + c, i then c ascending.
+            let mut pk = [_mm256_setzero_ps(); 8];
+            for s in 0..8 {
+                for i in 0..4 {
+                    for c in 0..4 {
+                        let col = 4 * (s + 8 * i) + c;
+                        pk[s] = _mm256_add_ps(pk[s], _mm256_mul_ps(cols[col], _mm256_set1_ps(k[col])));
+                    }
+                }
+            }
+            let sk = xor_tree8(pk);
             let diff = _mm256_sub_ps(_mm256_loadu_ps(v.as_ptr().add(r)), sk);
             let d = _mm256_mul_ps(_mm256_set1_ps(beta), diff);
-            let mut y = _mm256_set1_ps(-0.0);
-            for i in (0..D).step_by(8) {
-                let mut a = [_mm256_setzero_ps(); 8];
-                for j in 0..8 {
-                    a[j] = _mm256_add_ps(cols[i + j], _mm256_mul_ps(d, _mm256_set1_ps(k[i + j])));
-                    y = _mm256_add_ps(y, _mm256_mul_ps(a[j], _mm256_set1_ps(q[i + j])));
-                }
-                let rows = transpose(a);
-                for j in 0..8 { _mm256_storeu_ps(tile.add(j * D + i), rows[j]); }
+            for col in 0..D {
+                cols[col] = _mm256_add_ps(cols[col], _mm256_mul_ps(d, _mm256_set1_ps(k[col])));
             }
-            _mm256_storeu_ps(out.as_mut_ptr().add(r), _mm256_mul_ps(y, _mm256_set1_ps(scale)));
+            let mut pq = [_mm256_setzero_ps(); 8];
+            for s in 0..8 {
+                for i in 0..4 {
+                    for c in 0..4 {
+                        let col = 4 * (s + 8 * i) + c;
+                        pq[s] = _mm256_add_ps(pq[s], _mm256_mul_ps(cols[col], _mm256_set1_ps(q[col])));
+                    }
+                }
+            }
+            let y = _mm256_mul_ps(xor_tree8(pq), _mm256_set1_ps(scale));
+            for i in (0..D).step_by(8) {
+                let rows = transpose(std::array::from_fn(|j| cols[i + j]));
+                for j in 0..8 {
+                    _mm256_storeu_ps(tile.add(j * D + i), rows[j]);
+                }
+            }
+            _mm256_storeu_ps(out.as_mut_ptr().add(r), y);
         }
     }
 }
@@ -87,13 +119,11 @@ mod tests {
             let scale = 1.0 / 128f32.sqrt();
             let mut out = [0f32; 128];
             update(&mut state, &v, &k, &q, decay, beta, scale, &mut out);
-            for (j, row) in reference.chunks_exact_mut(128).enumerate() {
-                for a in row.iter_mut() { *a *= decay; }
-                let sk: f32 = row.iter().zip(&k).map(|(x, y)| x * y).sum();
-                let d = beta * (v[j] - sk);
-                for (a, b) in row.iter_mut().zip(&k) { *a += d * b; }
-                let y = row.iter().zip(&q).map(|(x, y)| x * y).sum::<f32>() * scale;
-                assert_eq!(out[j].to_bits(), y.to_bits(), "step {t} row {j}");
+            // Scalar GPU-order reference (the order `deltanet_seq` accumulates in).
+            let mut want = [0f32; 128];
+            crate::model::delta_head_update(&mut reference, &v, &k, &q, decay, beta, scale, 128, 128, &mut want);
+            for (j, (&a, &b)) in out.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "step {t} row {j}");
             }
             for (i, (&x, &y)) in state.iter().zip(&reference).enumerate() {
                 assert_eq!(x.to_bits(), y.to_bits(), "step {t} state element {i}");

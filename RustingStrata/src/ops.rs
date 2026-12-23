@@ -48,6 +48,18 @@ pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     for ((o, v), w) in out.iter_mut().zip(x).zip(w) { *o = v * s * w; }
 }
 
+/// RMS norm in the CUDA `norm_gate` kernel's accumulation order (Pass 63): 128-thread block,
+/// strided per-thread partials, warp xor-tree per warp, then `block_sum` over the 4 warp
+/// partials — the same tree as `sumsq_l2_gpu_order`, which `rms_norm`'s 256-thread order
+/// does NOT reproduce for `dv > 128` (and differs even at 128 in general). The delta CPU
+/// path applies the gate (`silu`/`sigmoid(z)`) separately after this, matching the
+/// kernel's `(v * sc) * w * gate(z)` left-to-right order.
+pub fn norm_gate_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let ms = sumsq_l2_gpu_order(x) / x.len() as f32;
+    let s = 1.0 / (ms + eps).sqrt();
+    for ((o, v), w) in out.iter_mut().zip(x).zip(w) { *o = v * s * w; }
+}
+
 /// Sum of squares in the exact accumulation order of the CUDA `l2_norm` kernel
 /// (kernels.cu:3312-3318, launched with a 128-thread block in cuda/mod.rs `l2_norm` and
 /// hip/mod.rs `l2_norm`): thread `t` accumulates `x[t], x[t+128], x[t+256], …` sequentially,
@@ -110,7 +122,51 @@ pub fn exp_rn(x: f32) -> f32 {
 
 pub fn silu(x: f32) -> f32 { x / (1.0 + exp_rn(-x)) }
 pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + exp_rn(-x)) }
-pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
+
+/// `ln(1 + y)` mirrored bit-for-bit by the CUDA `log1p_rn` helper in kernels.cu (Pass 63):
+/// `z = 1 + y` (rounded once; `z == 1` returns `y`, the correctly rounded tiny-y result),
+/// exponent extracted by bit surgery, mantissa in [1, 2), `log(m) = 2 * atanh-series(s)` with
+/// `s = (m-1)/(m+1)` summed ascending `s + s^3/3 + ... + s^17/17`, every op rounded separately
+/// (plain Rust here, `__f*_rn` in CUDA; `ln2` constructed from identical bits on both sides).
+/// Domain here is `y >= 0` (via `exp_rn` in `softplus`); `y <= -1` gives NaN like libm.
+pub fn log1p_rn(y: f32) -> f32 {
+    let z = 1.0f32 + y;
+    if z == 1.0 {
+        return y;
+    }
+    let bits = z.to_bits();
+    let e = ((bits >> 23) & 0xff) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007f_ffff) | (127 << 23));
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    let mut sum = s;
+    let mut p = s;
+    p = p * s2;
+    sum += p / 3.0;
+    p = p * s2;
+    sum += p / 5.0;
+    p = p * s2;
+    sum += p / 7.0;
+    p = p * s2;
+    sum += p / 9.0;
+    p = p * s2;
+    sum += p / 11.0;
+    p = p * s2;
+    sum += p / 13.0;
+    p = p * s2;
+    sum += p / 15.0;
+    p = p * s2;
+    sum += p / 17.0;
+    let ln2 = f32::from_bits(0x3f31_7218);
+    e as f32 * ln2 + 2.0 * sum
+}
+
+/// DeltaNet gate `softplus`: `x` itself past 20, else `log1p_rn(exp_rn(x))` — the exact
+/// mirrored composition of the CUDA `softplus` helper (Pass 63; was libm `exp().ln_1p()`,
+/// an uncovered CPU/GPU divergence on the delta-hybrid production architecture).
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { log1p_rn(exp_rn(x)) }
+}
 
 /// SoloSpec draft-lane LoRA delta `y += scale * B(A x)` in the shared reference order.
 ///

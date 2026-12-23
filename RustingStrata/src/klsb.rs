@@ -26,6 +26,19 @@ pub fn packed_active() -> bool {
     packed::active()
 }
 
+/// Anonymous RAM committed by the packed-tier RAM arena plus a RAM pin arena
+/// (0 when both are mmap/file-backed or off) — the floor for any working-set
+/// cap, so trimming never spills resident arena pages to the pagefile (Pass 63).
+pub fn arena_ram_bytes() -> u64 {
+    packed::arena_bytes() + pin_ram_bytes()
+}
+
+/// Active packed-tier file size in bytes (0 when off) — mapped-footprint input
+/// to the bounded-memory mode (Pass 63).
+pub fn packed_tier_bytes() -> u64 {
+    packed::tier_bytes()
+}
+
 /// Pin hot v4 idx+rec sections into a resident arena (see `packed::pin_init`); consulted only by the
 /// AVX2 fused path in `fused_row_args_common`. Arena idx entries are rebased to the copied rec
 /// span; the returned idx pointer is offset so the kernels' absolute block indexing is unchanged.
@@ -5474,11 +5487,12 @@ impl<'a> KlsbSlice<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// Content binding (Pass 62, Bucket 3): `<klsb>.sha256.json` manifest pinning the
-// sidecar (and optionally its GGUF) by SHA-256, verified at engine start when
-// `STRATA_KLSB_REQUIRE_HASH=1`; `Klsb::verify_all_crc` deep-verifies every entry's
-// CRC-32 over reconstructed BF16 words (`STRATA_KLSB_DEEP_VERIFY=1`). Default off:
-// both passes stream the full artifacts (minutes on production files, sequential).
+// Content binding (Pass 62, Bucket 3; fail-closed default Pass 63): `<klsb>.sha256.json`
+// manifest pinning the sidecar (and optionally its GGUF) by SHA-256, verified at engine
+// start by default when a manifest exists (`STRATA_KLSB_REQUIRE_HASH=1` forces it,
+// `=0` opts out), amortized by the (size, mtime) cache below; `Klsb::verify_all_crc`
+// deep-verifies every entry's CRC-32 over reconstructed BF16 words
+// (`STRATA_KLSB_DEEP_VERIFY=1`, opt-in: it reconstructs every entry).
 // ---------------------------------------------------------------------------
 
 struct Sha256 {
@@ -5609,6 +5623,63 @@ pub fn binding_manifest_path(klsb_path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// `<sidecar>.sha256.json.ok`: (size, mtime)-keyed record that the manifest's hashes
+/// verified against the files as they then stood (Pass 63). A hit skips the full
+/// re-hash; any size/mtime change (rewrite, replace, truncate) re-verifies fully.
+pub fn binding_cache_path(klsb_path: &Path) -> PathBuf {
+    let mut p = klsb_path.as_os_str().to_owned();
+    p.push(".sha256.json.ok");
+    PathBuf::from(p)
+}
+
+fn file_key(path: &Path) -> Option<(u64, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime_ns = md.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    Some((md.len(), mtime_ns))
+}
+
+fn binding_cache_hit(klsb_path: &Path, gguf_path: Option<&Path>, doc: &serde_json::Value) -> bool {
+    let text = match std::fs::read_to_string(binding_cache_path(klsb_path)) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    let cache: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let hit = |key: &str, path: &Path| -> bool {
+        let sha = cache.get(format!("{key}_sha256")).and_then(|v| v.as_str());
+        let want = doc.get(key).and_then(|e| e.get("sha256")).and_then(|v| v.as_str());
+        let (bytes, mtime_ns) = match file_key(path) { Some(k) => k, None => return false };
+        sha == want
+            && cache.get(format!("{key}_bytes")).and_then(|v| v.as_u64()) == Some(bytes)
+            && cache.get(format!("{key}_mtime_ns")).and_then(|v| v.as_u64()) == Some(mtime_ns)
+    };
+    hit("klsb", klsb_path) && gguf_path.is_none_or(|g| hit("gguf", g))
+}
+
+fn write_binding_cache(klsb_path: &Path, gguf_path: Option<&Path>, doc: &serde_json::Value) {
+    let mut cache = serde_json::Map::new();
+    let mut put = |key: &str, path: &Path| {
+        if let Some((bytes, mtime_ns)) = file_key(path) {
+            cache.insert(format!("{key}_bytes"), bytes.into());
+            cache.insert(format!("{key}_mtime_ns"), mtime_ns.into());
+        }
+        if let Some(sha) = doc.get(key).and_then(|e| e.get("sha256")).and_then(|v| v.as_str()) {
+            cache.insert(format!("{key}_sha256"), sha.into());
+        }
+    };
+    put("klsb", klsb_path);
+    if let Some(g) = gguf_path {
+        put("gguf", g);
+    }
+    let out = binding_cache_path(klsb_path);
+    let _ = std::fs::write(&out, serde_json::to_string_pretty(&serde_json::Value::Object(cache)).unwrap_or_default());
+}
+
 fn manifest_entry(path: &Path) -> anyhow::Result<serde_json::Value> {
     let bytes = std::fs::metadata(path)
         .with_context(|| format!("stat {}", path.display()))?
@@ -5629,6 +5700,7 @@ pub fn write_hash_manifest(klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow
     let out = binding_manifest_path(klsb_path);
     std::fs::write(&out, serde_json::to_string_pretty(&doc)?)
         .with_context(|| format!("write {}", out.display()))?;
+    write_binding_cache(klsb_path, gguf_path, &doc);
     Ok(out)
 }
 
@@ -5649,19 +5721,27 @@ fn check_manifest_entry(doc: &serde_json::Value, key: &str, path: &Path) -> anyh
 }
 
 /// Verify `klsb_path` (and `gguf_path` when given) against `<klsb>.sha256.json`.
-/// Hard error on missing manifest, missing entry, size or hash mismatch.
+/// Hard error on missing manifest, missing entry, size or hash mismatch. A
+/// `(size, mtime)`-keyed cache (`<klsb>.sha256.json.ok`, written by
+/// `write_hash_manifest` and by every successful full verify) skips the re-hash
+/// only when both files are exactly as they stood at the last successful verify.
 pub fn verify_binding(klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow::Result<()> {
     let mpath = binding_manifest_path(klsb_path);
     let text = std::fs::read_to_string(&mpath)
         .with_context(|| format!("STRATA_KLSB_REQUIRE_HASH: cannot read binding manifest {} (generate it with klsb_tool hash-manifest)", mpath.display()))?;
     let doc: serde_json::Value = serde_json::from_str(&text)
         .with_context(|| format!("parse binding manifest {}", mpath.display()))?;
+    if binding_cache_hit(klsb_path, gguf_path, &doc) {
+        eprintln!("KLSB binding: cached (size, mtime) verification hit for {}", klsb_path.display());
+        return Ok(());
+    }
     check_manifest_entry(&doc, "klsb", klsb_path)?;
     if let Some(g) = gguf_path {
         anyhow::ensure!(doc.get("gguf").is_some(),
             "binding manifest {} has no 'gguf' entry but a GGUF path was given for verification", mpath.display());
         check_manifest_entry(&doc, "gguf", g)?;
     }
+    write_binding_cache(klsb_path, gguf_path, &doc);
     Ok(())
 }
 
@@ -5782,14 +5862,21 @@ mod tests {
         // Missing manifest is a hard error under the binding contract.
         assert!(verify_binding(&kpath, Some(&gpath)).is_err());
         write_hash_manifest(&kpath, Some(&gpath)).unwrap();
+        // The manifest write seeds the (size, mtime) verification cache.
+        assert!(binding_cache_path(&kpath).exists(), "hash-manifest must seed the binding cache");
         verify_binding(&kpath, Some(&gpath)).unwrap();
         verify_binding(&kpath, None).unwrap();
-        // Tamper with the GGUF: binding must fail.
-        let mut v = std::fs::read(&gpath).unwrap();
+        // Tamper with the GGUF (same size, fresh mtime): the cache must miss and
+        // the full re-hash must fail closed.
+        let orig = std::fs::read(&gpath).unwrap();
+        let mut v = orig.clone();
         v[0] ^= 1;
         std::fs::write(&gpath, &v).unwrap();
         assert!(verify_binding(&kpath, Some(&gpath)).is_err(), "tampered gguf must fail binding");
         verify_binding(&kpath, None).unwrap();
+        // Restoring the bytes re-verifies fully (mtime changed again) and passes.
+        std::fs::write(&gpath, &orig).unwrap();
+        verify_binding(&kpath, Some(&gpath)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

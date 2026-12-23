@@ -1610,6 +1610,34 @@ fn cpu_draft_kind(c: &CpuRunner) -> Option<&'static str> {
 }
 
 /// Draft kind and cumulative `(proposed, accepted)` counters for either speculative runner.
+/// Exactness-contract invalidators (EXACTNESS §1/§9, Pass 63): modes active for this
+/// run that take it outside the documented semantics. Pure over the resolved inputs.
+fn exactness_invalidators(llama_numerics: bool, kv_mode: u32, split_k: bool, tail_skip: usize) -> Vec<String> {
+    let mut bad = Vec::new();
+    if llama_numerics {
+        bad.push("--llama-numerics (per-256 q8_K activation quantization; §2.4 defines per-32)".to_string());
+    }
+    if kv_mode != 0 {
+        bad.push(format!("quantized KV cache (kv_mode {kv_mode}); §1 defines the default f16 KV"));
+    }
+    if split_k {
+        bad.push("STRATA_SK BF16 split-K (split reduction order; §2.4 defines one warp a row)".to_string());
+    }
+    if tail_skip > 0 {
+        bad.push(format!("--tail-skip {tail_skip} (lossy expert tail skipping)"));
+    }
+    bad
+}
+
+/// Whether `STRATA_SK` would engage split-K BF16 GEMV for some matrix (mirrors the
+/// `gemv_cfg_sk` parse: `1` means 4 warps a row; only 2/4/8 engage).
+fn split_k_active() -> bool {
+    std::env::var("STRATA_SK").ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|s| if s == 1 { 4 } else { s })
+        .is_some_and(|s| [2, 4, 8].contains(&s))
+}
+
 fn runner_draft_info(r: &Runner) -> Option<(&'static str, (usize, usize))> {
     match r {
         Runner::Gpu(g) => Some((gpu_draft_kind(g), g.drafts)),
@@ -1796,7 +1824,7 @@ impl Engine {
             .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
             let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
-            if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
+            if let Some(n) = self.worker_threads(&cal, true) { global_pool(bounded_threads(n)); }
         }
         Ok(g)
     }
@@ -1872,7 +1900,7 @@ impl Engine {
     /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
     /// misses, memory-bound work that SMT siblings only slow (as on the main engine). Before the first rayon use.
     fn ds_threads(&self) {
-        if let Some(n) = self.threads.or_else(physical_cores) { global_pool(n); }
+        if let Some(n) = self.threads.or_else(physical_cores) { global_pool(bounded_threads(n)); }
     }
 
     /// `--vram-margin` for the models that keep their VRAM state in `deepseek::mat` (DeepSeek, GLM, Gemma 4, Hy4,
@@ -2014,11 +2042,6 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
-        // Bounded-memory envelope (Pass 62): optional hard working-set cap so mapped-file
-        // fault traffic trims this process instead of saturating system RAM.
-        if rusting_strata::memory::apply_working_set_cap_from_env() {
-            say!("working-set cap applied (STRATA_WS_CAP_MB)");
-        }
         if rusting_strata::model::klsb_prof::enabled() { rusting_strata::model::klsb_prof_reset(); }
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
@@ -2032,21 +2055,55 @@ impl Engine {
         }
         let mut klsb_preload_enabled = false;
         if let Some(side) = m.w.g.klsb() {
-            // Content binding (Pass 62, opt-in): hard-fail before any tier/engine work if
-            // the sidecar/GGUF don't match `<klsb>.sha256.json` (full sequential hash pass).
-            if std::env::var_os("STRATA_KLSB_REQUIRE_HASH").is_some_and(|v| v != "0") {
-                let kp = self.klsb.clone()
-                    .or_else(|| std::env::var_os("KALEIDOSCOPE_KLSB").filter(|p| !p.is_empty()).map(PathBuf::from))
+            // Tier/pin arenas first (Pass 63 fix): admit and fill the RAM arena while
+            // system RAM is freest — a first-run binding hash streams 80 GiB through
+            // standby cache and must not be the thing competing with the arena fill.
+            // A binding failure still aborts before any engine work below.
+            rusting_strata::klsb::packed_init(m);
+            rusting_strata::klsb::pin_init(m);
+            // Anon-RAM audit (Pass 63): every anonymous allocation above is budget-gated
+            // at admission (tier arena: arena + 8 GiB <= available; pin RAM: budget net
+            // of the arena; expert cache: room-based below; baked tensors: the ram_cap
+            // check). Say the committed total so saturation is diagnosable from the log.
+            {
+                let arena = rusting_strata::klsb::arena_ram_bytes();
+                let baked = m.ram_estimate() as u64;
+                let avail = memory::available_ram().unwrap_or(0);
+                say!("anon RAM: {} MiB committed (arena {} MiB + baked ~{} MiB) of {} MiB available", (arena + baked) >> 20, arena >> 20, baked >> 20, avail >> 20);
+            }
+            // Content binding (Pass 62; fail-closed default Pass 63): hard-fail before any
+            // engine work if the sidecar/GGUF don't match `<klsb>.sha256.json`.
+            // Fail-closed by default (Pass 63): when a binding manifest exists beside
+            // the sidecar, verify it — a (size, mtime)-keyed cache makes repeat runs
+            // free, and only the first run hashes both files. `STRATA_KLSB_REQUIRE_HASH=1`
+            // forces the check (hard error when the manifest is missing);
+            // `STRATA_KLSB_REQUIRE_HASH=0` opts out loudly.
+            let hash_env = std::env::var_os("STRATA_KLSB_REQUIRE_HASH");
+            let kp_opt = self.klsb.clone()
+                .or_else(|| std::env::var_os("KALEIDOSCOPE_KLSB").filter(|p| !p.is_empty()).map(PathBuf::from));
+            if hash_env.as_deref().is_some_and(|v| v != "0") {
+                let kp = kp_opt.clone()
                     .ok_or_else(|| anyhow::anyhow!("STRATA_KLSB_REQUIRE_HASH: sidecar path unknown (pass --klsb)"))?;
                 rusting_strata::klsb::verify_binding(&kp, Some(model))?;
                 say!("KLSB binding: sha256 manifest verified for {}", kp.display());
+            } else if hash_env.is_none() {
+                match &kp_opt {
+                    Some(kp) if rusting_strata::klsb::binding_manifest_path(kp).exists() => {
+                        rusting_strata::klsb::verify_binding(kp, Some(model))?;
+                        say!("KLSB binding: sha256 manifest verified for {} (cached by (size, mtime); STRATA_KLSB_REQUIRE_HASH=0 opts out)", kp.display());
+                    }
+                    Some(kp) => {
+                        say!("KLSB binding: no sha256 manifest beside {} — §1 exactness is conditional on sidecar binding (generate one with `klsb_tool hash-manifest`)", kp.display());
+                    }
+                    None => {}
+                }
+            } else {
+                say!("KLSB binding: STRATA_KLSB_REQUIRE_HASH=0 — manifest verification skipped (§1 conditional on binding)");
             }
             if std::env::var_os("STRATA_KLSB_DEEP_VERIFY").is_some_and(|v| v != "0") {
                 side.verify_all_crc(&m.w.g)?;
                 say!("KLSB deep verify: all entry CRCs ok");
             }
-            rusting_strata::klsb::packed_init(m);
-            rusting_strata::klsb::pin_init(m);
             // The exact BF16 cache lives in process memory and competes with the page cache that serves the mapped
             // Q4 file and the sidecar. A saved routing profile gets a small profile-hot budget by default; explicit
             // flags still win, and 0 keeps the bypass path.
@@ -2091,9 +2148,42 @@ impl Engine {
                     if cache_bytes > 0 { "; lower --klsb-cache-mb or set STRATA_KLSB_CACHE_MB=0" } else { "" });
             }
         }
+        // Bounded mode (Pass 63, permanent): clamp the requested thread count itself
+        // so load-time pools sized from `self.threads` obey the same cap as the token
+        // pool, and start the working-set governor so resident file pages never fill
+        // RAM (leaving it open for the OS instead of triggering pagefile bursts).
+        {
+            let mapped = rusting_strata::weights::total_mapped_bytes() + rusting_strata::klsb::packed_tier_bytes();
+            let cap = rusting_strata::memory::bounded_cap(mapped);
+            if cap != usize::MAX && self.threads.is_none_or(|n| n > cap) {
+                say!("bounded mode: mapped footprint {} MiB vs {} MiB available RAM — token threads capped at {cap} (permanent disk-thrash prevention)", mapped >> 20, memory::available_ram().map_or(0, |a| a >> 20));
+                self.threads = Some(cap);
+            }
+            if rusting_strata::memory::bounded_mode(mapped) {
+                // Governor target: resident anonymous arenas (floored, never trimmed
+                // into the pagefile) plus 4 GiB of file-page working room.
+                let target = rusting_strata::klsb::arena_ram_bytes() + (4u64 << 30);
+                if rusting_strata::memory::spawn_ws_governor(target) {
+                    say!("bounded mode: working-set governor active (target {} MiB resident; excess file pages trimmed continuously, RAM left open for the OS)", target >> 20);
+                }
+            }
+        }
+        // Working-set cap (Pass 63 fix): applied only now that the tier/pin arenas are
+        // resident, floored at their committed RAM — a cap below that trims anonymous
+        // arena pages to the pagefile to be re-faulted all run (disk-spill thrash).
+        if rusting_strata::memory::apply_working_set_cap_with_floor(rusting_strata::klsb::arena_ram_bytes()) {
+            say!("working-set cap applied (STRATA_WS_CAP_MB, floored at resident arena RAM)");
+        }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         if let Some(p) = self.spec_draft_p_min { unsafe { std::env::set_var("STRATA_DFLASH_PMIN", p.to_string()) } }
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
+        // Fail-closed exactness gate (Pass 63, reviewer P1): modes outside the §1
+        // contract must never run under a silent exactness claim.
+        let invalidators = exactness_invalidators(self.llama_numerics, rusting_strata::cuda::kv_mode(), split_k_active(), self.tail_skip);
+        if !invalidators.is_empty() {
+            eprintln!("*** EXACTNESS §1 DOES NOT APPLY to this run: {}", invalidators.join("; "));
+            say!("*** EXACTNESS §1 DOES NOT APPLY: {} (exactness claims suppressed for this run)", invalidators.join("; "));
+        }
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
@@ -2191,7 +2281,7 @@ impl Engine {
         // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
         // Ryzen 9 7945HX: 14.5 tok/s on 16 threads, 11.8 on 32). The F32 reference keeps every logical core.
         let fast_cpu = self.fast_cpu && !self.gpu;
-        let threads = self.worker_threads(&v, bk.is_some() || fast_cpu || klsb_exact);
+        let threads = self.worker_threads(&v, bk.is_some() || fast_cpu || klsb_exact).map(bounded_threads);
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
             // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
@@ -2751,6 +2841,26 @@ struct ImageInput {
     embeddings: Vec<Vec<Vec<f32>>>,
     /// Each image's source and projector, hashed: the prefix cache keys image rows by it.
     hashes: Vec<u64>,
+}
+
+/// Token-thread count under the permanent bounded-memory mode (Pass 63): when the
+/// mapped footprint (GGUF + sidecar + tier) exceeds twice the available RAM, cap
+/// concurrent faulting threads at 4 so expert staging reads stay a bounded,
+/// sequential stream instead of a disk-saturating random-read storm. No flags —
+/// the footprint arithmetic decides every run, and it lifts automatically when
+/// the footprint fits RAM. Logged once per process.
+fn bounded_threads(requested: usize) -> usize {
+    let mapped = rusting_strata::weights::total_mapped_bytes() + rusting_strata::klsb::packed_tier_bytes();
+    let cap = rusting_strata::memory::bounded_cap(mapped);
+    if requested <= cap {
+        return requested;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        say!("bounded mode: mapped footprint {} MiB vs {} MiB available RAM — capping token threads {requested} -> {cap} (permanent disk-thrash prevention; lifts automatically when the footprint fits RAM)",
+            mapped >> 20, rusting_strata::memory::available_ram().map_or(0, |a| a >> 20));
+    }
+    cap
 }
 
 /// Sizes rayon's global pool, which can be built once. Not from inside the pool of a `serve` load with the page's
@@ -4287,7 +4397,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if engine.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
             let (k, v) = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             set_kv_env(&k, &v);
-            if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
+            if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(bounded_threads(n)); }
             rusting_strata::backend::set_margin_floor(engine.margin_given());
             let margin = vram_margins(&engine.margin_spec(), &engine.device)?[0] << 20;
             let types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
@@ -11786,5 +11896,23 @@ mod cpu_spec_tests {
         assert!(Cli::try_parse_from(["strata", "chat", "--model", "m.gguf", "--engram-alpha-buckets", "0"]).is_err());
         assert!(Cli::try_parse_from(["strata", "chat", "--model", "m.gguf", "--engram-alpha-buckets", "65"]).is_err());
         assert!(Cli::try_parse_from(["strata", "chat", "--model", "m.gguf", "--ple-prefetch", "maybe"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod exactness_gate_tests {
+    use super::exactness_invalidators;
+
+    #[test]
+    fn invalidators_enumerate_out_of_contract_modes() {
+        assert!(exactness_invalidators(false, 0, false, 0).is_empty());
+        let bad = exactness_invalidators(true, 1, true, 3);
+        assert_eq!(bad.len(), 4, "{bad:?}");
+        assert!(bad.iter().any(|b| b.contains("llama-numerics")));
+        assert!(bad.iter().any(|b| b.contains("kv_mode 1")));
+        assert!(bad.iter().any(|b| b.contains("STRATA_SK")));
+        assert!(bad.iter().any(|b| b.contains("tail-skip 3")));
+        // Mixed K/V mode (10) is still quantized KV, hence out of contract.
+        assert_eq!(exactness_invalidators(false, 10, false, 0).len(), 1);
     }
 }

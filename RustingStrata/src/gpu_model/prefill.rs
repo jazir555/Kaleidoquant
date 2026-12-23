@@ -3347,6 +3347,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Spec × multi-slot combined cell (Pass 63, reviewer P2): two slots in one slots
+    /// engine run greedy spec rounds (`verify` + `rollback`) interleaved under slot
+    /// switching; every round's logits and kept tokens must match the same rounds run
+    /// alone. Composition is where the bugs live (Pass 54 chunked, Pass 58 multi-slot).
+    #[test]
+    fn spec_rounds_interleaved_slots_match_sequential() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_specslots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "specslots");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let pa: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 1, 2];
+        let pb: Vec<u32> = vec![6, 5, 4, 3, 2, 1, 6, 5, 4];
+        // One greedy spec round on the currently selected slot: feed [t, t, t]
+        // (repeat-draft), keep the matched prefix (+1), next token is the argmax of
+        // the row after the last kept token. Returns (round logits rows, next token).
+        fn round(gm: &mut GpuModel, t: u32) -> Option<(Vec<Vec<f32>>, u32)> {
+            let start = gm.pos;
+            let rows = gm.verify(&[t, t, t]).ok()?;
+            let am: Vec<u32> = rows.iter().map(|r| crate::ops::argmax(r) as u32).collect();
+            let mut matched = 0usize;
+            while matched < 2 && am[matched] == t {
+                matched += 1;
+            }
+            gm.rollback(start, 1 + matched).ok()?;
+            Some((rows, am[matched]))
+        }
+        let run_seq = |prompt: &[u32]| -> Option<(Vec<Vec<Vec<f32>>>, Vec<u32>)> {
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            let mut gm = GpuModel::load(&m, gpu, 64, 4, 0, 0).ok()?;
+            let l0 = gm.prefill(prompt).ok()?;
+            let mut t = crate::ops::argmax(&l0) as u32;
+            let mut all = vec![vec![l0]];
+            let mut ts = vec![t];
+            for _ in 0..4 {
+                let (rows, nt) = round(&mut gm, t)?;
+                all.push(rows);
+                ts.push(nt);
+                t = nt;
+            }
+            Some((all, ts))
+        };
+        let seq_a = run_seq(&pa);
+        let seq_b = run_seq(&pb);
+        let batch = (|| -> Option<(Vec<Vec<Vec<f32>>>, Vec<u32>, Vec<Vec<Vec<f32>>>, Vec<u32>)> {
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            let mut gm = GpuModel::load_slots(&m, gpu, 64, 4, 0, 5).ok()?;
+            let jobs = [
+                (0usize, 0u64, &pa[..], 0usize, pa.len() - 1),
+                (1usize, 0u64, &pb[..], 0usize, pb.len() - 1),
+            ];
+            let pre = gm.prefill_slots(&jobs, &mut |_| Ok(())).ok()?;
+            let mut ta = crate::ops::argmax(&pre[0].0) as u32;
+            let mut tb = crate::ops::argmax(&pre[1].0) as u32;
+            let mut aa = vec![vec![pre[0].0.clone()]];
+            let mut ab = vec![vec![pre[1].0.clone()]];
+            let mut tsa = vec![ta];
+            let mut tsb = vec![tb];
+            for _ in 0..4 {
+                gm.use_slot(0);
+                let (rows, nt) = round(&mut gm, ta)?;
+                aa.push(rows);
+                tsa.push(nt);
+                ta = nt;
+                gm.use_slot(1);
+                let (rows, nt) = round(&mut gm, tb)?;
+                ab.push(rows);
+                tsb.push(nt);
+                tb = nt;
+            }
+            Some((aa, tsa, ab, tsb))
+        })();
+        let (Some((sa, tsa)), Some((sb, tsb)), Some((ba, tba, bb, tbb))) = (seq_a, seq_b, batch) else {
+            crate::say!("skipping spec×slots test: no CUDA device");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert_eq!(tsa, tba, "slot0 kept-token stream");
+        assert_eq!(tsb, tbb, "slot1 kept-token stream");
+        for (label, want, got) in [("slot0", &sa, &ba), ("slot1", &sb, &bb)] {
+            assert_eq!(want.len(), got.len(), "{label}: round count");
+            for (s, (wr, gr)) in want.iter().zip(got).enumerate() {
+                assert_eq!(wr.len(), gr.len(), "{label} round {s}: row count");
+                for (r, (a, b)) in wr.iter().zip(gr).enumerate() {
+                    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                        assert_eq!(x.to_bits(), y.to_bits(), "{label} round {s} row {r} logits[{i}]: sequential={x} interleaved={y}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn prefill_packs_cpu_rows_after_gpu_rows_without_reordering_each_group() {
         let off = [0, 3, 5, 5, 6, 10];
