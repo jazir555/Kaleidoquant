@@ -9594,7 +9594,6 @@ __device__ __forceinline__ void klsb_v4_prepare(KlsbV4Block& b, const u8* rec, c
                 my_bits += klsb_v6_width(qb, local & 31u, local, real_elems);
             }
             b.lo_bit_pref = klsb_prefix_excl(my_bits, lane);
-            if (idx_blk == 0ull) printf("PREP lane=%d my_bits=%u pref=%u esc_byte=%u q0byte=%u\n", lane, my_bits, b.lo_bit_pref, esc_byte, q0_byte);
             u32 total_bits = klsb_warp_sum_u32(my_bits);
             b.pool_off = b.lo_off + ((total_bits + 7u) >> 3);
             if (n_esc != 0u) {
@@ -9666,13 +9665,14 @@ __device__ __forceinline__ float klsb_v4_group_lane(const KlsbV4Block& b, const 
     u32 bi = local >> 3;
     u32 eb = __shfl_sync(0xffffffffu, b.esc_byte, (int)bi);
     u32 pref = __shfl_sync(0xffffffffu, b.esc_pref, (int)bi);
+    // Hoisted above the branch: shuffles under divergent control flow are UB.
+    u32 pref_bits = __shfl_sync(0xffffffffu, b.lo_bit_pref, (int)bi);
     u32 bitpos = 7u - (local & 7u);
     u32 rank_before = pref + (u32)klsb_popc(eb >> (bitpos + 1u));
     u16 bits;
     if ((eb >> bitpos) & 1u) {
         bits = klsb_v4_pool_word(b, rank_before);
     } else if (b.flags & KLSB_F_QWIDTH) {
-        u32 pref_bits = __shfl_sync(0xffffffffu, b.lo_bit_pref, (int)bi);
         u32 bit_off = pref_bits;
         for (u32 j = bi << 3; j < local; j++) {
             if (!((eb >> (7u - (j & 7u))) & 1u)) bit_off += klsb_v6_width(qb, j & 31u, j, b.real_elems);
@@ -9685,10 +9685,6 @@ __device__ __forceinline__ float klsb_v4_group_lane(const KlsbV4Block& b, const 
         int delta = (int)((v >> sh) & ((1u << w) - 1u));
         int mask = (anchor >> 15) ? -1 : 0;
         bits = (u16)((int)anchor + ((delta ^ mask) - mask));
-        if (gi == 0u && b.pool_off == 178u && pref_bits == 137u && local >= 24u && local < 32u) {
-            printf("V6DBG local=%u pref=%u bitoff=%u w=%u delta=%d anchor=%u eb=%u real=%u lo_off=%u bits=%u\n",
-                   local, pref_bits, bit_off, w, delta, anchor, eb, b.real_elems, b.lo_off, bits);
-        }
     } else {
         int lo_idx = (int)local - (int)rank_before;
         int delta = (int)b.rp[b.lo_off + lo_idx];

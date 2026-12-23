@@ -927,6 +927,61 @@ mod tests {
         assert_eq!(pin_cap(None, 9 * gib, 10 * gib, false), 0);
     }
 
+    /// Byte-compare pin arena serves against the validated-upload form on the real
+    /// sidecar (Pass 51 follow-up: combined generation diverged at token 2 with pin on;
+    /// this isolates whether pinned idx/rec/Q4 bytes themselves are correct).
+    #[test]
+    #[ignore = "needs RS_REAL_GGUF / RS_REAL_KLSB real files (mmap reads only, no generation)"]
+    fn pin_lookup_matches_validated_upload_on_real_file() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        // SAFETY: ignored tests are run explicitly, one at a time.
+        unsafe { std::env::set_var("STRATA_KLSB_PIN_RAM", "750"); }
+        let mut g = crate::gguf::Gguf::open(std::path::Path::new(&gguf_path)).expect("open gguf");
+        g.attach_klsb(std::path::Path::new(&klsb_path)).expect("attach klsb");
+        let m = crate::model::Model::load(&g).expect("load model");
+        crate::klsb::pin_init(&m);
+        let ks = m.w.g.klsb().expect("klsb attached");
+        let arena = crate::klsb::pin_arena().expect("pin arena built");
+        let mut checked = 0usize;
+        'outer: for (entry_index, ranges) in &arena.index {
+            let e = &ks.entries[*entry_index];
+            let t = g.tensors.get(&e.name).expect("gguf tensor");
+            let q4 = g.bytes(t);
+            for r in ranges.iter().take(1) {
+                let nblocks = r.blk_end - r.blk_start;
+                let hit = crate::klsb::pin_lookup(*entry_index, r.blk_start).expect("pin hit");
+                let range = ks
+                    .validated_block_range_with(e, Some(q4), r.blk_start, nblocks, Some(e.idx_width))
+                    .expect("validated range");
+                assert_eq!(hit.rec_s, range.rec, "rec bytes {} blk {}", e.name, r.blk_start);
+                assert_eq!(&hit.idx_s[..range.idx.len()], &range.idx[..], "idx entries {} blk {}", e.name, r.blk_start);
+                let w = e.idx_width as usize;
+                let sent = &hit.idx_s[range.idx.len()..range.idx.len() + w];
+                let sentinel = if w == 4 {
+                    u32::from_le_bytes(sent.try_into().unwrap()) as u64
+                } else {
+                    u64::from_le_bytes(sent.try_into().unwrap())
+                };
+                assert_eq!(sentinel, hit.rec_s.len() as u64, "sentinel {} blk {}", e.name, r.blk_start);
+                assert_eq!(hit.q4_len, nblocks as usize * 144, "q4 len {} blk {}", e.name, r.blk_start);
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(hit.q4p, hit.q4_len) },
+                    &q4[(r.blk_start as usize) * 144..(r.blk_start as usize) * 144 + hit.q4_len],
+                    "q4 span {} blk {}",
+                    e.name,
+                    r.blk_start
+                );
+                checked += 1;
+                if checked >= 3 {
+                    break 'outer;
+                }
+            }
+        }
+        assert!(checked > 0, "no pinned ranges checked");
+        crate::say!("pin byte-compare checked {checked} ranges");
+    }
+
     #[test]
     fn arena_alloc_serves_exact_len_and_rounds_large() {
         assert_eq!(large_alloc_size(1, 2 << 20), 2 << 20);

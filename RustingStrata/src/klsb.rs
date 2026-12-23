@@ -160,7 +160,11 @@ impl PinArena {
         let rec_s = bytes.get(r.rec_off as usize..(r.rec_off + r.rec_len) as usize)?;
         let q4p = unsafe { bytes.as_ptr().add(r.q4_off as usize) };
         let idx_base = r.idx_off as usize + prepend * r.idx_width as usize;
-        let idx_s = bytes.get(idx_base..idx_base + (r.blk_end - r.blk_start) as usize * r.idx_width as usize)?;
+        // GPU-upload form (mirrors klsb_validated_upload_info): rebased entries plus the
+        // trailing sentinel holding the rec span length the slot kernels frame the last
+        // block with. Omitting it (the original Pass 28 form) fed pinned experts a garbage
+        // final-block length on device — generation diverged from token 2 (Pass 50).
+        let idx_s = bytes.get(idx_base..idx_base + ((r.blk_end - r.blk_start) as usize + 1) * r.idx_width as usize)?;
         Some(PinHit {
             idxp,
             idx_s,
@@ -5530,9 +5534,10 @@ mod tests {
         assert_eq!(hit.blk_start, 2);
         assert_eq!(hit.q4_len, 100);
         assert_eq!(unsafe { std::slice::from_raw_parts(hit.q4p, 100) }, &[9u8; 100]);
-        assert_eq!(hit.idx_s.len(), 16);
+        assert_eq!(hit.idx_s.len(), 24); // 2 rebased entries + sentinel (validated-upload form)
         assert_eq!(u64::from_le_bytes(hit.idx_s[0..8].try_into().unwrap()), 0);
         assert_eq!(u64::from_le_bytes(hit.idx_s[8..16].try_into().unwrap()), 160);
+        assert_eq!(u64::from_le_bytes(hit.idx_s[16..24].try_into().unwrap()), 800); // sentinel = rec span len
         assert_eq!(read_idx(idxp, 1), 0); // dummy prev entry
         assert_eq!(read_idx(idxp, 2), 0); // first pinned block rebased
         assert_eq!(read_idx(idxp, 3), 160);
@@ -5566,7 +5571,7 @@ mod tests {
         );
         let hit = arena.lookup(7, 3).unwrap();
         assert_eq!(hit.rec_s, &[7u8; 800]);
-        assert_eq!(hit.idx_s.len(), 16);
+        assert_eq!(hit.idx_s.len(), 24); // entries + sentinel, as in RAM storage
         assert_eq!(unsafe { std::slice::from_raw_parts(hit.q4p, hit.q4_len) }, &[9u8; 100]);
         assert!(arena.lookup(7, 4).is_none());
         assert!(arena.lookup(9, 2).is_none());

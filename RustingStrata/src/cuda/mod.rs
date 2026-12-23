@@ -1474,7 +1474,6 @@ impl Gpu {
         let skip = ((side.elem_base % 256) / 32) as usize;
         let groups = elems / 32;
         let grid = (groups + skip).div_ceil(8 * 8);
-        crate::say!("TEMPDBG unpack flags={:#x} version={} idx_width={} n_elems={} block_base={}", side.kernel_flags(), side.version, side.idx_width, side.n_elems, side.block_base);
         let Ok(buf) = self.alloc(bytes) else { return Ok(()) };
         let q4b = side.q4_block_addr(gt.ptr);
         launch!(self, "klsb_unpack", cfg((grid as u32, 1), 256, 0), gt.ptr, q4b, side.rec.addr(),
@@ -4135,15 +4134,6 @@ mod tests {
             b.htod(bytes, &buf, 0).unwrap();
             let mut w = GpuTensor::new(GgmlType::Q4_0, rows, cols, buf).with_scale(1.0);
             b.attach_klsb(&mut w, &ks).unwrap();
-            if dense {
-                // TEMP DEBUG: dump first 512 unpacked elems vs CPU reference.
-                let mut want = vec![0u16; 512];
-                ks.klsb.reconstruct_bf16_bits(ks.entry, ks.q4, ks.elem_base, &mut want);
-                let back: Vec<u16> = b.get(&crate::backend::Buf::new(w.ptr, 1024, ()), 0, 512).unwrap();
-                let bad: Vec<usize> = (0..512).filter(|&i| back[i] != want[i]).collect();
-                crate::say!("v6 unpack dump: {} bad of 512; first: {:?}", bad.len(),
-                    bad.iter().take(12).map(|&i| (i, back[i], want[i])).collect::<Vec<_>>());
-            }
             let x_buf = b.zeros::<f32>(nt * cols).unwrap();
             b.put(&xs, &x_buf, 0).unwrap();
             let y_buf = b.zeros::<f32>(nt * rows).unwrap();
