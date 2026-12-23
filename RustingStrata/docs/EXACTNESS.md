@@ -299,9 +299,11 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
 | real files | fidelity end-to-end (§2.6): BF16-canonical vs KLSB, 65 positions bitwise (ignored test above, Pass 58 capture) | — |
 
 Multi-prompt breadth (late near-tie flips a single prompt cannot catch) is locked in
-`H_REF_MANIFEST.md`: prose/code/math at n=64/128 with h16 anchors; prose n=512 captured Pass 58
-(h16 `0a740e150c03bd95`, effective n=219 EOS-terminated; remaining prompts pending calm-window
-captures). BOUNCE_RUNTIME_DESIGN §3.3's "256+ tokens across multiple prompts for every phase"
+`H_REF_MANIFEST.md`: prose/code/math at n=64/128 with h16 anchors and all four n=512 captures
+(Pass 58–59; prose/math EOS-terminated at 219/251). The legacy code n=64 anchor is not
+reproducible under either newline interpretation of its manifest prompt (config ruled out by
+cross-config identical hashes) and is superseded there by pinned-bytes anchors.
+BOUNCE_RUNTIME_DESIGN §3.3's "256+ tokens across multiple prompts for every phase"
 bar is tracked by that manifest, not by this table.
 
 Reproduce one cell:

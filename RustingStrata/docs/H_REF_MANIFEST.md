@@ -30,7 +30,7 @@ rechecking). Binary: Pass-16 build (lazy snap), 2026-12-21.
 | name  | prompt | h16 (n=64) | tok/s at capture |
 |-------|--------|-----------|------------------|
 | prose | `The history of the Roman empire spans many centuries. Trade networks connected distant provinces, and Roman law influenced later European institutions in lasting ways. ` | `867984f189a4617c` | 2.6–2.8 (n=128 runs) |
-| code  | `def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[len(arr) // 2]\n    return quicksort([x for x in arr if x < pivot]) + [pivot] + quicksort([x for x in arr if x > pivot])\n` (literal `\n` two-char sequences) | `b7949ef3021a48c0` | 1.00 |
+| code  | `def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[len(arr) // 2]\n    return quicksort([x for x in arr if x < pivot]) + [pivot] + quicksort([x for x in arr if x > pivot])\n` (SUPERSEDED Pass 59: neither literal-backslash-n nor real-newline bytes reproduce `b7949ef3021a48c0`; config ruled out — identical hash at margin {384, 1024} × ctx {1024, 2048}. Pinned replacement: real-newline bytes, 66 prompt tokens, n=512 h16 `b6371522342050f2` below.) | `b7949ef3021a48c0` (unreproduced) | 1.00 |
 | math  | `The derivative of x^3 + 2x is` | `27f2855e8afdb297` | 1.44 |
 
 Additional locked lengths:
@@ -46,7 +46,7 @@ Additional locked lengths:
   Capital-list control (`The capital of France is`, n=128, plain):
   identical between Pass-15 DMA run and Pass-16 profile run.
 
-## n=512 multi-prompt lock (procedure; anchors pending calm-window capture)
+## n=512 multi-prompt lock (all four captured Pass 58–59)
 
 Rationale (EXACTNESS.md §7): late near-tie flips need long continuations across several prompts;
 n=64/128 anchors alone under-sample them. Capture once in a calm window (same template above with
@@ -56,9 +56,9 @@ diff token streams before touching anchors.
 | name | prompt | h16 (n=512) | captured |
 |---|---|---|---|
 | prose | (same long prose prompt as above) | `0a740e150c03bd95` (effective n=219, EOS-terminated) | Pass 58: fitted 935 @ margin 384, gen 2.58 tok/s; n=64 prefix re-verified `867984f189a4617c` under default settings |
-| code | (same quicksort prompt as above) | *pending* | — |
-| math | `The derivative of x^3 + 2x is` | *pending* | — |
-| capital | `The capital of France is` | *pending* | — |
+| code | quicksort prompt with **real newline** bytes (66 tokens; see superseded note above) | `b6371522342050f2` (n=512) | Pass 59: identical at margin {384, 1024} × ctx {1024, 2048} (confluence cross-check) |
+| math | `The derivative of x^3 + 2x is` | `47c6a7cc113907d5` (effective n=251, EOS-terminated) | Pass 59: n=64 prefix re-verified `27f2855e8afdb297` |
+| capital | `The capital of France is` | `cc3f6528add75427` (n=512) | Pass 59 |
 
 Each capture must also record fitted + tok/s. BF16-fidelity at n=512 is covered transitively by
 EXACTNESS.md §2.6/§6 (real-file weight/dot bitwise tests + fixture logits); the manifest locks

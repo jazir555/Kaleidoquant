@@ -41,7 +41,7 @@ const SUPER_BLOCKS: u64 = 16384;
 
 const USAGE: &str = "\
 Usage:
-  klsb_tool build   --q4 <q4.gguf> --bf16 <bf16.gguf> --out <path.klsb> [--only <name>[,<name>...]]... [--v2] [--compact-pool]
+  klsb_tool build   --q4 <q4.gguf> --bf16 <bf16.gguf> --out <path.klsb> [--only <name>[,<name>...]]... [--v2] [--v6] [--compact-pool]
   klsb_tool verify  --q4 <q4.gguf> --bf16 <bf16.gguf> --klsb <sidecar.klsb> [--only <name>[,<name>...]]...
   klsb_tool convert --in <v1.klsb> --out <v4.klsb> [--only <name>[,<name>...]]... [--v2] [--compact-pool]
   klsb_tool info    --klsb <path.klsb>
@@ -839,6 +839,7 @@ struct BuildArgs {
     out: PathBuf,
     only: HashSet<String>,
     v2: bool,
+    v6: bool,
     compact_pool: bool,
 }
 
@@ -848,6 +849,7 @@ fn parse_build(args: &[OsString]) -> std::result::Result<BuildArgs, String> {
     let mut out: Option<PathBuf> = None;
     let mut only = HashSet::new();
     let mut v2 = false;
+    let mut v6 = false;
     let mut compact_pool = false;
     let mut i = 0;
     while i < args.len() {
@@ -863,7 +865,8 @@ fn parse_build(args: &[OsString]) -> std::result::Result<BuildArgs, String> {
                 add_only_set(&mut only, &v.to_string_lossy())?;
             }
             "--v2" => v2 = true,
-            "--v4" => v2 = false,
+            "--v4" => { v2 = false; v6 = false; }
+            "--v6" => v6 = true,
             "--compact-pool" => compact_pool = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -872,12 +875,16 @@ fn parse_build(args: &[OsString]) -> std::result::Result<BuildArgs, String> {
     if v2 && compact_pool {
         return Err("--compact-pool is only supported for v4 (drop --v2)".to_owned());
     }
+    if v2 && v6 {
+        return Err("--v2 and --v6 are mutually exclusive".to_owned());
+    }
     Ok(BuildArgs {
         q4: q4.ok_or_else(|| "missing --q4".to_owned())?,
         bf16: bf16.ok_or_else(|| "missing --bf16".to_owned())?,
         out: out.ok_or_else(|| "missing --out".to_owned())?,
         only,
         v2,
+        v6,
         compact_pool,
     })
 }
@@ -968,7 +975,7 @@ fn run_build(a: BuildArgs) -> Result<()> {
     let mut fout = File::create(&a.out).with_context(|| format!("create {}", a.out.display()))?;
     fout.seek(SeekFrom::Start(data_off))?;
 
-    let out_version = if a.v2 { KLSB_V2 } else { KLSB_V4 };
+    let out_version = if a.v2 { KLSB_V2 } else if a.v6 { KLSB_V6 } else { KLSB_V4 };
     let mut cursor = data_off;
     let mut out_entries = Vec::with_capacity(metas.len());
     let mut total_elems = 0u64;
@@ -977,7 +984,19 @@ fn run_build(a: BuildArgs) -> Result<()> {
 
     for (ti, (qt, bt, n)) in metas.iter().enumerate() {
         let rec_off = align_up(cursor, 8);
-        let (crc, rec_bytes, idx_off, n_oow, idx_width) = if out_version == KLSB_V4 {
+        let (crc, rec_bytes, idx_off, n_oow, idx_width) = if out_version == KLSB_V6 {
+            let (crc, rec_bytes, idx_off, n_oow, idx_width) = encode_tensor_v6(
+                &mut fq,
+                &mut fb,
+                &mut fout,
+                q4_h.data_start + qt.offset,
+                bf_h.data_start + bt.offset,
+                *n,
+                rec_off,
+            )
+            .with_context(|| format!("encode tensor {}", qt.name))?;
+            (crc, rec_bytes, idx_off, n_oow, idx_width)
+        } else if out_version == KLSB_V4 {
             let (crc, rec_bytes, idx_off, n_oow, idx_width) = encode_tensor_v4(
                 &mut fq,
                 &mut fb,
@@ -1016,7 +1035,13 @@ fn run_build(a: BuildArgs) -> Result<()> {
             rec_bytes,
             crc,
             idx_width,
-            flags: if out_version == KLSB_V4 && a.compact_pool { V4_FLAG_COMPACT_POOL } else { 0 },
+            flags: if out_version == KLSB_V6 {
+                V4_FLAG_COMPACT_POOL | V6_FLAG_QWIDTH
+            } else if out_version == KLSB_V4 && a.compact_pool {
+                V4_FLAG_COMPACT_POOL
+            } else {
+                0
+            },
         });
         total_elems += *n;
         total_rec += rec_bytes;
@@ -1044,8 +1069,8 @@ fn run_build(a: BuildArgs) -> Result<()> {
         }
         hdr.extend_from_slice(&e.rec_off.to_le_bytes());
         hdr.extend_from_slice(&e.idx_off.to_le_bytes());
-        hdr.extend_from_slice(&(if out_version == KLSB_V4 { e.idx_width as u64 } else { 0 }).to_le_bytes());
-        hdr.extend_from_slice(&(if out_version == KLSB_V4 { e.flags } else { 0 }).to_le_bytes());
+        hdr.extend_from_slice(&(if out_version == KLSB_V2 { 0 } else { e.idx_width as u64 }).to_le_bytes());
+        hdr.extend_from_slice(&(if out_version == KLSB_V2 { 0 } else { e.flags }).to_le_bytes());
         hdr.extend_from_slice(&e.rec_bytes.to_le_bytes());
         hdr.extend_from_slice(&(e.crc as u64).to_le_bytes());
         hdr.extend_from_slice(name_bytes);
@@ -1316,6 +1341,158 @@ fn encode_tensor_v4(
         }
 
         fout.write_all(&rec_out).context("write v4 record stream")?;
+        for v in idx_vals {
+            tmp_idx.push(v)?;
+        }
+        done_blocks += bs;
+    }
+
+    let idx_off = align_up(rec_off + rec_pos, 8);
+    let cur = fout.stream_position()?;
+    ensure!(cur == rec_off + rec_pos, "internal error: record stream position mismatch");
+    if idx_off > cur {
+        fout.write_all(&vec![0u8; (idx_off - cur) as usize])?;
+    }
+    let idx_width: u8 = if rec_pos <= u32::MAX as u64 { 4 } else { 8 };
+    tmp_idx.copy_to_width(fout, idx_width)?;
+    tmp_idx.close();
+    let idx_bytes = nb.checked_mul(idx_width as u64).context("idx size overflow")?;
+    let end = fout.stream_position()?;
+    ensure!(end == idx_off + idx_bytes, "internal error: idx stream length mismatch");
+    Ok((crc.finalize(), rec_pos, idx_off, tot_oow, idx_width))
+}
+
+/// v6 encoder (Pass 59): records are `[nexc u16 LE][exc_pos][lo bit-packed LSB-first at
+/// per-q widths][compact pool]`. Escapes are q==0 elements plus exceptions (out-of-range /
+/// anchor-cross / lo offset exceeding its per-q width) — byte-identical to the Python
+/// `_klsb_encode_chunk_v6_np` writer (validated against its probe output in tests).
+#[allow(clippy::too_many_arguments)]
+fn encode_tensor_v6(
+    fq: &mut File,
+    fb: &mut File,
+    fout: &mut File,
+    q_off: u64,
+    b_off: u64,
+    n: u64,
+    rec_off: u64,
+) -> Result<(u32, u64, u64, u64, u8)> {
+    fn push_bits(out: &mut Vec<u8>, acc: &mut u32, cnt: &mut u32, val: u32, width: u32) {
+        *acc |= (val & ((1u32 << width) - 1)) << *cnt;
+        *cnt += width;
+        while *cnt >= 8 {
+            out.push(*acc as u8);
+            *acc >>= 8;
+            *cnt -= 8;
+        }
+    }
+    let nb = n.div_ceil(BLOCK_ELEMS);
+    fout.seek(SeekFrom::Start(rec_off))?;
+    fq.seek(SeekFrom::Start(q_off))?;
+    fb.seek(SeekFrom::Start(b_off))?;
+    let mut crc = Crc32::new();
+    let mut tmp_idx = TempIdx::new()?;
+    let mut rec_pos = 0u64;
+    let mut done_blocks = 0u64;
+    let mut tot_oow = 0u64;
+
+    while done_blocks < nb {
+        let bs = (nb - done_blocks).min(CHUNK_BLOCKS);
+        let e_start = done_blocks * BLOCK_ELEMS;
+        let m_pad = bs * BLOCK_ELEMS;
+        let m_real = (n - e_start).min(m_pad);
+        let q_real_bytes = ((m_real / Q4_BLOCK_ELEMS) as usize) * Q4_BLOCK_BYTES;
+        let mut q4_chunk = vec![0u8; ((m_pad / Q4_BLOCK_ELEMS) as usize) * Q4_BLOCK_BYTES];
+        fq.read_exact(&mut q4_chunk[..q_real_bytes])?;
+
+        let mut raw = vec![0u8; (m_real * 2) as usize];
+        fb.read_exact(&mut raw)?;
+        crc.update(&raw);
+
+        let mut target = vec![0u16; m_pad as usize];
+        for (i, ch) in raw.chunks_exact(2).enumerate() {
+            target[i] = u16::from_le_bytes([ch[0], ch[1]]);
+        }
+
+        let mut rec_out: Vec<u8> = Vec::with_capacity((bs as usize) * 320);
+        let mut idx_vals: Vec<u64> = Vec::with_capacity(bs as usize);
+        let mut exc_pos: Vec<u8> = Vec::with_capacity(32);
+        let mut pool_vals: Vec<u16> = Vec::with_capacity(64);
+
+        for k in 0..bs {
+            let block_start = k * BLOCK_ELEMS;
+            exc_pos.clear();
+            pool_vals.clear();
+            let mut lo_bits: Vec<u8> = Vec::with_capacity(256);
+            let (mut bit_acc, mut bit_cnt) = (0u32, 0u32);
+
+            for g32 in 0..8usize {
+                let gi0 = block_start + (g32 as u64) * 32;
+                let padded_group = gi0 >= m_real;
+                let d;
+                let qbytes_off = ((gi0 / Q4_BLOCK_ELEMS) as usize) * Q4_BLOCK_BYTES;
+                if padded_group {
+                    // Padding elements: q=0 (width 8) zero lo bits, matching the Python writer.
+                    for _ in 0..32 {
+                        push_bits(&mut lo_bits, &mut bit_acc, &mut bit_cnt, 0, 8);
+                    }
+                    continue;
+                }
+                let d4bits = u16::from_le_bytes([q4_chunk[qbytes_off], q4_chunk[qbytes_off + 1]]);
+                d = fp16_to_f32_bits(d4bits);
+                let mut ll_tab = [0i32; 16];
+                let mut lh_tab = [0i32; 16];
+                let mut anchor_tab = [0u16; 16];
+                bounds_for_group(d, &mut ll_tab, &mut lh_tab);
+                for qq in 0..16usize {
+                    let lo_f = (((qq as i32 - 8) as f32) - 0.5) * d;
+                    anchor_tab[qq] = (bf16_ceil_f32bits(lo_f.to_bits()) >> 16) as u16;
+                }
+                let qs = &q4_chunk[qbytes_off + 2..qbytes_off + 18];
+
+                for p in 0..32usize {
+                    let local = g32 * 32 + p;
+                    let gi = gi0 + p as u64;
+                    let qn = if p < 16 { qs[p] & 0x0f } else { qs[p - 16] >> 4 };
+                    let q = qn as i32 - 8;
+                    let target_u16 = target[gi as usize];
+                    let lw = lex16(target_u16);
+                    let qi = (q + 8) as usize;
+                    let ll = ll_tab[qi];
+                    let lh = lh_tab[qi];
+                    if lw < ll || lw > lh {
+                        tot_oow += 1;
+                    }
+                    let off = lw - ll;
+                    let width = V6_QWIDTH[qi] as u32;
+                    let is_q0 = q == 0;
+                    let anchor = anchor_tab[qi];
+                    let cross = (anchor >> 15) != 0 && off >= 0
+                        && (off as u32) > (anchor & 0x7fff) as u32;
+                    let overflow = off >= (1i32 << width);
+                    let is_exc = !is_q0 && (off < 0 || off > 255 || cross || overflow);
+                    if is_q0 || is_exc {
+                        if is_exc {
+                            exc_pos.push(local as u8);
+                        }
+                        pool_vals.push(target_u16);
+                    } else {
+                        push_bits(&mut lo_bits, &mut bit_acc, &mut bit_cnt, (off & 0xff) as u32, width);
+                    }
+                }
+            }
+            if bit_cnt > 0 {
+                lo_bits.push(bit_acc as u8);
+            }
+            idx_vals.push(rec_pos);
+            let block_out_start = rec_out.len();
+            rec_out.extend_from_slice(&(exc_pos.len() as u16).to_le_bytes());
+            rec_out.extend_from_slice(&exc_pos);
+            rec_out.extend_from_slice(&lo_bits);
+            encode_compact_pool(&pool_vals, &mut rec_out);
+            rec_pos += (rec_out.len() - block_out_start) as u64;
+        }
+
+        fout.write_all(&rec_out).context("write v6 record stream")?;
         for v in idx_vals {
             tmp_idx.push(v)?;
         }
