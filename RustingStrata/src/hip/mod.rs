@@ -183,7 +183,7 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
     let join = |v: Vec<String>| v.join(",");
     // `STRATA_HIP_DPP=0` keeps `__shfl_xor` (ds_bpermute) for the xor shuffles; the define is in the source, so the cache key sees it.
     let dpp = if std::env::var("STRATA_HIP_DPP").is_ok_and(|v| v == "0") { "#define STRATA_HIP_DPP 0\n" } else { "" };
-    format!(
+    let text = format!(
         "{}{}\n\
          __device__ const unsigned long long iq2xs_grid[512] = {{{}}};\n\
          __device__ const unsigned long long iq2xxs_grid[256] = {{{}}};\n\
@@ -222,7 +222,8 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
         crate::cuda::FA_BQ,
         crate::cuda::FA_BK,
         include_str!("../cuda/kernels.cu"),
-    )
+    );
+    text.replace("__V6_QW_VALUES__", crate::cuda::V6_QW_CUDA_VALUES)
 }
 
 /// Cache key for a compiled code object: the source, the target, the hiprtc version and the code generation options.

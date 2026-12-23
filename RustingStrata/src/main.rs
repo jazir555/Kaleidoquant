@@ -2014,6 +2014,11 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        // Bounded-memory envelope (Pass 62): optional hard working-set cap so mapped-file
+        // fault traffic trims this process instead of saturating system RAM.
+        if rusting_strata::memory::apply_working_set_cap_from_env() {
+            say!("working-set cap applied (STRATA_WS_CAP_MB)");
+        }
         if rusting_strata::model::klsb_prof::enabled() { rusting_strata::model::klsb_prof_reset(); }
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;

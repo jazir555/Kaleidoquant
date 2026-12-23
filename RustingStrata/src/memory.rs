@@ -82,6 +82,48 @@ fn cgroup_limit() -> Option<u64> {
     lim.or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes".into()))
 }
 
+/// Bound this process's working set to `STRATA_WS_CAP_MB` (MiB) when the env var is set
+/// and parses > 0 (Pass 62 disk-thrash bound): on Windows this sets the process maximum
+/// working set via `SetProcessWorkingSetSizeEx` (soft cap, no quota flag — the OS trims
+/// the process to fit instead of letting mapped-file faults saturate system RAM). On
+/// Linux the cgroup limit is the bound (see `ram_cap`); returns whether a cap was applied.
+pub fn apply_working_set_cap_from_env() -> bool {
+    let mb: u64 = match std::env::var("STRATA_WS_CAP_MB") {
+        Ok(v) => v.trim().parse().unwrap_or(0),
+        Err(_) => 0,
+    };
+    if mb == 0 {
+        return false;
+    }
+    apply_working_set_cap(mb << 20)
+}
+
+fn apply_working_set_cap(max_bytes: u64) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetProcessWorkingSetSize(proc: *mut core::ffi::c_void, min: *mut usize, max: *mut usize) -> i32;
+            fn SetProcessWorkingSetSizeEx(proc: *mut core::ffi::c_void, min: usize, max: usize, flags: u32) -> i32;
+        }
+        unsafe {
+            let proc = GetCurrentProcess();
+            let (mut cur_min, mut cur_max) = (0usize, 0usize);
+            if GetProcessWorkingSetSize(proc, &mut cur_min, &mut cur_max) == 0 {
+                cur_min = 0;
+            }
+            let want = max_bytes as usize;
+            if cur_max != 0 && cur_max <= want {
+                return false;
+            }
+            return SetProcessWorkingSetSizeEx(proc, cur_min, want, 0) != 0;
+        }
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// Usable cap in bytes: `max_ram` if nonzero, else `total - margin`. `None` means unlimited (RAM undetectable).
 pub fn ram_cap(margin: u64, max_ram: u64) -> Option<u64> {
     if max_ram > 0 {
@@ -93,6 +135,14 @@ pub fn ram_cap(margin: u64, max_ram: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_cap_unset_is_noop() {
+        // Env unset in the test harness by default: must not touch the working set.
+        if std::env::var_os("STRATA_WS_CAP_MB").is_none() {
+            assert!(!apply_working_set_cap_from_env());
+        }
+    }
 
     #[test]
     fn explicit_max_ram_wins() {

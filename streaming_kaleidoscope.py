@@ -541,7 +541,9 @@ _KLSB_COMPACT_POOL_HDR = 3
 _KLSB_VERSION_V6 = 6
 _KLSB_V6_FLAG_QWIDTH = 4
 # v6: v4 q0-derived records with the escape pool always compact and the lo
-# offsets bit-packed at per-q widths (index q+8). Widths are measured maxima:
+# offsets bit-packed at per-q widths (index q+8). Mirrors the single source in
+# RustingStrata/build.rs (generated into klsb.rs V6_QWIDTH + kernels.cu substitution);
+# drift is caught by byte-identical Rust/Python builds. Widths are measured maxima:
 # max offset by q is symmetric (18/33/39/46/56/72/102/212 for |q|=7..1) on
 # production tensors; any element exceeding its class width becomes an
 # exception escape instead, so correctness never depends on this table.

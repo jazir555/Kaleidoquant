@@ -166,13 +166,16 @@ fn gpu_dot<const MIN: bool>(ty: GgmlType, row: &[u8], xq: &[Q8K]) -> f32 {
                 sum8 += q;
             }
             let dx = x.dx[lane >> 2];
-            // Mirrors `acc += d*dx*float(dp4a)` (kernels.cu:1014) INCLUDING nvcc's
-            // contraction of the last mul+add into FFMA (SASS-verified, Pass 62).
+            // Mirrors `acc += d*dx*float(dp4a)` (kernels.cu:1014) as separate rounded
+            // ops — the NVRTC build now runs `--fmad=false` (Pass 62), so the kernel
+            // does not contract either.
             let t = dw[base] * dx;
-            lane_acc[lane] = lane_acc[lane].mul_add(t, dot8 as f32);
+            let t = t * dot8 as f32;
+            lane_acc[lane] = lane_acc[lane] + t;
             if MIN {
-                let t = off[base] * dx;
-                lane_acc[lane] = lane_acc[lane].mul_add(t, sum8 as f32);
+                let t = -off[base] * dx;
+                let t = t * sum8 as f32;
+                lane_acc[lane] = lane_acc[lane] - t;
             }
         }
     }
@@ -3671,9 +3674,10 @@ fn gpu_float_dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
             if base >= present { break; }
             let mut t = w[base] * xs.get(base).copied().unwrap_or(0.0);
             for j in 1..8 {
-                // `acc += v0*a0 + v1*a1 + …` (kernels.cu:427) contracts each `+ v*a`
-                // into FFMA under nvcc defaults (SASS-verified, Pass 62).
-                t = t.mul_add(w[base + j], xs.get(base + j).copied().unwrap_or(0.0));
+                // `acc += v0*a0 + v1*a1 + …` (kernels.cu:427) as separate rounded ops —
+                // NVRTC `--fmad=false` (Pass 62) keeps the kernel uncontracted too.
+                let p = w[base + j] * xs.get(base + j).copied().unwrap_or(0.0);
+                t = t + p;
             }
             lane_acc[lane] = lane_acc[lane] + t;
         }

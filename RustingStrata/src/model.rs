@@ -1268,10 +1268,9 @@ fn warp_sum32(v: &[f32; 32]) -> f32 {
 /// run in 32-wide chunks under an online softmax (running max/sum rescaled per chunk, per-warp V
 /// partials summed warp-ascending at the split end), then the splits merge with a single trailing
 /// division. Lane dots are 32-lane trees (`lane * (hd / 32)` dims each, ascending) scaled after
-/// the dot, as the kernels do. Fused multiply-adds mirror the kernels' contracted expressions
-/// (`s += q * k`, `acc += e * v`, `o += acc * w`, `l * cs + sum`); the exponentials use
-/// `ops::exp_rn` — the decode kernels call CUDA `expf`, so this matches them bit for bit only
-/// once they share `exp_rn` (or an `expf` replica lands in ops).
+/// the dot, as the kernels do. All arithmetic is separate rounded ops: the NVRTC build runs
+/// `--fmad=false` (Pass 62) so the kernels do not contract either, and both sides share
+/// `exp_rn` semantics (§2.4).
 fn attn_head_gpu_order(qh: &[f32], kc: &[f32], vc: &[f32], cells: &[usize], g: usize, hd: usize, nkv: usize,
                        scale: f32, sink: Option<f32>, pos: usize, oh: &mut [f32]) {
     let n_pos = cells.len();
@@ -1301,7 +1300,7 @@ fn attn_head_gpu_order(qh: &[f32], kc: &[f32], vc: &[f32], cells: &[usize], g: u
                 for lane in 0..32 {
                     let b = lane * per;
                     let mut ssum = 0.0f32;
-                    for d in 0..per { ssum = qh[b + d].mul_add(kt[b + d], ssum); }
+                    for d in 0..per { ssum += qh[b + d] * kt[b + d]; }
                     lanes[lane] = ssum;
                 }
                 scores[slot] = warp_sum32(&lanes) * scale;
@@ -1310,7 +1309,7 @@ fn attn_head_gpu_order(qh: &[f32], kc: &[f32], vc: &[f32], cells: &[usize], g: u
             let mut e = [0f32; 32];
             for slot in 0..32 { e[slot] = ops::exp_rn(scores[slot] - mn); }
             let cs = ops::exp_rn(m - mn);
-            l = l.mul_add(cs, warp_sum32(&e));
+            l = l * cs + warp_sum32(&e);
             m = mn;
             for a in acc.iter_mut() { *a *= cs; }
             for slot in 0..32 {
@@ -1320,7 +1319,7 @@ fn attn_head_gpu_order(qh: &[f32], kc: &[f32], vc: &[f32], cells: &[usize], g: u
                 let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
                 let aw = &mut acc[(slot / 4) * hd..(slot / 4 + 1) * hd];
                 let ev = e[slot];
-                for d in 0..hd { aw[d] = ev.mul_add(vt[d], aw[d]); }
+                for d in 0..hd { aw[d] += ev * vt[d]; }
             }
             c0 += 32;
         }
@@ -1338,20 +1337,20 @@ fn attn_head_gpu_order(qh: &[f32], kc: &[f32], vc: &[f32], cells: &[usize], g: u
     let mut ws = vec![0f32; ns];
     for s in 0..ns { ws[s] = ops::exp_rn(part_m[s] - big_m); }
     let mut ltot = 0.0f32;
-    for s in 0..ns { ltot = part_l[s].mul_add(ws[s], ltot); }
+    for s in 0..ns { ltot += part_l[s] * ws[s]; }
     if let Some(sk) = sink { ltot += ops::exp_rn(sk - big_m); }
     for d in 0..hd {
         let mut o = 0.0f32;
-        for s in 0..ns { o = part_acc[s * hd + d].mul_add(ws[s], o); }
+        for s in 0..ns { o += part_acc[s * hd + d] * ws[s]; }
         oh[d] = o / ltot;
     }
 }
 
 /// Plain (unquantized-activation) GEMV row dot in the CUDA `gemv_row` order: 32 lanes of 8
 /// consecutive elements per 256-wide super-block, lane partials accumulated super-block by
-/// super-block, then the warp xor tree. Each 8-wide group contracts like the kernel's
-/// `acc += v0*x0 + ... + v7*x7` (first product rounded alone, the rest fused into the subtotal,
-/// subtotal added to the lane accumulator); elements past `cols` contribute zero products.
+/// super-block, then the warp xor tree. Each 8-wide group sum is separate rounded ops
+/// (NVRTC `--fmad=false`, Pass 62), subtotal added to the lane accumulator; elements past
+/// `cols` contribute zero products.
 fn gemv_row_dot(w: &[f32], x: &[f32]) -> f32 {
     let cols = w.len();
     let mut lanes = [0f32; 32];
@@ -1361,7 +1360,7 @@ fn gemv_row_dot(w: &[f32], x: &[f32]) -> f32 {
         while base < cols {
             let n = (cols - base).min(8);
             let mut t = w[base] * x[base];
-            for j in 1..n { t = w[base + j].mul_add(x[base + j], t); }
+            for j in 1..n { t += w[base + j] * x[base + j]; }
             acc += t;
             base += 256;
         }
@@ -1398,16 +1397,16 @@ fn plain_matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
 }
 
 /// NEOX RoPE in the CUDA `rope_neox`/`rms_norm_rope` arithmetic: f64 angle
-/// `pos * base^(-2i/n_rot)`, sin/cos rounded f64 -> f32, rotation contracted as the kernels'
-/// `a * c - b * s` / `a * s + b * c` (first product rounded alone, second fused).
+/// `pos * base^(-2i/n_rot)`, sin/cos rounded f64 -> f32, rotation `a * c - b * s` /
+/// `a * s + b * c` as separate rounded ops (NVRTC `--fmad=false`, Pass 62).
 fn rope_neox_gpu(x: &mut [f32], n_rot: usize, pos: i64, base: f32) {
     let half = n_rot / 2;
     for i in 0..half {
         let theta = pos as f64 * (base as f64).powf(-2.0 * i as f64 / n_rot as f64);
         let (s, c) = (theta.sin() as f32, theta.cos() as f32);
         let (a, b) = (x[i], x[i + half]);
-        x[i] = (-b).mul_add(s, a * c);
-        x[i + half] = b.mul_add(c, a * s);
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
     }
 }
 
@@ -1423,22 +1422,22 @@ fn rope_mrope_gpu(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 
         let theta = pos[sec] as f64 * (base as f64).powf(-2.0 * i as f64 / n_rot as f64);
         let (s, c) = (theta.sin() as f32, theta.cos() as f32);
         let (a, b) = (x[i], x[i + half]);
-        x[i] = (-b).mul_add(s, a * c);
-        x[i + half] = b.mul_add(c, a * s);
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
     }
 }
 
-/// One indexer head's q.k in the CUDA `qsa_score` order: 4 dims per lane (`qsa_dot4`, contracted
-/// first-product-separate), then the warp xor tree. Other widths keep the plain serial sum.
+/// One indexer head's q.k in the CUDA `qsa_score` order: 4 dims per lane (`qsa_dot4`), then
+/// the warp xor tree. Other widths keep the plain serial sum.
 fn qsa_head_dot(qh: &[f32], k: &[f32]) -> f32 {
     if qh.len() == 128 {
         let mut lanes = [0f32; 32];
         for lane in 0..32 {
             let b = lane * 4;
             let mut t = qh[b] * k[b];
-            t = qh[b + 1].mul_add(k[b + 1], t);
-            t = qh[b + 2].mul_add(k[b + 2], t);
-            t = qh[b + 3].mul_add(k[b + 3], t);
+            t += qh[b + 1] * k[b + 1];
+            t += qh[b + 2] * k[b + 2];
+            t += qh[b + 3] * k[b + 3];
             lanes[lane] = t;
         }
         warp_sum32(&lanes)
@@ -1558,13 +1557,11 @@ impl<'a> Model<'a> {
             // `gemv_row` order per token (the GPU `gemvn` sums each input the same way).
             xs.iter().map(|x| { let mut y = vec![0f32; t.rows]; plain_matvec(t, x, &mut y); y }).collect()
         } else {
-            // Per-token decode-tree dots (Pass 62): batched `t.matmul` uses a different
-            // accumulation order; `cpu_moe::matvec` bits == `mv` bits for every type.
-            xs.iter().map(|x| {
-                let mut y = vec![0f32; t.rows];
-                cpu_moe::matvec(t, x, &mut y);
-                y
-            }).collect()
+            // Per-token decode-tree dispatch (Pass 62): batched `t.matmul` uses a different
+            // accumulation order, and `cpu_moe::matvec`'s fallback differs from `mv_cached`
+            // for some types. `mv` == `mv_cached` per token by construction (LoRA applied
+            // inside), so return directly like the canonical branch above.
+            return xs.iter().map(|x| self.mv(t, x)).collect();
         };
         for (x, y) in xs.iter().zip(&mut ys) { self.lora_add(t, x, y); }
         ys
@@ -4220,7 +4217,8 @@ impl<'a> Model<'a> {
         if c.router_sigmoid {
             for v in &mut p { *v = ops::sigmoid(*v); }
         } else {
-            ops::softmax(&mut p);
+            // GPU `topk_warp` order (exp_rn + warp-tree sum), not libm sequential (Pass 62).
+            ops::softmax_warp_order(&mut p);
         }
         select_experts(&p, None, c.n_expert_used, c.expert_weights_scale)
     }
@@ -6968,6 +6966,40 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
         assert_eq!(e.path, vec![1]);
         assert_eq!(e.accepted_drafts, 0);
         assert_eq!(e.bonus, Some(9));
+    }
+
+    #[test]
+    fn plain_f32_gemv_matches_gpu_bits() {
+        // Pass 62: plain F32 GEMV (`plain_matvec`/`gemv_row_dot`, separate rounded ops)
+        // bit-matches the GPU `gemv_row` kernel under the `--fmad=false` NVRTC build.
+        let Ok(gpu) = crate::backend::open(Some("cuda"), 0) else { return };
+        fn rnd(seed: &mut u32) -> f32 {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((*seed >> 8) as f32 / 16777216.0) * 2.0 - 1.0
+        }
+        let mut seed = 0x9e37_79b9u32;
+        let (cols, rows) = (64usize, 32usize);
+        let ty = crate::quant::GgmlType::F32;
+        let rb = Tensor { ty, cols, rows: 1, data: &[], scale: 1.0 }.row_bytes();
+        let mut data = vec![0u8; rb * rows];
+        for c in data.chunks_exact_mut(4) {
+            let v = rnd(&mut seed) * 0.05;
+            c.copy_from_slice(&v.to_le_bytes());
+        }
+        let x: Vec<f32> = (0..cols).map(|_| rnd(&mut seed)).collect();
+        let t = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+        let gt = gpu.upload(&t).unwrap();
+        let xb = gpu.alloc(4 * cols).unwrap();
+        let xraw = unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), x.len() * 4) };
+        gpu.htod(xraw, &xb, 0).unwrap();
+        let yb = gpu.alloc(4 * rows).unwrap();
+        gpu.gemv(&gt, xb.addr(), yb.addr()).unwrap();
+        let yg = gpu.get::<f32>(&yb, 0, rows).unwrap();
+        let mut yc = vec![0f32; rows];
+        plain_matvec(&t, &x, &mut yc);
+        for r in 0..rows {
+            assert_eq!(yc[r].to_bits(), yg[r].to_bits(), "plain F32 GEMV row {r}: cpu={} gpu={}", yc[r], yg[r]);
+        }
     }
 
     #[test]

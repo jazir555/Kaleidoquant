@@ -165,6 +165,20 @@ pub fn softmax(x: &mut [f32]) {
     for v in x { *v /= s; }
 }
 
+/// Softmax in the GPU `topk_warp` order (kernels.cu:7678-7688, the router path): max, then
+/// `exp_rn(v-m)` accumulated per lane over stride-32 rounds (lane l holds indices l, l+32, …;
+/// absent lanes hold 0), warp xor-tree sum, per-element divide. Pass 62 CPU-cell work.
+pub fn softmax_warp_order(x: &mut [f32]) {
+    let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut lane_sums = [0f32; 32];
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = exp_rn(*v - m);
+        lane_sums[i % 32] += *v;
+    }
+    let s = warp_xor_sum(&mut lane_sums);
+    for v in x { *v /= s; }
+}
+
 /// Softmax over `x` plus one extra learnable logit (`sink`, the attention sink): the sink takes probability
 /// mass that the visible keys then do not get. `None` is a plain softmax.
 ///
@@ -1149,6 +1163,23 @@ mod tests {
         assert_eq!(Sampler { temp: 1.0, top_k: 1, min_p: 0.01, ..Sampler::greedy() }.cands(&l).len(), 1);
         let mut s = Sampler { temp: 1.0, min_p: 0.3, rng: 7, ..Sampler::greedy() };
         assert!((0..200).all(|_| s.pick(&l).unwrap() < 2));
+    }
+
+    #[test]
+    fn plain_mul_add_contracts_in_rust_release() {
+        // DIAGNOSTIC (Pass 62): does `acc + w * x` compile to FMA (bits == mul_add)?
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / 16777216.0) * 2.0 - 1.0
+        };
+        let (mut same, mut diff) = (0u32, 0u32);
+        for _ in 0..10000 {
+            let (w, x, acc) = (rnd(), rnd(), rnd());
+            if (acc + w * x).to_bits() == w.mul_add(x, acc).to_bits() { same += 1 } else { diff += 1 }
+        }
+        assert!(diff > 0, "plain acc+w*x never differs from mul_add: rustc IS contracting (same={same})");
+        assert!(same > 0);
     }
 
     #[test]

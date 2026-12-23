@@ -9457,8 +9457,9 @@ __device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const 
 #define KLSB_F_IDX32 8u
 #define KLSB_F_QWIDTH 16u
 
-// v6 lo bit width indexed by Q4 nibble (q + 8); mirrors V6_QWIDTH in klsb.rs.
-__device__ const u32 KLSB_V6_QW[16] = {8u, 6u, 6u, 6u, 6u, 7u, 7u, 8u, 8u, 8u, 7u, 7u, 6u, 6u, 6u, 5u};
+// v6 lo bit width indexed by Q4 nibble (q + 8); values substituted from build.rs
+// (single source, shared with V6_QWIDTH in klsb.rs) by cuda::source_with.
+__device__ const u32 KLSB_V6_QW[16] = {__V6_QW_VALUES__};
 
 __device__ __forceinline__ u32 klsb_v6_width(const u8* qb, u32 p, u32 local, u32 real_elems) {
     if (local >= real_elems) return 8u;  // padding positions pack at q==0 width

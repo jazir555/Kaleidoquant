@@ -404,9 +404,12 @@ pub(crate) fn gemv_block_from(global: Option<&str>, family: Option<&str>) -> u32
 
 fn source(k_mode: u32, v_mode: u32, gemm_tc: bool) -> String { source_with(k_mode, v_mode, gemm_tc, Tune::from_env()) }
 
+/// build.rs-generated `KLSB_V6_QW` initializer values (single source with klsb.rs `V6_QWIDTH`).
+pub(crate) const V6_QW_CUDA_VALUES: &str = include_str!(concat!(env!("OUT_DIR"), "/v6_qwidth_values.txt"));
+
 fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
     let join = |v: Vec<String>| v.join(",");
-    format!(
+    let text = format!(
         "__device__ const unsigned long long iq2xs_grid[512] = {{{}}};\n\
          __device__ const unsigned long long iq2xxs_grid[256] = {{{}}};\n\
          __device__ const unsigned long long iq2s_grid[1024] = {{{}}};\n\
@@ -442,7 +445,8 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         FA_BQ,
         FA_BK,
         include_str!("kernels.cu"),
-    )
+    );
+    text.replace("__V6_QW_VALUES__", V6_QW_CUDA_VALUES)
 }
 
 /// Default total tree verification rows (root row included) on CUDA when `STRATA_TREE_ROWS` is unset; clamped to

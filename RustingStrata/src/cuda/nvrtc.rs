@@ -125,7 +125,12 @@ pub fn missing() -> anyhow::Error {
 
 /// `STRATA_NVRTC_OPTS`: extra NVRTC options, space-separated (diagnostics: `--generate-line-info` makes
 /// compute-sanitizer name the source line, `-G` turns the optimizer off). Part of the cubin cache key.
-pub fn extra_opts() -> String { std::env::var("STRATA_NVRTC_OPTS").unwrap_or_default() }
+/// `--fmad=false` is appended unconditionally (Pass 62): FP contraction is forbidden so kernel
+/// arithmetic is the source-level separate-op order the CPU reference mirrors bit-for-bit (§8);
+/// explicit `fma()`/rn intrinsics are unaffected. It lives here so the cache key changes with it.
+pub fn extra_opts() -> String {
+    format!("{} --fmad=false", std::env::var("STRATA_NVRTC_OPTS").unwrap_or_default())
+}
 
 /// Compile `src` to a cubin for `arch`.
 pub fn cubin(src: &str, arch: &str) -> anyhow::Result<Vec<u8>> {

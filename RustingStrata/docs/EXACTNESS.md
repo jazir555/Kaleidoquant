@@ -4,7 +4,9 @@ Status: **canonical since Pass 14 (2026-12-21)**; amended Pass 57 (2026-12-23, �
 BF16 fidelity), Pass 58 (2026-12-23: non-vacuous forced-chunked gate, hard-error canonical
 edges, serve-batching bypass + multi-slot parity, Vulkan refusal, coverage/binding scope),
 and Pass 62 (2026-12-23: chunked prefill bit-matched for covered archs — §3.3; canonical-BF16
-and batched entry points keep their step fallbacks).
+and batched entry points keep their step fallbacks; CPU whole-model forward bit-matches the
+GPU step tree on fixtures; NVRTC `--fmad=false` + decode `exp_rn` unification — declared
+semantics change, anchors recaptured per H_REF_MANIFEST).
 This document is the contract. Any change that
 would alter a generated token for any supported configuration must either preserve every guarantee
 below or explicitly amend this document in the same change, with the hash matrix (§7) re-run.
@@ -306,7 +308,7 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
 | fixture | `short` {1, 8, 32} × chunk {1, 4, 256} × single-chunk vs step: logits + KV bytes identical (test above) | — |
 | fixture | multi-slot batched serve ≡ sequential: logits bitwise (test above) | — |
 | fixture | fidelity (§2.6): BF16-canonical ≡ KLSB logits every position + tokens + KV, CPU and GPU (tests above) | — |
-| fixture | CPU whole-model (`Model::step`) vs GPU step: greedy tokens equal on both fixtures; logits **not** bitwise (own family, §9) (test above) | — |
+| fixture | CPU whole-model (`Model::step`) vs GPU step: logits **and** tokens bitwise on both fixtures (test above) | — |
 | fixture | spec × multi-slot: tree-spec × `--parallel` refused at startup; linear n-gram spec composes §3.4 arbiter with sequential slot fallbacks (each half pinned above; no combined cell) | — |
 | real files | fidelity (§2.6): weight bits + sampled dots bitwise on production files (ignored tests above) | — |
 | real files | fidelity end-to-end (§2.6): BF16-canonical vs KLSB, 65 positions bitwise (ignored test above, Pass 58 capture) | — |
@@ -338,13 +340,20 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
 
 ## 9. Scope limits and residuals
 
-- **Vulkan**: combine shaders (`moe_combine.comp`, `moe_down_combine.comp`,
-  `moe_combine_seq.comp`) are unchanged — FMA + partial-sum semantics, and the backend's lossy
-  GEMM paths were never bitwise. Sidecar attach (dense and experts, every version) is
-  **refused by default** on Vulkan (Pass 58); `STRATA_ALLOW_LOSSY_KLSB_VULKAN=1` restores the
-  old functional-but-lossy behavior explicitly. Vulkan output is **not** covered by this
-  guarantee. (SPIR-V cannot be regenerated on the dev box: no glslc/Vulkan SDK;
-  `spirv_is_fresh` is unaffected since shaders are untouched.)
+- **Vulkan**: combine/GEMM shaders keep FMA + partial-sum semantics and were never bitwise.
+  Sidecar attach (dense and experts, every version) is **refused by default** on Vulkan
+  (Pass 58); `STRATA_ALLOW_LOSSY_KLSB_VULKAN=1` restores the old functional-but-lossy
+  behavior explicitly. Vulkan output is **not** covered by this guarantee. Toolchain is
+  NOT the blocker (Pass 62 spike): the pinned glslc (shaderc v2026.4) is present and
+  regenerates committed SPIR-V byte-identically (`tools/gen_spirv.sh`, sample-verified
+  on `add.spv`), and an RTX 4070 SUPER Vulkan device is available. Remaining work is
+  shader-by-shader: rewrite the step-path shaders (gemv/gemm trees, `moe_combine*`,
+  `attn_decode`/`attn_merge`, router, norms, rope) to the exact separate-op orders with
+  an `exp_rn` GLSL port, compile without contraction (verify no `OpFMA` in the emitted
+  SPIR-V), then fixture-parity + anchor gates — a multi-day project, tracked in todolist.
+- **AVX-512 CPU kernels**: implemented and shape-swept (`avx512_matches_avx2_when_available`,
+  loud skip on this i7-12700KF which has no AVX-512; `KLSB_REQUIRE_AVX512=1` hard-fails
+  elsewhere). Bitwise validation needs AVX-512 hardware (or an emulator, none present).
 - **Sidecar binding & coverage**: by default load-time validation is metadata-level
   (entry↔tensor name/dims/bounds) and hot-path reconstruction does not recompute CRCs: a
   corrupt record yields wrong weights silently. Two opt-in hard gates close this at engine
@@ -365,20 +374,28 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   identical but **not** sample-identical: rejection sampling consumes uniforms differently
   from sequential inverse-CDF by construction. Greedy (temp = 0) remains sample-identical
   across all modes (§1).
-- **HIP**: shares `kernels.cu`, so the canonical kernels apply by construction; no ROCm device is
-  available here to validate at runtime.
-- **Pure-CPU whole-model path** (`Model::step`/`verify_tokens` — the CpuRunner): its own
-  family member, **not** bitwise vs the GPU step tree (Pass 62 measurement on fixtures:
-  first divergence at position 0 — MoE ~1 ulp, dense ~8.6e-4 relative). Causes: CPU
-  activation quantization is Q8K per-256 blocks vs the GPU kernels' per-32 group scales,
-  and plain-GEMV accumulation orders differ per tensor type. What holds: CPU internal
-  confluence (`verify_tokens` ≡ step bitwise, `verify_tokens_matches_step_bits_and_rollback`),
-  expert dots tree-exact (§2), `rms_norm` now sums in GPU block-tree order, greedy tokens
-  agree with GPU on both fixed fixtures (`cpu_whole_model_tokens_match_gpu_on_fixtures` —
-  fixture-pinned, not a theorem; near-tie flips are possible in principle). The production
-  CPU anchor is additionally RAM-blocked on ≤32 GiB boxes (tier + GGUF + sidecar working
-  set ≫ RAM; runs abort for imminent spill) — capture on a ≥64 GiB machine or with a
-  ≤12 GiB RAM-arena tier. §1's guarantee is scoped to the GPU model on CUDA for this reason.
+- **HIP**: shares `kernels.cu`, so the canonical kernels apply by construction; no ROCm
+  device or toolchain (`hipcc`/`rocminfo` absent, Pass 62 check) is available here to
+  validate at runtime. Note `--fmad=false` is currently an NVRTC-side flag; the HIP
+  compile path needs the equivalent contraction disable when validated.
+- **Pure-CPU whole-model path** (`Model::step`/`verify_tokens` — the CpuRunner): bit-matches
+  the GPU decode-step tree on both fixtures since Pass 62 (`cpu_whole_model_tokens_match_gpu_on_fixtures`
+  asserts logits bitwise): activation quantization (per-32 group scales), plain-GEMV tree
+  orders, online-softmax split order, RoPE, norms (GPU block-tree order), f16 KV rounding,
+  and unified `exp_rn` (§2.4) all mirror the kernels, which now compile `--fmad=false` so
+  no implicit contraction exists anywhere. Residuals: `--llama-numerics` mode (per-256
+  Q8K + LLAMA_Q8 attention — CPU stays per-32), BF16 split-K (`STRATA_SK`), quantized KV
+  modes (q8/q4/turbo — CPU matches default f16 only), deltanet `softplus` (libm vs CUDA
+  `log1pf(expf)`), `norm_gate` pattern for `ssm_dv > 128`, vision projector norms.
+  The production CPU anchor is RAM-blocked on ≤32 GiB boxes (see memory envelope below) —
+  capture on a ≥64 GiB machine or with the ≤12 GiB RAM-arena tier.
+- **Memory envelope (≤32 GiB boxes)**: generation maps ~118 GiB of files (sidecar + tier +
+  GGUF) against 32 GiB RAM; sustained runs fault-churn the page cache (disk-thrash
+  aborts, Pass 62). Bounded configuration: small packed tier (≤12 GiB) in the RAM arena
+  (`STRATA_PACKED_TIER=<klsb>.packedtier.small`, arena gate requires tier + 8 GiB headroom),
+  optional process working-set cap `STRATA_WS_CAP_MB=<MiB>` (Windows
+  `SetProcessWorkingSetSizeEx`, soft cap), sequential-scan hash reads. One heavy job at a
+  time with cooldowns; never chain build + generation.
 - **`--tail-skip`**: explicitly lossy opt-in (dropped CPU picks contribute zero rows by design).
   With it enabled, §1 does not apply. Default off.
 - **Draft models**: proposal-only (§3.4); their internal numerics are unconstrained.

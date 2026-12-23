@@ -3089,7 +3089,7 @@ mod tests {
         let (moe_g, moe_k) = write_synthetic_klsb_moe_gguf(&dir, "cpucell");
         let (bf16_p, dense_g, dense_k) = crate::cpu_moe::klsb_test_util::make_fidelity_pair(&dir);
         let _ = bf16_p;
-        let prompt: Vec<u32> = vec![1]; // DIAGNOSTIC len-1 (Pass 62 stage isolation)
+        let prompt: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 1, 2];
         for (label, gpath, kpath) in [("moe", &moe_g, &moe_k), ("dense", &dense_g, &dense_k)] {
             let mut gg = Gguf::open_plain(gpath).unwrap();
             gg.attach_klsb(kpath).unwrap();
