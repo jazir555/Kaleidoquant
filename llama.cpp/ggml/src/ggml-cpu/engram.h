@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,16 +35,45 @@ void             ggml_engram_release_row(const uint16_t * p);
 // sidecar mapping).  Used by the fused vec_dot kernel in quants.c.
 // v2 layout: one record stream per tensor; record[b] at rec + idx[b] is
 // [escape bitmap 32 B | lo offset bytes 256 B | absolute BF16 pool u16s].
+// v4/v6 records are variable length; resolve the span with rec_bytes and
+// idx_width (see klsb_decode_range in quants.c).
+#define KLSB_VER_V2 2
+#define KLSB_VER_V4 4
+#define KLSB_VER_V6 6
+
+#define KLSB_FLAG_BITMAP_MODE  0x1
+#define KLSB_FLAG_COMPACT_POOL 0x2
+#define KLSB_FLAG_QWIDTH       0x4
+
 typedef struct {
     const uint8_t  * rec;    // interleaved per-256-block records
-    const uint64_t * idx;    // per-block byte offsets into rec stream
+    const uint8_t  * idx;    // per-block byte offsets into rec stream,
+                             // idx_width bytes LE each (never cast to u64*)
     const uint8_t  * qbase;  // tensor Q4_0 data base (registered reg_base)
     int64_t ne0;             // row length (elements)
     int64_t nelems;          // total elements
+    uint64_t rec_bytes;      // record-stream length (tensor rec_bytes, or the
+                             // segment record length for segment-cache views)
     int64_t elem0_base;      // segment cache: global elem offset of this view's
                              // rec/idx/qbase origin (0 for tensor views)
+    uint8_t idx_width;       // 4 or 8 (segment views widen to 8)
+    uint8_t version;         // KLSB_VER_*
+    uint8_t flags;           // KLSB_FLAG_*
     void * seg;              // pinned cache segment (release via release_view)
 } ggml_klsb_view;
+
+// Width-aware index read: raw index bytes are u32 or u64 little-endian.
+static inline uint64_t ggml_klsb_read_idx(const ggml_klsb_view * v, int64_t blk) {
+    const uint8_t * p = v->idx + (size_t) blk * v->idx_width;
+    if (v->idx_width == 4) {
+        uint32_t u;
+        memcpy(&u, p, sizeof(u));
+        return u;
+    }
+    uint64_t u;
+    memcpy(&u, p, sizeof(u));
+    return u;
+}
 
 // Release a view's pinned segment (no-op if none). Callers that obtained a
 // view from ggml_klsb_lookup must call this when done with the view.

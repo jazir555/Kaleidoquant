@@ -1,0 +1,114 @@
+=== c26a013|rustingstratafork
+
+=== 90d63b1|rustingfork
+
+=== f111e6e|portingprogress
+
+=== a8fe910|cpuandgpufixes
+
+=== dee1c3a|cpuports
+
+=== 4164a8b|portprogress
+
+=== 0246094|portprogress
+
+=== f776986|WIPcommit
+
+=== 61f6e36|WIPCommitIntentionalbyUser
+
+=== 4cb8011|wipintentionalcommitbyuser
+
+=== d512c2d|moreprogress
+
+=== f15dd8c|progress
+
+=== 920db72|tokenizeclicommand
+
+=== aaf32eb|progress
+
+=== 623a632|uptodate
+
+=== 0b471d2|progressondiagnostics
+
+=== 36f3c0d|progress
+
+=== f65b85d|selfspecprogress
+
+=== e7f0e8e|bidirectionalsync
+
+=== 41ee97d|vramdraft
+
+=== f80c850|loopmaxstage1
+
+=== a20ad20|specupdates
+
+=== f44e8d2|fitindependenceplaindecode
+
+=== 28fb31e|hashidenticalspecchainplain
+
+=== 9612dbf|bitandtokenexact
+
+=== 78deee2|readme
+
+=== eac2b97|testsandportedfeatures
+
+=== e099eeb|llama.cppport
+
+=== 20538a5|upprogress
+
+=== 5448cf1|bigfixes
+
+=== c39dce8|moreprogress
+
+=== 125b9cc|prefetch
+
+=== eb11e51|seedprogress
+
+=== a440d8b|update
+
+=== 930e0f0|fixedbuilds
+
+=== 5b4d074|prefillbugfix
+
+=== 3ff4483|indexedaccess
+
+=== 6794e86|performancefixes
+
+=== 8fa8511|moreperformancefixes
+
+=== 651bd88|morefixes
+
+=== 73a8523|cargofixes
+
+=== bbf5c41|ttftanalysis
+
+=== 9753818|diskthrashingfixes
+
+=== d628d88|morefixes
+
+=== 0733720|diskwritefixes
+
+=== 228eab1|progress
+
+=== 52e509f|determinismfixes
+
+=== 6a7e07e|exactness.mdinreporoot
+
+=== ad045a8|chunkedprefillexactnessfixes
+
+=== 196946d|exactnessupdates
+
+=== 19ed24b|morecorrectnessfixes
+
+=== b801525|moreexactnessfixes
+
+=== 857b837|klsbv6performanceimprovementsanddefault
+
+=== 32bd2dd|CPUGPUparityfixes
+
+=== 1162c8b|vulkanprogress
+
+=== 6908f66|exactnessanddiskspillfixes
+
+=== 6545e81|diskthrashingfixes
+

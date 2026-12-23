@@ -158,11 +158,14 @@ typedef struct {
     const uint16_t * src_base; // BF16 tensor data in the source file, or NULL
     int64_t    src_elems;      // element count of the source tensor
     // KLSB mode: structural-bounce sidecar regions (pointers into the mapping)
-    // v2: interleaved per-block records [bmp32|lo256|pool] + u64 idx stream.
+    // v2/v4/v6: per-block records + raw index stream (idx_width bytes each).
     const uint8_t  * klsb_rec;
-    const uint64_t * klsb_idx;
+    const uint8_t  * klsb_idx;
     uint64_t klsb_rec_bytes;
     int64_t klsb_nelems;
+    uint8_t klsb_idx_width;  // 4 or 8
+    uint8_t klsb_version;    // KLSB_VER_*
+    uint8_t klsb_flags;      // KLSB_FLAG_*
     // Dense pinning: RAM copies of rec/idx/Q4-span for tensors touched every
     // token (non-expert, small footprint). NULL until lazily pinned.
     uint8_t  * ram_rec;
@@ -209,6 +212,7 @@ typedef struct {
     uint64_t * idx;
     uint8_t * q4;
     size_t bytes;
+    uint64_t rec_len; // record bytes held by this segment (view rec_bytes)
     int pins;        // atomic pin count
     int state;       // atomic: 0 empty, 1 filling, 2 ready, 3 dying
     int clock_used;  // atomic CLOCK second-chance flag
@@ -548,8 +552,8 @@ int ggml_engram_init_klsb(const char * klsb_path) {
     uint32_t ver, nent;
     memcpy(&ver, p + 4, 4);
     memcpy(&nent, p + 8, 4);
-    if (ver != 2) {
-        fprintf(stderr, "[engram] klsb: unsupported version %u (need v2; run klsb_convert)\n", ver);
+    if (ver != KLSB_VER_V2 && ver != KLSB_VER_V4 && ver != KLSB_VER_V6) {
+        fprintf(stderr, "[engram] klsb: unsupported version %u (need 2, 4 or 6)\n", ver);
         return -1;
     }
     const uint8_t * cur = p + 20;
@@ -558,17 +562,40 @@ int ggml_engram_init_klsb(const char * klsb_path) {
         if (cur + 4 + 8 > end) return -1;
         uint16_t nl; uint8_t nd, fl;
         memcpy(&nl, cur, 2); memcpy(&nd, cur + 2, 1); memcpy(&fl, cur + 3, 1); cur += 4;
-        if (nd > 8 || fl != 0) return -1;
+        (void) fl; // entry flags byte is ignored (the f3 word carries the flags)
+        if (nd > 8) return -1;
         if (cur + 8 + 8 * (size_t) nd + 48 + nl > end) return -1;
         uint64_t ne; memcpy(&ne, cur, 8); cur += 8;
         uint64_t dims_tmp[8] = {0};
         memcpy(dims_tmp, cur, 8 * (size_t) nd); cur += 8 * nd;
         uint64_t f6[6]; memcpy(f6, cur, 48); cur += 48;
-        // v2 fields: rec_off, idx_off, 0, 0, rec_bytes, crc32
+        // f0 rec_off, f1 idx_off, f2 idx width (v4/v6), f3 flags (v4/v6), f4 rec_bytes
         const uint64_t rec = f6[0], idx = f6[1], rec_bytes = f6[4];
+        uint64_t idx_width = 8, flags = 0;
+        if (ver == KLSB_VER_V2) {
+            if (f6[2] != 0 || f6[3] != 0) return -1;
+        } else {
+            idx_width = f6[2];
+            flags = f6[3];
+            if (idx_width != 4 && idx_width != 8) return -1;
+            if (flags & ~(uint64_t) (KLSB_FLAG_BITMAP_MODE | KLSB_FLAG_COMPACT_POOL | KLSB_FLAG_QWIDTH)) return -1;
+            if (ver == KLSB_VER_V6) {
+                if ((flags & KLSB_FLAG_QWIDTH) == 0 || (flags & KLSB_FLAG_COMPACT_POOL) == 0 ||
+                    (flags & KLSB_FLAG_BITMAP_MODE) != 0) return -1;
+            } else if (flags & KLSB_FLAG_QWIDTH) return -1;
+            if (idx_width == 4 && rec_bytes > 0xFFFFFFFFull) return -1;
+        }
+        if (ne % 32 != 0) return -1;
+        if (nd >= 1 && dims_tmp[0] % 32 != 0) return -1;
+        uint64_t prod = 1;
+        for (uint8_t di = 0; di < nd; di++) {
+            if (dims_tmp[di] != 0 && prod > UINT64_MAX / dims_tmp[di]) return -1;
+            prod *= dims_tmp[di];
+        }
+        if (prod != ne) return -1;
         int64_t nblocks = (int64_t) ((ne + 255) / 256);
-        if (f6[2] != 0 || f6[3] != 0) return -1;
-        if (rec + rec_bytes > size || idx + (uint64_t) (8 * nblocks) > size) return -1;
+        if (rec > size || rec_bytes > (uint64_t) size - rec) return -1;
+        if (idx > size || (uint64_t) nblocks * idx_width > (uint64_t) size - idx) return -1;
         char * name = (char *) malloc((size_t) nl + 1);
         if (!name) return -1;
         memcpy(name, cur, nl); name[nl] = 0; cur += nl;
@@ -581,9 +608,12 @@ int ggml_engram_init_klsb(const char * klsb_path) {
         memset(t, 0, sizeof(*t));
         t->name = name;
         t->klsb_rec = p + rec;
-        t->klsb_idx = (const uint64_t *) (p + idx);
+        t->klsb_idx = p + idx;
         t->klsb_rec_bytes = rec_bytes;
         t->klsb_nelems = (int64_t) ne;
+        t->klsb_idx_width = (uint8_t) idx_width;
+        t->klsb_version = (uint8_t) ver;
+        t->klsb_flags = (uint8_t) flags;
         t->is_expert = strstr(name, "_exps") != NULL;
         if (t->is_expert && nd == 3 && dims_tmp[2] > 0 && ne % dims_tmp[2] == 0) {
             t->klsb_slab_elems = (int64_t) (ne / dims_tmp[2]);
@@ -721,6 +751,13 @@ static void tls_hold(SegSlot * s, int tidx, int expert) {
     tls_held = s; tls_tidx = tidx; tls_expert = expert;
 }
 
+// Width-aware read of one raw index entry (u32 or u64 little-endian).
+static inline uint64_t klsb_idx_at(const uint8_t * idx, uint8_t width, int64_t b) {
+    const uint8_t * p = idx + (size_t) b * width;
+    if (width == 4) { uint32_t u; memcpy(&u, p, 4); return u; }
+    { uint64_t u; memcpy(&u, p, 8); return u; }
+}
+
 // Acquire (pin) the segment covering row_elem of tensor tidx. On success
 // fills *v with segment-relative pointers and returns 1; on any failure
 // leaves *v as the tensor view and returns 0. Caller must release via
@@ -734,6 +771,8 @@ static int klsb_seg_acquire(int tidx, EngramTensor * t, int64_t row_elem, ggml_k
         __atomic_load_n(&tls_held->state, __ATOMIC_ACQUIRE) == 2) {
         v->rec = tls_held->rec; v->idx = tls_held->idx; v->qbase = tls_held->q4;
         v->elem0_base = (int64_t) expert * slab;
+        v->idx_width = 8; v->version = t->klsb_version; v->flags = t->klsb_flags;
+        v->rec_bytes = tls_held->rec_len;
         v->seg = tls_held;
         return 1;
     }
@@ -749,6 +788,8 @@ static int klsb_seg_acquire(int tidx, EngramTensor * t, int64_t row_elem, ggml_k
                 __atomic_store_n(&s->clock_used, 1, __ATOMIC_RELAXED);
                 v->rec = s->rec; v->idx = s->idx; v->qbase = s->q4;
                 v->elem0_base = (int64_t) expert * slab;
+                v->idx_width = 8; v->version = t->klsb_version; v->flags = t->klsb_flags;
+                v->rec_bytes = s->rec_len;
                 v->seg = s;
                 return 1;
             }
@@ -761,9 +802,10 @@ static int klsb_seg_acquire(int tidx, EngramTensor * t, int64_t row_elem, ggml_k
         int64_t first_blk = ((int64_t) expert * slab) >> 8;
         int64_t blk_cnt = slab >> 8;
         uint64_t nblocks = (uint64_t) ((t->klsb_nelems + 255) / 256);
-        uint64_t rec_start = t->klsb_idx[first_blk];
+        uint64_t rec_start = klsb_idx_at(t->klsb_idx, t->klsb_idx_width, first_blk);
         uint64_t rec_end = (first_blk + blk_cnt < (int64_t) nblocks)
-            ? t->klsb_idx[first_blk + blk_cnt] : t->klsb_rec_bytes;
+            ? klsb_idx_at(t->klsb_idx, t->klsb_idx_width, first_blk + blk_cnt) : t->klsb_rec_bytes;
+        if (rec_end < rec_start || rec_end > t->klsb_rec_bytes) return 0;
         uint64_t rec_len = rec_end - rec_start;
         uint64_t idx_len = (uint64_t) blk_cnt * 8;
         uint64_t q4_off = (uint64_t) ((expert * slab) >> 5) * 18;
@@ -800,12 +842,13 @@ static int klsb_seg_acquire(int tidx, EngramTensor * t, int64_t row_elem, ggml_k
             return 0;
         }
         memcpy(rrec, t->klsb_rec + rec_start, (size_t) rec_len);
-        memcpy(ridx, t->klsb_idx + first_blk, (size_t) idx_len);
-        for (int64_t i = 0; i < blk_cnt; i++) ridx[i] -= rec_start;
+        for (int64_t i = 0; i < blk_cnt; i++)
+            ridx[i] = klsb_idx_at(t->klsb_idx, t->klsb_idx_width, first_blk + i) - rec_start;
         memcpy(rq4, (const uint8_t *) t->reg_base + q4_off, (size_t) q4_len);
         __atomic_sub_fetch(&g_fills_active, 1, __ATOMIC_RELAXED);
         s->rec = rrec; s->idx = ridx; s->q4 = rq4;
         s->bytes = (size_t) need;
+        s->rec_len = rec_len;
         ENGRAM_LOCK(&g_lock);
         g_seg_bytes += need;
         ENGRAM_UNLOCK(&g_lock);
@@ -819,6 +862,8 @@ static int klsb_seg_acquire(int tidx, EngramTensor * t, int64_t row_elem, ggml_k
         tls_hold(s, tidx, expert);
         v->rec = s->rec; v->idx = s->idx; v->qbase = s->q4;
         v->elem0_base = (int64_t) expert * slab;
+        v->idx_width = 8; v->version = t->klsb_version; v->flags = t->klsb_flags;
+        v->rec_bytes = rec_len;
         v->seg = s;
         return 1;
     }
@@ -869,7 +914,8 @@ int ggml_klsb_lookup(const void * vx, ggml_klsb_view * out, int64_t * row_out) {
                 uint8_t * rq4 = (uint8_t *) malloc(t->reg_span);
                 if (rrec && ridx && rq4) {
                     memcpy(rrec, t->klsb_rec, (size_t) t->klsb_rec_bytes);
-                    memcpy(ridx, t->klsb_idx, (size_t) (8 * nb));
+                    for (uint64_t bi = 0; bi < nb; bi++)
+                        ridx[bi] = klsb_idx_at(t->klsb_idx, t->klsb_idx_width, (int64_t) bi);
                     memcpy(rq4, t->reg_base, t->reg_span);
                     t->ram_rec = rrec; t->ram_idx = ridx; t->ram_q4 = rq4;
                     g_pin_bytes += fp;
@@ -882,12 +928,16 @@ int ggml_klsb_lookup(const void * vx, ggml_klsb_view * out, int64_t * row_out) {
             }
         }
         if (t->ram_rec) {
-            v.rec = t->ram_rec; v.idx = t->ram_idx; v.qbase = t->ram_q4;
+            v.rec = t->ram_rec; v.idx = (const uint8_t *) t->ram_idx; v.qbase = t->ram_q4;
+            v.idx_width = 8;
         } else {
             v.rec = t->klsb_rec; v.idx = t->klsb_idx;
             v.qbase = (const uint8_t *) t->reg_base;
+            v.idx_width = t->klsb_idx_width;
         }
         v.seg = NULL; v.elem0_base = 0;
+        v.rec_bytes = t->klsb_rec_bytes;
+        v.version = t->klsb_version; v.flags = t->klsb_flags;
         v.ne0 = t->reg_ne0; v.nelems = t->klsb_nelems;
         g_klsb_hint.base = (const uint8_t *) t->reg_base;
         g_klsb_hint.span = t->reg_span;

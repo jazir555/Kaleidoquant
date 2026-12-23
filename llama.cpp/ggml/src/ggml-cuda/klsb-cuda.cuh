@@ -151,7 +151,16 @@ static bool init_from_env() {
     const uint8_t * end = p + sz;
     if (memcmp(p, "KLSB", 4) != 0) { g_state = -1; return false; }
     uint32_t ver, nent; memcpy(&ver, p + 4, 4); memcpy(&nent, p + 8, 4);
-    if (ver != 2) { g_state = -1; return false; }
+    if (ver != 2) {
+        /* Refuse loudly: the CUDA KLSB kernels decode the v2 record layout
+         * only. v4/v6 records would be misdecoded, so do not silently fall
+         * through to the lossy stock kernels without saying so. */
+        fprintf(stderr,
+                "[klsb-cuda] FATAL: sidecar version %u is not supported by the CUDA KLSB kernels "
+                "(only v2); refusing to decode. Use the CPU backend for v4/v6, or convert the sidecar.\n",
+                ver);
+        g_state = -1; return false;
+    }
     const uint8_t * cur = p + 20;
     for (uint32_t i = 0; i < nent; i++) {
         if (cur + 12 > end) { g_state = -1; return false; }

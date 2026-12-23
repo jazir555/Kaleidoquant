@@ -517,54 +517,352 @@ static uint16_t klsb_unlex(int32_t l) {
 }
 
 // Scalar range decode for get_rows materialization (called via
-// ggml_engram_acquire_row's klsb branch in engram.c).
+// ggml_engram_acquire_row's klsb branch in engram.c and the vec_dot
+// fallback paths).  v2 keeps the original layout; v4/v6 resolve each
+// block's record span from the width-aware index and decode it exactly
+// like the Rust reference (validate_v4_record / walk_v4_block_bits).
+
+// Per-q lo bit widths for v6, indexed by the Q4 nibble qn = q + 8.
+static const uint8_t klsb_v6_qwidth[16] = { 8, 6, 6, 6, 6, 7, 7, 8, 8, 8, 7, 7, 6, 6, 6, 5 };
+
+static inline int klsb_bit_get(const uint8_t * bmp, int local) {
+    return (bmp[local >> 3] >> (7 - (local & 7))) & 1;
+}
+
+static inline void klsb_bit_set(uint8_t * bmp, int local) {
+    bmp[local >> 3] |= (uint8_t) (1u << (7 - (local & 7)));
+}
+
+static inline int klsb_pop8(uint8_t x) {
+    int n = 0;
+    while (x) { x &= (uint8_t) (x - 1); n++; }
+    return n;
+}
+
+// Little-endian packed bit read (LSB-first), width <= 7.
+static inline uint32_t klsb_bitpack_get_le(const uint8_t * src, size_t bit_off, int width) {
+    const size_t byte = bit_off >> 3;
+    const int shift = (int) (bit_off & 7);
+    uint32_t v = src[byte];
+    if (shift + width > 8) v |= (uint32_t) src[byte + 1] << 8;
+    return (v >> shift) & ((1u << width) - 1u);
+}
+
+typedef struct {
+    uint8_t  esc[32];   // merged escape bitmap (q0 mask + exception table)
+    uint8_t  lo[256];   // lo offsets in ascending non-escape order
+    uint16_t pool[256]; // decoded escape pool in ascending escape order
+    int      esc_count;
+} KlsbBlock;
+
+// Resolve one record span (v4/v6 semantics): bounds, monotonicity, and the
+// last block ending at rec_bytes.
+static int klsb_record_span(const ggml_klsb_view * v, int64_t blk, const uint8_t ** rec, size_t * rec_len) {
+    const int64_t nblocks = (v->nelems + 255) / 256;
+    if (blk < 0 || blk >= nblocks) return -1;
+    const uint64_t cur = ggml_klsb_read_idx(v, blk);
+    const uint64_t next = (blk + 1 < nblocks) ? ggml_klsb_read_idx(v, blk + 1) : v->rec_bytes;
+    if (blk == 0 && cur != 0) return -1;
+    if (blk > 0 && ggml_klsb_read_idx(v, blk - 1) > cur) return -1;
+    if (cur > next || next > v->rec_bytes) return -1;
+    *rec = v->rec + cur;
+    *rec_len = (size_t) (next - cur);
+    return 0;
+}
+
+// Q4_0 q==0 escape mask (stored nibble == 8) for one block. Padding elements
+// past nelems are never q0 escapes. Returns the escape count.
+static int klsb_q0_mask(const uint8_t * qbase, int64_t blk, int real, uint8_t * bmp) {
+    int count = 0;
+    memset(bmp, 0, 32);
+    for (int g = 0; g < real / 32; g++) {
+        const uint8_t * qs = qbase + (blk * 8 + g) * 18 + 2;
+        for (int j = 0; j < 16; j++) {
+            if ((qs[j] & 0x0F) == 8) { klsb_bit_set(bmp, g * 32 + j);      count++; }
+            if ((qs[j] >> 4)   == 8) { klsb_bit_set(bmp, g * 32 + 16 + j); count++; }
+        }
+    }
+    return count;
+}
+
+// Merge the sparse exception table into the escape bitmap.
+static int klsb_merge_exc(uint8_t * bmp, const uint8_t * exc, int exc_count, int real) {
+    for (int i = 0; i < exc_count; i++) {
+        const int pl = exc[i];
+        if (i > 0 && exc[i] <= exc[i - 1]) return -1;
+        if (pl >= real) return -1;
+        if (klsb_bit_get(bmp, pl)) return -1;
+        klsb_bit_set(bmp, pl);
+    }
+    return 0;
+}
+
+// Compact escape pool: hdr[u24] = n_esc(9) | width(3) << 9 | base_hi7(7) << 12,
+// then sign bits, hi7 deltas, low bytes. Returns n_esc or -1.
+static int klsb_pool_decode(const uint8_t * pl, size_t plen, int expected, uint16_t * scratch) {
+    if (plen < 3) return -1;
+    const uint32_t hdr = (uint32_t) pl[0] | ((uint32_t) pl[1] << 8) | ((uint32_t) pl[2] << 16);
+    if ((hdr >> 19) != 0) return -1;
+    const int n_esc = (int) (hdr & 0x1FF);
+    const int width = (int) ((hdr >> 9) & 0x7);
+    const int base_hi7 = (int) ((hdr >> 12) & 0x7F);
+    if (n_esc == 0 || n_esc > 256) return -1;
+    if (expected >= 0 && n_esc != expected) return -1;
+    const size_t sign_len = ((size_t) n_esc + 7) / 8;
+    const size_t hi_len = ((size_t) n_esc * (size_t) width + 7) / 8;
+    if (plen != 3 + sign_len + hi_len + (size_t) n_esc) return -1;
+    const uint8_t * sign = pl + 3;
+    const uint8_t * hi = sign + sign_len;
+    const uint8_t * low = hi + hi_len;
+    for (int i = 0; i < n_esc; i++) {
+        const uint32_t s = (sign[i >> 3] >> (i & 7)) & 1;
+        const uint32_t delta = width ? klsb_bitpack_get_le(hi, (size_t) i * (size_t) width, width) : 0;
+        const uint32_t hi7 = (uint32_t) base_hi7 + delta;
+        if (hi7 > 0x7F) return -1;
+        scratch[i] = (uint16_t) ((s << 15) | (hi7 << 8) | low[i]);
+    }
+    return n_esc;
+}
+
+// Validate and unpack one v4/v6 record into esc/lo/pool. Returns 0 on success.
+static int klsb_prepare_block(const ggml_klsb_view * v, int64_t blk,
+                              const uint8_t * rec, size_t rec_len, KlsbBlock * b) {
+    const int64_t block_start = blk << 8;
+    int real = (int) (v->nelems - block_start);
+    if (real > 256) real = 256;
+    if (real < 0) real = 0;
+    if (real % 32 != 0) return -1;
+
+    if (v->flags & KLSB_FLAG_BITMAP_MODE) { // v4 explicit bitmap
+        if (rec_len < 32) return -1;
+        memcpy(b->esc, rec, 32);
+        int esc = 0;
+        for (int i = 0; i < 32; i++) esc += klsb_pop8(b->esc[i]);
+        for (int local = real; local < 256; local++) if (klsb_bit_get(b->esc, local)) return -1;
+        if (v->flags & KLSB_FLAG_COMPACT_POOL) {
+            const size_t lo_len = (size_t) (256 - esc);
+            if (rec_len < 32 + lo_len) return -1;
+            if (esc == 0) {
+                if (rec_len != 32 + lo_len) return -1;
+            } else if (klsb_pool_decode(rec + 32 + lo_len, rec_len - 32 - lo_len, esc, b->pool) != esc) {
+                return -1;
+            }
+            memcpy(b->lo, rec + 32, lo_len);
+        } else {
+            if (rec_len != 32 + (size_t) (256 - esc) + 2 * (size_t) esc) return -1;
+            memcpy(b->lo, rec + 32, (size_t) (256 - esc));
+            memcpy(b->pool, rec + 32 + (256 - esc), 2 * (size_t) esc);
+        }
+        b->esc_count = esc;
+        return 0;
+    }
+
+    const int q0 = klsb_q0_mask(v->qbase, blk, real, b->esc);
+
+    if (v->version == KLSB_VER_V6) {
+        if (rec_len < 2) return -1;
+        const int nexc = (int) (rec[0] | ((int) rec[1] << 8));
+        if (nexc > 256 - q0) return -1;
+        if (rec_len < 2 + (size_t) nexc) return -1;
+        if (klsb_merge_exc(b->esc, rec + 2, nexc, real) != 0) return -1;
+        const int esc_count = q0 + nexc;
+        const uint8_t * packed = rec + 2 + nexc;
+        const size_t packed_len = rec_len - 2 - nexc;
+        const int real_groups = real / 32;
+        uint64_t acc = 0;
+        int acc_bits = 0;
+        size_t bytepos = 0, bitpos = 0;
+        int lo_off = 0;
+        for (int g = 0; g < 8; g++) {
+            const uint8_t * qs = (g < real_groups) ? v->qbase + (blk * 8 + g) * 18 + 2 : NULL;
+            for (int p = 0; p < 32; p++) {
+                const int local = g * 32 + p;
+                const int esc = klsb_bit_get(b->esc, local);
+                int w;
+                if (esc) {
+                    w = 0;
+                } else if (g < real_groups) {
+                    const int nib = (p < 16) ? (qs[p] & 0x0F) : (qs[p - 16] >> 4);
+                    w = klsb_v6_qwidth[nib];
+                } else {
+                    w = 8; // padding positions of a short final block
+                }
+                while (acc_bits < w) {
+                    if (bytepos >= packed_len) return -1;
+                    acc |= (uint64_t) packed[bytepos] << acc_bits;
+                    bytepos++;
+                    acc_bits += 8;
+                }
+                b->lo[lo_off] = (uint8_t) (acc & ((1u << w) - 1u));
+                lo_off += 1 - esc;
+                acc >>= w;
+                acc_bits -= w;
+                bitpos += (size_t) w;
+            }
+        }
+        const size_t pool_start = 2 + (size_t) nexc + (bitpos + 7) / 8;
+        if (rec_len < pool_start) return -1;
+        if (esc_count == 0) {
+            if (rec_len != pool_start) return -1;
+        } else if (klsb_pool_decode(rec + pool_start, rec_len - pool_start, esc_count, b->pool) != esc_count) {
+            return -1;
+        }
+        b->esc_count = esc_count;
+        return 0;
+    }
+
+    // v4 q0 mode
+    if (v->flags & KLSB_FLAG_COMPACT_POOL) {
+        const size_t pool_start = (size_t) (256 - q0);
+        int exc_count = 0;
+        if (q0 == 0 && rec_len == 256) {
+            exc_count = 0;
+        } else {
+            if (rec_len < pool_start + 3) return -1;
+            const uint32_t hdr = (uint32_t) rec[pool_start] |
+                ((uint32_t) rec[pool_start + 1] << 8) | ((uint32_t) rec[pool_start + 2] << 16);
+            const int n_esc = (int) (hdr & 0x1FF);
+            if (n_esc < q0 || n_esc > 256) return -1;
+            exc_count = n_esc - q0;
+            if (klsb_pool_decode(rec + pool_start, rec_len - pool_start, n_esc, b->pool) != n_esc) return -1;
+        }
+        if ((size_t) exc_count + (size_t) (256 - q0 - exc_count) > rec_len) return -1;
+        if (klsb_merge_exc(b->esc, rec, exc_count, real) != 0) return -1;
+        memcpy(b->lo, rec + exc_count, (size_t) (256 - q0 - exc_count));
+        b->esc_count = q0 + exc_count;
+        return 0;
+    }
+    if (rec_len < 256 + (size_t) q0) return -1;
+    const size_t rem = rec_len - 256 - (size_t) q0;
+    if (rem % 2 != 0) return -1;
+    const int exc_count = (int) (rem / 2);
+    if (q0 + exc_count > 256) return -1;
+    if (klsb_merge_exc(b->esc, rec, exc_count, real) != 0) return -1;
+    const size_t lo_len = (size_t) (256 - q0 - exc_count);
+    memcpy(b->lo, rec + exc_count, lo_len);
+    memcpy(b->pool, rec + exc_count + lo_len, 2 * (size_t) (q0 + exc_count));
+    b->esc_count = q0 + exc_count;
+    return 0;
+}
+
+// Walk one prepared block's real elements in ascending order, copying the
+// [g_from, g_to) intersection into out[ge - out_base].
+static void klsb_walk_block(const ggml_klsb_view * v, int64_t blk, const KlsbBlock * b,
+                            int64_t g_from, int64_t g_to, int64_t out_base, uint16_t * out) {
+    const int64_t block_start = blk << 8;
+    int real = (int) (v->nelems - block_start);
+    if (real > 256) real = 256;
+    int rank = 0, lo_off = 0;
+    for (int g = 0; g < real / 32; g++) {
+        const uint8_t * qb = v->qbase + (blk * 8 + g) * 18;
+        uint16_t d4; memcpy(&d4, qb, 2);
+        const float d = klsb_half_to_f32(d4);
+        uint16_t anchors[16];
+        for (int qq = 0; qq < 16; qq++) {
+            const float lo_f = ((float) (qq - 8) - 0.5f) * d;
+            uint32_t lb; memcpy(&lb, &lo_f, 4);
+            anchors[qq] = (uint16_t) (klsb_bf16_ceil_f32(lb) >> 16);
+        }
+        for (int p = 0; p < 32; p++) {
+            const int local = g * 32 + p;
+            const int64_t ge = block_start + local;
+            uint16_t bits;
+            if (klsb_bit_get(b->esc, local)) {
+                bits = b->pool[rank++];
+            } else {
+                const int delta = b->lo[lo_off++];
+                const int qn = (p < 16) ? (qb[2 + p] & 0x0F) : (qb[2 + p - 16] >> 4);
+                const uint16_t anchor = anchors[qn];
+                const int32_t mask = (anchor >> 15) ? -1 : 0;
+                bits = (uint16_t) ((int32_t) anchor + ((delta ^ mask) - mask));
+            }
+            if (ge >= g_from && ge < g_to) out[ge - out_base] = bits;
+        }
+    }
+}
+
 void klsb_decode_range(const ggml_klsb_view * v, int64_t elem0, int n, uint16_t * out) {
     const int64_t base = v->elem0_base; // segment-relative addressing
     int64_t e = elem0;
     const int64_t e_end = elem0 + n;
+    if (v->version == KLSB_VER_V2) {
+        while (e < e_end) {
+            const int64_t er = e - base;
+            const int64_t blk = er >> 8;
+            const int64_t blk_start = blk << 8;
+            const uint8_t * recp = v->rec + ggml_klsb_read_idx(v, blk);
+            const uint8_t * bmrow = recp;
+            const uint8_t * lobase = recp + 32;
+            const uint16_t * pool = (const uint16_t *) (recp + 288);
+            int rank = 0;
+            for (int64_t i2 = blk_start; i2 < er; i2++) {
+                int bp = (int) (i2 - blk_start);
+                if ((bmrow[bp >> 3] >> (7 - (bp & 7))) & 1) rank++;
+            }
+            const int64_t blk_end = (blk_start + 256 < e_end - base) ? blk_start + 256 : e_end - base;
+            float d = 0.0f;
+            int32_t ll_tab[16];
+            int64_t cur_grp = -1;
+            for (; e - base < blk_end; e++) {
+                const int64_t er2 = e - base;
+                const int64_t grp = er2 >> 5;
+                if (grp != cur_grp) {
+                    cur_grp = grp;
+                    const uint8_t * qb = v->qbase + grp * 18;
+                    uint16_t d4bits; memcpy(&d4bits, qb, 2);
+                    d = klsb_half_to_f32(d4bits);
+                    for (int qq = 0; qq < 16; qq++) {
+                        float lo_f = ((float) (qq - 8) - 0.5f) * d;
+                        uint32_t lb; memcpy(&lb, &lo_f, 4);
+                        ll_tab[qq] = klsb_lex16((uint16_t) (klsb_bf16_ceil_f32(lb) >> 16));
+                    }
+                }
+                const int pos = (int) (er2 & 31);
+                const uint8_t * qbytes = v->qbase + grp * 18 + 2;
+                int32_t q = (pos < 16) ? ((qbytes[pos] & 0x0F) - 8) : ((qbytes[pos - 16] >> 4) - 8);
+                int bp = (int) (er2 - blk_start);
+                int bit = (bmrow[bp >> 3] >> (7 - (bp & 7))) & 1;
+                if (bit) {
+                    out[e - elem0] = pool[rank++];
+                } else {
+                    out[e - elem0] = klsb_unlex(ll_tab[q + 8] + (int32_t) lobase[er2 - blk_start]);
+                }
+            }
+        }
+        return;
+    }
+    KlsbBlock b;
     while (e < e_end) {
         const int64_t er = e - base;
         const int64_t blk = er >> 8;
-        const int64_t blk_start = blk << 8;
-        const uint8_t * recp = v->rec + v->idx[blk];
-        const uint8_t * bmrow = recp;
-        const uint8_t * lobase = recp + 32;
-        const uint16_t * pool = (const uint16_t *) (recp + 288);
-        int rank = 0;
-        for (int64_t i2 = blk_start; i2 < er; i2++) {
-            int bp = (int)(i2 - blk_start);
-            if ((bmrow[bp >> 3] >> (7 - (bp & 7))) & 1) rank++;
+        const uint8_t * rec;
+        size_t rec_len;
+        if (klsb_record_span(v, blk, &rec, &rec_len) != 0 ||
+            klsb_prepare_block(v, blk, rec, rec_len, &b) != 0) {
+            fprintf(stderr, "[klsb] FATAL: malformed v%u record at block %lld\n",
+                    (unsigned) v->version, (long long) blk);
+            abort();
         }
-        const int64_t blk_end = (blk_start + 256 < e_end - base) ? blk_start + 256 : e_end - base;
-        float d = 0.0f;
-        int32_t ll_tab[16];
-        int64_t cur_grp = -1;
-        for (; e - base < blk_end; e++) {
-            const int64_t er2 = e - base;
-            const int64_t grp = er2 >> 5;
-            if (grp != cur_grp) {
-                cur_grp = grp;
-                const uint8_t * qb = v->qbase + grp * 18;
-                uint16_t d4bits; memcpy(&d4bits, qb, 2);
-                d = klsb_half_to_f32(d4bits);
-                for (int qq = 0; qq < 16; qq++) {
-                    float lo_f = ((float)(qq - 8) - 0.5f) * d;
-                    uint32_t lb; memcpy(&lb, &lo_f, 4);
-                    ll_tab[qq] = klsb_lex16((uint16_t)(klsb_bf16_ceil_f32(lb) >> 16));
-                }
-            }
-            const int pos = (int)(er2 & 31);
-            const uint8_t * qbytes = v->qbase + grp * 18 + 2;
-            int32_t q = (pos < 16) ? ((qbytes[pos] & 0x0F) - 8) : ((qbytes[pos - 16] >> 4) - 8);
-            int bp = (int)(er2 - blk_start);
-            int bit = (bmrow[bp >> 3] >> (7 - (bp & 7))) & 1;
-            if (bit) {
-                out[e - elem0] = pool[rank++];
-            } else {
-                out[e - elem0] = klsb_unlex(ll_tab[q + 8] + (int32_t) lobase[er2 - blk_start]);
-            }
-        }
+        const int64_t seg_end = e_end - base;
+        int64_t blk_end = (blk + 1) << 8;
+        if (blk_end > seg_end) blk_end = seg_end;
+        klsb_walk_block(v, blk, &b, er, blk_end, elem0 - base, out);
+        e = base + blk_end;
     }
+}
+
+static volatile long g_klsb_fallback_logged = 0;
+
+// One-time notice: v4/v6 rows are decoded by the exact scalar materializer
+// instead of the fused kernel, which only understands the v2 layout.
+static void klsb_log_fallback_once(unsigned ver) {
+#if defined(_MSC_VER)
+    if (_InterlockedExchange(&g_klsb_fallback_logged, 1) != 0) return;
+#else
+    if (__atomic_exchange_n(&g_klsb_fallback_logged, 1, __ATOMIC_RELAXED) != 0) return;
+#endif
+    fprintf(stderr, "[klsb] sidecar v%u: fused kernel not implemented for this version; "
+                    "using materialize + BF16 fallback (exact, slower)\n", ver);
 }
 
 void ggml_vec_dot_q4_0_klsb(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -584,6 +882,21 @@ void ggml_vec_dot_q4_0_klsb(int n, float * GGML_RESTRICT s, size_t bs, const voi
     if (!ggml_klsb_lookup(vx, &v, &row)) {
         fprintf(stderr, "[klsb] FATAL: no sidecar entry for vx=%p n=%d\n", vx, n);
         abort();
+    }
+    if (v.version != KLSB_VER_V2) {
+        // The fused kernel below decodes the v2 record layout only. v4/v6
+        // rows go through the exact scalar materializer instead; never
+        // silently decode them with the v2 layout.
+        klsb_log_fallback_once((unsigned) v.version);
+        const uint16_t * rp = ggml_engram_acquire_row(vx, n);
+        if (!rp) {
+            fprintf(stderr, "[klsb] FATAL: no sidecar row for vx=%p n=%d nrc=%d\n", vx, n, nrc);
+            abort();
+        }
+        ggml_vec_dot_bf16(n, s, bs, (const ggml_bf16_t *) rp, 0, (const ggml_bf16_t *) vy, by, nrc);
+        ggml_engram_release_row(rp);
+        ggml_klsb_release_view(&v);
+        return;
     }
 #if defined(__AVX2__)
     const ggml_bf16_t * GGML_RESTRICT y = (const ggml_bf16_t *) vy;
@@ -607,7 +920,7 @@ void ggml_vec_dot_q4_0_klsb(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     for (int64_t blk_elem = 0; blk_elem < n; blk_elem += 256) {
         const int64_t blk = (elem0 + blk_elem) >> 8;
-        const uint8_t * recp = v.rec + v.idx[blk];
+        const uint8_t * recp = v.rec + ggml_klsb_read_idx(&v, blk);
         const uint8_t * bmrow = recp;
         const uint16_t * pool = (const uint16_t *) (recp + 288);
         int rank = 0;
@@ -616,14 +929,14 @@ void ggml_vec_dot_q4_0_klsb(int n, float * GGML_RESTRICT s, size_t bs, const voi
         // a page-fault latency, so short-distance prefetch never hides it.
         if (blk_elem + 32 * 256 < n) {
             const int64_t pf_blk = blk + 32;
-            const uint8_t * pf_rec = v.rec + v.idx[pf_blk];
+            const uint8_t * pf_rec = v.rec + ggml_klsb_read_idx(&v, pf_blk);
             _mm_prefetch((const char *) pf_rec, _MM_HINT_T0);
             _mm_prefetch((const char *) (pf_rec + 64), _MM_HINT_T0);
             _mm_prefetch((const char *) (pf_rec + 128), _MM_HINT_T0);
             _mm_prefetch((const char *) (pf_rec + 192), _MM_HINT_T0);
             _mm_prefetch((const char *) (pf_rec + 256), _MM_HINT_T0);
             _mm_prefetch((const char *) (pf_rec + 288), _MM_HINT_T0);
-            _mm_prefetch((const char *) &v.idx[pf_blk], _MM_HINT_T0);
+            _mm_prefetch((const char *) (v.idx + (size_t) pf_blk * v.idx_width), _MM_HINT_T0);
             _mm_prefetch((const char *) (v.qbase + ((elem0 + blk_elem + 32 * 256) >> 5) * 18), _MM_HINT_T0);
         }
         for (int g32 = 0; g32 < 8; g32++) {
