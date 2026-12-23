@@ -845,17 +845,12 @@ impl CpuRunner<'_> {
             let (verified, _row_logits) = self.m.tree_verify_greedy(&mut self.st, &snap, start, &layout)?;
             (verified.accepted_tokens, verified.next_token)
         } else {
-            let mut rng_state = smp.rng;
+            let (seed, mut draws) = (smp.rng, smp.draws);
             let (verified, _row_logits) = {
-                let mut rng = || {
-                    rng_state ^= rng_state << 13;
-                    rng_state ^= rng_state >> 7;
-                    rng_state ^= rng_state << 17;
-                    ((rng_state >> 40) as f64) / ((1u64 << 24) as f64)
-                };
+                let mut rng = || rusting_strata::ops::uniform(seed, &mut draws);
                 self.m.tree_verify_sampled_target(&mut self.st, &snap, start, &layout, smp, &mut rng)?
             };
-            smp.rng = rng_state;
+            smp.draws = draws;
             (verified.accepted_tokens, verified.next_token)
         };
         let emission = rusting_strata::cpu_tree::tree_step_emission(
@@ -931,17 +926,12 @@ impl CpuRunner<'_> {
             let (verified, row_logits) = self.m.tree_verify_greedy(&mut self.st, &snap, start, &layout)?;
             (verified.accepted_tokens, verified.next_token, row_logits)
         } else {
-            let mut rng_state = smp.rng;
+            let (seed, mut draws) = (smp.rng, smp.draws);
             let (verified, row_logits) = {
-                let mut rng = || {
-                    rng_state ^= rng_state << 13;
-                    rng_state ^= rng_state >> 7;
-                    rng_state ^= rng_state << 17;
-                    ((rng_state >> 40) as f64) / ((1u64 << 24) as f64)
-                };
+                let mut rng = || rusting_strata::ops::uniform(seed, &mut draws);
                 self.m.tree_verify_sampled_target(&mut self.st, &snap, start, &layout, smp, &mut rng)?
             };
-            smp.rng = rng_state;
+            smp.draws = draws;
             (verified.accepted_tokens, verified.next_token, row_logits)
         };
         let emission = rusting_strata::cpu_tree::tree_step_emission(t, &accepted_tokens, bonus, &self.eos, max_draft);
@@ -1023,16 +1013,17 @@ fn check_tree_backend_support(backend: &str, supports: bool, capacity_rows: usiz
     Ok(())
 }
 
-/// Advance the sampler's xorshift state once and return it as the seed for one sampled tree-verification round.
-/// This mirrors the CPU tree path's deterministic use of `smp.rng` while handing the GPU API its seed parameter.
+/// Mint the seed for one sampled GPU tree-verification round from the sampler's
+/// position-keyed stream (`rng` seed word + draw counter), mirroring the CPU tree
+/// path's `ops::uniform` keying so round seeds are path-independent (Pass 62).
 fn next_tree_verify_seed(smp: &mut Sampler) -> u64 {
-    let mut r = smp.rng;
-    r ^= r << 13;
-    r ^= r >> 7;
-    r ^= r << 17;
-    if r == 0 { r = 1; }
-    smp.rng = r;
-    r
+    let mut z = smp.rng ^ smp.draws.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    smp.draws = smp.draws.wrapping_add(1);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if z == 0 { z = 1; }
+    z
 }
 
 /// Decode-loop contract for a committed tree path: it starts with the pending root token, which is emitted once
@@ -2036,6 +2027,19 @@ impl Engine {
         }
         let mut klsb_preload_enabled = false;
         if let Some(side) = m.w.g.klsb() {
+            // Content binding (Pass 62, opt-in): hard-fail before any tier/engine work if
+            // the sidecar/GGUF don't match `<klsb>.sha256.json` (full sequential hash pass).
+            if std::env::var_os("STRATA_KLSB_REQUIRE_HASH").is_some_and(|v| v != "0") {
+                let kp = self.klsb.clone()
+                    .or_else(|| std::env::var_os("KALEIDOSCOPE_KLSB").filter(|p| !p.is_empty()).map(PathBuf::from))
+                    .ok_or_else(|| anyhow::anyhow!("STRATA_KLSB_REQUIRE_HASH: sidecar path unknown (pass --klsb)"))?;
+                rusting_strata::klsb::verify_binding(&kp, Some(model))?;
+                say!("KLSB binding: sha256 manifest verified for {}", kp.display());
+            }
+            if std::env::var_os("STRATA_KLSB_DEEP_VERIFY").is_some_and(|v| v != "0") {
+                side.verify_all_crc(&m.w.g)?;
+                say!("KLSB deep verify: all entry CRCs ok");
+            }
             rusting_strata::klsb::packed_init(m);
             rusting_strata::klsb::pin_init(m);
             // The exact BF16 cache lives in process memory and competes with the page cache that serves the mapped
@@ -8526,7 +8530,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             smp.tool_tags = tok.token_id("<tool_call>").zip(tok.token_id("</tool_call>")).map(|(a, b)| (a as usize, b as usize));
             say!("sampling: temp={} think_temp={:?} answer_temp={:?} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.think_temp, smp.answer_temp, smp.top_k, smp.top_p, smp.min_p,
                 smp.presence, smp.frequency, smp.repeat, smp.last_n, smp.dry_mult, smp.dry_base, smp.dry_allowed);
-            if req.seed.is_some() { smp.rng = seed(req.seed); }
+            if req.seed.is_some() { smp.rng = seed(req.seed); smp.draws = 0; }
             smp.limit = match rusting_strata::grammar::Constraint::new(&req, tok) {
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
@@ -11590,7 +11594,7 @@ mod cpu_spec_tests {
         let seed_b = next_tree_verify_seed(&mut smp);
         assert_ne!(seed_a, 0);
         assert_ne!(seed_a, seed_b, "each sampled tree round gets a distinct deterministic seed");
-        assert_ne!(smp.rng, 1, "the sampler RNG advances across tree rounds");
+        assert_eq!(smp.draws, 2, "the sampler draw counter advances across tree rounds");
         assert!(check_tree_backend_support("cuda", true, 33, 1).is_ok());
         for name in ["hip", "vulkan"] {
             let e = check_tree_backend_support(name, false, 0, 1).unwrap_err().to_string();

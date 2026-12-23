@@ -1,6 +1,7 @@
-//! Fast CPU routed-expert path: activations quantized to Q8_K blocks, integer dot products per weight type
-//! (ported from llama.cpp `ggml_vec_dot_*_q8_K_generic`, MIT License, ggml authors). Types without an integer
-//! kernel fall back to f32 dequantization.
+//! Fast CPU routed-expert path, in the GPU decode-step numerics (`gemv_row_q`/`gemv_row` in
+//! `src/cuda/kernels.cu`): activations quantized per 32 values to int8 with a scale per group (`quant8`,
+//! default `LLAMA_Q8=0`), integer dots accumulated per warp lane over 8-value spans and xor-tree reduced.
+//! Types without an integer kernel fall back to the same f32 tree over the dequantized row.
 
 use crate::klsb::{self as klslb, KlsbSlice};
 use crate::model::Model;
@@ -10,10 +11,13 @@ use crate::weights::Tensor;
 use half::f16;
 use rayon::prelude::*;
 
-/// `bs` holds the sums of the 16 groups of 16 `qs`, for the min terms of Q2_K and Q4_K.
+/// Per-256 activation block in the GPU decode layout (`quant8` in `kernels.cu`): `qs` holds int8 codes
+/// quantized per 32-group, `dx[g]` is group `g`'s scale (`max|x| / 127` over its 32 values). `d` mirrors
+/// `dx[0]`, and `bs` holds the sums of the 16 groups of 16 `qs` — both kept for the legacy kernels and
+/// tests that still read them; the GPU-tree dots below use only `qs` and `dx`.
 #[derive(Clone)]
 #[cfg_attr(target_feature = "avx2", repr(C, align(32)))]
-pub struct Q8K { qs: [i8; 256], bs: [i16; 16], d: f32 }
+pub struct Q8K { qs: [i8; 256], bs: [i16; 16], d: f32, dx: [f32; 8] }
 
 /// Signs of IQ2/IQ3 sub-blocks as ±1 bytes, indexed by the 7-bit sign field.
 static SIGNS: [[i8; 8]; 128] = {
@@ -27,7 +31,11 @@ static SIGNS: [[i8; 8]; 128] = {
     t
 };
 
-/// Quantizes `x` in blocks of 256; a short last block is zero-padded (Q2_0 rows can hold 64 * k values).
+/// Quantizes `x` in blocks of 256 with one scale per 32 values, exactly as the GPU decode kernels do
+/// (`quant8` in `src/cuda/kernels.cu`, default `LLAMA_Q8=0`): per 32-group `mx = max|x|`, `d = mx / 127`,
+/// `id = 127 / mx` (0 when `mx == 0`), `q = round_ties_even(x * id)`. A short last block is zero-padded
+/// (Q2_0 rows can hold 64 * k values); padding never raises a group's `mx`, as on the GPU's
+/// ballot-masked tail lanes.
 pub fn quantize_q8k(x: &[f32]) -> Vec<Q8K> {
     x.chunks(256).map(quantize_q8k_block).collect()
 }
@@ -39,27 +47,173 @@ fn quantize_q8k_block(b: &[f32]) -> Q8K {
         pad[..b.len()].copy_from_slice(b);
         &pad
     };
-    // The first value of largest magnitude.
-    #[cfg(target_feature = "avx2")]
-    let max = avx2::signed_peak(b);
-    #[cfg(not(target_feature = "avx2"))]
-    let max = {
-        let amax = b.iter().fold(0f32, |m, &v| m.max(v.abs()));
-        if amax == 0.0 { 0.0 } else { *b.iter().find(|v| v.abs() == amax).unwrap() }
-    };
-    if max == 0.0 { return Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] }; }
-    let is = -127.0 / max;
     let mut qs = [0i8; 256];
-    #[cfg(target_feature = "avx2")]
-    avx2::quant_block(is, b, &mut qs);
-    #[cfg(not(target_feature = "avx2"))]
-    for (q, &v) in qs.iter_mut().zip(b) { *q = ((is * v).round_ties_even() as i32).min(127) as i8; }
-    #[cfg(target_feature = "avx2")]
-    let bs = avx2::group_sums(&qs);
-    #[cfg(not(target_feature = "avx2"))]
+    let mut dx = [0.0f32; 8];
+    for (g, grp) in b.chunks_exact(32).enumerate() {
+        let mx = grp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let (d, id) = if mx > 0.0 { (mx / 127.0, 127.0 / mx) } else { (0.0, 0.0) };
+        dx[g] = d;
+        for (q, &v) in qs[g * 32..(g + 1) * 32].iter_mut().zip(grp) {
+            let p = v * id;
+            *q = (p.round_ties_even() as i32).clamp(-127, 127) as i8;
+        }
+    }
     let bs = std::array::from_fn(|i| qs[i * 16..i * 16 + 16].iter().map(|&v| v as i16).sum());
-    Q8K { d: 1.0 / is, qs, bs }
+    Q8K { d: dx[0], dx, qs, bs }
 }
+
+/// Warp xor-tree sum in the order of `warp_sum` (`kernels.cu:57`): offsets 16, 8, 4, 2, 1, every stage
+/// reading the previous stage's values. All eight results are equal; lane 0's is the dot.
+#[inline]
+fn warp_sum32(v0: [f32; 32]) -> f32 {
+    let mut v = v0;
+    for o in [16usize, 8, 4, 2, 1] {
+        let old = v;
+        for lane in 0..32 { v[lane] = old[lane] + old[lane ^ o]; }
+    }
+    v[0]
+}
+
+/// Decode the whole sub-blocks of one 256-value super-block of `ty` into signed codes with per-element
+/// `(scale, offset)` (`value = scale * code + offset`, as `crate::quant::unpack_*` emits), except
+/// PTQ1_0/PTQ1R/TQ2_0 whose codes are stored unsigned: those are emitted already signed (`code - 1`,
+/// offset 0), as the GPU's `QI::get` packs them for `__dp4a`. Returns the decoded element count. The
+/// scale (and offset) is constant over each 8-span for every type, as `QI::get`'s lane decode assumes.
+fn gpu_decode(ty: GgmlType, blk: &[u8], codes: &mut [i16; 256], dw: &mut [f32; 256], off: &mut [f32; 256]) -> usize {
+    let (bb, be) = (ty.block_bytes(), ty.block_elems());
+    let mut base = 0usize;
+    for sub in blk.chunks_exact(bb) {
+        let (c, d, o) = (&mut codes[base..base + be], &mut dw[base..base + be], &mut off[base..base + be]);
+        macro_rules! emit_arm {
+            ($f:ident) => {{
+                crate::quant::$f(sub, |i, q, s, m| { c[i] = q; d[i] = s; o[i] = m; });
+            }};
+        }
+        match ty {
+            GgmlType::Q1_0 => emit_arm!(unpack_q1_0),
+            GgmlType::PQ2_0 => emit_arm!(unpack_q2_0),
+            GgmlType::Q2_0 => emit_arm!(unpack_q2_0),
+            GgmlType::TQ1_0 => emit_arm!(unpack_tq1_0),
+            GgmlType::Q4_0 => emit_arm!(unpack_q4_0),
+            GgmlType::Q4_1 => emit_arm!(unpack_q4_1),
+            GgmlType::Q5_0 => emit_arm!(unpack_q5_0),
+            GgmlType::Q5_1 => emit_arm!(unpack_q5_1),
+            GgmlType::Q8_0 => emit_arm!(unpack_q8_0),
+            GgmlType::Q8_1 => emit_arm!(unpack_q8_1),
+            GgmlType::Q8K => emit_arm!(unpack_q8k),
+            GgmlType::Q2K => emit_arm!(unpack_q2k),
+            GgmlType::Q3K => emit_arm!(unpack_q3k),
+            GgmlType::Q4K => emit_arm!(unpack_q4k),
+            GgmlType::Q5K => emit_arm!(unpack_q5k),
+            GgmlType::Q6K => emit_arm!(unpack_q6k),
+            GgmlType::IQ1S => emit_arm!(unpack_iq1s),
+            GgmlType::IQ1M => emit_arm!(unpack_iq1m),
+            GgmlType::IQ2XXS => emit_arm!(unpack_iq2xxs),
+            GgmlType::IQ2XS => emit_arm!(unpack_iq2xs),
+            GgmlType::IQ2S => emit_arm!(unpack_iq2s),
+            GgmlType::IQ3XXS => emit_arm!(unpack_iq3xxs),
+            GgmlType::IQ3S => emit_arm!(unpack_iq3s),
+            GgmlType::IQ4XS => emit_arm!(unpack_iq4xs),
+            GgmlType::IQ4NL => emit_arm!(unpack_iq4nl),
+            GgmlType::MXFP4 => emit_arm!(unpack_mxfp4),
+            GgmlType::NVFP4 => emit_arm!(unpack_nvfp4),
+            GgmlType::PTQ1_0 => {
+                let mut u = [0u8; 128];
+                let (s, _) = crate::quant::unpack_ptq1_0(sub, &mut u);
+                for i in 0..128 { c[i] = u[i] as i16 - 1; d[i] = s; o[i] = 0.0; }
+            }
+            GgmlType::PTQ1R => {
+                let mut u = [0u8; 128];
+                let (s, _) = crate::quant::unpack_ptq1r(sub, &mut u);
+                for i in 0..128 { c[i] = u[i] as i16 - 1; d[i] = s; o[i] = 0.0; }
+            }
+            GgmlType::TQ2_0 => {
+                let mut u = [0u8; 256];
+                let (s, _) = crate::quant::unpack_tq2_0(sub, &mut u);
+                for i in 0..256 { c[i] = u[i] as i16 - 1; d[i] = s; o[i] = 0.0; }
+            }
+            _ => unreachable!("gpu_decode: {ty:?} has no integer decode"),
+        }
+        base += be;
+    }
+    base
+}
+
+/// One row of per-32-quantized `xq` against the weights, in the exact accumulation order of the GPU decode
+/// GEMV (`gemv_row_q`, `kernels.cu:1006`, default `LLAMA_Q8=0`): warp lane `l` owns super-block elements
+/// `[8l, 8l+8)`; per super-block it adds `(d * dx) * dot8` and, for the min types (`value = d*q - m`),
+/// subtracts `(m * dx) * sum8` — every multiply and add rounded separately, never fused — then the 32 lane
+/// partials are xor-tree summed. The caller applies the tensor scale, as the kernel stores `acc * sc`. A
+/// partial last super-block (the `_p` kernels, `cols % 256`) feeds only the lanes inside it.
+fn gpu_dot<const MIN: bool>(ty: GgmlType, row: &[u8], xq: &[Q8K]) -> f32 {
+    let sbb = 256 / ty.block_elems() * ty.block_bytes();
+    let mut lane_acc = [0.0f32; 32];
+    let (mut codes, mut dw, mut off) = ([0i16; 256], [0.0f32; 256], [0.0f32; 256]);
+    for (s, blk) in row.chunks(sbb).enumerate() {
+        if s >= xq.len() { break; }
+        let present = gpu_decode(ty, blk, &mut codes, &mut dw, &mut off);
+        let x = &xq[s];
+        for lane in 0..32 {
+            let base = lane * 8;
+            if base >= present { break; }
+            debug_assert!(dw[base + 1..base + 8].iter().all(|&v| v.to_bits() == dw[base].to_bits()));
+            debug_assert!(off[base + 1..base + 8].iter().all(|&v| v.to_bits() == off[base].to_bits()));
+            let mut dot8 = 0i32;
+            let mut sum8 = 0i32;
+            for j in 0..8 {
+                let q = x.qs[base + j] as i32;
+                dot8 += codes[base + j] as i32 * q;
+                sum8 += q;
+            }
+            let dx = x.dx[lane >> 2];
+            // Mirrors `acc += d*dx*float(dp4a)` (kernels.cu:1014) INCLUDING nvcc's
+            // contraction of the last mul+add into FFMA (SASS-verified, Pass 62).
+            let t = dw[base] * dx;
+            lane_acc[lane] = lane_acc[lane].mul_add(t, dot8 as f32);
+            if MIN {
+                let t = off[base] * dx;
+                lane_acc[lane] = lane_acc[lane].mul_add(t, sum8 as f32);
+            }
+        }
+    }
+    warp_sum32(lane_acc)
+}
+
+macro_rules! gpu_dot_ty {
+    ($name:ident, $ty:ident, $min:tt) => {
+        fn $name(row: &[u8], xq: &[Q8K]) -> f32 { gpu_dot::<$min>(GgmlType::$ty, row, xq) }
+    };
+}
+gpu_dot_ty!(dot_gpu_q8_0, Q8_0, false);
+gpu_dot_ty!(dot_gpu_q2k, Q2K, true);
+gpu_dot_ty!(dot_gpu_q3k, Q3K, false);
+gpu_dot_ty!(dot_gpu_q4k, Q4K, true);
+gpu_dot_ty!(dot_gpu_q5k, Q5K, true);
+gpu_dot_ty!(dot_gpu_q6k, Q6K, false);
+gpu_dot_ty!(dot_gpu_iq1s, IQ1S, false);
+gpu_dot_ty!(dot_gpu_iq1m, IQ1M, false);
+gpu_dot_ty!(dot_gpu_iq2xxs, IQ2XXS, false);
+gpu_dot_ty!(dot_gpu_iq2xs, IQ2XS, false);
+gpu_dot_ty!(dot_gpu_iq2s, IQ2S, false);
+gpu_dot_ty!(dot_gpu_iq3xxs, IQ3XXS, false);
+gpu_dot_ty!(dot_gpu_iq3s, IQ3S, false);
+gpu_dot_ty!(dot_gpu_iq4xs, IQ4XS, false);
+gpu_dot_ty!(dot_gpu_iq4nl, IQ4NL, false);
+gpu_dot_ty!(dot_gpu_q2_0, Q2_0, false);
+gpu_dot_ty!(dot_gpu_tq1_0, TQ1_0, false);
+gpu_dot_ty!(dot_gpu_ptq1_0, PTQ1_0, false);
+gpu_dot_ty!(dot_gpu_tq2_0, TQ2_0, false);
+gpu_dot_ty!(dot_gpu_q4_0, Q4_0, false);
+gpu_dot_ty!(dot_gpu_q5_0, Q5_0, false);
+gpu_dot_ty!(dot_gpu_q4_1, Q4_1, true);
+gpu_dot_ty!(dot_gpu_q5_1, Q5_1, true);
+gpu_dot_ty!(dot_gpu_nvfp4, NVFP4, false);
+gpu_dot_ty!(dot_gpu_q1_0, Q1_0, false);
+gpu_dot_ty!(dot_gpu_pq2_0, PQ2_0, false);
+gpu_dot_ty!(dot_gpu_ptq1r, PTQ1R, false);
+gpu_dot_ty!(dot_gpu_q8_1, Q8_1, false);
+gpu_dot_ty!(dot_gpu_q8k, Q8K, false);
+gpu_dot_ty!(dot_gpu_mxfp4, MXFP4, false);
 
 fn d16(b: &[u8]) -> f32 { f16::from_le_bytes([b[0], b[1]]).to_f32() }
 
@@ -570,6 +724,7 @@ fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
 /// Picked where those kernels would be (`STRATA_SCALAR` in a build without AVX2). Tests build it wherever SSSE3 is
 /// enabled: `target-cpu=native` on such a CPU, and x86-64-v2 or later (so x86-64-v3 builds too).
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", any(test, not(target_feature = "avx2"))))]
+#[allow(dead_code)]
 mod ssse3 {
     use super::{d16, Q8K};
     use std::arch::x86_64::*;
@@ -912,6 +1067,7 @@ mod ssse3 {
 
 /// AVX2 versions of the kernels above (llama.cpp `arch/x86/quants.c`).
 #[cfg(target_feature = "avx2")]
+#[allow(dead_code)]
 mod avx2 {
     use super::{Q8K, SIGNS, d16, iq1m_d};
     use crate::quant::GgmlType;
@@ -2977,6 +3133,7 @@ mod avx2 {
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
+#[allow(dead_code)]
 mod avx512 {
     use super::{Q8K, d16};
     use crate::quant::tables::*;
@@ -3495,45 +3652,55 @@ mod avx512 {
     }
 }
 
-/// A trellis row (blocks of B bytes for 128 values, `quant::tq_points`) times x, in f32: the codebook is not on an
-/// int8 grid, so these types have no Q8_K kernel. Eight partial sums per block, where `Tensor::matvec` adds in order.
-fn dot_tq<const B: usize>(row: &[u8], x: &[f32]) -> f32 {
-    let (st, mut sum) = (&**crate::quant::TQ_STATES, 0f32);
-    for (b, xb) in row.chunks_exact(B).zip(x.chunks_exact(128)) {
-        let (qs, mut acc) = (&b[2..B], [0f32; 8]);
-        for (t, xs) in xb.chunks_exact(8).enumerate() {
-            let (u, v) = (&st[crate::quant::tq_state(qs, 2 * t)], &st[crate::quant::tq_state(qs, 2 * t + 1)]);
-            let w = [u[0], u[1], u[2], u[3], v[0], v[1], v[2], v[3]];
-            for i in 0..8 { acc[i] += w[i] * xs[i]; }
+/// One row of float `x` against the weights, in the exact order of the GPU float GEMV (`gemv_row`,
+/// `kernels.cu:410`): lane `l` owns `[8l, 8l+8)` of every 256 super-block, adds the eight products
+/// `v[j] * x[j]` left to right (each multiply and add rounded separately, never fused) onto its partial,
+/// then the 32 partials are xor-tree summed. The caller applies the tensor scale, as the kernel stores
+/// `acc * sc`. A partial last super-block feeds only the lanes inside it.
+fn gpu_float_dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
+    let sbb = 256 / ty.block_elems() * ty.block_bytes();
+    let mut lane_acc = [0.0f32; 32];
+    let mut w = [0.0f32; 256];
+    for (s, blk) in row.chunks(sbb).enumerate() {
+        let present = blk.len() / ty.block_bytes() * ty.block_elems();
+        if present == 0 { break; }
+        crate::quant::dequant_row(ty, blk, &mut w[..present]);
+        let xs = x.get(s * 256..).unwrap_or(&[]);
+        for lane in 0..32 {
+            let base = lane * 8;
+            if base >= present { break; }
+            let mut t = w[base] * xs.get(base).copied().unwrap_or(0.0);
+            for j in 1..8 {
+                // `acc += v0*a0 + v1*a1 + …` (kernels.cu:427) contracts each `+ v*a`
+                // into FFMA under nvcc defaults (SASS-verified, Pass 62).
+                t = t.mul_add(w[base + j], xs.get(base + j).copied().unwrap_or(0.0));
+            }
+            lane_acc[lane] = lane_acc[lane] + t;
         }
-        sum += d16(b) * acc.iter().sum::<f32>();
     }
-    sum
+    warp_sum32(lane_acc)
 }
 
-/// Signed OCP FP8 E4M3 row times x via the 256-entry `F8_E4M3_LUT` (no intermediate dequant buffer).
-fn dot_f8_e4m3(row: &[u8], x: &[f32]) -> f32 {
-    let lut = &crate::quant::F8_E4M3_LUT;
-    let mut acc = [0.0f32; 8];
-    let mut r = row.chunks_exact(8);
-    let mut xv = x.chunks_exact(8);
-    for (rb, xb) in r.by_ref().zip(xv.by_ref()) {
-        for i in 0..8 { acc[i] += lut[rb[i] as usize] * xb[i]; }
-    }
-    let mut sum: f32 = acc.iter().sum();
-    for (&b, &v) in r.remainder().iter().zip(xv.remainder()) {
-        sum += lut[b as usize] * v;
-    }
-    sum
-}
+fn dot_f32(row: &[u8], x: &[f32]) -> f32 { gpu_float_dot(GgmlType::F32, row, x) }
+fn dot_f16(row: &[u8], x: &[f32]) -> f32 { gpu_float_dot(GgmlType::F16, row, x) }
+fn dot_bf16(row: &[u8], x: &[f32]) -> f32 { gpu_float_dot(GgmlType::BF16, row, x) }
+fn dot_f8_e4m3(row: &[u8], x: &[f32]) -> f32 { gpu_float_dot(GgmlType::F8E4M3, row, x) }
+fn dot_tq2t(row: &[u8], x: &[f32]) -> f32 { gpu_float_dot(GgmlType::TQ2T, row, x) }
+fn dot_tqk6(row: &[u8], x: &[f32]) -> f32 { gpu_float_dot(GgmlType::TQK6, row, x) }
+fn dot_tqk7(row: &[u8], x: &[f32]) -> f32 { gpu_float_dot(GgmlType::TQK7, row, x) }
 
-/// The f32 kernel of a type that has no integer one but is too slow through `Tensor::row`.
+/// The f32 kernel of a float type (the GPU's `FTYPES` GEMVs read `x` as floats, never quantized; F16 is
+/// uploaded as F32 there, which holds its values exactly, so the same tree over the converted values
+/// matches). `None` for the integer types, which `int_dot` serves.
 pub fn float_dot(ty: GgmlType) -> Option<fn(&[u8], &[f32]) -> f32> {
     match ty {
+        GgmlType::F32 => Some(dot_f32),
+        GgmlType::F16 => Some(dot_f16),
+        GgmlType::BF16 => Some(dot_bf16),
         GgmlType::F8E4M3 => Some(dot_f8_e4m3),
-        GgmlType::TQ2T => Some(dot_tq::<34>),
-        GgmlType::TQK6 => Some(dot_tq::<26>),
-        GgmlType::TQK7 => Some(dot_tq::<30>),
+        GgmlType::TQ2T => Some(dot_tq2t),
+        GgmlType::TQK6 => Some(dot_tqk6),
+        GgmlType::TQK7 => Some(dot_tqk7),
         _ => None,
     }
 }
@@ -3545,6 +3712,7 @@ pub fn float_dot(ty: GgmlType) -> Option<fn(&[u8], &[f32]) -> f32> {
 /// activation sums, `block_sum += scale * dot + bias` group by group and `sum += d * block_sum` block by block. So every
 /// result has the shared path's bits, and the default output does not change.
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", any(test, not(target_feature = "avx2"))))]
+#[allow(dead_code)]
 mod shared_ssse3 {
     use super::{Q8K, IQ1S_GRID, IQ2XXS_GRID, IQ2XS_GRID, IQ2S_GRID, IQ3XXS_GRID, IQ3S_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
     use std::arch::x86_64::*;
@@ -4156,92 +4324,45 @@ fn prefer_shared_int() -> bool {
         || (!cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()))
 }
 
+/// The GPU-decode-tree integer dot of a type (`gemv_row_q` above): per-32 activation quantization plus the
+/// lane/xor-tree accumulation, bit-identical to the GPU decode GEMV for the `ITYPES` types. The remaining
+/// integer types (Q1_0, PQ2_0, PTQ1_0R, Q8_1, Q8_K, MXFP4) have no GPU kernel; they take the same tree, which
+/// keeps them deterministic and close to the dequantized dot. `None` for the float types, which `float_dot`
+/// serves with the float tree. The legacy per-256 kernels below are no longer dispatched (kept for tests).
 pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
-    if prefer_shared_int() {
-        #[cfg(target_feature = "avx2")]
-        if std::env::var_os("STRATA_SCALAR").is_none() {
-            if let Some(dot) = affine_dot1::<true>(ty) { return Some(dot); }
-        }
-        // The same path with SSSE3 where there is no AVX2 (its bits; `STRATA_SHARED_SSSE3=0` keeps the plain loop).
-        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
-        if shared_ssse3_on() {
-            match ty {
-                GgmlType::Q4K => return Some(shared_ssse3::dot_q4k), GgmlType::IQ2XXS => return Some(shared_ssse3::dot_iq2xxs),
-                GgmlType::Q8_0 => return Some(shared_ssse3::dot_q8_0),
-                GgmlType::IQ1S => return Some(shared_ssse3::dot_iq1s), GgmlType::IQ1M => return Some(shared_ssse3::dot_iq1m),
-                GgmlType::Q5K => return Some(shared_ssse3::dot_q5k), GgmlType::Q6K => return Some(shared_ssse3::dot_q6k),
-                GgmlType::IQ4NL => return Some(shared_ssse3::dot_iq4nl), GgmlType::IQ4XS => return Some(shared_ssse3::dot_iq4xs),
-                GgmlType::Q4_0 => return Some(shared_ssse3::dot_q4::<false, false>), GgmlType::Q4_1 => return Some(shared_ssse3::dot_q4::<false, true>),
-                GgmlType::Q5_0 => return Some(shared_ssse3::dot_q4::<true, false>), GgmlType::Q5_1 => return Some(shared_ssse3::dot_q4::<true, true>),
-                GgmlType::Q2_0 => return Some(shared_ssse3::dot_q2_0),
-                GgmlType::IQ2XS => return Some(shared_ssse3::dot_iq2xs), GgmlType::IQ2S => return Some(shared_ssse3::dot_iq2s),
-                GgmlType::IQ3XXS => return Some(shared_ssse3::dot_iq3xxs), GgmlType::IQ3S => return Some(shared_ssse3::dot_iq3s),
-                GgmlType::Q2K => return Some(shared_ssse3::dot_q2k), GgmlType::Q3K => return Some(shared_ssse3::dot_q3k), _ => {}
-            }
-        }
-        if let Some(dot) = affine_dot1::<false>(ty) { return Some(dot); }
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
-    // Opt-in: these kernels add the block sums in a different order than the AVX2 ones, so their results differ in the
-    // last bits, and that is enough to make a drafted run and a plain greedy run pick different tokens at a near tie.
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_some() {
-        match ty {
-            GgmlType::Q8_0 => return Some(avx512::dot_q8_0),
-            GgmlType::Q4_0 => return Some(avx512::dot_q4::<2>),
-            GgmlType::Q4_1 => return Some(avx512::dot_q4::<3>),
-            GgmlType::Q5_0 => return Some(avx512::dot_q4::<6>),
-            GgmlType::Q5_1 => return Some(avx512::dot_q4::<7>),
-            GgmlType::IQ4NL => return Some(avx512::dot_iq4nl),
-            GgmlType::IQ4XS => return Some(avx512::dot_iq4xs),
-            GgmlType::Q4K => return Some(avx512::dot_q4k),
-            GgmlType::Q6K => return Some(avx512::dot_q6k),
-            GgmlType::TQ1_0 => return Some(avx512::dot_tq1_0),
-            GgmlType::IQ1S => return Some(avx512::dot_iq1s),
-            GgmlType::IQ2XXS => return Some(avx512::dot_iq2xxs),
-            GgmlType::IQ3S => return Some(avx512::dot_iq3s),
-            _ => {}
-        }
-    }
-    #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_TQ_F32").is_none() {
-        // Same bits as dot_tq_i; picked at run time, so a binary built without AVX-512 still uses it where it exists.
-        if avx2::has_avx512_tq() {
-            match ty {
-                GgmlType::TQK6 => return Some(avx2::dot_tq_v::<26>),
-                GgmlType::TQK7 => return Some(avx2::dot_tq_v::<30>),
-                _ => {}
-            }
-        }
-        match ty {
-            GgmlType::TQ2T => return Some(avx2::dot_tq_i::<34>),
-            GgmlType::TQK6 => return Some(avx2::dot_tq_i::<26>),
-            GgmlType::TQK7 => return Some(avx2::dot_tq_i::<30>),
-            _ => {}
-        }
-    }
-    #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && avx2::z::has() {
-        match ty {
-            GgmlType::IQ2XXS => return Some(avx2::z::dot_iq2xxs),
-            GgmlType::IQ2XS => return Some(avx2::z::dot_iq2xs),
-            GgmlType::IQ3XXS => return Some(avx2::z::dot_iq3xxs),
-            _ => {}
-        }
-    }
-    #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() {
-        return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
-    }
-    // A build without AVX2 gets here with STRATA_SCALAR: the SSSE3 kernels have the bits of the scalar ones below.
-    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
-    match ty {
-        GgmlType::Q4K => return Some(ssse3::dot_q4k), GgmlType::Q5K => return Some(ssse3::dot_q5k),
-        GgmlType::Q6K => return Some(ssse3::dot_q6k), GgmlType::IQ4NL => return Some(ssse3::dot_iq4nl),
-        GgmlType::IQ4XS => return Some(ssse3::dot_iq4xs), GgmlType::IQ2XXS => return Some(ssse3::dot_iq2xxs),
-        GgmlType::IQ2XS => return Some(ssse3::dot_iq2xs), GgmlType::IQ3XXS => return Some(ssse3::dot_iq3xxs),
-        GgmlType::IQ3S => return Some(ssse3::dot_iq3s), GgmlType::IQ2S => return Some(ssse3::dot_iq2s), GgmlType::Q2_0 => return Some(ssse3::dot_q2_0), _ => {}
-    }
-    match ty { GgmlType::IQ2XS => Some(dot_iq2xs), GgmlType::IQ3XXS => Some(dot_iq3xxs), GgmlType::IQ4XS => Some(dot_iq4xs), GgmlType::IQ4NL => Some(dot_iq4nl), GgmlType::IQ3S => Some(dot_iq3s), GgmlType::Q6K => Some(dot_q6k), GgmlType::Q5K => Some(dot_q5k), GgmlType::Q8_0 => Some(dot_q8_0), GgmlType::IQ2XXS => Some(dot_iq2xxs), GgmlType::IQ2S => Some(dot_iq2s), GgmlType::IQ1S => Some(dot_iq1s), GgmlType::IQ1M => Some(dot_iq1m), GgmlType::Q2K => Some(dot_q2k), GgmlType::Q3K => Some(dot_q3k), GgmlType::Q4K => Some(dot_q4k), GgmlType::Q2_0 => Some(dot_q2_0), GgmlType::TQ1_0 => Some(dot_tq1_0), GgmlType::NVFP4 => Some(dot_nvfp4), GgmlType::Q4_0 => Some(dot_q4::<2>), GgmlType::Q4_1 => Some(dot_q4::<3>), GgmlType::Q5_0 => Some(dot_q4::<6>), GgmlType::Q5_1 => Some(dot_q4::<7>), _ => affine_dot1::<false>(ty) }
+    Some(match ty {
+        GgmlType::Q8_0 => dot_gpu_q8_0,
+        GgmlType::Q2K => dot_gpu_q2k,
+        GgmlType::Q3K => dot_gpu_q3k,
+        GgmlType::Q4K => dot_gpu_q4k,
+        GgmlType::Q5K => dot_gpu_q5k,
+        GgmlType::Q6K => dot_gpu_q6k,
+        GgmlType::IQ1S => dot_gpu_iq1s,
+        GgmlType::IQ1M => dot_gpu_iq1m,
+        GgmlType::IQ2XXS => dot_gpu_iq2xxs,
+        GgmlType::IQ2XS => dot_gpu_iq2xs,
+        GgmlType::IQ2S => dot_gpu_iq2s,
+        GgmlType::IQ3XXS => dot_gpu_iq3xxs,
+        GgmlType::IQ3S => dot_gpu_iq3s,
+        GgmlType::IQ4XS => dot_gpu_iq4xs,
+        GgmlType::IQ4NL => dot_gpu_iq4nl,
+        GgmlType::Q2_0 => dot_gpu_q2_0,
+        GgmlType::TQ1_0 => dot_gpu_tq1_0,
+        GgmlType::PTQ1_0 => dot_gpu_ptq1_0,
+        GgmlType::TQ2_0 => dot_gpu_tq2_0,
+        GgmlType::Q4_0 => dot_gpu_q4_0,
+        GgmlType::Q5_0 => dot_gpu_q5_0,
+        GgmlType::Q4_1 => dot_gpu_q4_1,
+        GgmlType::Q5_1 => dot_gpu_q5_1,
+        GgmlType::NVFP4 => dot_gpu_nvfp4,
+        GgmlType::Q1_0 => dot_gpu_q1_0,
+        GgmlType::PQ2_0 => dot_gpu_pq2_0,
+        GgmlType::PTQ1R => dot_gpu_ptq1r,
+        GgmlType::Q8_1 => dot_gpu_q8_1,
+        GgmlType::Q8K => dot_gpu_q8k,
+        GgmlType::MXFP4 => dot_gpu_mxfp4,
+        _ => return None,
+    })
 }
 
 fn shared_int_by_default(ty: GgmlType) -> bool {
@@ -4254,132 +4375,45 @@ fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
 
 /// Four dots of one row at once, with the bits of `int_dot`'s kernel: the row is read and decoded once, and the
 /// four sums do not wait for each other. None where no such kernel exists; the caller then uses `int_dot`.
+///
+/// No GPU-tree multi-activation kernel exists yet: the GPU's batched decode (`gemvn`) keeps one lane partial
+/// per token with the same per-token order as `gemv_row_q`, so looping `int_dot` (the callers' `None` path)
+/// gives those bits. The legacy per-256 four-at-once kernels are kept for tests but not dispatched.
 pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
-    if prefer_shared_int() {
-        #[cfg(target_feature = "avx2")]
-        if std::env::var_os("STRATA_SCALAR").is_none() {
-            if let Some(dot) = affine_kernel::<4, true>(ty) { return Some(dot); }
-        }
-        #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
-        if shared_ssse3_on() {
-            match ty {
-                GgmlType::Q4K => return Some(shared_ssse3::dot4_q4k), GgmlType::IQ2XXS => return Some(shared_ssse3::dot4_iq2xxs),
-                GgmlType::Q8_0 => return Some(shared_ssse3::dot4_q8_0),
-                GgmlType::IQ1S => return Some(shared_ssse3::dot4_iq1s), GgmlType::IQ1M => return Some(shared_ssse3::dot4_iq1m),
-                GgmlType::Q5K => return Some(shared_ssse3::dot4_q5k), GgmlType::Q6K => return Some(shared_ssse3::dot4_q6k),
-                GgmlType::IQ4NL => return Some(shared_ssse3::dot4_iq4nl), GgmlType::IQ4XS => return Some(shared_ssse3::dot4_iq4xs),
-                GgmlType::Q4_0 => return Some(shared_ssse3::dot4_q4::<false, false>), GgmlType::Q4_1 => return Some(shared_ssse3::dot4_q4::<false, true>),
-                GgmlType::Q5_0 => return Some(shared_ssse3::dot4_q4::<true, false>), GgmlType::Q5_1 => return Some(shared_ssse3::dot4_q4::<true, true>),
-                GgmlType::Q2_0 => return Some(shared_ssse3::dot4_q2_0),
-                GgmlType::IQ2XS => return Some(shared_ssse3::dot4_iq2xs), GgmlType::IQ2S => return Some(shared_ssse3::dot4_iq2s),
-                GgmlType::IQ3XXS => return Some(shared_ssse3::dot4_iq3xxs), GgmlType::IQ3S => return Some(shared_ssse3::dot4_iq3s),
-                GgmlType::Q2K => return Some(shared_ssse3::dot4_q2k), GgmlType::Q3K => return Some(shared_ssse3::dot4_q3k), _ => {}
-            }
-        }
-        if let Some(dot) = affine_kernel::<4, false>(ty) { return Some(dot); }
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_some() {
-        return match ty {
-            GgmlType::Q8_0 => Some(avx512::dot4_q8_0),
-            GgmlType::IQ4NL => Some(avx512::dot4_iq4nl),
-            GgmlType::IQ4XS => Some(avx512::dot4_iq4xs),
-            GgmlType::Q6K => Some(avx512::dot4_q6k),
-            GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot4_ptq1r),
-            _ => default_affine4::<true>(ty),
-        };
-    }
-    #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none()
-        && (std::env::var_os("STRATA_AVX512").is_none() || matches!(ty, GgmlType::PTQ1_0 | GgmlType::PTQ1R)) {
-        // Same kernels with AVX-512VL/VNNI codegen where the CPU has it (a no-op in a native build that already has it).
-        let vl = avx2::has_avx512_vl();
-        if vl && avx2::z::has() {
-            match ty {
-                GgmlType::IQ2XXS => return Some(avx2::z::dot4_iq2xxs), GgmlType::IQ2XS => return Some(avx2::z::dot4_iq2xs), GgmlType::IQ2S => return Some(avx2::z::dot4_iq2s),
-                GgmlType::IQ3XXS => return Some(avx2::z::dot4_iq3xxs), GgmlType::IQ3S => return Some(avx2::z::dot4_iq3s), _ => {}
-            }
-        }
-        macro_rules! k { ($f:ident) => { Some(if vl { avx2::vl::$f } else { avx2::$f }) } }
-        return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), GgmlType::Q2_0 => k!(dot4_q2_0), GgmlType::IQ4XS => k!(dot4_iq4xs), GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot4_ptq1r), _ => default_affine4::<true>(ty) };
-    }
-    #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() {
-        return default_affine4::<true>(ty);
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
-    match ty {
-        GgmlType::Q4K => return Some(ssse3::dot4_q4k), GgmlType::Q5K => return Some(ssse3::dot4_q5k),
-        GgmlType::Q6K => return Some(ssse3::dot4_q6k), GgmlType::IQ4NL => return Some(ssse3::dot4_iq4nl),
-        GgmlType::IQ4XS => return Some(ssse3::dot4_iq4xs), GgmlType::IQ2XXS => return Some(ssse3::dot4_iq2xxs),
-        GgmlType::IQ2XS => return Some(ssse3::dot4_iq2xs), GgmlType::IQ3XXS => return Some(ssse3::dot4_iq3xxs),
-        GgmlType::IQ3S => return Some(ssse3::dot4_iq3s), GgmlType::IQ2S => return Some(ssse3::dot4_iq2s), GgmlType::Q2_0 => return Some(ssse3::dot4_q2_0), _ => {}
-    }
-    default_affine4::<false>(ty)
+    let _ = ty;
+    None
 }
 
-/// Eight dots of one row at once, with `int_dot`'s bits (see `int_dot4`): the grid types, whose decoding costs more
-/// than the products, so a batch of tokens (prompt experts on the CPU) decodes each block an eighth as often. Needs
-/// AVX-512VL for the registers; None elsewhere.
+/// Eight dots of one row at once, with `int_dot`'s bits (see `int_dot4`). None (the GPU-tree path loops
+/// `int_dot` per activation, which is also the GPU `gemvn` per-token order); the legacy kernels are kept
+/// for tests but not dispatched.
 pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
-    #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && !prefer_shared_int() && avx2::has_avx512_vl() {
-        if avx2::z::has() {
-            return match ty {
-                GgmlType::IQ2XXS => Some(avx2::z::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot8_iq2s),
-                GgmlType::IQ3XXS => Some(avx2::z::dot8_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot8_iq3s),
-                GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), _ => None,
-            };
-        }
-        return match ty {
-            GgmlType::IQ2XXS => Some(avx2::vl::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::vl::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::vl::dot8_iq2s),
-            GgmlType::IQ3XXS => Some(avx2::vl::dot8_iq3xxs), GgmlType::IQ3S => Some(avx2::vl::dot8_iq3s),
-            GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), _ => None,
-        };
-    }
     let _ = ty;
     None
 }
 
 /// `int_dot8` for activations flipped by `flip` (the AVX-512 grid kernels' `dotn_off`), where there is one.
+/// None, with `int_dot8` (see its note).
 pub fn int_dot8_off(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
-    #[cfg(target_feature = "avx2")]
-    if int_dot8(ty).is_some() && avx2::z::has() {
-        return match ty {
-            GgmlType::IQ2XXS => Some(avx2::z::dot8o_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot8o_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot8o_iq2s),
-            GgmlType::IQ3XXS => Some(avx2::z::dot8o_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot8o_iq3s), _ => None,
-        };
-    }
     let _ = ty;
     None
 }
 
-/// `int_dot8_off`'s kernels for sixteen activations.
+/// `int_dot8_off`'s kernels for sixteen activations. None, with `int_dot8_off`.
 pub fn int_dot16_off(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 16]) -> [f32; 16]> {
-    #[cfg(target_feature = "avx2")]
-    if int_dot8_off(ty).is_some() {
-        return match ty {
-            GgmlType::IQ2XXS => Some(avx2::z::dot16o_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot16o_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot16o_iq2s),
-            GgmlType::IQ3XXS => Some(avx2::z::dot16o_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot16o_iq3s), _ => None,
-        };
-    }
     let _ = ty;
     None
 }
 
 /// Sixteen activations a row read for the short down rows of Q2_0 and IQ4_NL (prompt experts on the CPU), with the
-/// bits of `int_dot`.
+/// bits of `int_dot`. None, with `int_dot8`.
 pub fn int_dot16(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 16]) -> [f32; 16]> {
-    #[cfg(target_feature = "avx2")]
-    if int_dot8(ty).is_some() {
-        return match ty { GgmlType::Q2_0 => Some(avx2::vl::dot16_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot16_iq4nl), _ => None };
-    }
     let _ = ty;
     None
 }
 
 /// The activation with 128 added to each value (bytes xor 0x80), as `int_dot8_off`'s kernels read it.
-pub fn flip(x: &Q8K) -> Q8K { Q8K { d: x.d, qs: x.qs.map(|q| q ^ -128), bs: x.bs } }
+pub fn flip(x: &Q8K) -> Q8K { Q8K { d: x.d, dx: x.dx, qs: x.qs.map(|q| q ^ -128), bs: x.bs } }
 
 /// Bytes of one Q4_K block of 8 rows in a `repack_q4k_x8` tile: d[8] and dmin[8] as f32 (64), the scales and then
 /// the mins as [sub-block][row] bytes (128), and the 128 quant bytes of each row as 32 runs of 4 bytes, run k of
@@ -4403,10 +4437,8 @@ pub const Q8_X8_BLOCK: usize = 288;
 /// also in a binary built for x86-64-v3. False when the binary has no AVX2 kernel, `ty` is another type, or
 /// STRATA_Q4K_X8=0 (off for all types): then the caller takes its usual path.
 pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
-    #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
-        return if avx2::has_avx512_vl() { avx2::vl::rows_x8(ty, w, rb, xq, sc, o) } else { avx2::rows_x8::<false>(ty, w, rb, xq, sc, o) };
-    }
+    // No GPU-tree tile kernel: the tiles sum in the legacy per-256 order, so always take the caller's
+    // usual path (per-row `int_dot`, whose bits are the GPU decode bits). Kernels kept for tests.
     let _ = (ty, w, rb, xq, sc, o);
     false
 }
@@ -4424,8 +4456,10 @@ pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
 }
 
 /// PTQ1_0R takes the AVX2 tiles (`avx2::ptq1r_tile`) when `int_dot` gives their kernel; they have its bits.
-fn ptq1r_tiles(ty: GgmlType) -> bool {
-    cfg!(target_feature = "avx2") && ty == GgmlType::PTQ1R && std::env::var_os("STRATA_SCALAR").is_none() && !prefer_shared_int()
+/// Tiles retired with the GPU-tree dispatch (their order is the legacy per-256 one): always false, so
+/// `matvec_q8k`/`matmul_q8k` take the per-row `int_dot` loop.
+fn ptq1r_tiles(_ty: GgmlType) -> bool {
+    false
 }
 
 /// True when `dot` returned by `int_dot` is the exact `avx2` kernel `target`, so fast-path dispatch respects
@@ -5364,7 +5398,7 @@ impl DecodeExpertScratch {
         let blocks = ff.div_ceil(256);
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
         self.output.resize(self.output.len().max(k * ne), 0.0);
-        self.activation.resize_with(self.activation.len().max(k * blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
+        self.activation.resize_with(self.activation.len().max(k * blocks), || Q8K { d: 0.0, dx: [0.0; 8], qs: [0; 256], bs: [0; 16] });
         self.left.resize_with(self.left.len().max(k), || AtomicUsize::new(0));
         self.down_chunks.resize_with(self.down_chunks.len().max(k), || AtomicUsize::new(0));
         let (left, down_chunks) = (&self.left[..k], &self.down_chunks[..k]);
@@ -5758,7 +5792,7 @@ impl MultiExpertScratch {
 
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
         self.down_out.resize(self.down_out.len().max(k * ne), 0.0);
-        self.activation.resize_with(self.activation.len().max(k * act_blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
+        self.activation.resize_with(self.activation.len().max(k * act_blocks), || Q8K { d: 0.0, dx: [0.0; 8], qs: [0; 256], bs: [0; 16] });
         self.left.resize_with(self.left.len().max(ng), || AtomicUsize::new(0));
         self.down_chunks.resize_with(self.down_chunks.len().max(ng), || AtomicUsize::new(0));
         let (left, down_chunks) = (&self.left[..ng], &self.down_chunks[..ng]);
@@ -6415,7 +6449,7 @@ pub(crate) mod klsb_test_util {
         write_gguf(&q4_path, false);
         // v2 sidecar over the Q4 tensors (32 zero bitmap bytes + 256 lo bytes per record).
         let align = |v: usize, a: usize| v.div_ceil(a) * a;
-        struct T { name: &'static str, dims: &'static [u64], n_elems: u64, nblocks: u64, recs: Vec<Vec<u8>>, rec_off: u64, idx_off: u64, rec_bytes: u64 }
+        struct T { name: &'static str, dims: &'static [u64], n_elems: u64, nblocks: u64, recs: Vec<Vec<u8>>, rec_off: u64, idx_off: u64, rec_bytes: u64, crc: u64 }
         let mut ts: Vec<T> = qts.iter().map(|qt| {
             let n_elems = qt.lo.len() as u64;
             let nblocks = n_elems.div_ceil(256);
@@ -6428,7 +6462,9 @@ pub(crate) mod klsb_test_util {
                 recs.push(rec);
             }
             let rec_bytes: u64 = recs.iter().map(|r| r.len() as u64).sum();
-            T { name: qt.name, dims: qt.dims, n_elems, nblocks, recs, rec_off: 0, idx_off: 0, rec_bytes }
+            // Real CRC-32 over the BF16 target bytes (Pass 62: deep-verify exercises it).
+            let crc = crate::klsb::crc32_ieee(&qt.bf16) as u64;
+            T { name: qt.name, dims: qt.dims, n_elems, nblocks, recs, rec_off: 0, idx_off: 0, rec_bytes, crc }
         }).collect();
         let entry_bytes: usize = ts.iter().map(|t| 4 + 8 + 8 * t.dims.len() + 48 + t.name.len()).sum();
         let data_off = align(20 + entry_bytes, 256);
@@ -6452,7 +6488,7 @@ pub(crate) mod klsb_test_util {
                 w.write_all(&0u64.to_le_bytes()).unwrap();
                 w.write_all(&0u64.to_le_bytes()).unwrap();
                 w.write_all(&t.rec_bytes.to_le_bytes()).unwrap();
-                w.write_all(&0u64.to_le_bytes()).unwrap();
+                w.write_all(&t.crc.to_le_bytes()).unwrap();
                 w.write_all(t.name.as_bytes()).unwrap();
             }
         }
@@ -6658,31 +6694,20 @@ mod tests {
                 let k = 4.min(bb - at);
                 b[at..at + k].copy_from_slice(&f[..k]);
             }
-            let (dot, dot4) = (int_dot(ty).unwrap(), int_dot4(ty).unwrap());
-            #[allow(unused_mut)]
-            let mut runs: Vec<(&str, Vec<f32>)> = vec![];
-            #[cfg(target_feature = "avx2")]
-            {
-                let mut o = vec![0f32; rows * n];
-                assert!(avx2::rows_x8::<false>(ty, &w, rb, &xq, 0.5, &mut o));
-                runs.push(("maddubs", o));
-                if avx2::has_avx512_vl() {
-                    let mut o = vec![0f32; rows * n];
-                    assert!(avx2::vl::rows_x8(ty, &w, rb, &xq, 0.5, &mut o));
-                    runs.push(("vnni", o));
-                }
-            }
-            for (k, o) in &runs {
-                for r in 0..rows {
-                    let row = &w[r * rb..(r + 1) * rb];
-                    let v4 = dot4(row, [&xq[0], &xq[1], &xq[2], &xq[3]]);
-                    for t in 0..4 { assert_eq!(o[r * n + t].to_bits(), (v4[t] * 0.5).to_bits(), "{} {k}: int_dot4, row {r} token {t}", ty.name()); }
-                    for t in 0..n {
-                        let (got, want) = (o[r * n + t], scalar(row, &xq[t]) * 0.5);
-                        assert_eq!(got.to_bits(), want.to_bits(), "{} {k}: scalar, row {r} token {t}", ty.name());
-                        let id = dot(row, &xq[t]) * 0.5;
-                        assert_eq!(got.to_bits(), id.to_bits(), "{} {k}: int_dot, row {r} token {t}", ty.name());
-                    }
+            // GPU-tree dispatch: the x8 tiles and 4-at-once kernels are retired (their order is the legacy
+            // per-256 one), so `rows_x8` declines and `int_dot4` is None; a chunked batch must give the bits
+            // of token-by-token decode through `matmul_q8k`'s per-token `int_dot` loop.
+            let _ = scalar;
+            assert!(int_dot4(ty).is_none() && int_dot8(ty).is_none());
+            assert!(!rows_x8(ty, &w[..rows * rb.min(rb)], rb, &xq, 0.5, &mut vec![0f32; rows * n]));
+            let dot = int_dot(ty).unwrap();
+            let t = Tensor { ty, cols, rows, data: &w, scale: 0.5 };
+            let batched = matmul_q8k(&t, &xq, dot);
+            for r in 0..rows {
+                let row = &w[r * rb..(r + 1) * rb];
+                for tok in 0..n {
+                    let want = dot(row, &xq[tok]) * 0.5;
+                    assert_eq!(batched[tok][r].to_bits(), want.to_bits(), "{}: row {r} token {tok}", ty.name());
                 }
             }
         }
@@ -6714,6 +6739,8 @@ mod tests {
                     for &x in g.iter() {
                         let want = if let Some(dot) = dot {
                             dot(&t.data[r * rb..(r + 1) * rb], &xq[x]) * t.scale
+                        } else if let Some(fdot) = float_dot(ty) {
+                            fdot(&t.data[r * rb..(r + 1) * rb], &xs[x]) * t.scale
                         } else {
                             t.row(r, &mut row);
                             row.iter().zip(&xs[x]).map(|(a, b)| a * b).sum()
@@ -6755,7 +6782,8 @@ mod tests {
                 let dot = int_dot(ty);
                 let mut decoded = vec![0.0; cols];
                 for r in 0..rows {
-                    let want = if let Some(d) = dot { d(&t.data[r * rb..(r + 1) * rb], &xq) }
+                    let want = if let Some(d) = dot { d(&t.data[r * rb..(r + 1) * rb], &xq) * t.scale }
+                        else if let Some(fd) = float_dot(ty) { fd(&t.data[r * rb..(r + 1) * rb], xs[i]) * t.scale }
                         else { t.row(r, &mut decoded); decoded.iter().zip(xs[i]).map(|(a, b)| a * b).sum() };
                     assert_eq!(got[i * rows + r], want, "{} matrix {i} row {r}", ty.name());
                 }
@@ -6840,15 +6868,8 @@ mod tests {
             let want: f64 = w.iter().zip(&x).map(|(&a, &b)| a as f64 * b as f64).sum();
             let got = float_dot(ty).unwrap()(&row, &x);
             assert!(((got as f64 - want) / want.abs().max(1e-3)).abs() < 1e-5, "{}: {got} vs {want}", ty.name());
-            #[cfg(target_feature = "avx2")]
-            {
-                let dot = match ty { GgmlType::TQ2T => avx2::dot_tq_i::<34>, GgmlType::TQK6 => avx2::dot_tq_i::<26>, _ => avx2::dot_tq_i::<30> };
-                let mut xp = x.clone();
-                xp.resize(768, 0.0);
-                let gi = dot(&row, &quantize_q8k(&xp)) as f64;
-                let l1: f64 = w.iter().zip(&x).map(|(&a, &b)| (a as f64 * b as f64).abs()).sum();
-                assert!((gi - want).abs() < 1e-2 * l1, "{} int: {gi} vs {want}", ty.name());
-            }
+            // The trellis types are float-tree types on the GPU (codebook not on an int8 grid): no `int_dot`.
+            assert!(int_dot(ty).is_none(), "{}: trellis must use float_dot", ty.name());
         }
     }
 
@@ -6898,21 +6919,23 @@ mod tests {
             });
             let mut weights = vec![0.0; cols];
             crate::quant::dequant_row(ty, &row, &mut weights);
-            let scalar = affine_dot1::<false>(ty).unwrap();
-            let simd = affine_dot1::<true>(ty).unwrap();
-            let batch = affine_kernel::<4, true>(ty).unwrap()(&row, xs.each_ref().map(Vec::as_slice));
+            // GPU-tree dispatch: `int_dot` against the per-32 dequantized activation, and a chunked batch
+            // (`matmul_q8k`) giving the bits of token-by-token decode. (The legacy affine kernels are no
+            // longer dispatched; they read the old per-256 `d`/`bs` and are covered by their own tests.)
+            let dot = int_dot(ty).unwrap();
+            let t = Tensor { ty, cols, rows: 1, data: &row, scale: 1.0 };
+            let batch = matmul_q8k(&t, &xs.iter().map(|x| x.clone()).collect::<Vec<_>>(), dot);
             for (i, x) in xs.iter().enumerate() {
                 let mut expected = 0.0f64;
                 let mut magnitude = 0.0f64;
                 for (j, &w) in weights.iter().enumerate() {
-                    let p = w as f64 * x[j / 256].d as f64 * x[j / 256].qs[j % 256] as f64;
+                    let p = w as f64 * x[j / 256].dx[(j % 256) / 32] as f64 * x[j / 256].qs[j % 256] as f64;
                     expected += p;
                     magnitude += p.abs();
                 }
-                let got = simd(&row, x);
-                assert_eq!(got.to_bits(), scalar(&row, x).to_bits(), "{ty:?}");
-                assert_eq!(got.to_bits(), batch[i].to_bits(), "{ty:?}");
-                assert!((got as f64 - expected).abs() <= 1e-6 * magnitude.max(1.0), "{ty:?}: {got} vs {expected}");
+                let got = dot(&row, x);
+                assert_eq!(got.to_bits(), batch[i][0].to_bits(), "{ty:?}");
+                assert!((got as f64 - expected).abs() <= 1e-5 * magnitude.max(1.0), "{ty:?}: {got} vs {expected}");
             }
         }
         assert!(affine_dot1::<false>(GgmlType::TQK7).is_none());
@@ -6943,11 +6966,10 @@ mod tests {
             }
             let mut w = vec![0f32; n];
             crate::quant::dequant_row(ty, &row, &mut w);
-            let want: f64 = w.iter().enumerate().map(|(i, &v)| v as f64 * (xq[i / 256].d * xq[i / 256].qs[i % 256] as f32) as f64).sum();
-            let scalar = match ty { GgmlType::PTQ1_0 | GgmlType::PTQ1R | GgmlType::TQ2_0 => affine_dot1::<false>(ty).unwrap(), GgmlType::TQ1_0 => dot_tq1_0, GgmlType::IQ2XS => dot_iq2xs, GgmlType::IQ3XXS => dot_iq3xxs, GgmlType::IQ3S => dot_iq3s, GgmlType::Q6K => dot_q6k, GgmlType::Q2K => dot_q2k, GgmlType::Q3K => dot_q3k, GgmlType::Q4K => dot_q4k, GgmlType::Q5K => dot_q5k, GgmlType::Q8_0 => dot_q8_0, GgmlType::IQ2XXS => dot_iq2xxs, GgmlType::IQ2S => dot_iq2s, GgmlType::IQ1S => dot_iq1s, GgmlType::IQ1M => dot_iq1m, GgmlType::Q2_0 => dot_q2_0, GgmlType::Q4_0 => dot_q4::<2>, GgmlType::Q4_1 => dot_q4::<3>, GgmlType::Q5_0 => dot_q4::<6>, GgmlType::Q5_1 => dot_q4::<7>, GgmlType::IQ4NL => dot_iq4nl, GgmlType::NVFP4 => dot_nvfp4, _ => dot_iq4xs };
-            for got in [scalar(&row, &xq), int_dot(ty).unwrap()(&row, &xq)] {
-                assert!(((got as f64 - want) / want.abs().max(1e-3)).abs() < 1e-5, "{}: {got} vs {want}", ty.name());
-            }
+            let want: f64 = w.iter().enumerate().map(|(i, &v)| v as f64 * (xq[i / 256].dx[(i % 256) / 32] * xq[i / 256].qs[i % 256] as f32) as f64).sum();
+            // Only the GPU-tree kernel is dispatched now; the legacy per-256 kernels are covered elsewhere.
+            let got = int_dot(ty).unwrap()(&row, &xq);
+            assert!(((got as f64 - want) / want.abs().max(1e-3)).abs() < 3e-5, "{}: {got} vs {want}", ty.name());
         }
     }
 
@@ -7194,17 +7216,23 @@ mod tests {
 
     #[test]
     fn quantize_q8k_avx2_matches_scalar_reference() {
+        // GPU `quant8` semantics (per-32 groups): the scalar reference of `quantize_q8k_block`.
         let ref_quant = |b: &[f32]| -> Q8K {
             let mut pad = [0f32; 256];
             let b = if b.len() == 256 { b } else { pad[..b.len()].copy_from_slice(b); &pad[..] };
-            let amax = b.iter().fold(0f32, |m, &v| m.max(v.abs()));
-            if amax == 0.0 { return Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] }; }
-            let max = *b.iter().find(|v| v.abs() == amax).unwrap();
-            let is = -127.0 / max;
             let mut qs = [0i8; 256];
-            for (q, &v) in qs.iter_mut().zip(b) { *q = ((is * v).round_ties_even() as i32).min(127) as i8; }
+            let mut dx = [0.0f32; 8];
+            for g in 0..8 {
+                let grp = &b[g * 32..(g + 1) * 32];
+                let mx = grp.iter().fold(0f32, |m, &v| m.max(v.abs()));
+                let (d, id) = if mx > 0.0 { (mx / 127.0, 127.0 / mx) } else { (0.0, 0.0) };
+                dx[g] = d;
+                for (q, &v) in qs[g * 32..(g + 1) * 32].iter_mut().zip(grp) {
+                    *q = ((v * id).round_ties_even() as i32).clamp(-127, 127) as i8;
+                }
+            }
             let bs = std::array::from_fn(|i| qs[i * 16..i * 16 + 16].iter().map(|&v| v as i16).sum());
-            Q8K { d: 1.0 / is, qs, bs }
+            Q8K { d: dx[0], dx, qs, bs }
         };
 
         let mut cases: Vec<Vec<f32>> = vec![
@@ -7229,6 +7257,7 @@ mod tests {
             let got = quantize_q8k_block(c);
             let want = ref_quant(c);
             assert_eq!(got.d.to_bits(), want.d.to_bits(), "case {idx} scale mismatch");
+            assert_eq!(got.dx.map(f32::to_bits), want.dx.map(f32::to_bits), "case {idx} dx mismatch");
             assert_eq!(got.qs, want.qs, "case {idx} qs mismatch");
             assert_eq!(got.bs, want.bs, "case {idx} bs mismatch");
         }

@@ -45,6 +45,7 @@ Usage:
   klsb_tool verify  --q4 <q4.gguf> --bf16 <bf16.gguf> --klsb <sidecar.klsb> [--only <name>[,<name>...]]...
   klsb_tool convert --in <v1.klsb> --out <v4.klsb> [--only <name>[,<name>...]]... [--v2] [--compact-pool]
   klsb_tool info    --klsb <path.klsb>
+  klsb_tool hash-manifest --klsb <sidecar.klsb> [--q4 <q4.gguf>]
 
 build defaults to the v4 q==0-aware compact record format (--v2 writes v2).
 --compact-pool compresses each v4 escape pool (flag bit1); default v4 stays untouched.
@@ -69,6 +70,7 @@ fn main() -> ExitCode {
         "verify" => cmd_verify(&args[1..]),
         "convert" => cmd_convert(&args[1..]),
         "info" => cmd_info(&args[1..]),
+        "hash-manifest" => cmd_hash_manifest(&args[1..]),
         other => {
             eprintln!("klsb_tool: unknown subcommand {other:?}\n{USAGE}");
             return ExitCode::from(2);
@@ -2705,6 +2707,34 @@ fn parse_info(args: &[OsString]) -> std::result::Result<InfoArgs, String> {
         i += 1;
     }
     Ok(InfoArgs { klsb: klsb.ok_or_else(|| "missing --klsb".to_owned())? })
+}
+
+fn cmd_hash_manifest(args: &[OsString]) -> Result<i32> {
+    let mut klsb: Option<PathBuf> = None;
+    let mut q4: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "-h" | "--help" | "help" => {
+                print!("{USAGE}");
+                return Ok(0);
+            }
+            "--klsb" => {
+                i += 1;
+                klsb = args.get(i).map(PathBuf::from);
+            }
+            "--q4" => {
+                i += 1;
+                q4 = args.get(i).map(PathBuf::from);
+            }
+            other => anyhow::bail!("unknown argument {other:?}\n{USAGE}"),
+        }
+        i += 1;
+    }
+    let klsb = klsb.ok_or_else(|| anyhow::anyhow!("--klsb <sidecar.klsb> is required\n{USAGE}"))?;
+    let out = rusting_strata::klsb::write_hash_manifest(&klsb, q4.as_deref())?;
+    println!("wrote {}", out.display());
+    Ok(0)
 }
 
 fn cmd_info(args: &[OsString]) -> Result<i32> {

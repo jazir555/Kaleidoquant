@@ -7306,7 +7306,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
         }
         __syncthreads();
         if (w < G) {  // the chunk holds at least one position, so mn is finite
-            float s = ss[w][lane], mn = fmaxf(m, warp_max(s)), e = expf(s - mn), cs = expf(m - mn);
+            float s = ss[w][lane], mn = fmaxf(m, warp_max(s)), e = exp_rn(s - mn), cs = exp_rn(m - mn);
             ss[w][lane] = e;
             l = l * cs + warp_sum(e); m = mn;
             if (lane == 0) sc[w] = cs;
@@ -7467,7 +7467,7 @@ __device__ void attn_tree_t(const float* q, const u16* kc, const u16* vc, float*
         }
         __syncthreads();
         if (w == 0) {
-            float s = ss[lane], mn = fmaxf(m, warp_max(s)), e = expf(s - mn), cs = expf(m - mn);
+            float s = ss[lane], mn = fmaxf(m, warp_max(s)), e = exp_rn(s - mn), cs = exp_rn(m - mn);
             ss[lane] = e;
             l = l * cs + warp_sum(e); m = mn;
             if (lane == 0) sc = cs;
@@ -7568,10 +7568,10 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
     for (int s = 0; s < ns; s++) M = fmaxf(M, ws[s]);
     if (sink) M = fmaxf(M, sink[h]);
     __syncthreads();
-    if (threadIdx.x < ns) ws[threadIdx.x] = expf(ws[threadIdx.x] - M);
+    if (threadIdx.x < ns) ws[threadIdx.x] = exp_rn(ws[threadIdx.x] - M);
     __syncthreads();
     for (int s = 0; s < ns; s++) L += pp[s * (hd + 2) + hd + 1] * ws[s];
-    if (sink) L += expf(sink[h] - M);
+    if (sink) L += exp_rn(sink[h] - M);
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float o = 0.0f;
         for (int s = 0; s < ns; s++) o += pp[s * (hd + 2) + d] * ws[s];
@@ -7625,7 +7625,7 @@ __device__ void minicpm5_topk_warp(const float* p, const float* bias, int n, int
     float prob[TOPK_R], score[TOPK_R];
     for (int r = 0; r < TOPK_R; r++) {
         int i = lane + 32 * r;
-        prob[r] = i < n ? 1.0f / (1.0f + expf(-p[i])) : 0.0f;
+        prob[r] = i < n ? sigmoid(p[i]) : 0.0f;
         score[r] = i < n ? prob[r] + bias[i] : -INFINITY;
     }
     unsigned taken = 0;
@@ -7674,7 +7674,7 @@ __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int l
     for (int r = 0; r < TOPK_R; r++) { int i = lane + 32 * r; v[r] = i < n ? p[i] : -INFINITY; }
     if (sigmoid) {
 #pragma unroll
-        for (int r = 0; r < TOPK_R; r++) v[r] = 1.0f / (1.0f + expf(-v[r]));
+        for (int r = 0; r < TOPK_R; r++) v[r] = 1.0f / (1.0f + exp_rn(-v[r]));  // not sigmoid(): shadowed by the int parameter
     } else {
         float m = -INFINITY;
 #pragma unroll
@@ -7682,7 +7682,7 @@ __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int l
         m = warp_max(m);
         float s = 0.0f;
 #pragma unroll
-        for (int r = 0; r < TOPK_R; r++) if (lane + 32 * r < n) { v[r] = expf(v[r] - m); s += v[r]; }
+        for (int r = 0; r < TOPK_R; r++) if (lane + 32 * r < n) { v[r] = exp_rn(v[r] - m); s += v[r]; }
         s = warp_sum(s);
 #pragma unroll
         for (int r = 0; r < TOPK_R; r++) v[r] /= s;

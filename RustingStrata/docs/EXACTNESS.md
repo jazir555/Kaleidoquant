@@ -1,8 +1,10 @@
 # Bit and Token Exactness
 
 Status: **canonical since Pass 14 (2026-12-21)**; amended Pass 57 (2026-12-23, §2.6 canonical
-BF16 fidelity) and Pass 58 (2026-12-23: non-vacuous forced-chunked gate, hard-error canonical
-edges, serve-batching bypass + multi-slot parity, Vulkan refusal, coverage/binding scope).
+BF16 fidelity), Pass 58 (2026-12-23: non-vacuous forced-chunked gate, hard-error canonical
+edges, serve-batching bypass + multi-slot parity, Vulkan refusal, coverage/binding scope),
+and Pass 62 (2026-12-23: chunked prefill bit-matched for covered archs — §3.3; canonical-BF16
+and batched entry points keep their step fallbacks).
 This document is the contract. Any change that
 would alter a generated token for any supported configuration must either preserve every guarantee
 below or explicitly amend this document in the same change, with the hash matrix (§7) re-run.
@@ -17,9 +19,10 @@ For KLSB-exact models (`Q4_0` GGUF + `engram.v4.klsb` sidecar) executed by the G
 
 - expert pool fit (`fitted` resident count — any value, including 0),
 - prefill backend split (CPU fraction 0, 0.5, 1, adaptive),
-- prefill chunking and serve batching (exact modes bypass to the step path until chunked/
-  batched kernels bit-match, §3.3; equivalence pinned for `short` {1, 8, 32} × chunk {1, 4, 256}
-  on logits **and** KV bytes, plus multi-slot batch parity),
+- prefill chunking and serve batching (sidecar mode: chunked prefill runs the step kernels
+  per row for covered archs and bit-matches, §3.3; canonical-BF16 prefill and the batched
+  serve entry points keep step-path fallbacks by construction; equivalence pinned for
+  `short` {1, 8, 32} × chunk {1, 4, 256} on logits **and** KV bytes, plus multi-slot parity),
 - weight provenance under canonical BF16 mode (§2.6): native BF16 GGUF ≡ Q4_0+sidecar, bit for bit,
 - draft/verify lane (plain, n-gram spec, external-draft chain, tree/MTP verify),
 - OS thread count (1 vs 12 verified),
@@ -200,16 +203,24 @@ by request size inside capacity-sized regions. The kernel's weights offset uses 
   ≤ TMAX through the decode machinery) — same kernels, same guarantee.
 - Prefill split (`STRATA_KLSB_PREFILL_CPU_FRAC`, adaptive balancer) only chooses *who* computes an
   expert; §2 makes the choice invisible.
-- **Chunking/batching bypass (Pass 54–58)**: exact modes (`GpuModel::exact_sequential`) take
-  the step path unconditionally — `prefill_with`, `prefill_slots`, `step_batch`, and
-  `step_rows` alike — because chunked/batched kernels (`attn_prefill_m_at` online softmax,
-  `gemm_dense` accumulation, fused residual adds, batched GEMM shapes) reimplement stages with
-  different fusion/accumulation than the step tree and do not yet bit-match it (multi-slot
-  batched prefill was found diverging at step 0, Pass 58). `short`/`chunk` equivalence on
-  logits **and** KV bytes is pinned by `chunked_prefill_decode_matches_step_prefill`, and
-  multi-slot parity by `multi_slot_batch_matches_sequential_logits`. The bypass is only
-  removable when the **ignored** gate `chunked_prefill_forced_matches_step_prefill` passes
-  with `STRATA_FORCE_CHUNKED_PREFILL=1` (it fails today — that failure is the gate working).
+- **Chunking/batching (Pass 54–62)**: the raw chunked kernels (`attn_prefill_m_at` online
+  softmax, `gemm_dense` t-row accumulation, fused residual adds, batched GEMM shapes) do not
+  bit-match the step tree and remain for non-exact modes. In sidecar mode on covered archs
+  (`GpuModel::exact_chunk_covered`: attention mixers, no hyper-connections/mHC/QSA), the
+  chunked body instead runs the step kernels per row — per-row GEMV QKV/o-proj/dense-FFN/
+  shared-expert/router, per-row decode attention (`attn_decode_q`), `swiglu`, and separate
+  residual adds — which bit-matches step prefill: pinned by
+  `chunked_prefill_decode_matches_step_prefill` (`short` {1, 8, 32} × chunk {1, 4, 256},
+  logits **and** KV bytes), by the forced gate
+  `chunked_prefill_forced_matches_step_prefill` (with `STRATA_FORCE_CHUNKED_PREFILL=1`, now a
+  default-suite regression test), and by the production prose n=64 anchor under the default
+  path (Pass 62). Uncovered archs keep the step bypass (`exact_sequential`); canonical-BF16
+  prefill also stays on the step path (its decoded-BF16 expert slots are not
+  `klsb_source()`, so chunked routing would need separate canonical plumbing — §2.6 stands
+  on the step kernels). The batched serve entry points (`prefill_slots`, `step_batch`,
+  `step_rows`) keep sequential per-slot step loops in all exact modes
+  (`exact_batched_sequential`) — step-exact by construction, parity pinned by
+  `multi_slot_batch_matches_sequential_logits`.
 
 ### 3.4 Speculation
 
@@ -270,8 +281,8 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
 | `model::tests::bf16_canonical_matches_klsb_logits_every_position` | CPU whole-model: BF16-canonical vs Q4+KLSB fixture pair — identical greedy tokens, logits at **every** position, and KV state bits (§2.6) |
 | `gpu_model::prefill::tests::bf16_canonical_gpu_matches_klsb_logits_and_kv` | GPU whole-model: same fixture pair through `GpuModel` — identical logits every position, tokens, and KV bytes (§2.6) |
 | `klsb::tests::real_bf16_canonical_matches_klsb_weights_and_dots` *(ignored)* | real files: KLSB-reconstructed bits ≡ native BF16 bits (2,566,656 sampled elems, all entries) + canonical BF16 dots ≡ KLSB dots (228 sampled) |
-| `gpu_model::prefill::tests::chunked_prefill_decode_matches_step_prefill` | `short` {1, 8, 32} × chunk {1, 4, 256} × single-chunk (prompts 4/12/40): logits **and KV bytes** bit-identical to step prefill under the §3.3 bypass |
-| `gpu_model::prefill::tests::chunked_prefill_forced_matches_step_prefill` *(ignored, expected FAIL)* | non-vacuous gate: with `STRATA_FORCE_CHUNKED_PREFILL=1` the bypass is off and chunked kernels run for real; must pass before the bypass is removed |
+| `gpu_model::prefill::tests::chunked_prefill_decode_matches_step_prefill` | `short` {1, 8, 32} × chunk {1, 4, 256} × single-chunk (prompts 4/12/40): logits **and KV bytes** bit-identical to step prefill (converted chunked body, §3.3) |
+| `gpu_model::prefill::tests::chunked_prefill_forced_matches_step_prefill` | forced gate: with `STRATA_FORCE_CHUNKED_PREFILL=1` every exact sequential fallback is off and the chunked body runs for real; must stay green (Pass 62) |
 | `gpu_model::prefill::tests::multi_slot_batch_matches_sequential_logits` | two slots batched (`prefill_slots` + `step_batch`) ≡ sequential runs, logits bitwise (exact sequential fallbacks) |
 | `gpu_model::prefill::tests::real_bf16_canonical_gpu_matches_klsb_logits` *(ignored)* | production files end-to-end: BF16-canonical vs KLSB, 65 logit positions + tokens + KV bitwise; dispatch counters assert exact-only expert launches (RAM-gated ≥16 GiB, single attempt) |
 | `klsb::tests::avx512_matches_avx2_when_available` | AVX-512 plain/flags/pairs/sidecar/dispatch ≡ scalar for cols 32–512 (loud skip when the CPU lacks AVX-512; `KLSB_REQUIRE_AVX512=1` hard-fails) |
@@ -295,6 +306,8 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
 | fixture | `short` {1, 8, 32} × chunk {1, 4, 256} × single-chunk vs step: logits + KV bytes identical (test above) | — |
 | fixture | multi-slot batched serve ≡ sequential: logits bitwise (test above) | — |
 | fixture | fidelity (§2.6): BF16-canonical ≡ KLSB logits every position + tokens + KV, CPU and GPU (tests above) | — |
+| fixture | CPU whole-model (`Model::step`) vs GPU step: greedy tokens equal on both fixtures; logits **not** bitwise (own family, §9) (test above) | — |
+| fixture | spec × multi-slot: tree-spec × `--parallel` refused at startup; linear n-gram spec composes §3.4 arbiter with sequential slot fallbacks (each half pinned above; no combined cell) | — |
 | real files | fidelity (§2.6): weight bits + sampled dots bitwise on production files (ignored tests above) | — |
 | real files | fidelity end-to-end (§2.6): BF16-canonical vs KLSB, 65 positions bitwise (ignored test above, Pass 58 capture) | — |
 
@@ -332,20 +345,40 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   old functional-but-lossy behavior explicitly. Vulkan output is **not** covered by this
   guarantee. (SPIR-V cannot be regenerated on the dev box: no glslc/Vulkan SDK;
   `spirv_is_fresh` is unaffected since shaders are untouched.)
-- **Sidecar binding & coverage**: load-time validation is metadata-level (entry↔tensor
-  name/dims/bounds, plus CRCs under `klsb-verify`/deep validation). v4/v6 headers carry no
-  content binding to the Q4 file (v5 does — not on the production artifact), and hot-path
-  reconstruction does not recompute CRCs: a corrupt record yields wrong weights silently.
-  Verify artifacts offline before serving. Coverage is reported loudly at load (`Model::load`
+- **Sidecar binding & coverage**: by default load-time validation is metadata-level
+  (entry↔tensor name/dims/bounds) and hot-path reconstruction does not recompute CRCs: a
+  corrupt record yields wrong weights silently. Two opt-in hard gates close this at engine
+  start (Pass 62): `STRATA_KLSB_REQUIRE_HASH=1` verifies sidecar (and GGUF) SHA-256 against
+  `<klsb>.sha256.json` (written by `klsb_tool hash-manifest`; full sequential hash pass,
+  minutes on production files — hence opt-in), and `STRATA_KLSB_DEEP_VERIFY=1` reconstructs
+  every entry and checks its CRC-32 (`Klsb::verify_all_crc`). v4/v6 headers still carry no
+  embedded content hash (v5 does — not on the production artifact); the manifest is the
+  binding of record for the shipped pair. Coverage is reported loudly at load (`Model::load`
   warns listing uncovered Q4_0 matrices; production pair is 557/557) — uncovered tensors run
   lossy kernels and are outside §1.
-- **Sampling (temp > 0)**: out of scope. The guarantee is greedy-token exactness; at temp > 0
-  identical logits are necessary but not sufficient — RNG consumption order must also match,
-  and speculation lanes change forward-pass counts. No distributional claim is made.
+- **Sampling (temp > 0)**: draw uniforms are keyed by (seed, per-sampler draw counter)
+  (`ops::uniform` / `Sampler::next_u`, Pass 62) — one draw per sampled token on non-spec
+  paths, counters slot-local under serve interleaving. With identical logits the sampled
+  sequence is therefore identical across step, chunked, batched, and multi-slot execution,
+  and across spec rounds *within* a speculation mode (round draws are logits-determined).
+  Across speculation modes (spec on vs off) at temp > 0 sequences are distributionally
+  identical but **not** sample-identical: rejection sampling consumes uniforms differently
+  from sequential inverse-CDF by construction. Greedy (temp = 0) remains sample-identical
+  across all modes (§1).
 - **HIP**: shares `kernels.cu`, so the canonical kernels apply by construction; no ROCm device is
   available here to validate at runtime.
-- **Pure-CPU whole-model path** (`cpu_model`/model.rs CPU-only inference): shares `cpu_moe`
-  expert math and `ops::silu`, but its dense/attention CPU kernels are outside the §7 matrix.
+- **Pure-CPU whole-model path** (`Model::step`/`verify_tokens` — the CpuRunner): its own
+  family member, **not** bitwise vs the GPU step tree (Pass 62 measurement on fixtures:
+  first divergence at position 0 — MoE ~1 ulp, dense ~8.6e-4 relative). Causes: CPU
+  activation quantization is Q8K per-256 blocks vs the GPU kernels' per-32 group scales,
+  and plain-GEMV accumulation orders differ per tensor type. What holds: CPU internal
+  confluence (`verify_tokens` ≡ step bitwise, `verify_tokens_matches_step_bits_and_rollback`),
+  expert dots tree-exact (§2), `rms_norm` now sums in GPU block-tree order, greedy tokens
+  agree with GPU on both fixed fixtures (`cpu_whole_model_tokens_match_gpu_on_fixtures` —
+  fixture-pinned, not a theorem; near-tie flips are possible in principle). The production
+  CPU anchor is additionally RAM-blocked on ≤32 GiB boxes (tier + GGUF + sidecar working
+  set ≫ RAM; runs abort for imminent spill) — capture on a ≥64 GiB machine or with a
+  ≤12 GiB RAM-arena tier. §1's guarantee is scoped to the GPU model on CUDA for this reason.
 - **`--tail-skip`**: explicitly lossy opt-in (dropped CPU picks contribute zero rows by design).
   With it enabled, §1 does not apply. Default off.
 - **Draft models**: proposal-only (§3.4); their internal numerics are unconstrained.
@@ -364,7 +397,7 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
 |---|---|---|
 | dot tree | `klsb::exact_tree`, `exact_dot_row{,_scalar,_avx2}` | `klsb_reduce_tree`, `klsb_dot_blocks{,_ext}` |
 | canonical BF16 (§2.6) | `klsb::exact_dot_row_bf16_canonical{,_bits,_fast}`, `bf16_canonical_matvec`; `cpu_moe::expert_outputs_bf16_canonical` | `klsb_bf16{,_pair,_moe_gemv,_moe_gemv_multi}` (decoded marking at upload) |
-| exact sequential gate (§3.3) | — | `GpuModel::exact_sequential` (`STRATA_FORCE_CHUNKED_PREFILL=1` disables) |
+| exact sequential gates (§3.3) | — | `GpuModel::exact_sequential` / `exact_batched_sequential` / `exact_chunk_covered` (`STRATA_FORCE_CHUNKED_PREFILL=1` disables the fallbacks) |
 | v4 reconstruction | `walk_v4_block_bits`, `decode_compact_pool`, `exact_dot_row_sidecar_v4_avx2` | `klsb_w_lane_ext`, `klsb_v4_prepare`, `klsb_v4_pool_word`, `klsb_v4_group_lane` |
 | silu/sigmoid | `ops::exp_rn`, `ops::silu`, `ops::sigmoid` | `exp_rn`, `silu`, `sigmoid` |
 | combine | `cpu_moe` routed accumulation; worker partials (Vulkan) | `moe_combine`, `moe_combine_seq` |

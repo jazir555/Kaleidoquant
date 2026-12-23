@@ -412,15 +412,37 @@ impl Scratch {
 }
 
 impl GpuModel<'_> {
-    /// Exact modes (sidecar or canonical BF16) must run the decode-step tree sequentially:
-    /// chunked/batched kernels reimplement stages with different fusion/accumulation and do
-    /// not yet bit-match (§3.3, Pass 54–58). `STRATA_FORCE_CHUNKED_PREFILL=1` disables every
-    /// exact sequential fallback so the ignored gate
-    /// (`chunked_prefill_forced_matches_step_prefill`, + multi-slot parity) exercises the
-    /// batched kernels genuinely.
+    /// Exact modes (sidecar or canonical BF16) run the decode-step tree sequentially wherever
+    /// the chunked body does not yet bit-match it (§3.3, Pass 54–58; chunked conversions in
+    /// `prefill_chunked` run the step kernels per row for covered archs).
+    /// `STRATA_FORCE_CHUNKED_PREFILL=1` disables every exact sequential fallback so the
+    /// ignored gate (`chunked_prefill_forced_matches_step_prefill`, + multi-slot parity)
+    /// exercises the chunked kernels genuinely.
     pub(crate) fn exact_sequential(&self) -> bool {
-        let force = std::env::var_os("STRATA_FORCE_CHUNKED_PREFILL").is_some_and(|v| v != "0");
-        !force && (self.m.w.g.klsb().is_some() || crate::model::canonical_bf16_asked())
+        if std::env::var_os("STRATA_FORCE_CHUNKED_PREFILL").is_some_and(|v| v != "0") { return false; }
+        (self.m.w.g.klsb().is_some() || crate::model::canonical_bf16_asked()) && !self.exact_chunk_covered()
+    }
+
+    /// Batched entry points (`prefill_slots`, `step_batch`, `step_rows`) still run their
+    /// batched GEMM kernels, which do not bit-match the step tree on any arch — they keep the
+    /// sequential fallback in every exact mode (the loops call `step`, so they are step-exact
+    /// by construction). `STRATA_FORCE_CHUNKED_PREFILL=1` disables this too, for the gate.
+    pub(crate) fn exact_batched_sequential(&self) -> bool {
+        if std::env::var_os("STRATA_FORCE_CHUNKED_PREFILL").is_some_and(|v| v != "0") { return false; }
+        self.m.w.g.klsb().is_some() || crate::model::canonical_bf16_asked()
+    }
+
+    /// Chunked prefill bit-matches the step tree only where every stage runs the step kernels:
+    /// attention-mixer archs without hyper-connections, mHC, or QSA indexing (their chunked
+    /// branches keep gemm_dense/online-softmax), in sidecar mode. Canonical-BF16 mode stays on
+    /// the step path: its decoded-BF16 expert slots report `klsb_source() == false`, so the
+    /// chunked body would route them through the plain int8-activation grouped kernels
+    /// (lossy) — canonical chunked routing is separate future work (§2.6 step path stands).
+    pub(crate) fn exact_chunk_covered(&self) -> bool {
+        if self.m.w.g.klsb().is_none() { return false; }
+        let c = &self.m.cfg;
+        c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0
+            && self.layers.iter().all(|l| matches!(l.mixer, super::Mixer::Attn { .. }) && l.mhc.is_none())
     }
 
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
@@ -458,14 +480,13 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
-        // Exact sidecar and canonical-BF16 modes: chunked prefill kernels (attn_prefill_m_at, gemm_dense
-        // accumulation, fused residual adds) do not yet bit-match the decode-step
-        // tree, so prompts take the step path (Pass 54/55: token divergence from
-        // token 2; strict regression chunked_prefill_decode_matches_step_prefill).
-        // Re-enable per-stage once chunked == step bit-for-bit in that test.
-        // `STRATA_FORCE_CHUNKED_PREFILL=1` disables the bypass so the ignored gate test
-        // (`chunked_prefill_forced_matches_step_prefill`) genuinely exercises the chunked
-        // kernels; it must pass before this bypass is removed (Pass 58, reviewer P0).
+        // Exact sidecar and canonical-BF16 modes: chunked prefill runs the step kernels per
+        // row for covered archs (`exact_chunk_covered`: per-row GEMV projections/o-proj/FFN,
+        // per-row decode attention, separate residual adds) and bit-matches step prefill
+        // (forced gate `chunked_prefill_forced_matches_step_prefill`, Pass 62). Archs outside
+        // the covered set keep the step path until their chunked branches are converted.
+        // `STRATA_FORCE_CHUNKED_PREFILL=1` disables the bypass so the gate test genuinely
+        // exercises the chunked body even where the bypass would otherwise apply.
         if self.exact_sequential() { return short(self); }
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
@@ -826,7 +847,7 @@ impl GpuModel<'_> {
         // Exact modes (Pass 58): batched forwards do not bit-match sequential step prefill
         // (multi-slot parity finding), so serve each job through the step path in order.
         // `between` still runs between jobs, with the job's slot re-selected after it.
-        if self.exact_sequential() {
+        if self.exact_batched_sequential() {
             let dense = self.bt.as_ref().is_some_and(|b| b.dense);
             let mut out = Vec::with_capacity(jobs.len());
             for &(sl, owner, tokens, sys, keep) in jobs {
@@ -1083,6 +1104,7 @@ impl GpuModel<'_> {
                 Ok(())
             })
         };
+        let exact_chunk = self.exact_chunk_covered();
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
@@ -1324,7 +1346,7 @@ impl GpuModel<'_> {
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     // Exact sidecar mode: projections bit-match the decode-step GEMV
                     // accumulation (gemm_dense over t rows diverges in last bits; Pass 55).
-                    let exact_proj = self.m.w.g.klsb().is_some();
+                    let exact_proj = exact_chunk;
                     if exact_proj {
                         for r in 0..t {
                             g.gemv(q, hm + (4 * r * ne) as u64, at(l.a) + (4 * r * nh * qs) as u64)?;
@@ -1394,7 +1416,7 @@ impl GpuModel<'_> {
                     // Exact sidecar mode: chunked prefill must match the decode-step attention
                     // tree bit-for-bit; attn_prefill_m_at's online-softmax accumulation does
                     // not (Pass 54/55 regression). Dense case only (no QSA mask/gather).
-                    let exact_attn = self.m.w.g.klsb().is_some() && qsel.0 == 0 && qm == 0;
+                    let exact_attn = exact_chunk && qsel.0 == 0 && qm == 0;
                     if qsel.0 != 0 {
                         // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
                         // table, not this slot's cache, and rows never take the gather gate).
@@ -1418,7 +1440,17 @@ impl GpuModel<'_> {
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
-                    g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
+                    if exact_chunk {
+                        // Step tree: per-row GEMV into `ye`, then a separate residual add
+                        // (gemm_dense's t-row tiling + fused add diverge in the last bits).
+                        let osrc = rot(at(l.d), nh * hd, 0, t)?;
+                        for r in 0..t {
+                            g.gemv(o, osrc + (4 * r * nh * hd) as u64, at(l.ye) + (4 * r * ne) as u64)?;
+                        }
+                        g.add(x, at(l.ye), t * ne)?;
+                    } else {
+                        g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
+                    }
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
             }
@@ -1450,20 +1482,35 @@ impl GpuModel<'_> {
             pp.mark(&**g, pf_prof::POST)?;
             match &ly.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
-                    g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
-                    probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
-                    if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
-                    if let Some((mk, _, mhc_f)) = &ly.mhc {
-                        g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
-                        let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
-                        let code_f = 0x100 | leave_bit | c.mhc_streams | (mhc_f.out_dim << 16);
-                        g.hc_write(at(l.hg), at(l.mo), mhc_f.buf.addr(), ne, code_f, t, false)?;
-                        if mk & 2 != 0 {
-                            g.dtod(&pf.slab, 4 * l.mo, &pf.slab, 0, 4 * t * ne)?;
+                    if exact_chunk && ly.mhc.is_none() {
+                        // Step tree: per-row GEMV gate/up, swiglu, per-row GEMV down, separate add.
+                        let upb = g.alloc(4 * t * c.n_ff)?;
+                        for r in 0..t {
+                            g.gemv(gate, hm + (4 * r * ne) as u64, at(l.ge) + (4 * r * c.n_ff) as u64)?;
+                            g.gemv(up, hm + (4 * r * ne) as u64, upb.addr() + (4 * r * c.n_ff) as u64)?;
                         }
+                        g.swiglu(at(l.ge), upb.addr(), t * c.n_ff)?;
+                        if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
+                        for r in 0..t {
+                            g.gemv(down, at(l.ge) + (4 * r * c.n_ff) as u64, at(l.ye) + (4 * r * ne) as u64)?;
+                        }
+                        g.add(x, at(l.ye), t * ne)?;
                     } else {
-                        g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
+                        g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
+                        g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
+                        probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
+                        if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
+                        if let Some((mk, _, mhc_f)) = &ly.mhc {
+                            g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
+                            let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
+                            let code_f = 0x100 | leave_bit | c.mhc_streams | (mhc_f.out_dim << 16);
+                            g.hc_write(at(l.hg), at(l.mo), mhc_f.buf.addr(), ne, code_f, t, false)?;
+                            if mk & 2 != 0 {
+                                g.dtod(&pf.slab, 4 * l.mo, &pf.slab, 0, 4 * t * ne)?;
+                            }
+                        } else {
+                            g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
+                        }
                     }
                 }
                 Ffn::Moe { router, shared, bias } => {
@@ -1477,7 +1524,7 @@ impl GpuModel<'_> {
                     // Exact sidecar mode: router scores must bit-match the decode-step GEMV
                     // accumulation — a gemm_dense score flip changes topk expert choice
                     // (Pass 55: fixture step-0 logits already diverge through the router).
-                    if self.m.w.g.klsb().is_some() {
+                    if exact_chunk {
                         for r in 0..t {
                             g.gemv(router, h + (4 * r * ne) as u64, at(l.rl) + (4 * r * c.n_expert) as u64)?;
                             if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemv(gi, h + (4 * r * ne) as u64, at(l.sg) + (4 * r) as u64)?; } }
@@ -1496,8 +1543,19 @@ impl GpuModel<'_> {
                     }
                     let (sh, sg) = match shared {
                         Some(s) => {
-                            g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
-                            g.gemm_dense(&s.up, t, h, ne, at(l.shg), c.n_ff_shexp, 1 | SAME_X | bf)?;
+                            if exact_chunk {
+                                // Step tree: per-row GEMV gate/up, then swiglu (the fused
+                                // gemm_dense silu epilogue diverges at t > 1 rows).
+                                let upb = g.alloc(4 * t * c.n_ff_shexp)?;
+                                for r in 0..t {
+                                    g.gemv(&s.gate, h + (4 * r * ne) as u64, at(l.shg) + (4 * r * c.n_ff_shexp) as u64)?;
+                                    g.gemv(&s.up, h + (4 * r * ne) as u64, upb.addr() + (4 * r * c.n_ff_shexp) as u64)?;
+                                }
+                                g.swiglu(at(l.shg), upb.addr(), t * c.n_ff_shexp)?;
+                            } else {
+                                g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
+                                g.gemm_dense(&s.up, t, h, ne, at(l.shg), c.n_ff_shexp, 1 | SAME_X | bf)?;
+                            }
                             (at(l.shy), if s.gate_inp.is_some() { at(l.sg) } else { 0 })
                         }
                         None => (0, 0),
@@ -1844,7 +1902,15 @@ impl GpuModel<'_> {
                         }
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
-                    if let Some(s) = shared { g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?; }
+                    if let Some(s) = shared {
+                        if exact_chunk {
+                            for r in 0..t {
+                                g.gemv(&s.down, at(l.shg) + (4 * r * c.n_ff_shexp) as u64, at(l.shy) + (4 * r * ne) as u64)?;
+                            }
+                        } else {
+                            g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?;
+                        }
+                    }
                     // Expert rows are slots (token, j) sorted by expert, not tokens.
                     probe(&mut tr, "experts_gate_up", &pf.slab, at(l.ge), c.n_ff_exp, t * k)?;
                     probe(&mut tr, "experts_down", &pf.slab, at(l.ye), ne, t * k)?;
@@ -2004,7 +2070,7 @@ impl GpuModel<'_> {
     pub fn step_batch(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
         // Exact modes (Pass 58): batched GEMM decode differs in last bits from per-slot steps;
         // decode each row through the step tree on its own slot instead.
-        if self.exact_sequential() {
+        if self.exact_batched_sequential() {
             let mut out = Vec::with_capacity(rows.len());
             for &(s, tok, want) in rows {
                 self.use_slot(s);
@@ -2821,10 +2887,11 @@ mod tests {
         let logits = gm.prefill(&[1, 2, 3, 4, 5, 6]).unwrap();
         assert_eq!(logits.len(), m.cfg.n_vocab);
         assert!(logits.iter().all(|v| v.is_finite()));
-        // Pass 55: sidecar chunked prefill is bypassed to the step path until chunked
-        // kernels bit-match step (chunked_prefill_decode_matches_step_prefill guards).
-        assert_eq!(super::TEST_KLSB_PREFILL_GPU_LAYERS.load(std::sync::atomic::Ordering::Relaxed), 0,
-            "sidecar prefill must take the step path while chunked kernels diverge");
+        // Pass 62: covered archs take the converted chunked prefill (step kernels per row);
+        // the grouped exact expert path must run. Bit-equality vs step is guarded by
+        // chunked_prefill_decode_matches_step_prefill / chunked_prefill_forced_matches_step_prefill.
+        assert!(super::TEST_KLSB_PREFILL_GPU_LAYERS.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "sidecar prefill must take the converted chunked grouped path");
         drop(gm);
         // Zero VRAM slots force every routed expert through the exact miss split (CPU exact worker + staged GPU
         // grouped path); the result must stay bit-identical to the fully resident decode.
@@ -2947,14 +3014,13 @@ mod tests {
     }
 
     /// Non-vacuous chunked gate (Pass 58, reviewer P0): with `STRATA_FORCE_CHUNKED_PREFILL=1`
-    /// the §3.3 bypass is disabled, so this genuinely exercises the chunked kernels
-    /// (`attn_prefill_m_at`, `gemm_dense`, fused residual adds) against step prefill on logits
-    /// AND KV bytes. **Expected to FAIL today** (Pass 55 stage divergences remain); it becomes
-    /// the removal gate for the bypass. Ignored so the default suite stays green — run
-    /// explicitly (`--ignored`) to check gate status; a pass here is the precondition for
-    /// deleting the bypass.
+    /// the §3.3 bypass is disabled, so this genuinely exercises the chunked body against step
+    /// prefill on logits AND KV bytes. The converted stages (per-row GEMV projections/o-proj/
+    /// FFN, per-row decode attention, separate residual adds) bit-match the step tree on the
+    /// synthetic MoE fixture (Pass 62); the default (non-forced) run takes the same converted
+    /// chunked path for covered archs (`exact_chunk_covered`), so this test now guards the
+    /// conversion itself against regression.
     #[test]
-    #[ignore = "gate: forced chunked prefill does not yet bit-match step prefill (Pass 55); must pass before removing the §3.3 bypass"]
     fn chunked_prefill_forced_matches_step_prefill() {
         let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("strata_chunked_forced_{}", std::process::id()));
@@ -3000,6 +3066,77 @@ mod tests {
             }
         }
         assert_eq!(step_kv, forced_kv, "forced-chunked: KV bytes diverge from step prefill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CPU whole-model cell (EXACTNESS §7/§9, Pass 62): the pure-CPU forward (`Model::step`
+    /// — the CpuRunner path) bit-matches the GPU decode-step tree on logits and greedy
+    /// tokens for both fixture shapes (synthetic MoE, dense fidelity pair): activation
+    /// quantization (per-32 group scales), plain-GEMV tree orders, attention online-softmax
+    /// split order, RoPE, norms, and f16 KV rounding all mirror the GPU kernels; GPU decode
+    /// exp sites use `exp_rn` (§2.4) so CPU/GPU share one exp semantics. Determinism
+    /// (step ≡ itself rerun) re-pinned here; step ≡ verify_tokens confluence lives in
+    /// `verify_tokens_matches_step_bits_and_rollback`. Fixture-scale by design: the
+    /// production CPU run is RAM-unbounded on ≤32 GiB boxes (tier + GGUF + sidecar working
+    /// set ≫ RAM; aborted twice for imminent spill) — the production CPU anchor remains
+    /// gated on a ≥64 GiB machine or a ≤12 GiB RAM-arena tier.
+    #[test]
+    fn cpu_whole_model_tokens_match_gpu_on_fixtures() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_cpu_cell_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (moe_g, moe_k) = write_synthetic_klsb_moe_gguf(&dir, "cpucell");
+        let (bf16_p, dense_g, dense_k) = crate::cpu_moe::klsb_test_util::make_fidelity_pair(&dir);
+        let _ = bf16_p;
+        let prompt: Vec<u32> = vec![1]; // DIAGNOSTIC len-1 (Pass 62 stage isolation)
+        for (label, gpath, kpath) in [("moe", &moe_g, &moe_k), ("dense", &dense_g, &dense_k)] {
+            let mut gg = Gguf::open_plain(gpath).unwrap();
+            gg.attach_klsb(kpath).unwrap();
+            let m = Model::load(&gg).unwrap();
+            // CPU whole-model forward.
+            let mut st = crate::model::State::new(&m.cfg);
+            let mut cpu_outs: Vec<Vec<f32>> = Vec::new();
+            let mut last = Vec::new();
+            for &tok in &prompt { last = m.step(&mut st, tok); }
+            cpu_outs.push(last);
+            let mut cpu_toks = Vec::new();
+            for _ in 0..6 {
+                let l = cpu_outs.last().unwrap();
+                let nx = crate::ops::argmax(l) as u32;
+                cpu_toks.push(nx);
+                cpu_outs.push(m.step(&mut st, nx));
+            }
+            // GPU decode-step tree (short forces step_all; no chunked body involved).
+            let Ok(gpu) = crate::backend::open(Some("cuda"), 0) else {
+                crate::say!("skipping CPU-cell test: no CUDA device");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            };
+            let mut gm = GpuModel::load(&m, gpu, 64, 4, 0, 0).unwrap();
+            gm.short = 1000;
+            let mut gpu_outs = vec![gm.prefill(&prompt).unwrap()];
+            let mut gpu_toks = Vec::new();
+            for _ in 0..6 {
+                let nx = crate::ops::argmax(gpu_outs.last().unwrap()) as u32;
+                gpu_toks.push(nx);
+                gpu_outs.push(gm.step(nx).unwrap());
+            }
+            assert_eq!(cpu_toks, gpu_toks, "{label}: CPU vs GPU greedy tokens diverge on fixture");
+            assert_eq!(cpu_outs.len(), gpu_outs.len(), "{label}: position count");
+            for (s, (a, b)) in cpu_outs.iter().zip(&gpu_outs).enumerate() {
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} CPU-vs-GPU pos {s} logits[{i}]: cpu={x} gpu={y}");
+                }
+            }
+            // Determinism: rerun the CPU forward, must be bit-identical to itself.
+            let mut st2 = crate::model::State::new(&m.cfg);
+            let mut last = Vec::new();
+            for &tok in prompt.iter().chain(cpu_toks.iter()) { last = m.step(&mut st2, tok); }
+            for (x, y) in last.iter().zip(cpu_outs.last().unwrap()) {
+                assert_eq!(x.to_bits(), y.to_bits(), "{label}: CPU forward not deterministic");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

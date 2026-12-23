@@ -1,13 +1,86 @@
 //! Scalar f32 reference math.
 
+/// Warp xor-shuffle tree sum (kernels.cu `warp_sum`, offsets 16, 8, 4, 2, 1; snapshot per step,
+/// as the simultaneous shuffles). Every lane ends with the total; lane 0's copy is returned.
+fn warp_xor_sum(v: &mut [f32; 32]) -> f32 {
+    for o in [16usize, 8, 4, 2, 1] {
+        let mut nv = *v;
+        for lane in 0..32 { nv[lane] = v[lane] + v[lane ^ o]; }
+        *v = nv;
+    }
+    v[0]
+}
+
+/// Sum of squares in the exact accumulation order of the CUDA `rms_norm` kernel
+/// (256-thread block: strided per-thread partials `i, i+256, i+512, i+768, +=1024…`,
+/// warp xor-shuffle tree per warp, then the 8-warp shared tree; kernels.cu `block_sum`).
+/// Pass 62: CPU whole-model forward bit-matching the GPU step tree, stage by stage.
+fn sumsq_gpu_order(x: &[f32]) -> f32 {
+    let n = x.len();
+    let mut shared = [0f32; 32];
+    for (wt, sh) in shared.iter_mut().take(8).enumerate() {
+        let mut v = [0f32; 32];
+        for lane in 0..32 {
+            let mut i = wt * 32 + lane;
+            let mut s = 0f32;
+            while i + 768 < n {
+                let (a, b, c, d) = (x[i], x[i + 256], x[i + 512], x[i + 768]);
+                s += a * a;
+                s += b * b;
+                s += c * c;
+                s += d * d;
+                i += 1024;
+            }
+            while i < n {
+                s += x[i] * x[i];
+                i += 256;
+            }
+            v[lane] = s;
+        }
+        *sh = warp_xor_sum(&mut v);
+    }
+    warp_xor_sum(&mut shared)
+}
+
 pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let ms = sumsq_gpu_order(x) / x.len() as f32;
     let s = 1.0 / (ms + eps).sqrt();
     for ((o, v), w) in out.iter_mut().zip(x).zip(w) { *o = v * s * w; }
 }
 
+/// Sum of squares in the exact accumulation order of the CUDA `l2_norm` kernel
+/// (kernels.cu:3312-3318, launched with a 128-thread block in cuda/mod.rs `l2_norm` and
+/// hip/mod.rs `l2_norm`): thread `t` accumulates `x[t], x[t+128], x[t+256], …` sequentially,
+/// warp xor-tree per warp, then `block_sum` over the 4 warp partials. For a 128-wide row this
+/// is also the inline norm in `conv_silu` (kernels.cu:4666, one value per thread), which the
+/// decode tree launches only when the head is 128 wide (otherwise the standalone kernel runs).
+fn sumsq_l2_gpu_order(x: &[f32]) -> f32 {
+    let n = x.len();
+    let mut shared = [0f32; 32];
+    for (wt, sh) in shared.iter_mut().take(4).enumerate() {
+        let mut v = [0f32; 32];
+        for lane in 0..32 {
+            let mut i = wt * 32 + lane;
+            let mut s = 0f32;
+            while i < n {
+                s += x[i] * x[i];
+                i += 128;
+            }
+            v[lane] = s;
+        }
+        *sh = warp_xor_sum(&mut v);
+    }
+    warp_xor_sum(&mut shared)
+}
+
+/// Round-trip through f16 (round-to-nearest-even), matching the GPU KV cache's
+/// `__float2half` store in its default f16 mode (Pass 62 CPU-cell work).
+pub fn f16_round(x: f32) -> f32 {
+    half::f16::from_f32(x).to_f32()
+}
+
 pub fn l2_norm(x: &mut [f32], eps: f32) {
-    let s = 1.0 / x.iter().map(|v| v * v).sum::<f32>().sqrt().max(eps);
+    let s = 1.0 / sumsq_l2_gpu_order(x).sqrt().max(eps);
     for v in x { *v *= s; }
 }
 
@@ -94,6 +167,14 @@ pub fn softmax(x: &mut [f32]) {
 
 /// Softmax over `x` plus one extra learnable logit (`sink`, the attention sink): the sink takes probability
 /// mass that the visible keys then do not get. `None` is a plain softmax.
+///
+/// Sequential two-pass form (global max, ascending exp sum, per-element divide). This does NOT
+/// bit-match the GPU decode attention: `attn_decode_t` (kernels.cu:7260-7339) is an online softmax
+/// over 32-position chunks within 16/32 position splits (chunk maxes, running-sum rescaling, warp
+/// sums; `expf`, not `exp_rn`), and `attn_merge` (kernels.cu:7553-7584) merges splits and divides
+/// once — probabilities are never materialized, so `attn_mix`'s separate probability-weighted V sum
+/// cannot match it through this helper alone. Bit-matching needs the online/split restructure in
+/// `model.rs` (plus an `expf` mirror); see the Pass 62 ops report.
 pub fn softmax_sink(x: &mut [f32], sink: Option<f32>) {
     let Some(sink) = sink else { return softmax(x) };
     let m = x.iter().cloned().fold(sink, f32::max);
@@ -114,11 +195,34 @@ pub fn rope_neox(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
     }
 }
 
+/// Reduction in the exact accumulation order of the CUDA `vit_norm` kernel (kernels.cu:4215-4225,
+/// launched with a 256-thread block): thread `t` accumulates `term(t), term(t+256), …` sequentially,
+/// warp xor-tree per warp, then `block_sum` over the 8 warp partials.
+fn sum256_gpu_order(n: usize, term: impl Fn(usize) -> f32) -> f32 {
+    let mut shared = [0f32; 32];
+    for (wt, sh) in shared.iter_mut().take(8).enumerate() {
+        let mut v = [0f32; 32];
+        for lane in 0..32 {
+            let mut i = wt * 32 + lane;
+            let mut s = 0f32;
+            while i < n {
+                s += term(i);
+                i += 256;
+            }
+            v[lane] = s;
+        }
+        *sh = warp_xor_sum(&mut v);
+    }
+    warp_xor_sum(&mut shared)
+}
+
 /// LayerNorm over one row (`ggml_norm`, not RMS): mean/variance over all features, then `w`/`b`.
+/// Both reductions use the `vit_norm` block order above (its only GPU counterpart; the vision
+/// projector is the only caller, so this is off the text step path).
 pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
-    let mean = x.iter().sum::<f32>() / n as f32;
-    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n as f32;
+    let mean = sum256_gpu_order(n, |i| x[i]) / n as f32;
+    let var = sum256_gpu_order(n, |i| { let d = x[i] - mean; d * d }) / n as f32;
     let inv = 1.0 / (var + eps).sqrt();
     for (((o, &v), &wv), &bv) in out.iter_mut().zip(x).zip(w).zip(b) { *o = (v - mean) * inv * wv + bv; }
 }
@@ -193,8 +297,12 @@ pub struct Sampler {
     pub top_p: f32,
     /// 0 is off.
     pub min_p: f32,
-    /// xorshift64 state; must not be 0.
+    /// RNG seed word; must not be 0. Uniforms are keyed by (`rng`, `draws`) — never by
+    /// execution path, scheduling, or speculation depth (Pass 62, EXACTNESS §9).
     pub rng: u64,
+    /// Uniforms consumed so far by this sampler (one per sampled token on non-spec paths;
+    /// per slot/request, so serve interleaving cannot move a slot's sequence).
+    pub draws: u64,
     /// OpenAI `presence_penalty`: subtracted once from the logit of every token among the last `last_n` returned ones.
     pub presence: f32,
     /// OpenAI `frequency_penalty`: subtracted from a token's logit once per time it is among the last `last_n` returned.
@@ -234,7 +342,7 @@ const DRY_MAX_MATCH: usize = 64;
 
 impl Sampler {
     pub fn greedy() -> Self {
-        Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
+        Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, draws: 0, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
             hist: Vec::new(), in_tool: false, limit: None, think_temp: None, answer_temp: None }
     }
@@ -579,11 +687,27 @@ impl Sampler {
 
     /// Uniform in [0, 1).
     fn rand(&mut self) -> f32 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng >> 40) as f32 / (1u64 << 24) as f32
+        self.next_u() as f32
     }
+
+    /// Next position-keyed uniform in [0, 1): a pure function of (`rng`, `draws`), so the
+    /// sampled sequence depends only on the seed and the logits — identical across step,
+    /// chunked, batched, and multi-slot execution of the same request (Pass 62, §9).
+    pub fn next_u(&mut self) -> f64 {
+        uniform(self.rng, &mut self.draws)
+    }
+}
+
+/// SplitMix64-finalized uniform keyed by (`seed`, `*draws`); advances the counter.
+/// Free-function form so callers that also hold `&mut Sampler` (tree verification) can
+/// key closures by copies of (seed, draws) without double-borrowing the sampler.
+pub fn uniform(seed: u64, draws: &mut u64) -> f64 {
+    let mut z = seed ^ draws.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    *draws = draws.wrapping_add(1);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as f64) / ((1u64 << 24) as f64)
 }
 
 /// Outcome of one tree-verification step at a node: either a draft child matched the target
@@ -1025,6 +1149,42 @@ mod tests {
         assert_eq!(Sampler { temp: 1.0, top_k: 1, min_p: 0.01, ..Sampler::greedy() }.cands(&l).len(), 1);
         let mut s = Sampler { temp: 1.0, min_p: 0.3, rng: 7, ..Sampler::greedy() };
         assert!((0..200).all(|_| s.pick(&l).unwrap() < 2));
+    }
+
+    #[test]
+    fn sampled_sequence_is_seed_and_position_keyed_only() {
+        // Pass 62 (EXACTNESS §9): temp>0 sequences depend only on (seed, logits), never on
+        // scheduling/interleaving. Two slots interleaved draw-by-draw must match the
+        // slot-alone sequences; a per-request reseed (rng set + draws reset) reproduces.
+        let l = [4.0f32.ln(), 2.0f32.ln(), 1.0f32.ln(), 0.5f32.ln(), 0.25f32.ln()];
+        let solo = |seed: u64| {
+            let mut s = Sampler { temp: 0.9, rng: seed, ..Sampler::greedy() };
+            (0..64).map(|_| s.pick(&l).unwrap()).collect::<Vec<_>>()
+        };
+        let (a, b) = (solo(42), solo(7));
+        assert_ne!(a, b);
+        let (mut sa, mut sb) = (
+            Sampler { temp: 0.9, rng: 42, ..Sampler::greedy() },
+            Sampler { temp: 0.9, rng: 7, ..Sampler::greedy() },
+        );
+        let mut ia = Vec::new();
+        let mut ib = Vec::new();
+        for _ in 0..64 {
+            ib.push(sb.pick(&l).unwrap());
+            ia.push(sa.pick(&l).unwrap());
+        }
+        assert_eq!(ia, a, "interleaving slot B between slot A draws must not move A's sequence");
+        assert_eq!(ib, b);
+        // Method and free-function keying agree (tree-verify closures use copies).
+        let (mut s1, mut d) = (Sampler { rng: 42, ..Sampler::greedy() }, 0u64);
+        for i in 0..16 {
+            assert_eq!(s1.next_u(), uniform(42, &mut d), "draw {i}");
+        }
+        assert_eq!(s1.draws, 16);
+        // Reseed resets the stream.
+        s1.rng = 42;
+        s1.draws = 0;
+        assert_eq!(s1.next_u(), uniform(42, &mut 0u64));
     }
 
     #[test]

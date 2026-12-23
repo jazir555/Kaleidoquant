@@ -2792,7 +2792,7 @@ impl<'a> GpuModel<'a> {
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
         // Exact modes (Pass 58): batched forwards do not bit-match per-slot steps; decode
         // each row through the step tree on its own slot instead.
-        if self.exact_sequential() {
+        if self.exact_batched_sequential() {
             let mut out = Vec::with_capacity(rows.len());
             for &(s, tok, want) in rows {
                 self.use_slot(s);
