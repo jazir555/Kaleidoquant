@@ -215,10 +215,10 @@ build/distribution model llama.cpp does not share, the second measured slower th
 
 ---
 
-Summary: 120 GPU/offload items audited across 14 files. 74 already have a llama.cpp equivalent (CUDA graphs,
+Summary: 121 GPU/offload items audited across 14 files. 67 already have a llama.cpp equivalent (CUDA graphs,
 pools/VMM, pinned memory, MoE cache with LRU/CRF/CPU share/direct I/O, Vulkan specialization constants, RPC,
-loader prefetch, KLSB slab). 20 are skipped (NVRTC/hiprtc build model, measured-slower host share and zero-copy,
-model-specific draft kernels, debug tooling). 26 PORT candidates, all MISSING in llama.cpp; top priorities are the
+loader prefetch, KLSB slab). 13 are skipped (NVRTC/hiprtc build model, measured-slower host share and zero-copy,
+model-specific draft kernels, debug tooling). 41 PORT candidates, all MISSING in llama.cpp; top priorities are the
 elastic VRAM stack: on-demand per-slot KV growth, KV funded by expert-pool shrink, the KV sliding-window fallback,
 and the prefill scratch that shares the arena with the expert pool. Tier 2 is budgeting (margin floor, WDDM slack,
 derived pool budget). Tier 3 is multi-part pipelined prefill and speculative staging.
