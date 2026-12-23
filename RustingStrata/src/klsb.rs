@@ -5072,6 +5072,18 @@ pub fn exact_dot_row_bf16_canonical(row: &[u8], x_bf16: &[f32]) -> f32 {
     exact_tree(&acc)
 }
 
+/// Fast form of [`exact_dot_row_bf16_canonical`]: widen the BF16 row into `wbuf` (reused across
+/// calls) and run the production `exact_dot_row` (AVX2/AVX-512 when present). Bit-equal to the
+/// scalar definition on finite rows — the domain of real weights/activations; the scalar fn
+/// above remains the definition (NaN payload propagation can differ between packed and scalar
+/// ops, which is why the scalar reference exists).
+pub fn exact_dot_row_bf16_canonical_fast(row: &[u8], x_bf16: &[f32], wbuf: &mut Vec<f32>) -> f32 {
+    assert_eq!(row.len(), 2 * x_bf16.len(), "canonical BF16 row byte length");
+    wbuf.clear();
+    wbuf.extend(row.chunks_exact(2).map(|b| bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]))));
+    exact_dot_row(wbuf, x_bf16)
+}
+
 /// Canonical BF16 matvec over a whole tensor's little-endian BF16 bytes (`rows x cols`, row-major):
 /// BF16-rounds `x` (§2.2), dots each row through the canonical tree, applies `scale` as a separate
 /// rounded multiply after the tree (§2.3) — the exact mirror of the KLSB dense/expert matvecs.
@@ -7681,6 +7693,8 @@ mod tests {
                     std::env::var_os("KLSB_REQUIRE_AVX512").is_none(),
                     "KLSB_REQUIRE_AVX512 is set but has_klsb_avx512() reports false"
                 );
+                // Loud skip (Pass 58): the sweep below is skipped, not passed, on AVX512-less CPUs.
+                crate::say!("skipping avx512_matches_avx2_when_available: no AVX-512 on this CPU (set KLSB_REQUIRE_AVX512=1 to hard-fail)");
                 return;
             }
             println!("KLSB AVX-512 runtime path active");

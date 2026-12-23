@@ -2790,6 +2790,18 @@ impl<'a> GpuModel<'a> {
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
+        // Exact modes (Pass 58): batched forwards do not bit-match per-slot steps; decode
+        // each row through the step tree on its own slot instead.
+        if self.exact_sequential() {
+            let mut out = Vec::with_capacity(rows.len());
+            for &(s, tok, want) in rows {
+                self.use_slot(s);
+                let logits = self.step(tok)?;
+                let next = crate::ops::argmax(&logits) as u32;
+                out.push((next, if want { logits } else { Vec::new() }));
+            }
+            return Ok(out);
+        }
         let pos: Vec<usize> = rows.iter().map(|&(s, ..)| *self.slot_pos(s)).collect();
         if pos.iter().any(|&p| p >= self.ctx) { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
@@ -7236,6 +7248,10 @@ impl<'a> GpuModel<'a> {
                         canon_bf16 && mu.ty == GgmlType::BF16 && mu.cols % 32 == 0,
                         canon_bf16 && md.ty == GgmlType::BF16 && md.cols % 32 == 0,
                     );
+                    // Fail-closed (§2.6): a BF16 expert the tree cannot serve is an error,
+                    // never a silent fall-through to tensor-core GEMV under an exactness claim.
+                    anyhow::ensure!(!canon_bf16 || !(mg.ty == GgmlType::BF16 && mg.cols % 32 != 0) && !(mu.ty == GgmlType::BF16 && mu.cols % 32 != 0) && !(md.ty == GgmlType::BF16 && md.cols % 32 != 0),
+                        "canonical BF16 mode: BF16 expert tensor with cols not a multiple of 32 (fail-closed)");
                     let slots = self.slots.addr();
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();

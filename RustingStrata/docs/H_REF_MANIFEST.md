@@ -55,7 +55,7 @@ diff token streams before touching anchors.
 
 | name | prompt | h16 (n=512) | captured |
 |---|---|---|---|
-| prose | (same long prose prompt as above) | *pending* | — |
+| prose | (same long prose prompt as above) | `0a740e150c03bd95` (effective n=219, EOS-terminated) | Pass 58: fitted 935 @ margin 384, gen 2.58 tok/s; n=64 prefix re-verified `867984f189a4617c` under default settings |
 | code | (same quicksort prompt as above) | *pending* | — |
 | math | `The derivative of x^3 + 2x is` | *pending* | — |
 | capital | `The capital of France is` | *pending* | — |

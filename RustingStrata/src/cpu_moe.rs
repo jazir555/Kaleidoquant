@@ -4657,12 +4657,17 @@ fn klsb_experts_active(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor) -> 
 }
 
 /// Canonical BF16 experts (EXACTNESS.md §2.6): mode asked, all three expert tensors native
-/// BF16 with 32-multiple row lengths. LoRA deltas are outside the canonical semantics; with any
-/// LoRA loaded this returns false and the generic path runs (fail-closed to previous behavior).
+/// BF16 with 32-multiple row lengths. Fail-closed (Pass 58): with BF16 experts present,
+/// canonical mode + any LoRA, or canonical mode + a non-32-multiple expert width, panics
+/// rather than silently falling back to generic numerics under an exactness claim.
 pub fn canonical_bf16_experts_active(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor) -> bool {
-    crate::model::canonical_bf16_asked()
-        && m.loras.is_empty()
-        && [gate, up, down].iter().all(|t| t.ty == GgmlType::BF16 && t.cols % 32 == 0 && t.data.len() == t.rows * t.row_bytes())
+    if !crate::model::canonical_bf16_asked() { return false; }
+    let all_bf16 = [gate, up, down].iter().all(|t| t.ty == GgmlType::BF16);
+    if !all_bf16 { return false; }
+    assert!(m.loras.is_empty(), "canonical BF16 mode: LoRA deltas are outside the canonical semantics (fail-closed)");
+    assert!([gate, up, down].iter().all(|t| t.cols % 32 == 0),
+        "canonical BF16 mode: BF16 expert tensor with cols not a multiple of 32 (fail-closed)");
+    [gate, up, down].iter().all(|t| t.data.len() == t.rows * t.row_bytes())
 }
 
 /// One canonical BF16 routed pair (expert `e` on input `h`): `(gate_out, up_out, down_out)`.
@@ -4680,9 +4685,10 @@ fn bf16_canonical_pair(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor, e: 
     let mut gate_out = vec![0f32; ff];
     let mut up_out = vec![0f32; ff];
     let mut act = vec![0f32; ff];
+    let mut wbuf: Vec<f32> = Vec::with_capacity(ff.max(ne));
     for i in 0..ff {
-        let g = crate::klsb::exact_dot_row_bf16_canonical(&ge.data[i * grb..(i + 1) * grb], &xb) * ge.scale;
-        let u = crate::klsb::exact_dot_row_bf16_canonical(&ue.data[i * urb..(i + 1) * urb], &xb) * ue.scale;
+        let g = crate::klsb::exact_dot_row_bf16_canonical_fast(&ge.data[i * grb..(i + 1) * grb], &xb, &mut wbuf) * ge.scale;
+        let u = crate::klsb::exact_dot_row_bf16_canonical_fast(&ue.data[i * urb..(i + 1) * urb], &xb, &mut wbuf) * ue.scale;
         gate_out[i] = g;
         up_out[i] = u;
         act[i] = ops::silu(g) * u;
@@ -4692,7 +4698,7 @@ fn bf16_canonical_pair(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor, e: 
     let drb = de.row_bytes();
     let mut out = vec![0f32; ne];
     for r in 0..ne {
-        out[r] = crate::klsb::exact_dot_row_bf16_canonical(&de.data[r * drb..(r + 1) * drb], &xb_down) * de.scale;
+        out[r] = crate::klsb::exact_dot_row_bf16_canonical_fast(&de.data[r * drb..(r + 1) * drb], &xb_down, &mut wbuf) * de.scale;
     }
     (gate_out, up_out, out)
 }

@@ -392,8 +392,10 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
                                            stage: &mut DmaStage) -> anyhow::Result<()> {
     let whole = m.w.layer(il, name)?;
     let ks = m.klsb_slice(&whole).with_context(|| format!("klsb: sidecar slice missing for blk.{il}.{name}"))?;
-    anyhow::ensure!(!(ks.entry.v6_qwidth && gpu.name() == "vulkan"),
-        "klsb: v6 sidecar experts are not supported on the Vulkan backend (precompiled SPIR-V has no v6 unpack); use a v4 sidecar or the CUDA/HIP backend");
+    // Fail loud (Pass 58, reviewer P2.5): every sidecar version is refused on Vulkan by
+    // default (FMA/partial-sum combine is never canonical); opt in explicitly when lossy is OK.
+    anyhow::ensure!(gpu.name() != "vulkan" || std::env::var_os("STRATA_ALLOW_LOSSY_KLSB_VULKAN").is_some_and(|v| v != "0"),
+        "klsb: sidecar experts on Vulkan are refused by default (combine semantics are FMA/partial-sum, never canonical — EXACTNESS §9); use the CUDA/HIP backend, or set STRATA_ALLOW_LOSSY_KLSB_VULKAN=1 to run lossy");
     let elems = (mat.rows as u64).checked_mul(mat.cols as u64).context("klsb: expert matrix size overflow")?;
     anyhow::ensure!(elems > 0 && elems % 256 == 0 && ks.elem_base == 0,
         "klsb: expert {} of blk.{il}.{name} geometry mismatch (elems {elems}, sidecar base {})", e, ks.elem_base);
@@ -2287,6 +2289,12 @@ mod tests {
     #[test]
     fn klsb_v4_dense_attach_unaligned_slice_uses_block_aligned_q4_and_matches_cpu() {
         use crate::backend::{Backend, GpuTensor};
+        // Vulkan sidecar attach is refused by default (Pass 58); this test exercises the
+        // kernel bits directly, so opt into the lossy path explicitly for its duration.
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let had_lossy = std::env::var_os("STRATA_ALLOW_LOSSY_KLSB_VULKAN");
+        // SAFETY: serialized by PREFILL_ENV_LOCK; restored at test end below.
+        unsafe { std::env::set_var("STRATA_ALLOW_LOSSY_KLSB_VULKAN", "1") }
         let dir = std::env::temp_dir().join(format!("strata-ec-klsb-v4-dense-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2370,6 +2378,10 @@ mod tests {
             }
         }
         if tried == 0 { crate::say!("skipping KLSB v4 dense attach test: no GPU backend"); }
+        match had_lossy {
+            Some(v) => unsafe { std::env::set_var("STRATA_ALLOW_LOSSY_KLSB_VULKAN", v) },
+            None => unsafe { std::env::remove_var("STRATA_ALLOW_LOSSY_KLSB_VULKAN") },
+        }
         drop(gpus);
         drop(m); drop(g);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1423,12 +1423,19 @@ def rewrite_klsb_q0(q4_path, klsb_path, out_path, chunk_elems=4 << 20, only=None
     return {"size": size, "old_rec": tot_old, "new_rec": tot_new, "elapsed": time.time() - t0}
 
 
+def _klsb_read_exact(f, n, what):
+    b = f.read(n)
+    if len(b) < n:
+        raise k.CodecError(f"truncated KLSB entry ({what}: wanted {n} bytes, got {len(b)})")
+    return b
+
+
 def _klsb_read_entry(f, ver):
-    name_len, ndim, flags = struct.unpack("<HBB", f.read(4))
-    n_elems, = struct.unpack("<Q", f.read(8))
-    dims = struct.unpack(f"<{ndim}Q", f.read(8 * ndim)) if ndim else ()
-    f0, f1, f2, f3, f4, crc = struct.unpack("<QQQQQQ", f.read(48))
-    name = f.read(name_len).decode("utf-8")
+    name_len, ndim, flags = struct.unpack("<HBB", _klsb_read_exact(f, 4, "entry header"))
+    n_elems, = struct.unpack("<Q", _klsb_read_exact(f, 8, "n_elems"))
+    dims = struct.unpack(f"<{ndim}Q", _klsb_read_exact(f, 8 * ndim, "dims")) if ndim else ()
+    f0, f1, f2, f3, f4, crc = struct.unpack("<QQQQQQ", _klsb_read_exact(f, 48, "entry fields"))
+    name = _klsb_read_exact(f, name_len, "entry name").decode("utf-8")
     e = dict(name=name, dims=list(dims), n=int(n_elems), ver=int(ver), crc=int(crc))
     if ver in (_KLSB_VERSION_V4, _KLSB_VERSION_V5, _KLSB_VERSION_V6):
         if f2 not in (4, 8):

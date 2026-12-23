@@ -1283,6 +1283,10 @@ impl<'a> Model<'a> {
 
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &OnceCell<Vec<Q8K>>) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
+        // Fail-closed (§2.6): canonical mode must never silently fall back to other numerics
+        // for a BF16 matrix the tree cannot serve (load scan normally rejects these first).
+        assert!(!(canonical_bf16_asked() && t.ty == crate::quant::GgmlType::BF16 && t.cols % 32 != 0),
+            "canonical BF16 mode: BF16 tensor with cols={} is not a multiple of 32 (fail-closed)", t.cols);
         let mut y = vec![0.0; t.rows];
         if self.canonical_bf16_tensor(t) && self.klsb_slice(t).is_none() {
             t.matvec_canonical_bf16(x, &mut y);
@@ -1325,6 +1329,8 @@ impl<'a> Model<'a> {
             for (x, y) in xs.iter().zip(&mut ys) { self.lora_add(t, x, y); }
             return ys;
         }
+        assert!(!(canonical_bf16_asked() && t.ty == crate::quant::GgmlType::BF16 && t.cols % 32 != 0),
+            "canonical BF16 mode: BF16 tensor with cols={} is not a multiple of 32 (fail-closed)", t.cols);
         if self.canonical_bf16_tensor(t) {
             // Canonical BF16 batch: per-token canonical matvec (identical bits to the KLSB
             // `klsb_matmul_vecs` path token-by-token; row grouping in the KLSB path exists only
@@ -1998,6 +2004,32 @@ impl<'a> Model<'a> {
 
     pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
+        // Canonical BF16 mode is fail-closed (EXACTNESS §2.6, Pass 58): a BF16 matrix tensor the
+        // canonical tree cannot serve is a hard load error, never a silent fallback to other
+        // numerics. Depthwise conv tensors (`*_conv1d.weight`, cols = kernel width) are not dot
+        // matrices — identical native bytes in both provenances — and are excluded by name.
+        if canonical_bf16_asked() {
+            let bad: Vec<&str> = g.tensors.values()
+                .filter(|t| t.ty == 30 && t.dims.len() >= 2 && t.dims[0] % 32 != 0 && !t.name.ends_with("_conv1d.weight"))
+                .map(|t| t.name.as_str()).collect();
+            anyhow::ensure!(bad.is_empty(),
+                "STRATA_CANONICAL_BF16: BF16 tensors with cols not a multiple of 32 cannot run the canonical tree: {} ({} total)", bad[..bad.len().min(5)].join(", "), bad.len());
+            let has_bf16_matrix = g.tensors.values().any(|t| t.ty == 30 && t.dims.len() >= 2);
+            anyhow::ensure!(loras.is_empty() || !has_bf16_matrix,
+                "STRATA_CANONICAL_BF16: LoRA deltas are outside the canonical semantics; refusing load with {} LoRA(s)", loras.len());
+        }
+        // Sidecar coverage is loud, never silent (Pass 58): partial sidecars (`--only` builds)
+        // remain supported, but uncovered Q4_0 matrices run ordinary lossy kernels and the §1
+        // exactness guarantee does not extend to them.
+        if let Some(k) = g.klsb() {
+            let covered: std::collections::HashSet<&str> = k.entries().map(|e| e.name.as_str()).collect();
+            let uncovered: Vec<&str> = g.tensors.values()
+                .filter(|t| t.ty == 2 && t.dims.len() >= 2 && !covered.contains(t.name.as_str()))
+                .map(|t| t.name.as_str()).collect();
+            if !uncovered.is_empty() {
+                crate::say!("warning: KLSB sidecar does not cover {} Q4_0 tensor(s) ({}); those run lossy kernels and are outside the EXACTNESS §1 guarantee", uncovered.len(), uncovered[..uncovered.len().min(5)].join(", "));
+            }
+        }
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
         let is_dflash_gguf = aux.is_some_and(|ag| {

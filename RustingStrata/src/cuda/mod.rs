@@ -37,6 +37,14 @@ pub(crate) const KERNELS: [&str; 124] = [
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
 use crate::backend::ATT_SPLITS_1;
 
+/// Dispatch-invariant counters (Pass 58, reviewer P1.4): BF16 expert launches through the exact
+/// tree kernels (`moe_gemv_klsb_mode` BF16 form) vs the plain tensor-order GEMVs
+/// (`moe_gemv`/`moe_gemv_blocks`). Canonical BF16 mode must show exact > 0 and plain == 0.
+#[cfg(test)]
+pub(crate) static TEST_BF16_EXPERT_EXACT_LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static TEST_BF16_EXPERT_PLAIN_LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+
 /// Kernel-choice flags read from the environment once, when the `Gpu` is made: they sit on the token path, so a
 /// lookup per launch is not worth it.
 #[derive(Clone, Copy)]
@@ -2452,6 +2460,8 @@ impl Backend for Gpu {
     }
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if ty == GgmlType::BF16 { TEST_BF16_EXPERT_PLAIN_LAUNCHES.fetch_add(1, Relaxed); }
         let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
         let (mut c, mut rpw) = Self::gemv_cfg(ty, rows, cols, k);
         // At least 2 rows per warp: an expert's x quantization (once per block) then covers 2 * warps rows.
@@ -2471,6 +2481,8 @@ impl Backend for Gpu {
                           rec0: u64, idx0: u64, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize,
                           y: u64, scale: f32, mode: u32) -> anyhow::Result<()> {
         if ty == GgmlType::BF16 {
+            #[cfg(test)]
+            TEST_BF16_EXPERT_EXACT_LAUNCHES.fetch_add(1, Relaxed);
             if k == 0 || rows == 0 { return Ok(()); }
             anyhow::ensure!(cols % 32 == 0, "klsb exact BF16 moe_gemv: {cols} columns is not a multiple of 32");
             anyhow::ensure!(xg > 0, "klsb exact BF16 moe_gemv: xg is 0");
@@ -2581,6 +2593,8 @@ impl Backend for Gpu {
     }
 
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if ty == GgmlType::BF16 { TEST_BF16_EXPERT_PLAIN_LAUNCHES.fetch_add(1, Relaxed); }
         let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
         let (mut c, _) = Self::gemv_cfg(ty, rows, cols, k);
         let wpb = c.block_dim.0 as usize / 32;

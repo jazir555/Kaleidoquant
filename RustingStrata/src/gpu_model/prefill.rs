@@ -412,6 +412,17 @@ impl Scratch {
 }
 
 impl GpuModel<'_> {
+    /// Exact modes (sidecar or canonical BF16) must run the decode-step tree sequentially:
+    /// chunked/batched kernels reimplement stages with different fusion/accumulation and do
+    /// not yet bit-match (§3.3, Pass 54–58). `STRATA_FORCE_CHUNKED_PREFILL=1` disables every
+    /// exact sequential fallback so the ignored gate
+    /// (`chunked_prefill_forced_matches_step_prefill`, + multi-slot parity) exercises the
+    /// batched kernels genuinely.
+    pub(crate) fn exact_sequential(&self) -> bool {
+        let force = std::env::var_os("STRATA_FORCE_CHUNKED_PREFILL").is_some_and(|v| v != "0");
+        !force && (self.m.w.g.klsb().is_some() || crate::model::canonical_bf16_asked())
+    }
+
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -452,7 +463,10 @@ impl GpuModel<'_> {
         // tree, so prompts take the step path (Pass 54/55: token divergence from
         // token 2; strict regression chunked_prefill_decode_matches_step_prefill).
         // Re-enable per-stage once chunked == step bit-for-bit in that test.
-        if self.m.w.g.klsb().is_some() || crate::model::canonical_bf16_asked() { return short(self); }
+        // `STRATA_FORCE_CHUNKED_PREFILL=1` disables the bypass so the ignored gate test
+        // (`chunked_prefill_forced_matches_step_prefill`) genuinely exercises the chunked
+        // kernels; it must pass before this bypass is removed (Pass 58, reviewer P0).
+        if self.exact_sequential() { return short(self); }
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
@@ -809,6 +823,33 @@ impl GpuModel<'_> {
     fn prefill_slots_run(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         use crate::backend::ATT_SPLITS;
+        // Exact modes (Pass 58): batched forwards do not bit-match sequential step prefill
+        // (multi-slot parity finding), so serve each job through the step path in order.
+        // `between` still runs between jobs, with the job's slot re-selected after it.
+        if self.exact_sequential() {
+            let dense = self.bt.as_ref().is_some_and(|b| b.dense);
+            let mut out = Vec::with_capacity(jobs.len());
+            for &(sl, owner, tokens, sys, keep) in jobs {
+                anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
+                self.use_slot(sl);
+                self.kv_need(sl, tokens.len())?;
+                self.owner = owner;
+                let n = self.cache_begin(tokens, keep)?;
+                if dense {
+                    if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
+                    if keep > n.max(sys) {
+                        self.pos = keep;
+                        self.save_state()?;
+                        (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    }
+                }
+                self.pos = n;
+                let logits = self.step_all(&tokens[n..])?;
+                out.push((logits, n));
+                between(self)?;
+            }
+            return Ok(out);
+        }
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
         anyhow::ensure!((1..=cap).contains(&jobs.len()), "prefill_slots: {} prompts, {cap} at most", jobs.len());
         let dense = self.bt.as_ref().is_some_and(|b| b.dense);
@@ -1960,7 +2001,21 @@ impl GpuModel<'_> {
     /// `step_rows` for up to `batch_cap` distinct slots, on the GEMM kernels of prefill: one decode step a row, each
     /// row reading and extending its own slot's KV. Faster than `step_rows` forwards from some row count up; its
     /// logits differ from theirs in the last bits (as prefill's do), so a greedy token at a near-tie can differ.
-    pub fn step_batch(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> { self.batch_rows(rows, true) }
+    pub fn step_batch(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        // Exact modes (Pass 58): batched GEMM decode differs in last bits from per-slot steps;
+        // decode each row through the step tree on its own slot instead.
+        if self.exact_sequential() {
+            let mut out = Vec::with_capacity(rows.len());
+            for &(s, tok, want) in rows {
+                self.use_slot(s);
+                let logits = self.step(tok)?;
+                let next = crate::ops::argmax(&logits) as u32;
+                out.push((next, if want { logits } else { Vec::new() }));
+            }
+            return Ok(out);
+        }
+        self.batch_rows(rows, true)
+    }
 
     /// `step_batch` over up to `Batch::rows` rows, where adjacent rows of one slot take consecutive positions (K/V of
     /// every row is stored before attention reads it, and a row reads up to its own position). `all`: an answer for
@@ -2809,6 +2864,7 @@ mod tests {
         let m = Model::load(&gg).unwrap();
         let prompt: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6];
         let prompt4: Vec<u32> = vec![1, 2, 3, 4];
+        let prompt40: Vec<u32> = (1..=40).map(|i| (i % 6) + 1).collect();
         // Both paths are contractually bit-exact vs the CPU reference, hence vs each
         // other: strict bit equality on every decode-step logit.
         let run = |short: usize, expert_mb_zero: bool, prompt: &[u32], chunk: usize| -> Option<(Vec<Vec<f32>>, Vec<Vec<u8>>)> {
@@ -2818,7 +2874,7 @@ mod tests {
                 unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
             }
             let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
-            let mut gm = GpuModel::load(&m, gpu, 32, chunk, 0, 0).ok()?;
+            let mut gm = GpuModel::load(&m, gpu, 64, chunk, 0, 0).ok()?;
             match had {
                 Some(v) => unsafe { std::env::set_var("STRATA_EXPERT_MB", v) },
                 None => unsafe { std::env::remove_var("STRATA_EXPERT_MB") },
@@ -2838,14 +2894,21 @@ mod tests {
             let kv: Vec<Vec<u8>> = gm.kv_bufs().iter().map(|(b, r)| gm.gpu.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>().ok()?;
             Some((outs, kv))
         };
-        let (Some((step_outs, step_kv)), Some((chunk_outs, chunk_kv)), Some((step4_outs, step4_kv)), Some((single_outs, single_kv)), Some((chunk1_outs, chunk1_kv))) = (
-            run(100, false, &prompt, 4), run(8, false, &prompt, 4),
-            run(100, false, &prompt4, 4), run(1, false, &prompt4, 4), run(1, false, &prompt4, 1),
-        ) else {
+        // First run doubles as the CUDA-availability probe; every later arm must succeed
+        // (a None there is a real failure, not a skip — Pass 58: no vacuous passes).
+        let Some((step_outs, step_kv)) = run(100, false, &prompt, 4) else {
             crate::say!("skipping chunked-vs-step prefill test: no CUDA device");
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
+        let (chunk_outs, chunk_kv) = run(8, false, &prompt, 4).expect("chunked arm");
+        let (step4_outs, step4_kv) = run(100, false, &prompt4, 4).expect("step4 arm");
+        let (single_outs, single_kv) = run(1, false, &prompt4, 4).expect("single-chunk arm");
+        let (chunk1_outs, chunk1_kv) = run(1, false, &prompt4, 1).expect("chunk1 arm");
+        let (step40_outs, step40_kv) = run(100, false, &prompt40, 4).expect("step40 arm");
+        let (chunk40_outs, chunk40_kv) = run(8, false, &prompt40, 4).expect("chunk40 arm");
+        let (short32_outs, short32_kv) = run(32, false, &prompt40, 256).expect("short32-chunk256 arm");
+        let (chunk256_outs, chunk256_kv) = run(1, false, &prompt4, 256).expect("chunk256 arm");
         for (label, outs, kv) in [("chunk1", &chunk1_outs, &chunk1_kv), ("single-chunk", &single_outs, &single_kv)] {
             assert_eq!(step4_outs.len(), outs.len(), "{label}: step count");
             for (s, (a, b)) in step4_outs.iter().zip(outs).enumerate() {
@@ -2864,6 +2927,79 @@ mod tests {
             }
             assert_eq!(step_kv, *kv, "{label}: KV bytes diverge from step prefill");
         }
+        for (label, outs, kv) in [("chunk40", &chunk40_outs, &chunk40_kv), ("short32-chunk256", &short32_outs, &short32_kv)] {
+            assert_eq!(step40_outs.len(), outs.len(), "{label}: step count");
+            for (s, (a, b)) in step40_outs.iter().zip(outs).enumerate() {
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} decode step {s} logits[{i}]: step={x} {label}={y}");
+                }
+            }
+            assert_eq!(step40_kv, *kv, "{label}: KV bytes diverge from step prefill");
+        }
+        assert_eq!(step4_outs.len(), chunk256_outs.len(), "chunk256: step count");
+        for (s, (a, b)) in step4_outs.iter().zip(&chunk256_outs).enumerate() {
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "chunk256 decode step {s} logits[{i}]: step={x} chunk256={y}");
+            }
+        }
+        assert_eq!(step4_kv, chunk256_kv, "chunk256: KV bytes diverge from step prefill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Non-vacuous chunked gate (Pass 58, reviewer P0): with `STRATA_FORCE_CHUNKED_PREFILL=1`
+    /// the §3.3 bypass is disabled, so this genuinely exercises the chunked kernels
+    /// (`attn_prefill_m_at`, `gemm_dense`, fused residual adds) against step prefill on logits
+    /// AND KV bytes. **Expected to FAIL today** (Pass 55 stage divergences remain); it becomes
+    /// the removal gate for the bypass. Ignored so the default suite stays green — run
+    /// explicitly (`--ignored`) to check gate status; a pass here is the precondition for
+    /// deleting the bypass.
+    #[test]
+    #[ignore = "gate: forced chunked prefill does not yet bit-match step prefill (Pass 55); must pass before removing the §3.3 bypass"]
+    fn chunked_prefill_forced_matches_step_prefill() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_chunked_forced_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "forced");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let prompt: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6];
+        let had = std::env::var_os("STRATA_FORCE_CHUNKED_PREFILL");
+        // SAFETY: serialized by PREFILL_ENV_LOCK; restored below.
+        unsafe { std::env::set_var("STRATA_FORCE_CHUNKED_PREFILL", "1") };
+        let run = |short: usize, chunk: usize| -> Option<(Vec<Vec<f32>>, Vec<Vec<u8>>)> {
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            let mut gm = GpuModel::load(&m, gpu, 32, chunk, 0, 0).ok()?;
+            gm.short = short;
+            let mut outs = vec![gm.prefill(&prompt).ok()?];
+            let mut t = crate::ops::argmax(&outs[0]) as u32;
+            for _ in 0..4 {
+                let l = gm.step(t).ok()?;
+                t = crate::ops::argmax(&l) as u32;
+                outs.push(l);
+            }
+            let n = prompt.len() + 4;
+            let kv: Vec<Vec<u8>> = gm.kv_bufs().iter().map(|(b, r)| gm.gpu.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>().ok()?;
+            Some((outs, kv))
+        };
+        let step = run(100, 4);
+        let forced = run(8, 4);
+        match had {
+            Some(v) => unsafe { std::env::set_var("STRATA_FORCE_CHUNKED_PREFILL", v) },
+            None => unsafe { std::env::remove_var("STRATA_FORCE_CHUNKED_PREFILL") },
+        }
+        let (Some((step_outs, step_kv)), Some((forced_outs, forced_kv))) = (step, forced) else {
+            crate::say!("skipping forced-chunked gate test: no CUDA device");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        for (s, (a, b)) in step_outs.iter().zip(&forced_outs).enumerate() {
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "forced-chunked decode step {s} logits[{i}]: step={x} forced={y}");
+            }
+        }
+        assert_eq!(step_kv, forced_kv, "forced-chunked: KV bytes diverge from step prefill");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2901,7 +3037,11 @@ mod tests {
         let had = std::env::var_os("STRATA_CANONICAL_BF16");
         // SAFETY: serialized by PREFILL_ENV_LOCK; restored below.
         unsafe { std::env::set_var("STRATA_CANONICAL_BF16", "1") };
+        let exact0 = crate::cuda::TEST_BF16_EXPERT_EXACT_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let plain0 = crate::cuda::TEST_BF16_EXPERT_PLAIN_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
         let bf16r = run(&bf16_path, None);
+        let exact_d = crate::cuda::TEST_BF16_EXPERT_EXACT_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed) - exact0;
+        let plain_d = crate::cuda::TEST_BF16_EXPERT_PLAIN_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed) - plain0;
         match had {
             Some(v) => unsafe { std::env::set_var("STRATA_CANONICAL_BF16", v) },
             None => unsafe { std::env::remove_var("STRATA_CANONICAL_BF16") },
@@ -2918,6 +3058,155 @@ mod tests {
             }
         }
         assert_eq!(kq, kb, "GPU KV bytes diverge: BF16-canonical vs KLSB");
+        // Dispatch invariant (Pass 58, reviewer P1.4): canonical BF16 experts are served only
+        // by the exact tree kernels — never by tensor-order/plain GEMV.
+        assert!(exact_d > 0, "canonical BF16 GPU run launched no exact BF16 expert kernels");
+        assert_eq!(plain_d, 0, "canonical BF16 GPU run launched {plain_d} plain (tensor-order) BF16 expert GEMV(s)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real-file end-to-end fidelity (Pass 58, reviewer P1.2): production BF16 GGUF under
+    /// `STRATA_CANONICAL_BF16=1` vs production Q4_0+sidecar, same GPU numerics except
+    /// provenance — logits at every position, greedy tokens, and KV bytes must be identical
+    /// over the manifest prose prompt + 64 generated tokens. RAM-gated (≥16 GiB free) and
+    /// single-attempt by design: both files are mmap-thrash-prone on this machine, so run it
+    /// alone in a calm window (`--ignored --test-threads=1`); it skips cleanly when RAM is low.
+    #[test]
+    #[ignore = "real Qwen4 files (RS_REAL_GGUF/RS_REAL_KLSB/RS_REAL_BF16), RAM-gated; run alone in a calm window"]
+    fn real_bf16_canonical_gpu_matches_klsb_logits() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        let bf16_path = std::env::var("RS_REAL_BF16").unwrap_or_else(|_| "../Qwen4-35B-A3B-BF16.gguf".to_owned());
+        for p in [&gguf_path, &klsb_path, &bf16_path] {
+            if !std::path::Path::new(p).exists() {
+                crate::say!("skipping real BF16-canonical end-to-end: missing {p}");
+                return;
+            }
+        }
+        let avail = crate::memory::available_ram().unwrap_or(0);
+        if avail < (16u64 << 30) {
+            crate::say!("skipping real BF16-canonical end-to-end: only {} MiB RAM available (need >= 16384 MiB; disk-thrash guard)", avail >> 20);
+            return;
+        }
+        let prompt_text = "The history of the Roman empire spans many centuries. Trade networks connected distant provinces, and Roman law influenced later European institutions in lasting ways. ";
+        let run = |path: &str, klsb: Option<&str>| -> Option<(Vec<Vec<f32>>, Vec<u32>, Vec<Vec<u8>>)> {
+            let mut gg = Gguf::open_plain(std::path::Path::new(path)).ok()?;
+            if let Some(k) = klsb { gg.attach_klsb(std::path::Path::new(k)).ok()?; }
+            let m = Model::load(&gg).ok()?;
+            let prompt = crate::tokenizer::Tokenizer::from_gguf(&gg).ok()?.encode(prompt_text).ok()?;
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            // ctx 512 (prompt + 64 steps), chunk 8, vram margin 384 for maximal expert residency.
+            let mut gm = GpuModel::load(&m, gpu, 512, 8, 384, 0).ok()?;
+            let mut outs = vec![gm.prefill(&prompt).ok()?];
+            let mut toks = Vec::new();
+            for _ in 0..64 {
+                let t = crate::ops::argmax(outs.last().unwrap()) as u32;
+                toks.push(t);
+                outs.push(gm.step(t).ok()?);
+            }
+            let n = prompt.len() + 64;
+            let kv: Vec<Vec<u8>> = gm.kv_bufs().iter().map(|(b, r)| gm.gpu.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>().ok()?;
+            Some((outs, toks, kv))
+        };
+        let q4r = run(&gguf_path, Some(&klsb_path));
+        let had = std::env::var_os("STRATA_CANONICAL_BF16");
+        // SAFETY: serialized by PREFILL_ENV_LOCK; restored below.
+        unsafe { std::env::set_var("STRATA_CANONICAL_BF16", "1") };
+        let exact0 = crate::cuda::TEST_BF16_EXPERT_EXACT_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let plain0 = crate::cuda::TEST_BF16_EXPERT_PLAIN_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let bf16r = run(&bf16_path, None);
+        let exact_d = crate::cuda::TEST_BF16_EXPERT_EXACT_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed) - exact0;
+        let plain_d = crate::cuda::TEST_BF16_EXPERT_PLAIN_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed) - plain0;
+        match had {
+            Some(v) => unsafe { std::env::set_var("STRATA_CANONICAL_BF16", v) },
+            None => unsafe { std::env::remove_var("STRATA_CANONICAL_BF16") },
+        }
+        let (Some((lq, tq, kq)), Some((lb, tb, kb))) = (q4r, bf16r) else {
+            panic!("real end-to-end run failed to complete (see log above)");
+        };
+        assert_eq!(tq, tb, "real-model greedy tokens diverge: BF16-canonical vs KLSB");
+        assert_eq!(lq.len(), lb.len());
+        for (s, (a, b)) in lq.iter().zip(&lb).enumerate() {
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "real pos {s} logits[{i}]: klsb={x} bf16={y}");
+            }
+        }
+        assert_eq!(kq, kb, "real-model KV bytes diverge: BF16-canonical vs KLSB");
+        assert!(exact_d > 0, "real canonical run launched no exact BF16 expert kernels");
+        assert_eq!(plain_d, 0, "real canonical run launched {plain_d} plain (tensor-order) BF16 expert GEMV(s)");
+        crate::say!("real BF16-canonical end-to-end: {} logit positions bitwise identical, exact_launches={exact_d}", lq.len());
+    }
+
+    /// Multi-slot parity (Pass 58, reviewer P3.9): two sequences decoded together in one
+    /// batched serve load (`prefill_slots` + `step_batch`) produce bit-identical logits and
+    /// tokens to the same sequences run alone. A batch-shape-dependent reduction order would
+    /// diverge here (the Pass 54 class of bug, one level up).
+    #[test]
+    fn multi_slot_batch_matches_sequential_logits() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_multislot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "multislot");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let pa: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 1, 2];
+        let pb: Vec<u32> = vec![6, 5, 4, 3, 2, 1, 6, 5, 4];
+        let run_seq = |prompt: &[u32]| -> Option<Vec<Vec<f32>>> {
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            let mut gm = GpuModel::load(&m, gpu, 64, 4, 0, 0).ok()?;
+            let mut outs = vec![gm.prefill(prompt).ok()?];
+            let mut t = crate::ops::argmax(&outs[0]) as u32;
+            for _ in 0..6 {
+                let l = gm.step(t).ok()?;
+                t = crate::ops::argmax(&l) as u32;
+                outs.push(l);
+            }
+            Some(outs)
+        };
+        let run_batch = |gm: &mut GpuModel| -> Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+            let jobs = [
+                (0usize, 0u64, &pa[..], 0usize, pa.len() - 1),
+                (1usize, 0u64, &pb[..], 0usize, pb.len() - 1),
+            ];
+            let pre = gm.prefill_slots(&jobs, &mut |_| Ok(())).ok()?;
+            let mut oa = vec![pre[0].0.clone()];
+            let mut ob = vec![pre[1].0.clone()];
+            let mut ta = crate::ops::argmax(&oa[0]) as u32;
+            let mut tb = crate::ops::argmax(&ob[0]) as u32;
+            for _ in 0..6 {
+                let dec = gm.step_batch(&[(0, ta, true), (1, tb, true)]).ok()?;
+                ta = dec[0].0;
+                tb = dec[1].0;
+                oa.push(dec[0].1.clone());
+                ob.push(dec[1].1.clone());
+            }
+            Some((oa, ob))
+        };
+        let seq_a = run_seq(&pa);
+        let seq_b = run_seq(&pb);
+        let batch = {
+            let gpu = crate::backend::open(Some("cuda"), 0);
+            match gpu {
+                Ok(gpu) => GpuModel::load_slots(&m, gpu, 64, 4, 0, 5).ok().and_then(|mut gm| run_batch(&mut gm)),
+                Err(_) => None,
+            }
+        };
+        let (Some(sa), Some(sb), Some((ba, bb))) = (seq_a, seq_b, batch) else {
+            crate::say!("skipping multi-slot parity test: no CUDA device");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        for (label, want, got) in [("slot0", &sa, &ba), ("slot1", &sb, &bb)] {
+            assert_eq!(want.len(), got.len(), "{label}: step count");
+            for (s, (a, b)) in want.iter().zip(got).enumerate() {
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} step {s} logits[{i}]: sequential={x} batched={y}");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
