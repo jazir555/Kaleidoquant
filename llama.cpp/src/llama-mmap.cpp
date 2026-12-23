@@ -6,7 +6,17 @@
 
 #include <cstring>
 #include <cstdlib>
+#include <cctype>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <condition_variable>
+#include <deque>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <cerrno>
 #include <algorithm>
 
@@ -15,6 +25,7 @@
         #include <unistd.h>
         #include <fcntl.h>
         #include <sys/stat.h>
+        #include <sys/uio.h>
         #if defined(_POSIX_MAPPED_FILES)
             #include <sys/mman.h>
         #endif
@@ -22,6 +33,10 @@
             #include <sys/resource.h>
         #endif
     #endif
+#endif
+
+#if defined(__linux__)
+    #include <sys/ioctl.h>
 #endif
 
 #if defined(_WIN32)
@@ -32,6 +47,7 @@
     #include <malloc.h>
     #include <windows.h>
     #include <io.h>
+    #include <psapi.h>
 #endif
 
 #if defined(__APPLE__)
@@ -61,7 +77,769 @@ static std::string llama_format_win_err(DWORD err) {
 }
 #endif
 
+// Host memory and file residency policy, ported from RustingStrata (memory.rs, weights.rs).
+// Windows is the primary target of this fork; POSIX branches are guarded to the platforms
+// that provide the APIs.
+
+static bool llama_env_flag(const char * name) {
+    const char * v = getenv(name);
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+static uint64_t llama_env_u64(const char * name, uint64_t def = 0) {
+    const char * v = getenv(name);
+    if (!v || !*v) {
+        return def;
+    }
+    return strtoull(v, nullptr, 10);
+}
+
+#if defined(__linux__)
+static uint64_t llama_meminfo_kb(const char * key) {
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (!f) {
+        return 0;
+    }
+    char line[256];
+    uint64_t res = 0;
+    const size_t key_len = strlen(key);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, key_len) == 0) {
+            res = strtoull(line + key_len, nullptr, 10) << 10;
+            break;
+        }
+    }
+    fclose(f);
+    return res;
+}
+#endif
+
+uint64_t llama_host_ram_total() {
+    static const uint64_t total = []() -> uint64_t {
+#if defined(_WIN32)
+        MEMORYSTATUSEX st{};
+        st.dwLength = sizeof(st);
+        return GlobalMemoryStatusEx(&st) ? (uint64_t) st.ullTotalPhys : 0;
+#elif defined(__linux__)
+        return llama_meminfo_kb("MemTotal:");
+#else
+        const long pages = sysconf(_SC_PHYS_PAGES);
+        const long page  = sysconf(_SC_PAGESIZE);
+        return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
+#endif
+    }();
+    return total;
+}
+
+uint64_t llama_host_ram_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? (uint64_t) st.ullAvailPhys : 0;
+#elif defined(__linux__)
+    return llama_meminfo_kb("MemAvailable:");
+#else
+    return 0;
+#endif
+}
+
+static std::atomic<uint64_t> llama_mapped{0};
+
+void llama_mapped_bytes_add(size_t n) {
+    llama_mapped.fetch_add((uint64_t) n, std::memory_order_relaxed);
+}
+
+void llama_mapped_bytes_sub(size_t n) {
+    llama_mapped.fetch_sub((uint64_t) n, std::memory_order_relaxed);
+}
+
+uint64_t llama_mapped_bytes() {
+    return llama_mapped.load(std::memory_order_relaxed);
+}
+
+// whether the mapped model files fit in RAM with 4 GiB to spare (STRATA_PRELOAD overrides)
+bool llama_mapped_fits_ram() {
+    const char * preload = getenv("STRATA_PRELOAD");
+    if (preload) {
+        return strcmp(preload, "0") != 0;
+    }
+    const uint64_t total = llama_host_ram_total();
+    if (total == 0) {
+        return false;
+    }
+    const uint64_t avail = llama_host_ram_available();
+    const uint64_t budget = avail > 0 ? std::min(avail, total) : total;
+    return llama_mapped_bytes() + (4ull << 30) <= budget;
+}
+
+bool llama_bounded_mode(uint64_t mapped_bytes) {
+    const uint64_t avail = llama_host_ram_available();
+    if (avail == 0) {
+        return false;
+    }
+    const uint64_t x2 = avail > std::numeric_limits<uint64_t>::max() / 2 ? std::numeric_limits<uint64_t>::max() : avail * 2;
+    return mapped_bytes > x2;
+}
+
+size_t llama_bounded_thread_cap(uint64_t mapped_bytes) {
+    const uint64_t avail = llama_host_ram_available();
+    if (avail == 0) {
+        return std::numeric_limits<size_t>::max();
+    }
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    const uint64_t x2 = avail > max / 2 ? max : avail * 2;
+    const uint64_t x4 = avail > max / 4 ? max : avail * 4;
+    if (mapped_bytes > x4) {
+        return 4;
+    }
+    if (mapped_bytes > x2) {
+        return 6;
+    }
+    return std::numeric_limits<size_t>::max();
+}
+
+// cap the process working set (soft cap: the OS trims the process to fit instead
+// of letting mapped-file faults saturate system RAM)
+static bool llama_apply_working_set_cap(uint64_t max_bytes) {
+#if defined(_WIN32)
+    HANDLE proc = GetCurrentProcess();
+    SIZE_T cur_min = 0;
+    SIZE_T cur_max = 0;
+    if (!GetProcessWorkingSetSize(proc, &cur_min, &cur_max)) {
+        cur_min = 0;
+    }
+    const SIZE_T want = (SIZE_T) std::min<uint64_t>(max_bytes, (uint64_t) std::numeric_limits<SIZE_T>::max());
+    if (cur_max != 0 && cur_max <= want) {
+        return false;
+    }
+    return SetProcessWorkingSetSizeEx(proc, cur_min, want, 0) != 0;
+#else
+    GGML_UNUSED(max_bytes);
+    return false;
+#endif
+}
+
+bool llama_apply_working_set_cap_from_env(uint64_t floor_bytes) {
+    const uint64_t mb = llama_env_u64("STRATA_WS_CAP_MB");
+    if (mb == 0) {
+        return false;
+    }
+    const uint64_t want0 = mb > (std::numeric_limits<uint64_t>::max() >> 20) ? std::numeric_limits<uint64_t>::max() : mb << 20;
+    const uint64_t want  = std::max(want0, floor_bytes);
+    if (want != want0) {
+        LLAMA_LOG_WARN("working-set cap: STRATA_WS_CAP_MB=%" PRIu64 " MiB is below resident arena RAM (%" PRIu64 " MiB); raising the cap to the arena floor\n",
+                mb, floor_bytes >> 20);
+    }
+    return llama_apply_working_set_cap(want);
+}
+
+void llama_trim_working_set() {
+#if defined(_WIN32)
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
+#endif
+}
+
+#if defined(_WIN32)
+// psapi is not linked by this build: resolve K32GetProcessMemoryInfo at runtime
+using llama_get_proc_memory_info_t = BOOL (WINAPI *)(HANDLE, PROCESS_MEMORY_COUNTERS *, DWORD);
+static llama_get_proc_memory_info_t llama_get_proc_memory_info() {
+    static const auto fn = (llama_get_proc_memory_info_t) (void *) GetProcAddress(
+            LoadLibraryW(L"psapi.dll"), "K32GetProcessMemoryInfo");
+    return fn;
+}
+#endif
+
+// 4 s working-set governor: the single owner of the WS quota in bounded mode.
+// Target = live private (arena) bytes + extra + 6 GiB file-page room; an env cap
+// only tightens it, never below arena + 2 GiB. Thread lives until process exit.
+bool llama_spawn_ws_governor(uint64_t extra_bytes) {
+    static std::atomic<bool> spawned{false};
+    if (spawned.exchange(true)) {
+        return false;
+    }
+#if defined(_WIN32)
+    std::thread([extra_bytes]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        bool logged_fail = false;
+        const auto get_mem_info = llama_get_proc_memory_info();
+        for (;;) {
+            HANDLE proc = GetCurrentProcess();
+            PROCESS_MEMORY_COUNTERS_EX c{};
+            c.cb = sizeof(c);
+            if (get_mem_info && get_mem_info(proc, (PROCESS_MEMORY_COUNTERS *) &c, c.cb)) {
+                const uint64_t arena  = (uint64_t) c.PrivateUsage;
+                uint64_t target = arena + extra_bytes + (6ull << 30);
+                const uint64_t mb = llama_env_u64("STRATA_WS_CAP_MB");
+                if (mb > 0) {
+                    const uint64_t env_target = mb > (std::numeric_limits<uint64_t>::max() >> 20) ? std::numeric_limits<uint64_t>::max() : mb << 20;
+                    target = std::min(target, std::max(env_target, arena + (2ull << 30)));
+                }
+                const SIZE_T want = (SIZE_T) std::min<uint64_t>(target, (uint64_t) std::numeric_limits<SIZE_T>::max());
+                if ((uint64_t) c.WorkingSetSize > target + target / 4) {
+                    SIZE_T cur_min = 0;
+                    SIZE_T cur_max = 0;
+                    if (!GetProcessWorkingSetSize(proc, &cur_min, &cur_max)) {
+                        cur_min = 0;
+                    }
+                    if (cur_min == (SIZE_T) -1 || cur_min > want) {
+                        cur_min = 0;
+                    }
+                    if (!SetProcessWorkingSetSizeEx(proc, cur_min, want, 0) && !logged_fail) {
+                        logged_fail = true;
+                        LLAMA_LOG_WARN("working-set governor: SetProcessWorkingSetSizeEx to %zu MiB refused (err %lu)\n",
+                                (size_t) (want >> 20), (unsigned long) GetLastError());
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(4));
+        }
+    }).detach();
+    return true;
+#else
+    GGML_UNUSED(extra_bytes);
+    return false;
+#endif
+}
+
+// file system probing: network-fs detection and the btrfs compression advisory
+
+struct llama_fs_probe {
+    std::string fs; // file system type name, empty when unknown
+    int btrfs_compressed = -1; // 1 yes, 0 no, -1 unknown or not btrfs
+};
+
+#if !defined(_WIN32)
+static const std::string & llama_mountinfo() {
+    static const std::string mounts = []() {
+        std::string res;
+        FILE * f = fopen("/proc/self/mountinfo", "r");
+        if (!f) {
+            return res;
+        }
+        char chunk[4096];
+        size_t n;
+        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+            res.append(chunk, n);
+        }
+        fclose(f);
+        return res;
+    }();
+    return mounts;
+}
+
+static std::string llama_mount_line(const std::string & p, const std::string & mounts) {
+    std::string best;
+    size_t best_len = 0;
+    size_t pos = 0;
+    while (pos < mounts.size()) {
+        size_t eol = mounts.find('\n', pos);
+        const std::string line = mounts.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        pos = eol == std::string::npos ? mounts.size() : eol + 1;
+        const size_t sep = line.find(" - ");
+        if (sep == std::string::npos) {
+            continue;
+        }
+        const std::string pre = line.substr(0, sep);
+        std::string mount;
+        int field = 0;
+        size_t f = 0;
+        while (f < pre.size()) {
+            const size_t sp = pre.find(' ', f);
+            if (field++ == 4) {
+                mount = pre.substr(f, sp == std::string::npos ? std::string::npos : sp - f);
+                break;
+            }
+            f = sp == std::string::npos ? pre.size() : sp + 1;
+        }
+        if (!mount.empty() && p.compare(0, mount.size(), mount) == 0 && mount.size() > best_len) {
+            best_len = mount.size();
+            best = line;
+        }
+    }
+    return best;
+}
+
+static std::string llama_fs_type_in(const std::string & p, const std::string & mounts) {
+    const std::string line = llama_mount_line(p, mounts);
+    const size_t sep = line.find(" - ");
+    if (sep == std::string::npos) {
+        return {};
+    }
+    const std::string after = line.substr(sep + 3);
+    const size_t sp = after.find(' ');
+    return after.substr(0, sp);
+}
+
+static std::string llama_canonical_path(const char * path) {
+    char * rp = realpath(path, nullptr);
+    if (!rp) {
+        return path;
+    }
+    std::string res(rp);
+    free(rp);
+    return res;
+}
+
+static bool llama_btrfs_compressed_in(const std::string & p, const std::string & mounts) {
+    const std::string line = llama_mount_line(p, mounts);
+    const size_t sep = line.find(" - ");
+    if (sep == std::string::npos) {
+        return false;
+    }
+    const std::string after = line.substr(sep + 3);
+    const size_t sp = after.find(' ');
+    if (sp == std::string::npos || after.substr(0, sp) != "btrfs") {
+        return false;
+    }
+    // fields after the fs type: source, then the super-block options
+    const std::string rest = after.substr(sp + 1);
+    const size_t sp2 = rest.find(' ');
+    if (sp2 == std::string::npos) {
+        return false;
+    }
+    const std::string opts = rest.substr(sp2 + 1);
+    size_t f = 0;
+    while (f <= opts.size()) {
+        const size_t comma = opts.find(',', f);
+        const std::string opt = opts.substr(f, comma == std::string::npos ? std::string::npos : comma - f);
+        if (opt.rfind("compress", 0) == 0) {
+            return true;
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        f = comma + 1;
+    }
+    return false;
+}
+
+#if defined(__linux__)
+static bool llama_file_uncompressed(const char * path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const unsigned long FS_IOC_GETFLAGS = 0x80086601;
+    const uint32_t FS_NOCOMP_FL  = 0x400;
+    const uint32_t FS_NOCOW_FL   = 0x800000;
+    uint64_t flags = 0; // the kernel writes an int; a long-sized buffer is safe either way
+    const bool ok = ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0 && ((uint32_t) flags & (FS_NOCOMP_FL | FS_NOCOW_FL)) != 0;
+    close(fd);
+    return ok;
+}
+#endif
+#endif
+
+static llama_fs_probe llama_probe_fs(const char * path) {
+    llama_fs_probe probe;
+#if defined(_WIN32)
+    char full[4096];
+    const DWORD n = GetFullPathNameA(path, sizeof(full), full, nullptr);
+    if (n == 0 || n >= sizeof(full)) {
+        return probe;
+    }
+    std::string root(full, n);
+    if (root.size() >= 2 && root[0] == '\\' && root[1] == '\\') {
+        // UNC: \\server\share\... -> \\server\share
+        const size_t p1 = root.find('\\', 2);
+        const size_t p2 = p1 == std::string::npos ? std::string::npos : root.find('\\', p1 + 1);
+        root = root.substr(0, p2 == std::string::npos ? root.size() : p2);
+        if (root.back() != '\\') {
+            root += '\\';
+        }
+    } else if (root.size() >= 3 && root[1] == ':') {
+        root = root.substr(0, 3);
+    }
+    if (GetDriveTypeA(root.c_str()) == DRIVE_REMOTE) {
+        probe.fs = "remote";
+        return probe;
+    }
+    char fs_name[64] = {0};
+    if (GetVolumeInformationA(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fs_name, sizeof(fs_name))) {
+        probe.fs = fs_name;
+        for (auto & c : probe.fs) {
+            c = (char) tolower((unsigned char) c);
+        }
+        // WinBtrfs volumes report "btrfs", but Windows exposes no compression attribute
+        // for them, so the advisory stays silent here (btrfs_compressed == -1).
+    }
+#else
+    const std::string p = llama_canonical_path(path);
+    const std::string & mounts = llama_mountinfo();
+    if (mounts.empty()) {
+        return probe;
+    }
+    probe.fs = llama_fs_type_in(p, mounts);
+    if (probe.fs == "btrfs") {
+        probe.btrfs_compressed = llama_btrfs_compressed_in(p, mounts) ? 1 : 0;
+    }
+#endif
+    return probe;
+}
+
+bool llama_path_is_network_fs(const char * path) {
+    if (getenv("STRATA_PRELOAD")) {
+        return false;
+    }
+    const llama_fs_probe probe = llama_probe_fs(path);
+    if (probe.fs.empty()) {
+        return false;
+    }
+    if (probe.fs == "remote") {
+        return true;
+    }
+    static const char * const net[] = { "cifs", "smb3", "smbfs", "nfs", "nfs4", "9p", "ceph", "glusterfs" };
+    for (const char * t : net) {
+        if (probe.fs == t) {
+            return true;
+        }
+    }
+    return probe.fs.rfind("fuse.", 0) == 0;
+}
+
+void llama_warn_compressed_fs(const char * path, uint64_t mapped_bytes) {
+    static std::atomic<bool> warned{false};
+    if (warned.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const char * preload = getenv("STRATA_PRELOAD");
+    if (preload && strcmp(preload, "0") != 0) {
+        return;
+    }
+    const uint64_t total = llama_host_ram_total();
+    const uint64_t avail = llama_host_ram_available();
+    const uint64_t budget = avail > 0 && total > 0 ? std::min(avail, total) : total;
+    if (budget != 0 && mapped_bytes + (4ull << 30) <= budget) {
+        return; // fits in RAM: the page cache keeps it, compression does not re-read
+    }
+    const llama_fs_probe probe = llama_probe_fs(path);
+    if (probe.btrfs_compressed != 1) {
+        return;
+    }
+#if defined(__linux__)
+    if (llama_file_uncompressed(path)) {
+        return;
+    }
+#endif
+    warned.store(true, std::memory_order_relaxed);
+    LLAMA_LOG_WARN("note: %s is on a btrfs mount with compression and does not fit in RAM, so reading it from the drive is slow. "
+            "Copy it into a folder with `chattr +m` or `chattr +C`, or onto another file system.\n", path);
+}
+
+// table read mode policy: pread / O_DIRECT / mmap by RAM fit and file system
+
+llama_table_read_config llama_table_read_config_from_env() {
+    llama_table_read_config config;
+    if (const char * v = getenv("STRATA_DIRECT_ROWS")) {
+        config.direct_rows = strcmp(v, "0") != 0 ? 1 : 0;
+    }
+    config.preload_ple = llama_env_flag("STRATA_PRELOAD_PLE");
+    return config;
+}
+
+llama_table_read_policy llama_table_read_policy_resolve(
+        llama_table_read_mode requested, const llama_table_read_config & config,
+        bool fits_ram, bool is_zfs, bool direct_supported) {
+    llama_table_read_policy policy;
+    policy.requested = requested;
+    switch (requested) {
+        case LLAMA_TABLE_READ_AUTO:
+            if (config.direct_rows == 1 && direct_supported) {
+                policy.mode = LLAMA_TABLE_READ_DIRECT;
+            } else if (config.direct_rows >= 0) {
+                policy.mode = LLAMA_TABLE_READ_PREAD;
+            } else if (direct_supported && !fits_ram && is_zfs) {
+                policy.mode = LLAMA_TABLE_READ_DIRECT;
+            } else {
+                policy.mode = LLAMA_TABLE_READ_PREAD;
+            }
+            break;
+        case LLAMA_TABLE_READ_DIRECT:
+            policy.mode = direct_supported ? LLAMA_TABLE_READ_DIRECT : LLAMA_TABLE_READ_PREAD;
+            break;
+        case LLAMA_TABLE_READ_PREAD:
+            policy.mode = LLAMA_TABLE_READ_PREAD;
+            break;
+        case LLAMA_TABLE_READ_MMAP:
+            policy.mode = LLAMA_TABLE_READ_MMAP;
+            break;
+    }
+    policy.direct_rows       = config.direct_rows;
+    policy.page_cache_prewarm = policy.mode != LLAMA_TABLE_READ_DIRECT;
+    policy.preload_ple        = config.preload_ple && policy.page_cache_prewarm;
+    return policy;
+}
+
+llama_table_read_policy llama_table_read_policy_for(const char * path, llama_table_read_mode requested) {
+    const llama_table_read_config config = llama_table_read_config_from_env();
+    bool fits = false;
+    bool zfs  = false;
+    if (requested == LLAMA_TABLE_READ_AUTO && config.direct_rows < 0) {
+        fits = llama_mapped_fits_ram();
+        zfs  = !fits && llama_probe_fs(path).fs == "zfs";
+    }
+#if defined(__linux__)
+    const bool direct_supported = true;
+#else
+    // O_DIRECT table reads are only plumbed on Linux in this fork (RS: cfg!(linux))
+    const bool direct_supported = false;
+#endif
+    return llama_table_read_policy_resolve(requested, config, fits, zfs, direct_supported);
+}
+
+// reads mapped bytes into the page cache without waiting; defined with the mapping code below
+static void llama_will_need(const void * addr, size_t size);
+static void llama_prefetch_now(llama_memory_ranges mr);
+
+#if defined(_POSIX_MAPPED_FILES)
+// madvise over the page-aligned part of [base, base + len)
+static void llama_madvise_pages(const void * base, size_t len, int advice) {
+    static const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    if (page == 0 || len == 0) {
+        return;
+    }
+    const uintptr_t p = (uintptr_t) base;
+    const uintptr_t a = (p + page - 1) & ~(uintptr_t)(page - 1);
+    const uintptr_t e = (p + len) & ~(uintptr_t)(page - 1);
+    if (e > a) {
+        madvise((void *) a, e - a, advice);
+    }
+}
+#endif
+
+static void llama_will_need(const void * addr, size_t size) {
+#if defined(_WIN32) && _WIN32_WINNT >= 0x0601
+    // Windows has no madvise: PrefetchVirtualMemory queues the reads of the whole range at once
+    using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *)
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
+    if (!pPrefetchVirtualMemory || !addr || size == 0) {
+        return;
+    }
+    static const SIZE_T page = [] {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        return (SIZE_T) si.dwPageSize;
+    }();
+    if (page == 0) {
+        return;
+    }
+    const uintptr_t p = (uintptr_t) addr;
+    const uintptr_t a = p & ~(uintptr_t)(page - 1);
+    const uintptr_t e = (p + size + page - 1) & ~(uintptr_t)(page - 1);
+    WIN32_MEMORY_RANGE_ENTRY entry;
+    entry.VirtualAddress = (PVOID) a;
+    entry.NumberOfBytes  = (SIZE_T) (e - a);
+    pPrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
+#elif defined(_POSIX_MAPPED_FILES)
+    // one madvise call reads at most one readahead window: step 128 KiB so a long range is not skipped
+    char * a = (char *) ((uintptr_t) addr & ~(uintptr_t) 4095);
+    char * const end = (char *) ((uintptr_t) addr + size);
+    while (a < end) {
+        const size_t l = std::min<size_t>((size_t) (end - a), 128 << 10);
+        if (madvise(a, l, MADV_WILLNEED) != 0) {
+            break;
+        }
+        a += l;
+    }
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+#endif
+}
+
+static void llama_prefetch_now(llama_memory_ranges mr) {
+    llama_prefetch(std::move(mr));
+}
+
+// bounded, low-priority prefetch queue: hints are dropped on overflow, never queued
+// unboundedly, so a backlog cannot compete with demand faults for the drive
+namespace {
+
+struct llama_prefetch_queue {
+    static constexpr size_t max_batches = 64;
+
+    std::mutex mutex;
+    std::condition_variable cond;
+    std::deque<llama_memory_ranges> batches;
+    bool stop = false;
+    std::thread worker;
+
+    llama_prefetch_queue() {
+        worker = std::thread([this]() {
+#if defined(_WIN32)
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__) || defined(__APPLE__)
+            nice(5); // read-ahead must never steal a core from the driving thread
+#endif
+            for (;;) {
+                llama_memory_ranges batch;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cond.wait(lock, [this]() { return stop || !batches.empty(); });
+                    if (batches.empty()) {
+                        if (stop) {
+                            return;
+                        }
+                        continue;
+                    }
+                    batch = std::move(batches.front());
+                    batches.pop_front();
+                }
+                llama_prefetch_now(std::move(batch));
+            }
+        });
+    }
+
+    ~llama_prefetch_queue() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cond.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void send(llama_memory_ranges batch) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (batches.size() >= max_batches) {
+                return; // hint only: a dropped batch degrades to plain demand faults
+            }
+            batches.push_back(std::move(batch));
+        }
+        cond.notify_one();
+    }
+};
+
+llama_prefetch_queue & llama_prefetch_queue_instance() {
+    static llama_prefetch_queue queue;
+    return queue;
+}
+
+} // namespace
+
+// background page-cache preload: 4 threads over 2 MiB pieces, cancellable
+
+namespace {
+
+struct llama_preload_piece {
+    const void * addr;
+    size_t size;
+};
+
+struct llama_preload_state {
+    std::mutex mutex;
+    std::vector<std::pair<const void *, size_t>> ranges; // addr, size
+    std::atomic<bool> started{false};
+    std::atomic<bool> cancel{false};
+    std::atomic<int>  active{0};
+    std::atomic<size_t> cursor{0};
+};
+
+llama_preload_state & llama_preload() {
+    static llama_preload_state state;
+    return state;
+}
+
+} // namespace
+
+void llama_preload_register_range(const void * addr, size_t size, size_t first, size_t last) {
+    if (addr == nullptr || size == 0 || last <= first) {
+        return;
+    }
+    first = std::min(first, size);
+    last  = std::min(last, size);
+    if (last <= first) {
+        return;
+    }
+    llama_preload_state & st = llama_preload();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.ranges.empty() && st.active.load() == 0) {
+        // a new load cycle: re-arm a previous cycle so its state cannot block this one
+        st.started.store(false);
+        st.cancel.store(false);
+        st.cursor.store(0);
+    }
+    st.ranges.emplace_back((const char *) addr + first, last - first);
+}
+
+void llama_preload_start() {
+    llama_preload_state & st = llama_preload();
+    bool expected = false;
+    if (!st.started.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    if (!llama_mapped_fits_ram()) {
+        return;
+    }
+
+    std::vector<llama_preload_piece> pieces;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        for (const auto & range : st.ranges) {
+            const size_t piece = 2ull << 20;
+            for (size_t off = 0; off < range.second; off += piece) {
+                pieces.push_back({ (const char *) range.first + off, std::min(piece, range.second - off) });
+            }
+        }
+    }
+    if (pieces.empty()) {
+        return;
+    }
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t avail = hw > 0 ? hw : 1;
+    size_t k = std::min<size_t>(4, avail);
+    const uint64_t env_k = llama_env_u64("STRATA_PRELOAD_THREADS");
+    if (env_k > 0) {
+        k = (size_t) std::min<uint64_t>(env_k, avail);
+    }
+
+    auto shared = std::make_shared<std::vector<llama_preload_piece>>(std::move(pieces));
+    for (size_t i = 0; i < k; ++i) {
+        st.active.fetch_add(1);
+        try {
+            std::thread([&st, shared]() {
+#if defined(_WIN32)
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__) || defined(__APPLE__)
+                nice(5);
+#endif
+                for (;;) {
+                    if (st.cancel.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    const size_t idx = st.cursor.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= shared->size()) {
+                        break;
+                    }
+                    const llama_preload_piece & p = (*shared)[idx];
+                    llama_will_need(p.addr, p.size);
+                }
+                st.active.fetch_sub(1);
+            }).detach();
+        } catch (...) {
+            st.active.fetch_sub(1);
+        }
+    }
+}
+
+void llama_preload_cancel() {
+    llama_preload_state & st = llama_preload();
+    st.cancel.store(true);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.ranges.clear();
+}
+
+bool llama_preload_in_progress() {
+    return llama_preload().active.load() > 0;
+}
+
 // llama_file
+
 
 struct llama_file::impl {
 #if defined(_WIN32)
@@ -905,13 +1683,92 @@ struct llama_mmap::impl {
 };
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
-        const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
-llama_mmap::~llama_mmap() = default;
+        const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {
+    // RAM-policy accounting: every llama_mmap is a mapped model (or sidecar) file
+    llama_mapped_bytes_add(pimpl->size);
+}
+llama_mmap::~llama_mmap() {
+    if (pimpl) {
+        llama_mapped_bytes_sub(pimpl->size);
+    }
+}
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+void llama_mmap::prefetch(size_t first, size_t last) {
+    if (last <= first || !addr()) {
+        return;
+    }
+    llama_prefetch_queue_instance().send({ { (const char *) addr() + first, last - first } });
+}
+
+// page lifecycle of ranges whose bytes now live on the GPU: the host copy must not
+// outlive the experts that decode still reads from the file (RS weights.rs cold/drop_cached)
+void llama_mmap::cold(size_t first, size_t last) {
+    if (last <= first || !addr() || llama_mapped_fits_ram()) {
+        return;
+    }
+#if defined(_POSIX_MAPPED_FILES)
+#if defined(__linux__)
+    const int advice = getenv("STRATA_COLD_KEEP") ? MADV_COLD : MADV_DONTNEED;
+#else
+    const int advice = MADV_DONTNEED;
+#endif
+    llama_madvise_pages((const char *) addr() + first, last - first, advice);
+#elif defined(_WIN32)
+    // no per-range madvise on Windows: evict the process working set (file pages stay
+    // in the system standby list, so re-faults are cheap) - closest available equivalent
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+    EmptyWorkingSet(GetCurrentProcess());
+#else
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+#endif
+}
+
+void llama_mmap::drop_cached(size_t first, size_t last) {
+    if (last <= first || !addr()) {
+        return;
+    }
+    if (llama_mapped_fits_ram() || getenv("STRATA_NO_PAGEOUT")) {
+        cold(first, last);
+        return;
+    }
+#if defined(_POSIX_MAPPED_FILES)
+#if defined(__linux__)
+    llama_madvise_pages((const char *) addr() + first, last - first, MADV_PAGEOUT);
+#else
+    llama_madvise_pages((const char *) addr() + first, last - first, MADV_DONTNEED);
+#endif
+#elif defined(_WIN32)
+    // DiscardVirtualMemory decommits the range's pages where the OS allows it; the
+    // working-set trim then evicts what remains of the file-backed view.
+    using discard_virtual_memory_t = BOOL (WINAPI *)(PVOID, SIZE_T);
+    static const auto pDiscardVirtualMemory = (discard_virtual_memory_t) (void *)
+            GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "DiscardVirtualMemory");
+    static const SIZE_T page = [] {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        return (SIZE_T) si.dwPageSize;
+    }();
+    if (pDiscardVirtualMemory && page > 0) {
+        const uintptr_t p = (uintptr_t) (const char *) addr() + first;
+        const uintptr_t a = (p + page - 1) & ~(uintptr_t)(page - 1);
+        const uintptr_t e = ((uintptr_t) (const char *) addr() + last) & ~(uintptr_t)(page - 1);
+        if (e > a) {
+            pDiscardVirtualMemory((PVOID) a, (SIZE_T) (e - a));
+        }
+    }
+    EmptyWorkingSet(GetCurrentProcess());
+#else
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+#endif
+}
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

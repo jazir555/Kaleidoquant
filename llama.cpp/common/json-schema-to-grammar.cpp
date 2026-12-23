@@ -4,6 +4,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <regex>
@@ -14,6 +15,23 @@
 #include <vector>
 
 using json = common_json;
+
+// Resource budgets for a request schema's grammar (RustingStrata grammar.rs:186-220):
+// the nesting of the schema and the bytes of GBNF written out, so a schema that repeats
+// a large const through many $refs or chains $refs deep is refused before it takes
+// memory or stack. Raise them with LLAMA_SCHEMA_MAX_DEPTH / LLAMA_SCHEMA_MAX_BYTES.
+static constexpr size_t GRAMMAR_SCHEMA_MAX_DEPTH = 64;
+static constexpr size_t GRAMMAR_SCHEMA_MAX_BYTES = 64 << 10;
+
+static size_t grammar_schema_limit(const char * name, size_t def) {
+    const char * env = getenv(name);
+    if (env == nullptr || *env == '\0') {
+        return def;
+    }
+    char * end = nullptr;
+    const unsigned long long v = strtoull(env, &end, 10);
+    return end != env && v > 0 ? (size_t) v : def;
+}
 
 static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
     if (min_items > max_items) {
@@ -364,12 +382,14 @@ private:
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
     int _depth = 0;
+    size_t _size = 0; // bytes of GBNF written out so far
 
     struct depth_guard {
         int & depth;
         depth_guard(int & depth) : depth(depth) {
-            if (++depth > COMMON_RECURSIVE_LIMIT) {
-                throw std::invalid_argument("JSON schema is nested more than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " levels deep");
+            const size_t max_depth = grammar_schema_limit("LLAMA_SCHEMA_MAX_DEPTH", GRAMMAR_SCHEMA_MAX_DEPTH);
+            if (++depth > (int) max_depth) {
+                throw std::invalid_argument("JSON schema is nested more than " + std::to_string(max_depth) + " levels deep");
             }
         }
         ~depth_guard() { depth--; }
@@ -383,6 +403,9 @@ private:
     std::string _add_rule(const std::string & name, const std::string & rule) {
         std::string esc_name = gbnf_format_rule_name(name);
         if (_rules.find(esc_name) == _rules.end() || _rules[esc_name] == rule) {
+            if (_rules.find(esc_name) == _rules.end()) {
+                grow(esc_name.size() + rule.size());
+            }
             _rules[esc_name] = rule;
             return esc_name;
         }
@@ -391,8 +414,20 @@ private:
             i++;
         }
         std::string key = esc_name + std::to_string(i);
+        if (_rules.find(key) == _rules.end()) {
+            grow(key.size() + rule.size());
+        }
         _rules[key] = rule;
         return key;
+    }
+
+    // Counts n more bytes of GBNF; the schema's grammar is bounded as in RustingStrata grammar.rs.
+    void grow(size_t n) {
+        _size += n;
+        const size_t max_bytes = grammar_schema_limit("LLAMA_SCHEMA_MAX_BYTES", GRAMMAR_SCHEMA_MAX_BYTES);
+        if (_size > max_bytes) {
+            throw std::invalid_argument("JSON schema's grammar is longer than " + std::to_string(max_bytes) + " characters");
+        }
     }
 
     std::string _generate_union_rule(const std::string & name, const std::vector<common_chat_schema_ptr> & alt_schemas) {
@@ -416,15 +451,18 @@ private:
 
     std::string _visit_pattern(const std::string & pattern, const std::string & name) {
         auto rules_snapshot = _rules;
+        auto size_snapshot  = _size;
         try {
             return _pattern_to_rule(pattern, name);
         } catch (const unsupported_pattern & err) {
             // revert rules
             _rules = std::move(rules_snapshot);
+            _size  = size_snapshot;
             _warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
             return _add_rule(name, _add_primitive("string", PRIMITIVE_RULES.at("string")));
         } catch (const invalid_pattern & err) {
             _rules = std::move(rules_snapshot);
+            _size  = size_snapshot;
             _errors.push_back("Invalid pattern " + pattern + ": " + err.what());
             return "";
         }
@@ -865,8 +903,9 @@ public:
         std::map<std::string, size_t> enum_values;
         std::vector<const common_chat_schema *> leaves;
         std::function<void(const common_chat_schema &, bool, int)> add_component = [&](const common_chat_schema & comp, bool is_required, int depth) {
-            if (depth >= COMMON_RECURSIVE_LIMIT) {
-                throw std::invalid_argument("JSON schema is nested more than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " levels deep");
+            const size_t max_depth = grammar_schema_limit("LLAMA_SCHEMA_MAX_DEPTH", GRAMMAR_SCHEMA_MAX_DEPTH);
+            if (depth >= (int) max_depth) {
+                throw std::invalid_argument("JSON schema is nested more than " + std::to_string(max_depth) + " levels deep");
             }
             if (comp.kind() == common_chat_schema::KIND_REF) {
                 if (const auto * target = as<common_chat_schema_ref>(comp).target) {

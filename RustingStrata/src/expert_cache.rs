@@ -1118,8 +1118,9 @@ impl ExpertCache {
         // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
         let hot = order.len() * 2 / 3;
         self.dma.mark(gpu)?;
-        // Bounded-mode pacing (Pass 63): token bucket at 512 MiB/s of placed slots
-        // so the fill streams instead of faulting 5.5 GB at memcpy speed in ~3 s.
+        // Bounded-mode pacing (Pass 63; rate raised Pass 64): token bucket at
+        // 1 GiB/s of placed slots so the fill streams instead of faulting 5.5 GB
+        // at memcpy speed in ~3 s (ring staging bounds in-flight bytes regardless).
         let pace_t0 = std::time::Instant::now();
         let mut pace_bytes: u64 = 0;
         for (k, i) in order.into_iter().enumerate() {
@@ -1129,7 +1130,7 @@ impl ExpertCache {
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
             if bounded {
                 pace_bytes += self.pools[p].slot_bytes as u64;
-                let want = std::time::Duration::from_secs_f64(pace_bytes as f64 / (512.0 * 1024.0 * 1024.0));
+                let want = std::time::Duration::from_secs_f64(pace_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
                 let elapsed = pace_t0.elapsed();
                 if want > elapsed {
                     std::thread::sleep(want - elapsed);

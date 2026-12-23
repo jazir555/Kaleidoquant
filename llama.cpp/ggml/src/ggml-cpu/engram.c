@@ -773,6 +773,10 @@ static int klsb_seg_acquire(int tidx, EngramTensor * t, int64_t row_elem, ggml_k
         v->elem0_base = (int64_t) expert * slab;
         v->idx_width = 8; v->version = t->klsb_version; v->flags = t->klsb_flags;
         v->rec_bytes = tls_held->rec_len;
+        // Segment views are addressed block-relatively: the idx stream holds
+        // only blk_cnt entries, so nelems must be the segment extent or the
+        // span resolver would read idx[blk_cnt] past the copy.
+        v->nelems = slab;
         v->seg = tls_held;
         return 1;
     }
@@ -790,6 +794,7 @@ static int klsb_seg_acquire(int tidx, EngramTensor * t, int64_t row_elem, ggml_k
                 v->elem0_base = (int64_t) expert * slab;
                 v->idx_width = 8; v->version = t->klsb_version; v->flags = t->klsb_flags;
                 v->rec_bytes = s->rec_len;
+                v->nelems = slab; // segment extent: idx holds only blk_cnt entries
                 v->seg = s;
                 return 1;
             }
@@ -864,6 +869,7 @@ static int klsb_seg_acquire(int tidx, EngramTensor * t, int64_t row_elem, ggml_k
         v->elem0_base = (int64_t) expert * slab;
         v->idx_width = 8; v->version = t->klsb_version; v->flags = t->klsb_flags;
         v->rec_bytes = rec_len;
+        v->nelems = slab; // segment extent: idx holds only blk_cnt entries
         v->seg = s;
         return 1;
     }

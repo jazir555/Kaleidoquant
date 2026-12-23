@@ -51,6 +51,57 @@ pub(crate) struct PackedTier {
     /// Serve PKT1 mmap rows via `pread` (bounded memory mode at open): file pages then
     /// stay in the system cache (clean, reclaimable) instead of accumulating in-process.
     pread_ok: bool,
+    /// Shared whole-matrix cache for pread serving (Pass 64): routing repeats hot
+    /// experts every token, so resident matrices turn repeat misses into RAM hits.
+    /// Byte-capped FIFO; `None` unless `pread_ok`.
+    matrix_cache: Option<std::sync::Mutex<MatrixCache>>,
+}
+
+/// Byte-capped cache of 32-row tier blocks staged by `pread` (Pass 64; block
+/// granularity Pass 64-speed: whole-matrix staging re-read ~2 MiB to serve
+/// 8-row tasks and FIFO-thrashed on cyclic per-token working sets — blocks are
+/// 32x smaller and the token working set fits). The cap is anonymous RAM: it is
+/// charged into `klsb::arena_ram_bytes` (the governor floor + admission budgets
+/// read it), so trimming never spills it. Keys: (entry_index, elem_base, block).
+/// Eviction is approximate LRU: hits re-push the key, stale duplicates tolerated.
+struct MatrixCache {
+    map: HashMap<(usize, u64, u64), std::sync::Arc<Vec<u16>>>,
+    order: std::collections::VecDeque<(usize, u64, u64)>,
+    bytes: u64,
+    cap: u64,
+}
+
+/// Live matrix-cache bytes, for the anon-RAM accounting in `klsb::arena_ram_bytes`.
+pub(crate) static MATRIX_CACHE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Rows per staged tier block (matches the 32-row task granularity of the
+/// grouped CPU kernels).
+const TIER_ROWS_PER_BLOCK: usize = 32;
+
+impl MatrixCache {
+    fn new(cap: u64) -> Self {
+        Self { map: HashMap::new(), order: std::collections::VecDeque::new(), bytes: 0, cap }
+    }
+    fn get(&self, key: &(usize, u64, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+        self.map.get(key).cloned()
+    }
+    fn insert(&mut self, key: (usize, u64, u64), v: std::sync::Arc<Vec<u16>>) {
+        let nbytes = (v.len() * 2) as u64;
+        if let Some(old) = self.map.insert(key, v) {
+            self.bytes = self.bytes - (old.len() * 2) as u64 + nbytes;
+            MATRIX_CACHE_BYTES.store(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        self.order.push_back(key);
+        self.bytes += nbytes;
+        while self.bytes > self.cap {
+            let Some(front) = self.order.pop_front() else { break };
+            if let Some(ev) = self.map.remove(&front) {
+                self.bytes = self.bytes.saturating_sub((ev.len() * 2) as u64);
+            }
+        }
+        MATRIX_CACHE_BYTES.store(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 struct EntData {
@@ -495,7 +546,11 @@ impl PackedTier {
         if pread_ok {
             eprintln!("packed tier: bounded mode — serving rows via pread (no mmap faults into the working set)");
         }
-        Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok })))
+        let matrix_cache = pread_ok.then(|| {
+            let cap = (6u64 << 30).min(crate::memory::available_ram().map_or(6u64 << 30, |a| a / 3));
+            std::sync::Mutex::new(MatrixCache::new(cap))
+        });
+        Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok, matrix_cache })))
     }
 
     fn row(&self, key: (usize, u64), r: usize, cols: usize) -> Option<Cow<'static, [u16]>> {
@@ -552,35 +607,56 @@ impl PackedTier {
         Some(f(&self.bits[at..at + cols]))
     }
 
-    /// Bounded-mode row source: whole-matrix `pread` into the thread-local cache.
-    /// `off` is an element offset into the whole-file `bits` view, so the matrix
-    /// starts at file byte `off * 2`. Matrices over 32 MiB miss to the slice path.
-    /// The closure is handed back unconsumed on every miss path.
+    /// Bounded-mode row source: 32-row block `pread` into the shared block cache
+    /// (Pass 64-speed). `off` is an element offset into the whole-file `bits` view,
+    /// so the block starts at file byte `(off + block_start) * 2`. The closure is
+    /// handed back unconsumed on every miss path (slice fallback, identical bytes).
     fn row_pread<R, F: FnOnce(&[u16]) -> R>(&self, key: (usize, u64), off: u64, len_elems: u64, r: usize, cols: usize, f: F) -> RowPread<R, F> {
-        let Some(src) = self.src.as_ref() else { return RowPread::Miss(f) };
-        let Some(bytes) = len_elems.checked_mul(2) else { return RowPread::Miss(f) };
-        if bytes > (32 << 20) {
+        // Block geometry must use the entry's stored cols (the file layout); a
+        // caller asking for a different width falls back to the slice path.
+        if self.entries.get(&key).map(|e| e.3 as usize) != Some(cols) {
             return RowPread::Miss(f);
         }
-        thread_local! {
-            static TIER_MATRIX_CACHE: std::cell::RefCell<(Option<(usize, u64)>, Vec<u16>)> =
-                const { std::cell::RefCell::new((None, Vec::new())) };
+        let block = (r / TIER_ROWS_PER_BLOCK) as u64;
+        let local_r = r % TIER_ROWS_PER_BLOCK;
+        let block_start = block * TIER_ROWS_PER_BLOCK as u64 * cols as u64;
+        if block_start >= len_elems {
+            return RowPread::Miss(f);
         }
-        TIER_MATRIX_CACHE.with(|cell| {
-            let mut c = cell.borrow_mut();
-            if c.0 != Some(key) {
-                c.1.resize(len_elems as usize, 0);
-                let byte_buf: &mut [u8] = unsafe {
-                    std::slice::from_raw_parts_mut(c.1.as_mut_ptr() as *mut u8, bytes as usize)
-                };
-                if crate::weights::read_span_until_required(src, off * 2, byte_buf, bytes as usize).is_err() {
-                    return RowPread::Miss(f);
-                }
-                c.0 = Some(key);
+        let block_elems = (len_elems - block_start).min(TIER_ROWS_PER_BLOCK as u64 * cols as u64);
+        match self.stage_block((key.0, key.1, block), off + block_start, block_elems) {
+            Some(arc) => {
+                let at = local_r * cols;
+                RowPread::Hit(f(&arc[at..at + cols]))
             }
-            let at = r * cols;
-            RowPread::Hit(f(&c.1[at..at + cols]))
-        })
+            None => RowPread::Miss(f),
+        }
+    }
+
+    /// Stage one 32-row tier block into the shared cache: hit returns the resident
+    /// `Arc`; miss `pread`s the block span unlocked, inserts, returns. The lock is
+    /// held only for lookup/insert, never across compute. None on read failure
+    /// (caller falls back to the mmap slice with identical bytes).
+    fn stage_block(&self, key: (usize, u64, u64), off_elems: u64, len_elems: u64) -> Option<std::sync::Arc<Vec<u16>>> {
+        if let Some(cache) = &self.matrix_cache
+            && let Some(arc) = cache.lock().unwrap().get(&key)
+        {
+            return Some(arc);
+        }
+        let src = self.src.as_ref()?;
+        let bytes = (len_elems.checked_mul(2)?) as usize;
+        let mut buf = vec![0u16; len_elems as usize];
+        {
+            let byte_buf: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, bytes)
+            };
+            crate::weights::read_span_until_required(src, off_elems * 2, byte_buf, bytes).ok()?;
+        }
+        let arc = std::sync::Arc::new(buf);
+        if let Some(cache) = &self.matrix_cache {
+            cache.lock().unwrap().insert(key, arc.clone());
+        }
+        Some(arc)
     }
 }
 

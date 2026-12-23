@@ -7,6 +7,8 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <set>
 #include <numeric>
@@ -14,6 +16,31 @@
 
 #define MAX_REPETITION_THRESHOLD 2000
 #define GRAMMAR_RECURSIVE_LIMIT 256
+
+// Resource budgets for request-supplied grammars, as in RustingStrata grammar.rs:
+// the source length, the nesting of groups, the elements the parser writes out, the
+// expansion steps at parse and run time, and the stacks kept after a character.
+// A runtime budget that runs out drops the remaining stacks: the grammar stays
+// enforced but may refuse a valid token (only grammars far past what JSON needs).
+// Raise a budget with LLAMA_GRAMMAR_<NAME> (e.g. LLAMA_GRAMMAR_MAX_STACKS) when a
+// legitimate grammar hits one.
+static constexpr size_t GRAMMAR_MAX_CHARS   = 64 << 10;
+static constexpr size_t GRAMMAR_MAX_NEST    = 64;
+static constexpr size_t GRAMMAR_MAX_ELEMS   = 64 << 10;
+static constexpr size_t GRAMMAR_STEPS       = 200000;
+static constexpr size_t GRAMMAR_MASK_STEPS  = 20000000;
+static constexpr size_t GRAMMAR_CHECK_STEPS = 200000;
+static constexpr size_t GRAMMAR_MAX_STACKS  = 1024;
+
+static size_t grammar_budget(const char * name, size_t def) {
+    const char * env = getenv(name);
+    if (env == nullptr || *env == '\0') {
+        return def;
+    }
+    char * end = nullptr;
+    const unsigned long long v = strtoull(env, &end, 10);
+    return end != env && v > 0 ? (size_t) v : def;
+}
 //
 // helpers
 //
@@ -660,8 +687,9 @@ const char * llama_grammar_parser::parse_sequence(
             n_prev_rules = 1;
             rule.push_back({LLAMA_GRETYPE_RULE_REF, ref_rule_id});
         } else if (*pos == '(') { // grouping
-            if (depth >= GRAMMAR_RECURSIVE_LIMIT) {
-                throw std::runtime_error("grammar recursion depth limit exceeded (max " + std::to_string(GRAMMAR_RECURSIVE_LIMIT) + "), please reduce nesting depth");
+            const size_t max_nest = grammar_budget("LLAMA_GRAMMAR_MAX_NEST", GRAMMAR_MAX_NEST);
+            if (depth >= max_nest) {
+                throw std::runtime_error("grammar recursion depth limit exceeded (max " + std::to_string(max_nest) + "), please reduce nesting depth");
             }
             // parse nested alternates into synthesized rule
             pos = parse_space(pos + 1, true);
@@ -764,15 +792,21 @@ const char * llama_grammar_parser::parse_rule(const char * src) {
 
 bool llama_grammar_parser::parse(const char * src) {
     try {
+        const size_t max_chars = grammar_budget("LLAMA_GRAMMAR_MAX_CHARS", GRAMMAR_MAX_CHARS);
+        if (strlen(src) > max_chars) {
+            throw std::runtime_error("grammar: longer than " + std::to_string(max_chars) + " characters");
+        }
         const char * pos = parse_space(src, true);
         while (*pos) {
             pos = parse_rule(pos);
         }
         // Validate the state to ensure that all rules are defined
+        size_t n_elems = 0;
         for (const auto & rule : rules) {
             if (rule.empty()) {
                 throw std::runtime_error("Undefined rule");
             }
+            n_elems += rule.size();
             for (const auto & elem : rule) {
                 if (elem.type == LLAMA_GRETYPE_RULE_REF) {
                     // Ensure that the rule at that location exists
@@ -786,6 +820,10 @@ bool llama_grammar_parser::parse(const char * src) {
                     }
                 }
             }
+        }
+        const size_t max_elems = grammar_budget("LLAMA_GRAMMAR_MAX_ELEMS", GRAMMAR_MAX_ELEMS);
+        if (n_elems > max_elems) {
+            throw std::runtime_error("grammar: more than " + std::to_string(max_elems) + " elements");
         }
     } catch (const std::exception & err) {
         fprintf(stderr, "%s: error parsing grammar: %s\n\n%s\n", __func__, err.what(), src);
@@ -969,10 +1007,14 @@ bool llama_grammar_is_opaque(const llama_grammar & grammar, llama_token token) {
 
 // transforms a grammar pushdown stack into N possible stacks, all ending
 // at a character range (terminal element)
+//
+// steps is the expansion budget left: a step costs 1 plus the frames of its stack,
+// and at 0 the rest is dropped (a parse-time check refuses a grammar that gets there).
 static void llama_grammar_advance_stack(
         const llama_grammar_rules  & rules,
         const llama_grammar_stack  & stack,
-        llama_grammar_stacks & new_stacks) {
+        llama_grammar_stacks & new_stacks,
+        size_t               & steps) {
     std::vector<llama_grammar_stack> todo;
     todo.push_back(stack);
 
@@ -986,9 +1028,21 @@ static void llama_grammar_advance_stack(
 
     std::set<llama_grammar_stack, decltype(stack_cmp)> seen(stack_cmp);
 
+    static const size_t max_stacks = grammar_budget("LLAMA_GRAMMAR_MAX_STACKS", GRAMMAR_MAX_STACKS);
+
     while (!todo.empty()) {
         llama_grammar_stack curr_stack_candidate = std::move(todo.back());
         todo.pop_back();
+
+        if (steps < 1 + curr_stack_candidate.size()) {
+            steps = 0;
+            return;
+        }
+        steps -= 1 + curr_stack_candidate.size();
+
+        if (new_stacks.size() >= max_stacks) {
+            return;
+        }
 
         auto [curr_stack_it, inserted] = seen.insert(std::move(curr_stack_candidate));
         if (!inserted) {
@@ -1275,7 +1329,8 @@ static void llama_grammar_accept_chr(
         struct llama_grammar       & grammar,
         const llama_grammar_stack  & stack,
               uint32_t               chr,
-              llama_grammar_stacks & new_stacks) {
+              llama_grammar_stacks & new_stacks,
+              size_t               & steps) {
     if (stack.empty()) {
         return;
     }
@@ -1293,19 +1348,29 @@ static void llama_grammar_accept_chr(
         if (!llama_grammar_is_end_of_sequence(match.second)) {
             new_stack.push_back(match.second);
         }
-        llama_grammar_advance_stack(*grammar.rules, new_stack, new_stacks);
+        llama_grammar_advance_stack(*grammar.rules, new_stack, new_stacks, steps);
     }
 }
 
-void llama_grammar_accept(struct llama_grammar * grammar, uint32_t chr) {
+static void llama_grammar_accept_budget(struct llama_grammar * grammar, uint32_t chr, size_t & steps) {
     llama_grammar_stacks stacks_new;
     stacks_new.reserve(grammar->stacks.size());
 
     for (const auto & stack : grammar->stacks) {
-        llama_grammar_accept_chr(*grammar, stack, chr, stacks_new);
+        llama_grammar_accept_chr(*grammar, stack, chr, stacks_new, steps);
+    }
+
+    if (steps == 0) {
+        // the budget ran out: the rest of the stacks are dropped, as in RustingStrata grammar.rs
+        LLAMA_LOG_WARN("%s: grammar step budget exhausted, dropping the remaining stacks\n", __func__);
     }
 
     grammar->stacks = std::move(stacks_new);
+}
+
+void llama_grammar_accept(struct llama_grammar * grammar, uint32_t chr) {
+    size_t steps = grammar_budget("LLAMA_GRAMMAR_STEPS", GRAMMAR_STEPS);
+    llama_grammar_accept_budget(grammar, chr, steps);
 }
 
 // checks the code point at depth of each candidate (an index into the input) against the stack
@@ -1318,7 +1383,8 @@ static bool llama_grammar_reject_step(
         const std::vector<uint32_t>    & cur,
               std::vector<uint32_t>    & rejects,
               std::vector<uint32_t>    & next,
-              llama_grammar_stacks     & next_stacks) {
+              llama_grammar_stacks     & next_stacks,
+              size_t                   & steps) {
     rejects.reserve(cur.size());
 
     if (stack.empty()) {
@@ -1378,7 +1444,7 @@ static bool llama_grammar_reject_step(
     if (!llama_grammar_is_end_of_sequence(stack_pos_after)) {
         stack_after.push_back(stack_pos_after);
     }
-    llama_grammar_advance_stack(rules, stack_after, next_stacks);
+    llama_grammar_advance_stack(rules, stack_after, next_stacks, steps);
 
     return true;
 }
@@ -1388,7 +1454,8 @@ static bool llama_grammar_reject_step(
 static llama_grammar_candidates llama_grammar_reject_candidates(
         const llama_grammar_rules      & rules,
         const llama_grammar_stacks     & stacks,
-        const llama_grammar_candidates & candidates) {
+        const llama_grammar_candidates & candidates,
+        size_t                         & steps) {
     GGML_ASSERT(!stacks.empty()); // REVIEW
 
     // a level checks the candidates that reach its code point against its stacks in turn
@@ -1426,7 +1493,7 @@ static llama_grammar_candidates llama_grammar_reject_candidates(
         std::vector<uint32_t> next;
         llama_grammar_stacks  next_stacks;
 
-        if (!llama_grammar_reject_step(rules, lv.stacks[lv.i], candidates, levels.size() - 1, lv.cur, rejects, next, next_stacks)) {
+        if (!llama_grammar_reject_step(rules, lv.stacks[lv.i], candidates, levels.size() - 1, lv.cur, rejects, next, next_stacks, steps)) {
             lv.cur = std::move(rejects);
             lv.i++;
             continue;
@@ -1449,7 +1516,31 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
         const llama_grammar_rules      & rules,
         const llama_grammar_stack      & stack,
         const llama_grammar_candidates & candidates) {
-    return llama_grammar_reject_candidates(rules, llama_grammar_stacks{ stack }, candidates);
+    size_t steps = grammar_budget("LLAMA_GRAMMAR_MASK_STEPS", GRAMMAR_MASK_STEPS);
+    return llama_grammar_reject_candidates(rules, llama_grammar_stacks{ stack }, candidates, steps);
+}
+
+// Refuses a grammar whose expansion blows up (alternatives that multiply), with a
+// bounded expansion of every rule start as RustingStrata grammar.rs does. Left
+// recursion is already rejected separately, with a clearer error.
+static bool llama_grammar_check_expansion(const llama_grammar_rules & rules) {
+    size_t steps = grammar_budget("LLAMA_GRAMMAR_CHECK_STEPS", GRAMMAR_CHECK_STEPS);
+    llama_grammar_stacks out;
+    for (size_t r = 0; r < rules.size() && steps > 0; ++r) {
+        const llama_grammar_rule & rule = rules[r];
+        for (size_t i = 0; i < rule.size() && steps > 0; ++i) {
+            if (i > 0 && rule[i - 1].type != LLAMA_GRETYPE_ALT) {
+                continue;
+            }
+            llama_grammar_stack stack;
+            if (!llama_grammar_is_end_of_sequence(rule.data() + i)) {
+                stack.push_back(rule.data() + i);
+            }
+            out.clear();
+            llama_grammar_advance_stack(rules, stack, out, steps);
+        }
+    }
+    return steps > 0;
 }
 
 ////////////////////
@@ -1505,8 +1596,15 @@ struct llama_grammar * llama_grammar_init_impl(
         return nullptr;
     }
 
+    // refuse a grammar that expands too far before it runs
+    if (!llama_grammar_check_expansion(vec_rules)) {
+        LLAMA_LOG_ERROR("unsupported grammar, its expansion takes too many steps (alternatives that multiply)\n");
+        return nullptr;
+    }
+
     // loop over alternates of start rule to build initial stacks
     llama_grammar_stacks stacks;
+    size_t steps = grammar_budget("LLAMA_GRAMMAR_STEPS", GRAMMAR_STEPS);
     pos = vec_rules[start_rule_index].data();
     do {
         llama_grammar_stack stack;
@@ -1514,7 +1612,7 @@ struct llama_grammar * llama_grammar_init_impl(
             // if alternate is nonempty, add to stack
             stack.push_back(pos);
         }
-        llama_grammar_advance_stack(vec_rules, stack, stacks);
+        llama_grammar_advance_stack(vec_rules, stack, stacks, steps);
         while (!llama_grammar_is_end_of_sequence(pos)) {
             // scan to end of alternate def
             pos++;
@@ -1610,8 +1708,15 @@ struct llama_grammar * llama_grammar_init_impl(
         return nullptr;
     }
 
+    // refuse a grammar that expands too far before it runs
+    if (!llama_grammar_check_expansion(vec_rules)) {
+        LLAMA_LOG_ERROR("unsupported grammar, its expansion takes too many steps (alternatives that multiply)\n");
+        return nullptr;
+    }
+
     // loop over alternates of start rule to build initial stacks
     llama_grammar_stacks stacks;
+    size_t steps = grammar_budget("LLAMA_GRAMMAR_STEPS", GRAMMAR_STEPS);
     pos = vec_rules[start_rule_index].data();
     do {
         llama_grammar_stack stack;
@@ -1619,7 +1724,7 @@ struct llama_grammar * llama_grammar_init_impl(
             // if alternate is nonempty, add to stack
             stack.push_back(pos);
         }
-        llama_grammar_advance_stack(vec_rules, stack, stacks);
+        llama_grammar_advance_stack(vec_rules, stack, stacks, steps);
         while (!llama_grammar_is_end_of_sequence(pos)) {
             // scan to end of alternate def
             pos++;
@@ -1715,7 +1820,8 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
         }
     }
 
-    const auto rejects = llama_grammar_reject_candidates(*grammar.rules, grammar.stacks, candidates_grammar);
+    size_t steps = grammar_budget("LLAMA_GRAMMAR_MASK_STEPS", GRAMMAR_MASK_STEPS);
+    const auto rejects = llama_grammar_reject_candidates(*grammar.rules, grammar.stacks, candidates_grammar, steps);
     for (const auto & reject : rejects) {
         cur_p->data[reject.index].logit = -INFINITY;
     }
@@ -1807,6 +1913,8 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
 
     const bool opaque = llama_grammar_is_opaque(grammar, token);
 
+    size_t steps = grammar_budget("LLAMA_GRAMMAR_STEPS", GRAMMAR_STEPS);
+
     llama_grammar_stacks stacks_new;
     stacks_new.reserve(grammar.stacks.size());
 
@@ -1824,7 +1932,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
                 if (!llama_grammar_is_end_of_sequence(match.second)) {
                     new_stack.push_back(match.second);
                 }
-                llama_grammar_advance_stack(*grammar.rules, new_stack, stacks_new);
+                llama_grammar_advance_stack(*grammar.rules, new_stack, stacks_new, steps);
             }
         } else if (!opaque) {
             llama_grammar_stacks current_stacks = {stack};
@@ -1833,7 +1941,7 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
                 llama_grammar_stacks next_stacks;
 
                 for (const auto & cur_stack : current_stacks) {
-                    llama_grammar_accept_chr(grammar, cur_stack, *it, next_stacks);
+                    llama_grammar_accept_chr(grammar, cur_stack, *it, next_stacks, steps);
                 }
 
                 current_stacks = std::move(next_stacks);
@@ -1850,10 +1958,16 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
         }
     }
 
+    const bool exhausted = steps == 0;
+    if (exhausted) {
+        // the budget ran out: the rest of the stacks are dropped, as in RustingStrata grammar.rs
+        LLAMA_LOG_WARN("%s: grammar step budget exhausted, dropping the remaining stacks\n", __func__);
+    }
+
     grammar.stacks = std::move(stacks_new);
     grammar.partial_utf8 = decoded.second;
 
-    if (grammar.stacks.empty()) {
+    if (grammar.stacks.empty() && !exhausted) {
         throw std::runtime_error("Unexpected empty grammar stack after accepting piece: " + piece + " (" + std::to_string(token) + ")");
     }
 }

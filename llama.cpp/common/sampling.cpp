@@ -11,10 +11,21 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
 #include <vector>
+
+// implemented in src/llama-sampler.cpp; llama.h (owned elsewhere) does not declare them yet
+struct llama_sampler * llama_sampler_init_phase_temp(
+        float temp,
+        float think_temp,
+        float answer_temp,
+        const llama_token * think_open,  size_t n_think_open,
+        const llama_token * think_close, size_t n_think_close);
+
+void llama_sampler_set_tool_tags(struct llama_sampler * smpl, llama_token tool_open, llama_token tool_close);
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -108,6 +119,33 @@ struct ring_buffer {
     size_t pos = 0;
     std::vector<T> data;
 };
+
+// Options that have no field in common_params_sampling yet (sampling.h is owned
+// elsewhere), read from the environment:
+//   LLAMA_THINK_TEMP / LLAMA_ANSWER_TEMP - phase temperatures inside/after the think block
+//   LLAMA_TOOL_OPEN / LLAMA_TOOL_CLOSE   - tool-call tags exempt from the penalty history
+static float sampler_env_float(const char * name, float def) {
+    const char * env = getenv(name);
+    if (env == nullptr || *env == '\0') {
+        return def;
+    }
+    char * end = nullptr;
+    const float v = strtof(env, &end);
+    return end != env && std::isfinite(v) ? v : def;
+}
+
+static llama_token sampler_env_token(const struct llama_vocab * vocab, const char * name) {
+    const char * env = getenv(name);
+    if (env == nullptr || *env == '\0') {
+        return -1;
+    }
+    const llama_tokens tokens = common_tokenize(vocab, env, false, true);
+    if (tokens.size() != 1) {
+        LOG_WRN("%s: %s='%s' is %zu tokens, expected 1; ignoring\n", __func__, name, env, tokens.size());
+        return -1;
+    }
+    return tokens[0];
+}
 
 struct common_sampler {
     common_params_sampling params;
@@ -352,6 +390,18 @@ struct common_sampler * common_sampler_init(
     if (params.mirostat == 0) {
 
         bool use_adaptive_p = false; // see below
+        bool phase_temp_added = false; // see below
+
+        // phase temperatures and tool-tag penalty exemption (opt in via the environment)
+        const float think_temp  = sampler_env_float("LLAMA_THINK_TEMP",  -1.0f);
+        const float answer_temp = sampler_env_float("LLAMA_ANSWER_TEMP", -1.0f);
+        const bool  phase_temp  = (think_temp >= 0.0f || answer_temp >= 0.0f) &&
+            !params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() &&
+            params.dynatemp_range == 0.0f;
+
+        const llama_token tool_open  = sampler_env_token(vocab, "LLAMA_TOOL_OPEN");
+        const llama_token tool_close = sampler_env_token(vocab, "LLAMA_TOOL_CLOSE");
+        const bool tool_penalty_exempt = tool_open >= 0 && tool_close >= 0;
 
         for (const auto & cnstr : params.samplers) {
             switch (cnstr) {
@@ -362,7 +412,11 @@ struct common_sampler * common_sampler_init(
                         for (const auto & str : params.dry_sequence_breakers) {
                             c_breakers.push_back(str.c_str());
                         }
-                        samplers.push_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
+                        auto * smpl = llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size());
+                        if (tool_penalty_exempt) {
+                            llama_sampler_set_tool_tags(smpl, tool_open, tool_close);
+                        }
+                        samplers.push_back(smpl);
                     }
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_K:
@@ -384,13 +438,34 @@ struct common_sampler * common_sampler_init(
                     samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TEMPERATURE:
-                    samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+                    if (phase_temp && !phase_temp_added) {
+                        // switch between the think and answer temperatures as the reply leaves
+                        // the think block (RustingStrata ops.rs:402-406, 421-423)
+                        phase_temp_added = true;
+                        auto * smpl = llama_sampler_init_phase_temp(
+                                params.temp, think_temp, answer_temp,
+                                params.reasoning_budget_start.data(), params.reasoning_budget_start.size(),
+                                params.reasoning_budget_end.front().data(), params.reasoning_budget_end.front().size());
+                        for (const auto & token : prefill_tokens) {
+                            llama_sampler_accept(smpl, token);
+                        }
+                        samplers.push_back(smpl);
+                        LOG_DBG("%s: phase temperatures: think %.3f, answer %.3f\n", __func__, think_temp, answer_temp);
+                    } else {
+                        samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+                    }
                     break;
                 case COMMON_SAMPLER_TYPE_INFILL:
                     samplers.push_back(llama_sampler_init_infill(vocab));
                     break;
                 case COMMON_SAMPLER_TYPE_PENALTIES:
-                    samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
+                    {
+                        auto * smpl = llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present);
+                        if (tool_penalty_exempt) {
+                            llama_sampler_set_tool_tags(smpl, tool_open, tool_close);
+                        }
+                        samplers.push_back(smpl);
+                    }
                     break;
                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
                     // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
@@ -408,7 +483,7 @@ struct common_sampler * common_sampler_init(
             samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
         } else {
             // Keep distribution sampling when callers request probabilities.
-            const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
+            const bool greedy = params.n_probs == 0 && !params.samplers.empty() && !phase_temp_added &&
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));

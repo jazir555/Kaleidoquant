@@ -3,10 +3,16 @@
 Status: **canonical since Pass 14 (2026-12-21)**; amended Pass 57 (2026-12-23, §2.6 canonical
 BF16 fidelity), Pass 58 (2026-12-23: non-vacuous forced-chunked gate, hard-error canonical
 edges, serve-batching bypass + multi-slot parity, Vulkan refusal, coverage/binding scope),
-and Pass 62 (2026-12-23: chunked prefill bit-matched for covered archs — §3.3; canonical-BF16
+Pass 62 (2026-12-23: chunked prefill bit-matched for covered archs — §3.3; canonical-BF16
 and batched entry points keep their step fallbacks; CPU whole-model forward bit-matches the
 GPU step tree on fixtures; NVRTC `--fmad=false` + decode `exp_rn` unification — declared
-semantics change, anchors recaptured per H_REF_MANIFEST).
+semantics change, anchors recaptured per H_REF_MANIFEST), and Pass 63 (2026-12-23: delta
+`softplus`/`exp_rn`-decay/`norm_gate`/lane-order recurrence mirrored + sweep-pinned —
+declared semantics change, anchors recaptured per H_REF_MANIFEST; §7 reconciled to h16
+single-definition; fail-closed binding cache default; exactness-invalidators gate;
+spec×multi-slot combined cell; permanent bounded-memory mode with `pread` tier serving,
+staging budgets/pacing, and the WS governor as sole quota owner — pacing only, never
+numerics).
 This document is the contract. Any change that
 would alter a generated token for any supported configuration must either preserve every guarantee
 below or explicitly amend this document in the same change, with the hash matrix (§7) re-run.
@@ -266,6 +272,9 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
 |---|---|
 | `cuda::tests::klsb_exact_kernels_match_cpu_reference` | `klsb_matvec` (nt=3, subview), `klsb_dequant`, `klsb_moe_gemv`, `klsb_gemv_rows`, `klsb_gemm_grouped` act0/act1/act2 — all bitwise vs CPU `exact_dot_row`, incl. cols=2048 sections |
 | `cuda::tests::swiglu_matches_cpu_silu_sweep` | GPU `swiglu` ≡ CPU `ops::silu` bitwise over 262,144 gate values in [−30, 30] (was 31,950 mismatches pre-fix) |
+| `cuda::tests::ssm_gates_softplus_matches_cpu_sweep` | GPU `ssm_gates` (sigmoid + softplus gate) ≡ CPU `ops::sigmoid`/`ops::softplus` bitwise over 262,144 values incl. the >20 identity branch (Pass 63 `log1p_rn(exp_rn)` mirror) |
+| `cuda::tests::norm_gate_matches_cpu_reference` | GPU `norm_gate` ≡ CPU `ops::norm_gate_norm` + silu composition bitwise for head widths {64, 128, 256, 384} incl. `dv > 128` (128-thread order, Pass 63) |
+| `cuda::tests::deltanet_matches_cpu_gpu_order_reference` | GPU `deltanet_seq` ≡ CPU `delta_head_update` mirror bitwise (outputs + final recurrent state, softplus gate + `exp_rn` decay + lane-order recurrence, 2 tokens, Pass 63) |
 | `cuda::tests::moe_combine_mailbox_rows_match_canonical` | `moe_combine` with mailbox rows + concurrent spin protocol ≡ canonical CPU sum, incl. slot `−2` handling |
 | `cuda::tests::klsb_moe_down_combine_matches_two_launch_reference` | fused `klsb_moe_down_combine` (env on) ≡ two-launch pair ≡ CPU routed-order reference, with resident + mailbox-miss + host-share picks and shared term |
 | `klsb::ent::tests::ent_roundtrip_edges_and_random`, `ent_ratio_on_weight_like_data` | PKT2 entropy codec (sign plane + magnitude-triple Huffman + escape pool) round-trips every u16 bit-exactly; ~12.3 bits/elem synthetic, 11.16 bits/elem on real tier data |
@@ -286,8 +295,12 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
 | `gpu_model::prefill::tests::chunked_prefill_decode_matches_step_prefill` | `short` {1, 8, 32} × chunk {1, 4, 256} × single-chunk (prompts 4/12/40): logits **and KV bytes** bit-identical to step prefill (converted chunked body, §3.3) |
 | `gpu_model::prefill::tests::chunked_prefill_forced_matches_step_prefill` | forced gate: with `STRATA_FORCE_CHUNKED_PREFILL=1` every exact sequential fallback is off and the chunked body runs for real; must stay green (Pass 62) |
 | `gpu_model::prefill::tests::multi_slot_batch_matches_sequential_logits` | two slots batched (`prefill_slots` + `step_batch`) ≡ sequential runs, logits bitwise (exact sequential fallbacks) |
-| `gpu_model::prefill::tests::real_bf16_canonical_gpu_matches_klsb_logits` *(ignored)* | production files end-to-end: BF16-canonical vs KLSB, 65 logit positions + tokens + KV bitwise; dispatch counters assert exact-only expert launches (RAM-gated ≥16 GiB, single attempt) |
+| `gpu_model::prefill::tests::spec_rounds_interleaved_slots_match_sequential` | spec × multi-slot combined cell: greedy spec rounds (`verify` + `rollback`) interleaved across switched slots ≡ sequential rounds, round logits + kept tokens bitwise (Pass 63) |
+| `gpu_model::prefill::tests::real_bf16_canonical_gpu_matches_klsb_logits` *(ignored)* | production files end-to-end: BF16-canonical vs KLSB, 65 logit positions + tokens + KV bitwise; dispatch counters assert exact-only expert launches (RAM-gated ≥16 GiB, single attempt). Recaptured under Pass 63 semantics (65 positions bitwise, 320 exact launches) |
 | `klsb::tests::avx512_matches_avx2_when_available` | AVX-512 plain/flags/pairs/sidecar/dispatch ≡ scalar for cols 32–512 (loud skip when the CPU lacks AVX-512; `KLSB_REQUIRE_AVX512=1` hard-fails) |
+| `klsb::tests::binding_manifest_roundtrip_and_tamper` | SHA-256 binding manifest + `(size, mtime)` verification cache: roundtrip, same-size tamper fails closed, restore re-verifies (Pass 62/63) |
+| `model::tests::cpu_projection_modes` | `project_streams` ≡ `mv` dispatch for F32/F16/Q8_0 × cols {30..768} bitwise (Pass 63 triage: was 1 ulp via `t.matmul` order) |
+| `model::delta_avx2::tests::state_and_output_match_after_repeated_updates` | AVX2 tiled DeltaNet update ≡ scalar GPU-order mirror bitwise over 12 repeated updates (state + outputs) |
 | `expert_cache::tests::pool_slot_counts_distribute_leftover_by_remainder` | allocator top-up arithmetic |
 | `cpu_moe` scratch tests (27) | fused scratch ≡ `experts`/`experts_multi` bitwise |
 
@@ -298,24 +311,33 @@ Real-file tests are `#[ignore]`d; enable with `-- --ignored` and optionally
 ## 7. Verification matrix and anchors
 
 Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
-`STRATA_FREEZE_ADAPT=1`. Hash = SHA-256 (first 8 hex) of the `--tok-ids` file.
+`STRATA_FREEZE_ADAPT=1`. Hash definition and the multi-prompt anchor set are
+authoritative in `H_REF_MANIFEST.md`: `h16 = SHA-256(continuation token ids as
+u32 little-endian)[:16 hex]`. (The legacy 8-hex file-hash anchors formerly
+listed here — `D0277056`/`EE327518`/`186694B9` — proved unreproducible and are
+retired; Pass 63 reconciled this table to h16 under current semantics. The
+fitted×FRAC sweep cells below are explicitly PENDING, not live stale values.)
 
-| length | configurations (all must match) | hash |
+| length | configurations (all must match) | h16 |
 |---|---|---|
-| 64 | fitted {0 (EXPERT_MB=0, TIER=0, FRAC=1), 200 (1200), 720 (3840), 920 (derived)} × FRAC {0, 0.5, 1} × threads {1, 12} | `D0277056` |
-| 256 | fitted {0, 200, 920} | `EE327518` |
-| 128 | ngram-spec fitted 720; chain 300+200; chain 303+226 (post-allocator); plain fitted 920 `STRATA_NO_BESIDE=1` | `186694B9` |
+| 64 | derived fit, default config (prefix of the n=512 capture) | `631402945ab7a9d5` |
+| 128 | derived fit, default config (prefix) | `2db4a99f7759164a` |
+| 256 | derived fit, default config (prefix) | `d012a47eef56c799` |
+| 512 | derived fit, default config (effective n=367, EOS) | `b1b6981fe813c359` |
+| 64/128/256 | fitted {0 (EXPERT_MB=0, TIER=0, FRAC=1), 200 (1200), 720 (3840), 920 (derived)} × FRAC {0, 0.5, 1} × threads {1, 12} sweep; ngram-spec fitted 720; chain cells | PENDING recapture under Pass 63 semantics (fit-independence itself is proven by the fixture cells; the real-file sweep cells are not yet re-run) |
 | fixture | `short` {1, 8, 32} × chunk {1, 4, 256} × single-chunk vs step: logits + KV bytes identical (test above) | — |
 | fixture | multi-slot batched serve ≡ sequential: logits bitwise (test above) | — |
 | fixture | fidelity (§2.6): BF16-canonical ≡ KLSB logits every position + tokens + KV, CPU and GPU (tests above) | — |
-| fixture | CPU whole-model (`Model::step`) vs GPU step: logits **and** tokens bitwise on both fixtures (test above) | — |
-| fixture | spec × multi-slot: tree-spec × `--parallel` refused at startup; linear n-gram spec composes §3.4 arbiter with sequential slot fallbacks (each half pinned above; no combined cell) | — |
+| fixture | CPU whole-model (`Model::step`) vs GPU step: logits **and** tokens bitwise on both (non-delta) fixtures (test above); delta gate/decay/recurrence/norm ops sweep-mirrored (tests above), no whole-delta fixture yet (§9) | — |
+| fixture | spec × multi-slot combined cell: interleaved `verify`+`rollback` rounds across switched slots ≡ sequential (test above, Pass 63); tree-spec × `--parallel` refused at startup | — |
 | real files | fidelity (§2.6): weight bits + sampled dots bitwise on production files (ignored tests above) | — |
-| real files | fidelity end-to-end (§2.6): BF16-canonical vs KLSB, 65 positions bitwise (ignored test above, Pass 58 capture) | — |
+| real files | fidelity end-to-end (§2.6): BF16-canonical vs KLSB, 65 positions bitwise (ignored test above; recaptured Pass 63, 320 exact launches) | — |
 
 Multi-prompt breadth (late near-tie flips a single prompt cannot catch) is locked in
-`H_REF_MANIFEST.md`: prose/code/math at n=64/128 with h16 anchors and all four n=512 captures
-(Pass 58–59; prose/math EOS-terminated at 219/251). The legacy code n=64 anchor is not
+`H_REF_MANIFEST.md` under Pass 63 semantics: prose n=64 `637b06dbe620cfbf`, n=128
+`0c675eb5b2d306e2`, n=512 `88ff3d9af62d59e2`; code n=512 `04f0e25df694511d`
+(effective n=27, EOS); math n=64 `27f2855e8afdb297` (unchanged by Pass 63),
+n=512 `fe324f40bea1a4cd` (effective n=258, EOS). The legacy code n=64 anchor is not
 reproducible under either newline interpretation of its manifest prompt (config ruled out by
 cross-config identical hashes) and is superseded there by pinned-bytes anchors.
 BOUNCE_RUNTIME_DESIGN §3.3's "256+ tokens across multiple prompts for every phase"
@@ -323,7 +345,10 @@ bar is tracked by that manifest, not by this table.
 
 Reproduce one cell:
 `STRATA_EXPERT_MB=1200 STRATA_FREEZE_ADAPT=1 rustingstrata generate --model … --klsb … --prompt "The capital of France is" -n 64 --temp 0 --gpu --klsb-cache-mb 0 --threads 12 --ctx 2048 --vram-margin 1024 --no-spec --tok-ids out.json`
-then hash `out.json`. (VRAM margin may need lowering under desktop pressure; the hash must not move.)
+then compute h16 over the `continuation` ids in `out.json` (u32-LE SHA-256, first
+16 hex — see `H_REF_MANIFEST.md`). (VRAM margin may need lowering under desktop
+pressure; the hash must not move. On RAM-tight boxes bounded mode engages
+automatically and changes pacing only, never numerics.)
 
 ## 8. Change discipline
 
@@ -354,17 +379,21 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
 - **AVX-512 CPU kernels**: implemented and shape-swept (`avx512_matches_avx2_when_available`,
   loud skip on this i7-12700KF which has no AVX-512; `KLSB_REQUIRE_AVX512=1` hard-fails
   elsewhere). Bitwise validation needs AVX-512 hardware (or an emulator, none present).
-- **Sidecar binding & coverage**: by default load-time validation is metadata-level
+- **Sidecar binding & coverage**: load-time validation is metadata-level
   (entry↔tensor name/dims/bounds) and hot-path reconstruction does not recompute CRCs: a
-  corrupt record yields wrong weights silently. Two opt-in hard gates close this at engine
-  start (Pass 62): `STRATA_KLSB_REQUIRE_HASH=1` verifies sidecar (and GGUF) SHA-256 against
-  `<klsb>.sha256.json` (written by `klsb_tool hash-manifest`; full sequential hash pass,
-  minutes on production files — hence opt-in), and `STRATA_KLSB_DEEP_VERIFY=1` reconstructs
-  every entry and checks its CRC-32 (`Klsb::verify_all_crc`). v4/v6 headers still carry no
-  embedded content hash (v5 does — not on the production artifact); the manifest is the
-  binding of record for the shipped pair. Coverage is reported loudly at load (`Model::load`
-  warns listing uncovered Q4_0 matrices; production pair is 557/557) — uncovered tensors run
-  lossy kernels and are outside §1.
+  corrupt record yields wrong weights silently. The SHA-256 gate is **fail-closed by
+  default** since Pass 63: when `<klsb>.sha256.json` exists (written by
+  `klsb_tool hash-manifest`, which also seeds the cache), every engine start verifies
+  sidecar (and GGUF) against it, amortized by a `(size, mtime)`-keyed cache
+  (`<klsb>.sha256.json.ok`) so repeat runs are free and only the first run (or any
+  file change) pays the full sequential hash pass. `STRATA_KLSB_REQUIRE_HASH=1`
+  forces the check (hard error if the manifest is missing); `=0` opts out loudly.
+  `STRATA_KLSB_DEEP_VERIFY=1` reconstructs every entry and checks its CRC-32
+  (`Klsb::verify_all_crc`; opt-in — it reconstructs every entry). v4/v6 headers still
+  carry no embedded content hash (v5 does — not on the production artifact); the
+  manifest is the binding of record for the shipped pair. Coverage is reported loudly
+  at load (`Model::load` warns listing uncovered Q4_0 matrices; production pair is
+  557/557) — uncovered tensors run lossy kernels and are outside §1.
 - **Sampling (temp > 0)**: draw uniforms are keyed by (seed, per-sampler draw counter)
   (`ops::uniform` / `Sampler::next_u`, Pass 62) — one draw per sampled token on non-spec
   paths, counters slot-local under serve interleaving. With identical logits the sampled
@@ -383,19 +412,41 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   asserts logits bitwise): activation quantization (per-32 group scales), plain-GEMV tree
   orders, online-softmax split order, RoPE, norms (GPU block-tree order), f16 KV rounding,
   and unified `exp_rn` (§2.4) all mirror the kernels, which now compile `--fmad=false` so
-  no implicit contraction exists anywhere. Residuals: `--llama-numerics` mode (per-256
-  Q8K + LLAMA_Q8 attention — CPU stays per-32), BF16 split-K (`STRATA_SK`), quantized KV
-  modes (q8/q4/turbo — CPU matches default f16 only), deltanet `softplus` (libm vs CUDA
-  `log1pf(expf)`), `norm_gate` pattern for `ssm_dv > 128`, vision projector norms.
-  The production CPU anchor is RAM-blocked on ≤32 GiB boxes (see memory envelope below) —
-  capture on a ≥64 GiB machine or with the ≤12 GiB RAM-arena tier.
-- **Memory envelope (≤32 GiB boxes)**: generation maps ~118 GiB of files (sidecar + tier +
-  GGUF) against 32 GiB RAM; sustained runs fault-churn the page cache (disk-thrash
-  aborts, Pass 62). Bounded configuration: small packed tier (≤12 GiB) in the RAM arena
-  (`STRATA_PACKED_TIER=<klsb>.packedtier.small`, arena gate requires tier + 8 GiB headroom),
-  optional process working-set cap `STRATA_WS_CAP_MB=<MiB>` (Windows
-  `SetProcessWorkingSetSizeEx`, soft cap), sequential-scan hash reads. One heavy job at a
-  time with cooldowns; never chain build + generation.
+  no implicit contraction exists anywhere. DeltaNet ops are sweep-mirrored since
+  Pass 63: `softplus` is the `log1p_rn(exp_rn)` composition on both sides, decay is
+  `exp_rn`, the recurrence uses the GPU lane order on both CPU paths (scalar +
+  AVX2-tiled, equivalence-tested), and `norm_gate` uses the 128-thread order for
+  every `dv` (sweep-tested incl. `dv > 128`); a whole-delta-model CPU≡GPU fixture
+  does not exist yet, so the CPU cell in §7 is claimed bitwise on the non-delta
+  fixtures only. Remaining residuals: `--llama-numerics` mode (per-256 Q8K +
+  LLAMA_Q8 attention — CPU stays per-32), BF16 split-K (`STRATA_SK`), quantized KV
+  modes (q8/q4/turbo — CPU matches default f16 only), vision projector norms.
+  The production CPU anchor is RAM-blocked on ≤32 GiB boxes (see bounded mode below) —
+  capture on a ≥64 GiB machine.
+- **Exactness invalidators (fail-closed gate, Pass 63)**: `--llama-numerics`,
+  `STRATA_SK` split-K, quantized KV (`--kv q8/q4/turbo*`), and `--tail-skip` take a
+  run outside §1; at engine start the runner prints a prominent
+  `*** EXACTNESS §1 DOES NOT APPLY` banner listing every active invalidator
+  (`exactness_invalidators`), so no such run carries a silent exactness claim.
+- **Bounded memory mode (permanent, flag-free; Pass 63)**: when the mapped
+  footprint (GGUF + sidecar + tier) exceeds twice the available RAM, bounded mode
+  engages automatically every run — no operator flags: token threads capped
+  (2 deep-bound / 4 bound, by footprint ratio), tier rows served by `pread` into
+  thread-local buffers instead of mmap faults, GPU staging forced through the
+  pinned ring, load fill paced (512 MiB/s token bucket, prefetch batch skipped),
+  adapt/settle staged-byte budgets (128 MiB per adapt; intermediate prefill
+  settles suppressed, one bounded settle per prompt), speculative prefill hints
+  and early staging disabled, pin arena disabled, default prefill chunk floored
+  at 1024, and a working-set governor as sole quota owner (true-WS measurement,
+  live floored target = resident anon arenas + baked/cache budgets + 6 GiB;
+  `STRATA_WS_CAP_MB` folds into its target). Anonymous arena admission is capped
+  at avail/3 + 8 GiB headroom (tier) / pin budget, leaving the majority of RAM
+  open for the OS. Verified by perf counters on the production pair: zero page
+  writes across load+decode, modified list flat, load input-rate paced ~6x below
+  the unbounded spike. Residual: with a ~120 GiB universe on 32 GiB, cold expert
+  reads still stream from disk at a bounded steady rate (physics, not thrash);
+  generation is slower. `STRATA_WS_CAP_MB` remains as an operator tightening
+  knob on top of the governor target.
 - **`--tail-skip`**: explicitly lossy opt-in (dropped CPU picks contribute zero rows by design).
   With it enabled, §1 does not apply. Default off.
 - **Draft models**: proposal-only (§3.4); their internal numerics are unconstrained.
@@ -403,7 +454,7 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   by ≤31 ulp in the far tails. This is a deliberate, documented semantics choice, not drift.
 - **Fidelity scope (§2.6)**: the zero-KLD claim is against the pinned RS-BF16-canonical
   reference (same numerics, BF16 provenance), proven by the §6 fidelity tests including the
-  real-file end-to-end capture (Pass 58). There is no
+  real-file end-to-end capture (recaptured Pass 63 under current semantics). There is no
   single "the BF16 output": llama.cpp's BF16 build (libm `expf`, its own GEMM orders) is a
   different family member, and bitwise equality with it is neither claimed nor achievable
   without bit-matching its libm/GEMM stack. Within RS, BF16-canonical ≡ KLSB exactly.

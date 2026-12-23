@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <sys/mman.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -38,6 +40,50 @@
 
 namespace {
 
+// Page advice of an uploaded expert (RustingStrata expert_cache.rs place_in, Pages::Drop/Cold): drop the pages that
+// a placed expert no longer needs, or mark the ones likely to be read again as first to reclaim. A hint only, and
+// only where MADV_PAGEOUT/MADV_COLD exist (Linux): other platforms have no equivalent and keep the page cache as is.
+static void moe_cache_page_advice(const void * ptr, size_t size, bool drop) {
+#if defined(MADV_COLD) && defined(MADV_PAGEOUT)
+    static const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+    if (page_size == 0) {
+        return;
+    }
+    const uintptr_t first = (uintptr_t) ptr & ~(uintptr_t) (page_size - 1);
+    const uintptr_t last  = ((uintptr_t) ptr + size + page_size - 1) & ~(uintptr_t) (page_size - 1);
+    madvise((void *) first, last - first, drop ? MADV_PAGEOUT : MADV_COLD);
+#else
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(size);
+    GGML_UNUSED(drop);
+#endif
+}
+
+// Where the routing profiles live (RustingStrata expert_cache.rs cache_dir): $XDG_CACHE_HOME, %LOCALAPPDATA% on
+// Windows, else ~/.cache, under llama.cpp.
+static std::string moe_cache_profile_dir() {
+    const auto env = [](const char * k) -> const char * {
+        const char * v = getenv(k);
+        return v != nullptr && *v != '\0' ? v : nullptr;
+    };
+    std::string dir;
+    if (const char * v = env("XDG_CACHE_HOME")) {
+        dir = v;
+    } else if (const char * v = env("LOCALAPPDATA")) {
+        dir = v;
+    } else if (const char * v = env("HOME")) {
+        dir = std::string(v) + "/.cache";
+    } else {
+        dir = ".";
+    }
+    return dir + "/llama.cpp";
+}
+
+// a refused MoE cache allocation: the caller retries with 2% less, see llama_moe_cache::llama_moe_cache
+struct moe_cache_alloc_error : std::runtime_error {
+    moe_cache_alloc_error() : std::runtime_error("MoE cache allocation failed") {}
+};
+
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
 // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
@@ -46,6 +92,7 @@ namespace {
 struct moe_cache_lru {
     static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
     static constexpr float crf_half_life = 128.0f; // tokens
+    static constexpr float long_half_life = 5545.0f; // tokens: RustingStrata's long counts keep 0.999 per 8-token adapt
 
     int32_t n_expert = 0;
     int32_t n_slots  = 0;
@@ -74,6 +121,15 @@ struct moe_cache_lru {
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
+    // routing profile state, adapted from RustingStrata expert_cache.rs (counts/long/prompt/steady)
+    std::vector<float> long_crf;  // [n_layer*n_expert] counts with a long memory, saved as the profile and used to place at load
+    std::vector<float> prompt;    // [n_layer*n_expert] routing of the prompt being processed, folded in by settle_prompt()
+    bool  has_prompt     = false;
+    bool  recorded       = false; // a decode use was recorded: a fully resident run must not rewrite the profile
+    bool  protect        = false; // prefill protection: the prompt routing blends in at a quarter of steady state
+    bool  protect_strict = false; // discard the prompt routing instead of blending it
+    float steady         = 0.0f;  // sum of one layer's crf in steady state (k experts per token)
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;
@@ -95,6 +151,8 @@ struct moe_cache_lru {
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
         crf.assign((size_t) n_layer*n_expert, 0.0f);
+        long_crf.assign((size_t) n_layer*n_expert, 0.0f);
+        prompt.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
@@ -134,8 +192,10 @@ struct moe_cache_lru {
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
     // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
+    // a key that was never used has CRF 0 and is in class 0
     int class_of(int32_t key) const {
-        return std::min(n_class - 1, (int) std::log2(crf[key]));
+        const float c = crf[key];
+        return c > 0.0f ? std::min(n_class - 1, (int) std::log2(c)) : 0;
     }
 
     // the CRF of a key, decayed by the time since its last use
@@ -147,6 +207,39 @@ struct moe_cache_lru {
     void use(int32_t il, int32_t key) {
         crf[key]      = decayed_crf(il, key) + 1.0f;
         last_use[key] = clock[il];
+        long_crf[key] += 1.0f;
+        recorded       = true;
+    }
+
+    // after a prompt: fold its routing into crf, at most a quarter of steady state per layer, then scale each layer
+    // back to steady state, RustingStrata blend_prompt. strict discards the prompt routing instead.
+    void settle_prompt() {
+        if (!has_prompt) {
+            return;
+        }
+        has_prompt = false;
+        const bool discard = protect_strict;
+        const float cap = 0.25f*steady;
+        for (size_t il = 0; il < clock.size(); ++il) {
+            const size_t first = (size_t) il*n_expert;
+            const size_t last  = first + n_expert;
+            float sum_p = 0.0f;
+            for (size_t i = first; i < last; ++i) {
+                sum_p += prompt[i];
+            }
+            const float pscale = !discard && sum_p > cap ? cap/sum_p : 1.0f;
+            float sum = 0.0f;
+            for (size_t i = first; i < last; ++i) {
+                crf[i] += discard ? 0.0f : prompt[i]*pscale;
+                prompt[i] = 0.0f;
+                sum += crf[i];
+            }
+            if (sum > steady) {
+                for (size_t i = first; i < last; ++i) {
+                    crf[i] *= steady/sum;
+                }
+            }
+        }
     }
 
     // the experts selected by this plan() must not be evicted, nor the slots this plan() filled already
@@ -205,11 +298,18 @@ struct moe_cache_lru {
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
+    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, bool prefill, F && n_cpu,
             std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
         fills.clear();
         cpu.clear();
         n_hit = 0;
+
+        // the routing of a prompt is kept apart from the decode counts and folded in by the first decode plan
+        // (RustingStrata record_prompt/settle): a long prompt then does not flush the hot decode set
+        const bool is_prompt = protect && prefill;
+        if (!is_prompt) {
+            settle_prompt();
+        }
 
         if (++seen_gen == 0) {
             std::fill(seen.begin(), seen.end(), 0);
@@ -229,11 +329,20 @@ struct moe_cache_lru {
 
         int32_t * slots = slot_map[il];
 
+        if (is_prompt) {
+            for (size_t i = 0; i < n_ids; ++i) {
+                prompt[make_key(il, ids[i])] += 1.0f;
+            }
+            has_prompt = true;
+        }
+
         // update the CRF of all selected experts and promote hits before choosing victims for misses
         misses.clear();
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
-            use(il, key);
+            if (!is_prompt) {
+                use(il, key);
+            }
             if (slots[e] < n_slots) {
                 move(slots[e], class_of(key));
                 n_hit++;
@@ -947,6 +1056,27 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
 
+    // page advice of uploaded experts, applied once their upload completed (RustingStrata place_in)
+    struct advice {
+        const uint8_t * ptr;
+        size_t          size;
+        bool            drop;
+    };
+    std::vector<advice> pending_advice;
+    bool page_advice = true;
+
+    // the model files, for the page advice and the expert readahead
+    std::vector<llama_model::mapping> mappings;
+
+    // routing profile, adapted from RustingStrata ExpertCache: per-model f32 file of the long counts
+    std::string profile_path;     // empty when disabled or with fixed experts
+    bool    profile_fixed = false; // LLAMA_MOE_CACHE_FIXED_EXPERTS: ignore the saved profile and do not write it
+    bool    freeze_adapt  = false; // LLAMA_MOE_CACHE_FREEZE_ADAPT: do not write the profile
+    bool    prefetch_next = true;  // readahead of the next layer's hot experts
+    size_t  l2_prefetch_slots = 0; // slots touched into L2 after a swap, 0 = off
+    std::vector<uint8_t> l2_touch; // host scratch of the L2 touches
+    std::vector<int32_t> prefetch_cand;
+
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
@@ -977,6 +1107,8 @@ struct llama_moe_cache::impl {
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
+
+        mappings = model.get_mappings();
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         for (size_t il = 0; il < model.layers.size(); ++il) {
@@ -1076,6 +1208,52 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // prefill protection (RustingStrata STRATA_PREFILL_PROTECT): 1 blends the prompt routing in at a quarter of
+        // steady state, strict discards it, 0 (the default) records the prompt as usual
+        const char * env_protect = getenv("LLAMA_MOE_CACHE_PREFILL_PROTECT");
+        const bool protect        = env_protect != nullptr && *env_protect != '\0' && std::string(env_protect) != "0";
+        const bool protect_strict = env_protect != nullptr && std::string(env_protect) == "strict";
+
+        // page advice of uploaded experts, a hint only on the platforms that have it
+        const char * env_advice = getenv("LLAMA_MOE_CACHE_PAGE_ADVICE");
+        page_advice = env_advice == nullptr || *env_advice == '\0' || atoi(env_advice) != 0;
+#if !defined(MADV_COLD) || !defined(MADV_PAGEOUT)
+        page_advice = false; // no MADV_PAGEOUT/MADV_COLD on this platform
+#endif
+
+        // next-layer expert readahead, and the number of swapped slots touched into L2
+        const char * env_prefetch = getenv("LLAMA_MOE_CACHE_PREFETCH");
+        prefetch_next = env_prefetch == nullptr || *env_prefetch == '\0' || atoi(env_prefetch) != 0;
+        if (const char * env_l2 = getenv("LLAMA_MOE_CACHE_L2_PREFETCH")) {
+            l2_prefetch_slots = (size_t) std::max(0, atoi(env_l2));
+        }
+
+        // the routing profile is per model, like RustingStrata profile_path: arch, layers and experts name the file
+        // LLAMA_MOE_CACHE_PROFILE overrides the path, 0 disables it, LLAMA_MOE_CACHE_FIXED_EXPERTS ignores the saved
+        // profile and does not write it, LLAMA_MOE_CACHE_FREEZE_ADAPT keeps it unwritten
+        profile_fixed = getenv("LLAMA_MOE_CACHE_FIXED_EXPERTS") != nullptr;
+        const char * env_freeze = getenv("LLAMA_MOE_CACHE_FREEZE_ADAPT");
+        freeze_adapt = env_freeze != nullptr && std::string(env_freeze) == "1";
+        const char * env_profile = getenv("LLAMA_MOE_CACHE_PROFILE");
+        std::vector<float> profile;
+        if (!profile_fixed && !no_alloc && (env_profile == nullptr || (*env_profile != '\0' && std::string(env_profile) != "0"))) {
+            profile_path = env_profile != nullptr && *env_profile != '\0' ? env_profile :
+                moe_cache_profile_dir() + "/profile-" + model.arch_name() + "-" +
+                std::to_string(model.layers.size()) + "x" + std::to_string(groups[0].ref[0]->ne[2]) + ".f32";
+            std::ifstream f(profile_path, std::ios::binary);
+            if (f) {
+                f.seekg(0, std::ios::end);
+                const std::streamoff len = f.tellg();
+                f.seekg(0, std::ios::beg);
+                if (len > 0) {
+                    profile.resize((size_t) len/sizeof(float));
+                    f.read((char *) profile.data(), (std::streamsize) (profile.size()*sizeof(float)));
+                }
+            }
+            LLAMA_LOG_INFO("%s: expert routing profile: %s%s\n", __func__, profile_path.c_str(),
+                profile.empty() ? " (none yet: written when the run ends)" : "");
+        }
+
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
@@ -1101,6 +1279,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            g.lru.steady         = (float) n_expert_used/(1.0f - std::exp2(-1.0f/moe_cache_lru::crf_half_life));
+            g.lru.protect        = protect;
+            g.lru.protect_strict = protect_strict;
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
@@ -1213,13 +1394,27 @@ struct llama_moe_cache::impl {
             if (!d.ctx) {
                 continue;
             }
-            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+            try {
+                d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+            } catch (const std::runtime_error &) {
+                if (no_alloc) {
+                    throw;
+                }
+                throw moe_cache_alloc_error();
+            }
             if (!no_alloc) {
                 ggml_backend_buffer_clear(d.buf.get(), 0);
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
             }
         }
-        buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
+        try {
+            buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
+        } catch (const std::runtime_error &) {
+            if (no_alloc) {
+                throw;
+            }
+            throw moe_cache_alloc_error();
+        }
         if (!no_alloc) {
             ggml_backend_buffer_clear(buf_host.get(), 0xff); // the CPU maps are -1
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
@@ -1249,6 +1444,11 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+
+            // warm start: place the experts of the saved routing profile, hottest first
+            if (!profile.empty()) {
+                warm_start(profile);
+            }
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -1276,8 +1476,6 @@ struct llama_moe_cache::impl {
         }
 
         if (!no_alloc) {
-            const auto mappings = model.get_mappings();
-
             // pin the mmap'd host experts that fit in the pin budget so their uploads use fast DMA
             std::map<ggml_backend_reg_t, std::vector<const ggml_tensor *>> reg_experts;
             for (const group & g : groups) {
@@ -1391,6 +1589,7 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        save_profile();
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -1433,6 +1632,290 @@ struct llama_moe_cache::impl {
             }
         }
         return layers[il].cpu_map;
+    }
+
+    bool in_mapping(const void * p, size_t size) const {
+        for (const auto & m : mappings) {
+            if (p >= m.addr && (const uint8_t *) p + size <= (const uint8_t *) m.addr + m.size) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Page advice of uploaded experts, queued until the backend synchronized: the upload reads the pages.
+    // RustingStrata expert_cache.rs place_in applies it right after the copy.
+    void apply_page_advice() {
+        for (const advice & a : pending_advice) {
+            moe_cache_page_advice(a.ptr, a.size, a.drop);
+        }
+        pending_advice.clear();
+    }
+
+    // drop: the pages of an expert that is placed in the cache and will not be read again soon (MADV_PAGEOUT),
+    // else they stay cached but are the first reclaimed (MADV_COLD)
+    void queue_page_advice(const layer & l, const std::vector<moe_cache_lru::fill> & fills, bool drop) {
+        if (!page_advice) {
+            return;
+        }
+        for (const moe_cache_lru::fill & f : fills) {
+            for (const ggml_tensor * w : l.experts) {
+                if (pins.has(w)) {
+                    continue;
+                }
+                const uint8_t * p = (const uint8_t *) w->data + (size_t) f.expert*w->nb[2];
+                if (!in_mapping(p, w->nb[2])) {
+                    continue;
+                }
+                pending_advice.push_back({ p, w->nb[2], drop });
+            }
+        }
+    }
+
+    // Hint the swapped-in slots into L2: llama.cpp has no host-callable device prefetch, so the first sector of a few
+    // filled slots is written back unchanged, which brings its lines into L2 before the GEMV reads them
+    // (RustingStrata expert_cache.rs prefetch_geom/moe_prefetch). LLAMA_MOE_CACHE_L2_PREFETCH sets the slot count.
+    void touch_slots(ggml_backend_t backend, group & g, const layer & l, const std::vector<moe_cache_lru::fill> & fills) {
+        if (l2_prefetch_slots == 0 || fills.empty() || g.banks.empty()) {
+            return;
+        }
+        ggml_tensor * bank = g.banks[0];
+        const ggml_tensor * w = l.experts[0];
+        const size_t sector = std::min<size_t>(128, bank->nb[2]);
+        size_t n = 0;
+        for (const moe_cache_lru::fill & f : fills) {
+            if (n++ >= l2_prefetch_slots) {
+                break;
+            }
+            ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + (size_t) f.expert*w->nb[2], (size_t) f.slot*bank->nb[2], sector);
+        }
+    }
+
+    // Readahead of the next layer's hot experts while this layer computes (RustingStrata cold_ranges_for_next,
+    // expert_cache.rs:1502): the non-resident experts the next lookup will likely read are paged in through
+    // llama_prefetch. Skipped with direct I/O, whose reads bypass the page cache, and for the pinned experts.
+    void prefetch_next_experts(int32_t il, int64_t n_tokens) {
+        if (!prefetch_next || reader) {
+            return;
+        }
+        int32_t next_il = -1;
+        for (int32_t j = il + 1; j < (int32_t) layers.size() && next_il < 0; ++j) {
+            if (layers[j].ig >= 0) {
+                next_il = j;
+            }
+        }
+        for (int32_t j = 0; j <= il && next_il < 0; ++j) {
+            if (layers[j].ig >= 0) {
+                next_il = j;
+            }
+        }
+        if (next_il < 0) {
+            return;
+        }
+        moe_cache_lru & lru = groups[layers[next_il].ig].lru;
+        if (lru.slot_map[next_il] == nullptr) {
+            return;
+        }
+        const int32_t n = lru.n_expert;
+        prefetch_cand.clear();
+        for (int32_t e = 0; e < n; ++e) {
+            if (lru.slot_map[next_il][e] < lru.n_slots) {
+                continue; // resident
+            }
+            prefetch_cand.push_back(e);
+        }
+        if (prefetch_cand.empty()) {
+            return;
+        }
+        const int32_t base = lru.make_key(next_il, 0);
+        std::sort(prefetch_cand.begin(), prefetch_cand.end(), [&](int32_t a, int32_t b) {
+            const float ha = lru.crf[base + a] + 0.01f*lru.long_crf[base + a];
+            const float hb = lru.crf[base + b] + 0.01f*lru.long_crf[base + b];
+            return ha != hb ? ha > hb : a < b;
+        });
+        // a verify window reads many experts, a decode token the hottest few
+        size_t top_k = (size_t) n_expert_used;
+        if (n_tokens > 2) {
+            top_k *= 2;
+        }
+#ifdef _WIN32
+        // PrefetchVirtualMemory stalls the caller even when the pages are cached (RustingStrata cpu_worker.rs):
+        // only a small decode prefetch is worth it, a verify window is skipped
+        top_k = n_tokens > 2 ? 0 : std::min<size_t>(top_k, 2);
+#endif
+        static constexpr size_t max_bytes = 32ull << 20;
+        llama_memory_ranges ranges;
+        size_t bytes = 0;
+        for (size_t i = 0; i < prefetch_cand.size() && i < top_k && bytes < max_bytes; ++i) {
+            const int32_t e = prefetch_cand[i];
+            for (const ggml_tensor * w : layers[next_il].experts) {
+                if (pins.has(w)) {
+                    continue;
+                }
+                const uint8_t * p = (const uint8_t *) w->data + (size_t) e*w->nb[2];
+                if (!in_mapping(p, w->nb[2])) {
+                    continue;
+                }
+                ranges.push_back({ p, w->nb[2] });
+                bytes += w->nb[2];
+            }
+        }
+        llama_prefetch(ranges);
+    }
+
+    // Fill the slots from the saved routing profile, hottest expert first (RustingStrata ExpertCache::fill): each
+    // layer's counts are scaled to steady state so a short saved run does not move the placement more than a long
+    // one, the fixed experts ignore the profile (no warm start), and the experts are uploaded in that order.
+    void warm_start(const std::vector<float> & profile) {
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            moe_cache_lru & lru = g.lru;
+            const int32_t n = lru.n_expert;
+            for (int32_t il : g.layers) {
+                float sum = 0.0f;
+                for (int32_t e = 0; e < n; ++e) {
+                    const int32_t key = lru.make_key(il, e);
+                    if ((size_t) key < profile.size()) {
+                        lru.long_crf[key] = profile[key];
+                    }
+                    sum += lru.long_crf[key];
+                }
+                const float scale = sum > 0.0f ? lru.steady/sum : 0.0f;
+                for (int32_t e = 0; e < n; ++e) {
+                    const int32_t key = lru.make_key(il, e);
+                    lru.crf[key]      = lru.long_crf[key]*scale;
+                    lru.last_use[key] = lru.crf[key] > 0.0f ? 0 : -1;
+                }
+            }
+
+            std::vector<std::pair<float, int32_t>> cand; // heat, key
+            for (int32_t il : g.layers) {
+                for (int32_t e = 0; e < n; ++e) {
+                    const int32_t key = lru.make_key(il, e);
+                    const float heat = lru.crf[key] + 0.01f*lru.long_crf[key];
+                    if (heat > 0.0f) {
+                        cand.emplace_back(heat, key);
+                    }
+                }
+            }
+            std::sort(cand.begin(), cand.end(), [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            if (cand.size() > (size_t) g.n_slots) {
+                cand.resize(g.n_slots);
+            }
+            for (size_t s = 0; s < cand.size(); ++s) {
+                const int32_t key = cand[s].second;
+                lru.key_of[s] = key;
+                lru.slot_map[lru.key_layer(key)][lru.key_expert(key)] = (int32_t) s;
+                lru.move((int32_t) s, lru.class_of(key));
+                lru.n_filled++;
+            }
+
+            // readahead in the profile order, then upload the experts of the slots
+            llama_memory_ranges ranges;
+            for (size_t s = 0; s < std::min<size_t>(cand.size(), 16); ++s) {
+                const int32_t il = lru.key_layer(cand[s].second);
+                const int32_t e  = lru.key_expert(cand[s].second);
+                for (const ggml_tensor * w : layers[il].experts) {
+                    if (pins.has(w)) {
+                        continue;
+                    }
+                    const uint8_t * p = (const uint8_t *) w->data + (size_t) e*w->nb[2];
+                    if (in_mapping(p, w->nb[2])) {
+                        ranges.push_back({ p, w->nb[2] });
+                    }
+                }
+            }
+            llama_prefetch(ranges);
+
+            ggml_backend_t backend = devices[g.id].backend;
+            for (size_t s = 0; s < cand.size(); ++s) {
+                const int32_t il = lru.key_layer(cand[s].second);
+                const int32_t e  = lru.key_expert(cand[s].second);
+                const layer & l  = layers[il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + (size_t) e*w->nb[2], s*bank->nb[2], bank->nb[2]);
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        ggml_tensor * scale_bank = g.scale_banks[ip][k];
+                        if (scale_bank == nullptr) {
+                            continue;
+                        }
+                        const int64_t rows = g.scale_rows[ip][k];
+                        const size_t  scale_size = rows*sizeof(float);
+                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + (size_t) e*rows, s*scale_size, scale_size);
+                    }
+                }
+            }
+            ggml_backend_synchronize(backend);
+
+            // the hottest two thirds of the fill are dropped from the page cache, the rest stays for their swaps
+            for (size_t s = 0; s < cand.size(); ++s) {
+                const int32_t il = lru.key_layer(cand[s].second);
+                const int32_t e  = lru.key_expert(cand[s].second);
+                std::vector<moe_cache_lru::fill> f = { { e, (int32_t) s } };
+                queue_page_advice(layers[il], f, s < 2*cand.size()/3);
+            }
+            apply_page_advice();
+            LLAMA_LOG_INFO("%s: expert routing profile: %zu of %d slots of %zu layers filled hottest first\n", __func__,
+                cand.size(), g.n_slots, g.layers.size());
+        }
+    }
+
+    // Write the routing profile at exit (RustingStrata ExpertCache::save_profile): the counts of each layer this
+    // cache holds replace the saved ones, the layers of other caches (a model split over devices) keep theirs.
+    // Nothing is written when no decode routing was recorded (a fully resident run), with fixed experts, or frozen.
+    void save_profile() const {
+        if (profile_path.empty() || profile_fixed || freeze_adapt || groups.empty()) {
+            return;
+        }
+        bool recorded = false;
+        for (const group & g : groups) {
+            recorded = recorded || g.lru.recorded;
+        }
+        if (!recorded) {
+            return;
+        }
+        const int32_t n_expert = groups[0].lru.n_expert;
+        std::vector<float> all;
+        {
+            std::ifstream f(profile_path, std::ios::binary);
+            if (f) {
+                f.seekg(0, std::ios::end);
+                const std::streamoff len = f.tellg();
+                f.seekg(0, std::ios::beg);
+                if (len > 0) {
+                    all.resize((size_t) len/sizeof(float));
+                    f.read((char *) all.data(), (std::streamsize) (all.size()*sizeof(float)));
+                }
+            }
+        }
+        all.resize(std::max(all.size(), layers.size()*n_expert), 0.0f);
+        for (const group & g : groups) {
+            if (g.lru.n_expert != n_expert) {
+                continue;
+            }
+            for (int32_t il : g.layers) {
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    const int32_t key = g.lru.make_key(il, e);
+                    // the long counts forget like RustingStrata's LONG_KEEP, measured from the last use
+                    const float age = g.lru.last_use[key] >= 0 ? (float) (g.lru.clock[il] - g.lru.last_use[key]) : 0.0f;
+                    all[(size_t) il*n_expert + e] = g.lru.long_crf[key]*std::exp2(-age/moe_cache_lru::long_half_life);
+                }
+            }
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(profile_path).parent_path(), ec);
+        std::ofstream f(profile_path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            LLAMA_LOG_WARN("%s: failed to write the expert routing profile %s\n", __func__, profile_path.c_str());
+            return;
+        }
+        f.write((const char *) all.data(), (std::streamsize) (all.size()*sizeof(float)));
     }
 
     ggml_tensor * get_experts(const ggml_tensor * w) const {
@@ -1524,6 +2007,9 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
+        // the previous lookup's uploads are done: their page advice can run now
+        apply_page_advice();
+
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
@@ -1536,7 +2022,9 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        // a multi-token ubatch is prompt processing, or a speculative verify window
+        const bool prefill = n_tokens > 1;
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, prefill, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -1587,6 +2075,11 @@ struct llama_moe_cache::impl {
             uploads.clear();
         }
 
+        // the swapped-in experts keep their pages for the next swap, or get them dropped once the cache is warm
+        queue_page_advice(l, fills, false);
+        touch_slots(backend, g, l, fills);
+        prefetch_next_experts(il, n_tokens);
+
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
@@ -1619,8 +2112,22 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) {
+    // a refused allocation gives up 2% of the budget and retries instead of failing the context
+    // (RustingStrata alloc_pools/retry_frac): the driver's free-memory estimate can be more than it will allocate
+    size_t budget = size;
+    for (;;) {
+        try {
+            pimpl.reset(new impl(model, no_alloc, backends, bufts, budget, cpu_share));
+            break;
+        } catch (const moe_cache_alloc_error &) {
+            if (no_alloc || budget <= size/100) {
+                throw;
+            }
+            budget -= budget/50; // 2% less per retry
+            LLAMA_LOG_WARN("%s: MoE cache allocation failed, retrying with %.2f MiB\n", __func__, budget/1024.0/1024.0);
+        }
+    }
 }
 
 llama_moe_cache::~llama_moe_cache() = default;

@@ -1,0 +1,3191 @@
+=== c26a013
+diff --git a/RustingStrata b/RustingStrata
+@@ -0,0 +1 @@
+=== 90d63b1
+diff --git a/RustingStrata b/RustingStrata
+@@ -1 +0,0 @@
+diff --git a/RustingStrata/.dockerignore b/RustingStrata/.dockerignore
+@@ -0,0 +1,9 @@
+diff --git a/RustingStrata/.gitignore b/RustingStrata/.gitignore
+@@ -0,0 +1,10 @@
+diff --git a/RustingStrata/Cargo.lock b/RustingStrata/Cargo.lock
+@@ -0,0 +1,1356 @@
+diff --git a/RustingStrata/Cargo.toml b/RustingStrata/Cargo.toml
+@@ -0,0 +1,54 @@
+diff --git a/RustingStrata/Dockerfile b/RustingStrata/Dockerfile
+@@ -0,0 +1,25 @@
+diff --git a/RustingStrata/LICENSE.md b/RustingStrata/LICENSE.md
+@@ -0,0 +1,72 @@
+diff --git a/RustingStrata/README.md b/RustingStrata/README.md
+@@ -0,0 +1,171 @@
+diff --git a/RustingStrata/ROADMAP.md b/RustingStrata/ROADMAP.md
+@@ -0,0 +1,40 @@
+diff --git a/RustingStrata/THANKS.md b/RustingStrata/THANKS.md
+@@ -0,0 +1,197 @@
+diff --git a/RustingStrata/docs/AMD.md b/RustingStrata/docs/AMD.md
+@@ -0,0 +1,81 @@
+diff --git a/RustingStrata/docs/BENCHMARKS.md b/RustingStrata/docs/BENCHMARKS.md
+@@ -0,0 +1,707 @@
+diff --git a/RustingStrata/docs/CALIBRATION.md b/RustingStrata/docs/CALIBRATION.md
+@@ -0,0 +1,131 @@
+diff --git a/RustingStrata/docs/DEEPSEEK_L40S.md b/RustingStrata/docs/DEEPSEEK_L40S.md
+@@ -0,0 +1,131 @@
+diff --git a/RustingStrata/docs/HIP.md b/RustingStrata/docs/HIP.md
+@@ -0,0 +1,457 @@
+diff --git a/RustingStrata/docs/HOSTING.md b/RustingStrata/docs/HOSTING.md
+@@ -0,0 +1,404 @@
+diff --git a/RustingStrata/docs/INTEL_ARC.md b/RustingStrata/docs/INTEL_ARC.md
+@@ -0,0 +1,26 @@
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -0,0 +1,74 @@
+diff --git a/RustingStrata/docs/LORA.md b/RustingStrata/docs/LORA.md
+@@ -0,0 +1,58 @@
+diff --git a/RustingStrata/docs/MODELS.md b/RustingStrata/docs/MODELS.md
+@@ -0,0 +1,335 @@
+diff --git a/RustingStrata/docs/README.md b/RustingStrata/docs/README.md
+@@ -0,0 +1,31 @@
+diff --git a/RustingStrata/docs/RPC.md b/RustingStrata/docs/RPC.md
+@@ -0,0 +1,58 @@
+diff --git a/RustingStrata/docs/SUPPORTED_GPUS.md b/RustingStrata/docs/SUPPORTED_GPUS.md
+@@ -0,0 +1,131 @@
+diff --git a/RustingStrata/docs/USAGE.md b/RustingStrata/docs/USAGE.md
+@@ -0,0 +1,743 @@
+diff --git a/RustingStrata/docs/V100-results.md b/RustingStrata/docs/V100-results.md
+@@ -0,0 +1,1896 @@
+diff --git a/RustingStrata/docs/VISION.md b/RustingStrata/docs/VISION.md
+@@ -0,0 +1,144 @@
+diff --git a/RustingStrata/docs/baseline.md b/RustingStrata/docs/baseline.md
+@@ -0,0 +1,61 @@
+diff --git a/RustingStrata/docs/datacenter-nvidia-results.md b/RustingStrata/docs/datacenter-nvidia-results.md
+@@ -0,0 +1,361 @@
+diff --git a/RustingStrata/docs/m2-results.md b/RustingStrata/docs/m2-results.md
+@@ -0,0 +1,17 @@
+diff --git a/RustingStrata/docs/m4-results.md b/RustingStrata/docs/m4-results.md
+@@ -0,0 +1,27 @@
+diff --git a/RustingStrata/docs/m6-results.md b/RustingStrata/docs/m6-results.md
+@@ -0,0 +1,83 @@
+diff --git a/RustingStrata/docs/parity/cross-backend.json b/RustingStrata/docs/parity/cross-backend.json
+@@ -0,0 +1,1959 @@
+diff --git a/RustingStrata/docs/parity/cuda-sm70.json b/RustingStrata/docs/parity/cuda-sm70.json
+@@ -0,0 +1,193 @@
+diff --git a/RustingStrata/docs/parity/vk-sm70.json b/RustingStrata/docs/parity/vk-sm70.json
+@@ -0,0 +1,200 @@
+diff --git a/RustingStrata/docs/qwen4-long-context-results.md b/RustingStrata/docs/qwen4-long-context-results.md
+@@ -0,0 +1,89 @@
+diff --git a/RustingStrata/examples/dotn_bench.rs b/RustingStrata/examples/dotn_bench.rs
+@@ -0,0 +1,37 @@
+diff --git a/RustingStrata/examples/ds_cpu_bench.rs b/RustingStrata/examples/ds_cpu_bench.rs
+@@ -0,0 +1,116 @@
+diff --git a/RustingStrata/examples/ds_run.rs b/RustingStrata/examples/ds_run.rs
+@@ -0,0 +1,43 @@
+diff --git a/RustingStrata/examples/gguf_dump.rs b/RustingStrata/examples/gguf_dump.rs
+@@ -0,0 +1,22 @@
+diff --git a/RustingStrata/examples/host_attn_bench.rs b/RustingStrata/examples/host_attn_bench.rs
+@@ -0,0 +1,27 @@
+diff --git a/RustingStrata/examples/moe_cpu_layer_bench.rs b/RustingStrata/examples/moe_cpu_layer_bench.rs
+@@ -0,0 +1,82 @@
+diff --git a/RustingStrata/examples/pin_bench.rs b/RustingStrata/examples/pin_bench.rs
+@@ -0,0 +1,92 @@
+diff --git a/RustingStrata/examples/router.example.toml b/RustingStrata/examples/router.example.toml
+@@ -0,0 +1,22 @@
+diff --git a/RustingStrata/examples/tok_ids.rs b/RustingStrata/examples/tok_ids.rs
+@@ -0,0 +1,13 @@
+diff --git a/RustingStrata/install.ps1 b/RustingStrata/install.ps1
+@@ -0,0 +1,36 @@
+diff --git a/RustingStrata/install.sh b/RustingStrata/install.sh
+@@ -0,0 +1,31 @@
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -0,0 +1,1001 @@
+diff --git a/RustingStrata/src/calibrate.rs b/RustingStrata/src/calibrate.rs
+@@ -0,0 +1,530 @@
+diff --git a/RustingStrata/src/chat.rs b/RustingStrata/src/chat.rs
+@@ -0,0 +1,1834 @@
+diff --git a/RustingStrata/src/chats.rs b/RustingStrata/src/chats.rs
+@@ -0,0 +1,190 @@
+diff --git a/RustingStrata/src/config.rs b/RustingStrata/src/config.rs
+@@ -0,0 +1,557 @@
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -0,0 +1,6905 @@
+diff --git a/RustingStrata/src/cpu_worker.rs b/RustingStrata/src/cpu_worker.rs
+@@ -0,0 +1,509 @@
+diff --git a/RustingStrata/src/cuda/host_share.rs b/RustingStrata/src/cuda/host_share.rs
+@@ -0,0 +1,26 @@
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -0,0 +1,9149 @@
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -0,0 +1,4048 @@
+diff --git a/RustingStrata/src/cuda/nvrtc.rs b/RustingStrata/src/cuda/nvrtc.rs
+@@ -0,0 +1,180 @@
+diff --git a/RustingStrata/src/deepseek/chat.rs b/RustingStrata/src/deepseek/chat.rs
+@@ -0,0 +1,189 @@
+diff --git a/RustingStrata/src/deepseek/forward.rs b/RustingStrata/src/deepseek/forward.rs
+@@ -0,0 +1,795 @@
+diff --git a/RustingStrata/src/deepseek/mat.rs b/RustingStrata/src/deepseek/mat.rs
+@@ -0,0 +1,1934 @@
+diff --git a/RustingStrata/src/deepseek/mod.rs b/RustingStrata/src/deepseek/mod.rs
+@@ -0,0 +1,270 @@
+diff --git a/RustingStrata/src/deepseek/ops.rs b/RustingStrata/src/deepseek/ops.rs
+@@ -0,0 +1,254 @@
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -0,0 +1,1320 @@
+diff --git a/RustingStrata/src/gemma4/forward.rs b/RustingStrata/src/gemma4/forward.rs
+@@ -0,0 +1,645 @@
+diff --git a/RustingStrata/src/gemma4/mod.rs b/RustingStrata/src/gemma4/mod.rs
+@@ -0,0 +1,487 @@
+diff --git a/RustingStrata/src/gguf.rs b/RustingStrata/src/gguf.rs
+@@ -0,0 +1,1643 @@
+diff --git a/RustingStrata/src/gigachat4/chat.rs b/RustingStrata/src/gigachat4/chat.rs
+@@ -0,0 +1,475 @@
+diff --git a/RustingStrata/src/gigachat4/forward.rs b/RustingStrata/src/gigachat4/forward.rs
+@@ -0,0 +1,1061 @@
+diff --git a/RustingStrata/src/gigachat4/mod.rs b/RustingStrata/src/gigachat4/mod.rs
+@@ -0,0 +1,120 @@
+diff --git a/RustingStrata/src/glm/forward.rs b/RustingStrata/src/glm/forward.rs
+@@ -0,0 +1,773 @@
+diff --git a/RustingStrata/src/glm/mod.rs b/RustingStrata/src/glm/mod.rs
+@@ -0,0 +1,527 @@
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -0,0 +1,6352 @@
+diff --git a/RustingStrata/src/gpu_model/arena.rs b/RustingStrata/src/gpu_model/arena.rs
+@@ -0,0 +1,80 @@
+diff --git a/RustingStrata/src/gpu_model/host_share.rs b/RustingStrata/src/gpu_model/host_share.rs
+@@ -0,0 +1,135 @@
+diff --git a/RustingStrata/src/gpu_model/pf_prof.rs b/RustingStrata/src/gpu_model/pf_prof.rs
+@@ -0,0 +1,113 @@
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -0,0 +1,2346 @@
+diff --git a/RustingStrata/src/gpu_model/rpc.rs b/RustingStrata/src/gpu_model/rpc.rs
+@@ -0,0 +1,504 @@
+diff --git a/RustingStrata/src/grammar.rs b/RustingStrata/src/grammar.rs
+@@ -0,0 +1,1270 @@
+diff --git a/RustingStrata/src/hf.rs b/RustingStrata/src/hf.rs
+@@ -0,0 +1,112 @@
+diff --git a/RustingStrata/src/hip/compat.h b/RustingStrata/src/hip/compat.h
+@@ -0,0 +1,254 @@
+diff --git a/RustingStrata/src/hip/ffi.rs b/RustingStrata/src/hip/ffi.rs
+@@ -0,0 +1,563 @@
+diff --git a/RustingStrata/src/hip/mod.rs b/RustingStrata/src/hip/mod.rs
+@@ -0,0 +1,3541 @@
+diff --git a/RustingStrata/src/host_attn.rs b/RustingStrata/src/host_attn.rs
+@@ -0,0 +1,1013 @@
+diff --git a/RustingStrata/src/hy4/chat.rs b/RustingStrata/src/hy4/chat.rs
+@@ -0,0 +1,259 @@
+diff --git a/RustingStrata/src/hy4/forward.rs b/RustingStrata/src/hy4/forward.rs
+@@ -0,0 +1,859 @@
+diff --git a/RustingStrata/src/hy4/mod.rs b/RustingStrata/src/hy4/mod.rs
+@@ -0,0 +1,125 @@
+diff --git a/RustingStrata/src/inkling2/chat.rs b/RustingStrata/src/inkling2/chat.rs
+@@ -0,0 +1,675 @@
+diff --git a/RustingStrata/src/inkling2/dspark.rs b/RustingStrata/src/inkling2/dspark.rs
+@@ -0,0 +1,528 @@
+diff --git a/RustingStrata/src/inkling2/forward.rs b/RustingStrata/src/inkling2/forward.rs
+@@ -0,0 +1,1678 @@
+diff --git a/RustingStrata/src/inkling2/forward/device.rs b/RustingStrata/src/inkling2/forward/device.rs
+@@ -0,0 +1,2166 @@
+diff --git a/RustingStrata/src/inkling2/forward/pool.rs b/RustingStrata/src/inkling2/forward/pool.rs
+@@ -0,0 +1,375 @@
+diff --git a/RustingStrata/src/inkling2/forward/worker.rs b/RustingStrata/src/inkling2/forward/worker.rs
+@@ -0,0 +1,115 @@
+diff --git a/RustingStrata/src/inkling2/mod.rs b/RustingStrata/src/inkling2/mod.rs
+@@ -0,0 +1,133 @@
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -0,0 +1,940 @@
+diff --git a/RustingStrata/src/kolibri/chat.rs b/RustingStrata/src/kolibri/chat.rs
+@@ -0,0 +1,266 @@
+diff --git a/RustingStrata/src/kolibri/forward.rs b/RustingStrata/src/kolibri/forward.rs
+@@ -0,0 +1,743 @@
+diff --git a/RustingStrata/src/kolibri/mod.rs b/RustingStrata/src/kolibri/mod.rs
+@@ -0,0 +1,91 @@
+diff --git a/RustingStrata/src/kv_turbo.rs b/RustingStrata/src/kv_turbo.rs
+@@ -0,0 +1,307 @@
+diff --git a/RustingStrata/src/lib.rs b/RustingStrata/src/lib.rs
+@@ -0,0 +1,53 @@
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -0,0 +1,9065 @@
+diff --git a/RustingStrata/src/mcp.rs b/RustingStrata/src/mcp.rs
+@@ -0,0 +1,298 @@
+diff --git a/RustingStrata/src/memory.rs b/RustingStrata/src/memory.rs
+@@ -0,0 +1,114 @@
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -0,0 +1,2542 @@
+diff --git a/RustingStrata/src/model/delta_avx2.rs b/RustingStrata/src/model/delta_avx2.rs
+@@ -0,0 +1,103 @@
+diff --git a/RustingStrata/src/ngram.rs b/RustingStrata/src/ngram.rs
+@@ -0,0 +1,1302 @@
+diff --git a/RustingStrata/src/ops.rs b/RustingStrata/src/ops.rs
+@@ -0,0 +1,620 @@
+diff --git a/RustingStrata/src/quant/mod.rs b/RustingStrata/src/quant/mod.rs
+@@ -0,0 +1,778 @@
+diff --git a/RustingStrata/src/quant/tables.rs b/RustingStrata/src/quant/tables.rs
+@@ -0,0 +1,14 @@
+diff --git a/RustingStrata/src/quant/tq_lut.rs b/RustingStrata/src/quant/tq_lut.rs
+@@ -0,0 +1,4 @@
+diff --git a/RustingStrata/src/raon/chat.rs b/RustingStrata/src/raon/chat.rs
+@@ -0,0 +1,397 @@
+diff --git a/RustingStrata/src/raon/dflash.rs b/RustingStrata/src/raon/dflash.rs
+@@ -0,0 +1,442 @@
+diff --git a/RustingStrata/src/raon/forward.rs b/RustingStrata/src/raon/forward.rs
+@@ -0,0 +1,1519 @@
+diff --git a/RustingStrata/src/raon/mod.rs b/RustingStrata/src/raon/mod.rs
+@@ -0,0 +1,188 @@
+diff --git a/RustingStrata/src/sampling.rs b/RustingStrata/src/sampling.rs
+@@ -0,0 +1,237 @@
+diff --git a/RustingStrata/src/sandbox.Dockerfile b/RustingStrata/src/sandbox.Dockerfile
+@@ -0,0 +1,7 @@
+diff --git a/RustingStrata/src/sandbox.rs b/RustingStrata/src/sandbox.rs
+@@ -0,0 +1,831 @@
+diff --git a/RustingStrata/src/serve.rs b/RustingStrata/src/serve.rs
+@@ -0,0 +1,1775 @@
+diff --git a/RustingStrata/src/term.rs b/RustingStrata/src/term.rs
+@@ -0,0 +1,1769 @@
+diff --git a/RustingStrata/src/testutil.rs b/RustingStrata/src/testutil.rs
+@@ -0,0 +1,132 @@
+diff --git a/RustingStrata/src/tokenizer.rs b/RustingStrata/src/tokenizer.rs
+@@ -0,0 +1,272 @@
+diff --git a/RustingStrata/src/update.rs b/RustingStrata/src/update.rs
+@@ -0,0 +1,145 @@
+diff --git a/RustingStrata/src/vision/image.rs b/RustingStrata/src/vision/image.rs
+@@ -0,0 +1,505 @@
+diff --git a/RustingStrata/src/vision/mmproj.rs b/RustingStrata/src/vision/mmproj.rs
+@@ -0,0 +1,291 @@
+diff --git a/RustingStrata/src/vision/mod.rs b/RustingStrata/src/vision/mod.rs
+@@ -0,0 +1,14 @@
+diff --git a/RustingStrata/src/vision/projector.rs b/RustingStrata/src/vision/projector.rs
+@@ -0,0 +1,1167 @@
+diff --git a/RustingStrata/src/vision/prompt.rs b/RustingStrata/src/vision/prompt.rs
+@@ -0,0 +1,166 @@
+diff --git a/RustingStrata/src/vision/video.rs b/RustingStrata/src/vision/video.rs
+@@ -0,0 +1,752 @@
+diff --git a/RustingStrata/src/vulkan/mod.rs b/RustingStrata/src/vulkan/mod.rs
+@@ -0,0 +1,2218 @@
+diff --git a/RustingStrata/src/vulkan/preflight.rs b/RustingStrata/src/vulkan/preflight.rs
+@@ -0,0 +1,130 @@
+diff --git a/RustingStrata/src/vulkan/shaders/add.comp b/RustingStrata/src/vulkan/shaders/add.comp
+@@ -0,0 +1,10 @@
+diff --git a/RustingStrata/src/vulkan/shaders/argmax_rows.comp b/RustingStrata/src/vulkan/shaders/argmax_rows.comp
+@@ -0,0 +1,40 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_decode.comp b/RustingStrata/src/vulkan/shaders/attn_decode.comp
+@@ -0,0 +1,162 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_decode_llama.comp b/RustingStrata/src/vulkan/shaders/attn_decode_llama.comp
+@@ -0,0 +1,52 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_merge.comp b/RustingStrata/src/vulkan/shaders/attn_merge.comp
+@@ -0,0 +1,54 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_prefill.glsl b/RustingStrata/src/vulkan/shaders/attn_prefill.glsl
+@@ -0,0 +1,275 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_prefill_128.comp b/RustingStrata/src/vulkan/shaders/attn_prefill_128.comp
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_prefill_256.comp b/RustingStrata/src/vulkan/shaders/attn_prefill_256.comp
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_prefill_64.comp b/RustingStrata/src/vulkan/shaders/attn_prefill_64.comp
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_prefill_dp.comp b/RustingStrata/src/vulkan/shaders/attn_prefill_dp.comp
+@@ -0,0 +1,66 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_prefill_llama.comp b/RustingStrata/src/vulkan/shaders/attn_prefill_llama.comp
+@@ -0,0 +1,55 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_prefill_tile.comp b/RustingStrata/src/vulkan/shaders/attn_prefill_tile.comp
+@@ -0,0 +1,92 @@
+diff --git a/RustingStrata/src/vulkan/shaders/attn_sel.comp b/RustingStrata/src/vulkan/shaders/attn_sel.comp
+@@ -0,0 +1,87 @@
+diff --git a/RustingStrata/src/vulkan/shaders/common.glsl b/RustingStrata/src/vulkan/shaders/common.glsl
+@@ -0,0 +1,363 @@
+diff --git a/RustingStrata/src/vulkan/shaders/conv_seq.comp b/RustingStrata/src/vulkan/shaders/conv_seq.comp
+@@ -0,0 +1,16 @@
+diff --git a/RustingStrata/src/vulkan/shaders/conv_silu.comp b/RustingStrata/src/vulkan/shaders/conv_silu.comp
+@@ -0,0 +1,27 @@
+diff --git a/RustingStrata/src/vulkan/shaders/conv_state.comp b/RustingStrata/src/vulkan/shaders/conv_state.comp
+@@ -0,0 +1,14 @@
+diff --git a/RustingStrata/src/vulkan/shaders/deltanet.comp b/RustingStrata/src/vulkan/shaders/deltanet.comp
+@@ -0,0 +1,68 @@
+diff --git a/RustingStrata/src/vulkan/shaders/deq.glsl b/RustingStrata/src/vulkan/shaders/deq.glsl
+@@ -0,0 +1,496 @@
+diff --git a/RustingStrata/src/vulkan/shaders/dequant.comp b/RustingStrata/src/vulkan/shaders/dequant.comp
+@@ -0,0 +1,17 @@
+diff --git a/RustingStrata/src/vulkan/shaders/dflash2_conv.comp b/RustingStrata/src/vulkan/shaders/dflash2_conv.comp
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemm_f.comp b/RustingStrata/src/vulkan/shaders/gemm_f.comp
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemm_f.glsl b/RustingStrata/src/vulkan/shaders/gemm_f.glsl
+@@ -0,0 +1,155 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemm_f_dp.comp b/RustingStrata/src/vulkan/shaders/gemm_f_dp.comp
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemm_f_mm.comp b/RustingStrata/src/vulkan/shaders/gemm_f_mm.comp
+@@ -0,0 +1,77 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemm_fs.comp b/RustingStrata/src/vulkan/shaders/gemm_fs.comp
+@@ -0,0 +1,4 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemm_red.comp b/RustingStrata/src/vulkan/shaders/gemm_red.comp
+@@ -0,0 +1,15 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi.comp b/RustingStrata/src/vulkan/shaders/gemmi.comp
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi.glsl b/RustingStrata/src/vulkan/shaders/gemmi.glsl
+@@ -0,0 +1,244 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi_16.comp b/RustingStrata/src/vulkan/shaders/gemmi_16.comp
+@@ -0,0 +1,4 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi_dp.comp b/RustingStrata/src/vulkan/shaders/gemmi_dp.comp
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi_mm.comp b/RustingStrata/src/vulkan/shaders/gemmi_mm.comp
+@@ -0,0 +1,122 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi_s.comp b/RustingStrata/src/vulkan/shaders/gemmi_s.comp
+@@ -0,0 +1,4 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi_s2.comp b/RustingStrata/src/vulkan/shaders/gemmi_s2.comp
+@@ -0,0 +1,4 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi_s2_16.comp b/RustingStrata/src/vulkan/shaders/gemmi_s2_16.comp
+@@ -0,0 +1,5 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemmi_s_16.comp b/RustingStrata/src/vulkan/shaders/gemmi_s_16.comp
+@@ -0,0 +1,5 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemv_f.comp b/RustingStrata/src/vulkan/shaders/gemv_f.comp
+@@ -0,0 +1,36 @@
+diff --git a/RustingStrata/src/vulkan/shaders/gemv_q.comp b/RustingStrata/src/vulkan/shaders/gemv_q.comp
+@@ -0,0 +1,84 @@
+diff --git a/RustingStrata/src/vulkan/shaders/hadamard.comp b/RustingStrata/src/vulkan/shaders/hadamard.comp
+@@ -0,0 +1,33 @@
+diff --git a/RustingStrata/src/vulkan/shaders/hc_mix.comp b/RustingStrata/src/vulkan/shaders/hc_mix.comp
+@@ -0,0 +1,28 @@
+diff --git a/RustingStrata/src/vulkan/shaders/hc_silu.comp b/RustingStrata/src/vulkan/shaders/hc_silu.comp
+@@ -0,0 +1,9 @@
+diff --git a/RustingStrata/src/vulkan/shaders/hc_write.comp b/RustingStrata/src/vulkan/shaders/hc_write.comp
+@@ -0,0 +1,83 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_attn.comp b/RustingStrata/src/vulkan/shaders/ink_attn.comp
+@@ -0,0 +1,96 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_attn_merge.comp b/RustingStrata/src/vulkan/shaders/ink_attn_merge.comp
+@@ -0,0 +1,19 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_attn_prefill.comp b/RustingStrata/src/vulkan/shaders/ink_attn_prefill.comp
+@@ -0,0 +1,82 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_clip.comp b/RustingStrata/src/vulkan/shaders/ink_clip.comp
+@@ -0,0 +1,51 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_conv.comp b/RustingStrata/src/vulkan/shaders/ink_conv.comp
+@@ -0,0 +1,20 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_conv_batch.comp b/RustingStrata/src/vulkan/shaders/ink_conv_batch.comp
+@@ -0,0 +1,36 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_ctrl_gate.comp b/RustingStrata/src/vulkan/shaders/ink_ctrl_gate.comp
+@@ -0,0 +1,24 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_ctrl_out.comp b/RustingStrata/src/vulkan/shaders/ink_ctrl_out.comp
+@@ -0,0 +1,21 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_ffn_sum.comp b/RustingStrata/src/vulkan/shaders/ink_ffn_sum.comp
+@@ -0,0 +1,14 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_mix.comp b/RustingStrata/src/vulkan/shaders/ink_mix.comp
+@@ -0,0 +1,31 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ink_route.comp b/RustingStrata/src/vulkan/shaders/ink_route.comp
+@@ -0,0 +1,66 @@
+diff --git a/RustingStrata/src/vulkan/shaders/kv_store.comp b/RustingStrata/src/vulkan/shaders/kv_store.comp
+@@ -0,0 +1,43 @@
+diff --git a/RustingStrata/src/vulkan/shaders/l2_norm.comp b/RustingStrata/src/vulkan/shaders/l2_norm.comp
+@@ -0,0 +1,12 @@
+diff --git a/RustingStrata/src/vulkan/shaders/mb_wait.glsl b/RustingStrata/src/vulkan/shaders/mb_wait.glsl
+@@ -0,0 +1,32 @@
+diff --git a/RustingStrata/src/vulkan/shaders/moe_combine.comp b/RustingStrata/src/vulkan/shaders/moe_combine.comp
+@@ -0,0 +1,38 @@
+diff --git a/RustingStrata/src/vulkan/shaders/moe_combine_seq.comp b/RustingStrata/src/vulkan/shaders/moe_combine_seq.comp
+@@ -0,0 +1,14 @@
+diff --git a/RustingStrata/src/vulkan/shaders/moe_down_combine.comp b/RustingStrata/src/vulkan/shaders/moe_down_combine.comp
+@@ -0,0 +1,135 @@
+diff --git a/RustingStrata/src/vulkan/shaders/moe_gemv_f.comp b/RustingStrata/src/vulkan/shaders/moe_gemv_f.comp
+@@ -0,0 +1,28 @@
+diff --git a/RustingStrata/src/vulkan/shaders/moe_gemv_q.comp b/RustingStrata/src/vulkan/shaders/moe_gemv_q.comp
+@@ -0,0 +1,144 @@
+diff --git a/RustingStrata/src/vulkan/shaders/moe_route.comp b/RustingStrata/src/vulkan/shaders/moe_route.comp
+@@ -0,0 +1,39 @@
+diff --git a/RustingStrata/src/vulkan/shaders/norm_gate.comp b/RustingStrata/src/vulkan/shaders/norm_gate.comp
+@@ -0,0 +1,18 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ple_conv.comp b/RustingStrata/src/vulkan/shaders/ple_conv.comp
+@@ -0,0 +1,22 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ple_gate.comp b/RustingStrata/src/vulkan/shaders/ple_gate.comp
+@@ -0,0 +1,14 @@
+diff --git a/RustingStrata/src/vulkan/shaders/qsa_pool.comp b/RustingStrata/src/vulkan/shaders/qsa_pool.comp
+@@ -0,0 +1,30 @@
+diff --git a/RustingStrata/src/vulkan/shaders/qsa_score.comp b/RustingStrata/src/vulkan/shaders/qsa_score.comp
+@@ -0,0 +1,32 @@
+diff --git a/RustingStrata/src/vulkan/shaders/qsa_select.comp b/RustingStrata/src/vulkan/shaders/qsa_select.comp
+@@ -0,0 +1,70 @@
+diff --git a/RustingStrata/src/vulkan/shaders/quant_q8.comp b/RustingStrata/src/vulkan/shaders/quant_q8.comp
+@@ -0,0 +1,33 @@
+diff --git a/RustingStrata/src/vulkan/shaders/quant_xq.comp b/RustingStrata/src/vulkan/shaders/quant_xq.comp
+@@ -0,0 +1,11 @@
+diff --git a/RustingStrata/src/vulkan/shaders/rms_norm.comp b/RustingStrata/src/vulkan/shaders/rms_norm.comp
+@@ -0,0 +1,101 @@
+diff --git a/RustingStrata/src/vulkan/shaders/rope_neox.comp b/RustingStrata/src/vulkan/shaders/rope_neox.comp
+@@ -0,0 +1,19 @@
+diff --git a/RustingStrata/src/vulkan/shaders/router_topk.comp b/RustingStrata/src/vulkan/shaders/router_topk.comp
+@@ -0,0 +1,14 @@
+diff --git a/RustingStrata/src/vulkan/shaders/situ.comp b/RustingStrata/src/vulkan/shaders/situ.comp
+@@ -0,0 +1,16 @@
+diff --git a/RustingStrata/src/vulkan/shaders/situ_q.comp b/RustingStrata/src/vulkan/shaders/situ_q.comp
+@@ -0,0 +1,59 @@
+diff --git a/RustingStrata/src/vulkan/shaders/softcap.comp b/RustingStrata/src/vulkan/shaders/softcap.comp
+@@ -0,0 +1,9 @@
+diff --git a/RustingStrata/src/vulkan/shaders/ssm_gates.comp b/RustingStrata/src/vulkan/shaders/ssm_gates.comp
+@@ -0,0 +1,9 @@
+diff --git a/RustingStrata/src/vulkan/shaders/swiglu.comp b/RustingStrata/src/vulkan/shaders/swiglu.comp
+@@ -0,0 +1,10 @@
+diff --git a/RustingStrata/src/vulkan/shaders/swiglu_clamp.comp b/RustingStrata/src/vulkan/shaders/swiglu_clamp.comp
+@@ -0,0 +1,10 @@
+diff --git a/RustingStrata/src/vulkan/shaders/tables.glsl b/RustingStrata/src/vulkan/shaders/tables.glsl
+@@ -0,0 +1,17 @@
+diff --git a/RustingStrata/src/vulkan/shaders/topk.glsl b/RustingStrata/src/vulkan/shaders/topk.glsl
+@@ -0,0 +1,39 @@
+diff --git a/RustingStrata/src/vulkan/shaders/topk_rows.comp b/RustingStrata/src/vulkan/shaders/topk_rows.comp
+@@ -0,0 +1,154 @@
+diff --git a/RustingStrata/src/vulkan/shaders/tq.glsl b/RustingStrata/src/vulkan/shaders/tq.glsl
+@@ -0,0 +1,182 @@
+diff --git a/RustingStrata/src/vulkan/shaders/vit_attn.comp b/RustingStrata/src/vulkan/shaders/vit_attn.comp
+@@ -0,0 +1,67 @@
+diff --git a/RustingStrata/src/vulkan/shaders/vit_attn_cm.comp b/RustingStrata/src/vulkan/shaders/vit_attn_cm.comp
+@@ -0,0 +1,178 @@
+diff --git a/RustingStrata/src/vulkan/shaders/vit_bias.comp b/RustingStrata/src/vulkan/shaders/vit_bias.comp
+@@ -0,0 +1,21 @@
+diff --git a/RustingStrata/src/vulkan/shaders/vit_norm.comp b/RustingStrata/src/vulkan/shaders/vit_norm.comp
+@@ -0,0 +1,15 @@
+diff --git a/RustingStrata/src/vulkan/shaders/vit_rope.comp b/RustingStrata/src/vulkan/shaders/vit_rope.comp
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/src/vulkan/spv/add.spv b/RustingStrata/src/vulkan/spv/add.spv
+diff --git a/RustingStrata/src/vulkan/spv/argmax_rows.spv b/RustingStrata/src/vulkan/spv/argmax_rows.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_decode.spv b/RustingStrata/src/vulkan/spv/attn_decode.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_decode_llama.spv b/RustingStrata/src/vulkan/spv/attn_decode_llama.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_merge.spv b/RustingStrata/src/vulkan/spv/attn_merge.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_merge_nofp64.spv b/RustingStrata/src/vulkan/spv/attn_merge_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_prefill_128.spv b/RustingStrata/src/vulkan/spv/attn_prefill_128.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_prefill_256.spv b/RustingStrata/src/vulkan/spv/attn_prefill_256.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_prefill_64.spv b/RustingStrata/src/vulkan/spv/attn_prefill_64.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_prefill_dp.spv b/RustingStrata/src/vulkan/spv/attn_prefill_dp.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_prefill_llama.spv b/RustingStrata/src/vulkan/spv/attn_prefill_llama.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_prefill_tile.spv b/RustingStrata/src/vulkan/spv/attn_prefill_tile.spv
+diff --git a/RustingStrata/src/vulkan/spv/attn_sel.spv b/RustingStrata/src/vulkan/spv/attn_sel.spv
+diff --git a/RustingStrata/src/vulkan/spv/conv_seq.spv b/RustingStrata/src/vulkan/spv/conv_seq.spv
+diff --git a/RustingStrata/src/vulkan/spv/conv_silu.spv b/RustingStrata/src/vulkan/spv/conv_silu.spv
+diff --git a/RustingStrata/src/vulkan/spv/conv_state.spv b/RustingStrata/src/vulkan/spv/conv_state.spv
+diff --git a/RustingStrata/src/vulkan/spv/deltanet.spv b/RustingStrata/src/vulkan/spv/deltanet.spv
+diff --git a/RustingStrata/src/vulkan/spv/dequant.spv b/RustingStrata/src/vulkan/spv/dequant.spv
+diff --git a/RustingStrata/src/vulkan/spv/dflash2_conv.spv b/RustingStrata/src/vulkan/spv/dflash2_conv.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemm_f.spv b/RustingStrata/src/vulkan/spv/gemm_f.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemm_f_dp.spv b/RustingStrata/src/vulkan/spv/gemm_f_dp.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemm_f_mm.spv b/RustingStrata/src/vulkan/spv/gemm_f_mm.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemm_fs.spv b/RustingStrata/src/vulkan/spv/gemm_fs.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemm_red.spv b/RustingStrata/src/vulkan/spv/gemm_red.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemmi.spv b/RustingStrata/src/vulkan/spv/gemmi.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemmi_16.spv b/RustingStrata/src/vulkan/spv/gemmi_16.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemmi_dp.spv b/RustingStrata/src/vulkan/spv/gemmi_dp.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemmi_mm.spv b/RustingStrata/src/vulkan/spv/gemmi_mm.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemmi_s.spv b/RustingStrata/src/vulkan/spv/gemmi_s.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemmi_s2.spv b/RustingStrata/src/vulkan/spv/gemmi_s2.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemmi_s2_16.spv b/RustingStrata/src/vulkan/spv/gemmi_s2_16.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemmi_s_16.spv b/RustingStrata/src/vulkan/spv/gemmi_s_16.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemv_f.spv b/RustingStrata/src/vulkan/spv/gemv_f.spv
+diff --git a/RustingStrata/src/vulkan/spv/gemv_q.spv b/RustingStrata/src/vulkan/spv/gemv_q.spv
+diff --git a/RustingStrata/src/vulkan/spv/hadamard.spv b/RustingStrata/src/vulkan/spv/hadamard.spv
+diff --git a/RustingStrata/src/vulkan/spv/hc_mix.spv b/RustingStrata/src/vulkan/spv/hc_mix.spv
+diff --git a/RustingStrata/src/vulkan/spv/hc_silu.spv b/RustingStrata/src/vulkan/spv/hc_silu.spv
+diff --git a/RustingStrata/src/vulkan/spv/hc_write.spv b/RustingStrata/src/vulkan/spv/hc_write.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_attn.spv b/RustingStrata/src/vulkan/spv/ink_attn.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_attn_merge.spv b/RustingStrata/src/vulkan/spv/ink_attn_merge.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_attn_prefill.spv b/RustingStrata/src/vulkan/spv/ink_attn_prefill.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_clip.spv b/RustingStrata/src/vulkan/spv/ink_clip.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_clip_nofp64.spv b/RustingStrata/src/vulkan/spv/ink_clip_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_conv.spv b/RustingStrata/src/vulkan/spv/ink_conv.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_conv_batch.spv b/RustingStrata/src/vulkan/spv/ink_conv_batch.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_ctrl_gate.spv b/RustingStrata/src/vulkan/spv/ink_ctrl_gate.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_ctrl_out.spv b/RustingStrata/src/vulkan/spv/ink_ctrl_out.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_ffn_sum.spv b/RustingStrata/src/vulkan/spv/ink_ffn_sum.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_mix.spv b/RustingStrata/src/vulkan/spv/ink_mix.spv
+diff --git a/RustingStrata/src/vulkan/spv/ink_route.spv b/RustingStrata/src/vulkan/spv/ink_route.spv
+diff --git a/RustingStrata/src/vulkan/spv/kv_store.spv b/RustingStrata/src/vulkan/spv/kv_store.spv
+diff --git a/RustingStrata/src/vulkan/spv/kv_store_nofp64.spv b/RustingStrata/src/vulkan/spv/kv_store_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/l2_norm.spv b/RustingStrata/src/vulkan/spv/l2_norm.spv
+diff --git a/RustingStrata/src/vulkan/spv/moe_combine.spv b/RustingStrata/src/vulkan/spv/moe_combine.spv
+diff --git a/RustingStrata/src/vulkan/spv/moe_combine_seq.spv b/RustingStrata/src/vulkan/spv/moe_combine_seq.spv
+diff --git a/RustingStrata/src/vulkan/spv/moe_down_combine.spv b/RustingStrata/src/vulkan/spv/moe_down_combine.spv
+diff --git a/RustingStrata/src/vulkan/spv/moe_gemv_f.spv b/RustingStrata/src/vulkan/spv/moe_gemv_f.spv
+diff --git a/RustingStrata/src/vulkan/spv/moe_gemv_q.spv b/RustingStrata/src/vulkan/spv/moe_gemv_q.spv
+diff --git a/RustingStrata/src/vulkan/spv/moe_route.spv b/RustingStrata/src/vulkan/spv/moe_route.spv
+diff --git a/RustingStrata/src/vulkan/spv/norm_gate.spv b/RustingStrata/src/vulkan/spv/norm_gate.spv
+diff --git a/RustingStrata/src/vulkan/spv/norm_gate_nofp64.spv b/RustingStrata/src/vulkan/spv/norm_gate_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/ple_conv.spv b/RustingStrata/src/vulkan/spv/ple_conv.spv
+diff --git a/RustingStrata/src/vulkan/spv/ple_gate.spv b/RustingStrata/src/vulkan/spv/ple_gate.spv
+diff --git a/RustingStrata/src/vulkan/spv/qsa_pool.spv b/RustingStrata/src/vulkan/spv/qsa_pool.spv
+diff --git a/RustingStrata/src/vulkan/spv/qsa_pool_nofp64.spv b/RustingStrata/src/vulkan/spv/qsa_pool_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/qsa_score.spv b/RustingStrata/src/vulkan/spv/qsa_score.spv
+diff --git a/RustingStrata/src/vulkan/spv/qsa_select.spv b/RustingStrata/src/vulkan/spv/qsa_select.spv
+diff --git a/RustingStrata/src/vulkan/spv/quant_q8.spv b/RustingStrata/src/vulkan/spv/quant_q8.spv
+diff --git a/RustingStrata/src/vulkan/spv/quant_q8_nofp64.spv b/RustingStrata/src/vulkan/spv/quant_q8_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/quant_xq.spv b/RustingStrata/src/vulkan/spv/quant_xq.spv
+diff --git a/RustingStrata/src/vulkan/spv/quant_xq_nofp64.spv b/RustingStrata/src/vulkan/spv/quant_xq_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/rms_norm.spv b/RustingStrata/src/vulkan/spv/rms_norm.spv
+diff --git a/RustingStrata/src/vulkan/spv/rms_norm_nofp64.spv b/RustingStrata/src/vulkan/spv/rms_norm_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/rope_neox.spv b/RustingStrata/src/vulkan/spv/rope_neox.spv
+diff --git a/RustingStrata/src/vulkan/spv/rope_neox_nofp64.spv b/RustingStrata/src/vulkan/spv/rope_neox_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/router_topk.spv b/RustingStrata/src/vulkan/spv/router_topk.spv
+diff --git a/RustingStrata/src/vulkan/spv/situ.spv b/RustingStrata/src/vulkan/spv/situ.spv
+diff --git a/RustingStrata/src/vulkan/spv/situ_q.spv b/RustingStrata/src/vulkan/spv/situ_q.spv
+diff --git a/RustingStrata/src/vulkan/spv/situ_q_nofp64.spv b/RustingStrata/src/vulkan/spv/situ_q_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv/softcap.spv b/RustingStrata/src/vulkan/spv/softcap.spv
+diff --git a/RustingStrata/src/vulkan/spv/ssm_gates.spv b/RustingStrata/src/vulkan/spv/ssm_gates.spv
+diff --git a/RustingStrata/src/vulkan/spv/swiglu.spv b/RustingStrata/src/vulkan/spv/swiglu.spv
+diff --git a/RustingStrata/src/vulkan/spv/swiglu_clamp.spv b/RustingStrata/src/vulkan/spv/swiglu_clamp.spv
+diff --git a/RustingStrata/src/vulkan/spv/topk_rows.spv b/RustingStrata/src/vulkan/spv/topk_rows.spv
+diff --git a/RustingStrata/src/vulkan/spv/vit_attn.spv b/RustingStrata/src/vulkan/spv/vit_attn.spv
+diff --git a/RustingStrata/src/vulkan/spv/vit_attn_cm.spv b/RustingStrata/src/vulkan/spv/vit_attn_cm.spv
+diff --git a/RustingStrata/src/vulkan/spv/vit_bias.spv b/RustingStrata/src/vulkan/spv/vit_bias.spv
+diff --git a/RustingStrata/src/vulkan/spv/vit_norm.spv b/RustingStrata/src/vulkan/spv/vit_norm.spv
+diff --git a/RustingStrata/src/vulkan/spv/vit_rope.spv b/RustingStrata/src/vulkan/spv/vit_rope.spv
+diff --git a/RustingStrata/src/vulkan/spv/vit_rope_nofp64.spv b/RustingStrata/src/vulkan/spv/vit_rope_nofp64.spv
+diff --git a/RustingStrata/src/vulkan/spv_smem.rs b/RustingStrata/src/vulkan/spv_smem.rs
+@@ -0,0 +1,384 @@
+diff --git a/RustingStrata/src/web/index.html b/RustingStrata/src/web/index.html
+@@ -0,0 +1,3024 @@
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_AMS-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_AMS-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Caligraphic-Bold.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Caligraphic-Bold.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Caligraphic-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Caligraphic-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Fraktur-Bold.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Fraktur-Bold.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Fraktur-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Fraktur-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Main-Bold.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Main-Bold.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Main-BoldItalic.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Main-BoldItalic.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Main-Italic.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Main-Italic.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Main-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Main-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Math-BoldItalic.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Math-BoldItalic.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Math-Italic.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Math-Italic.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_SansSerif-Bold.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_SansSerif-Bold.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_SansSerif-Italic.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_SansSerif-Italic.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_SansSerif-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_SansSerif-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Script-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Script-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Size1-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Size1-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Size2-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Size2-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Size3-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Size3-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Size4-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Size4-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/fonts/KaTeX_Typewriter-Regular.woff2 b/RustingStrata/src/web/katex/fonts/KaTeX_Typewriter-Regular.woff2
+diff --git a/RustingStrata/src/web/katex/katex.min.css b/RustingStrata/src/web/katex/katex.min.css
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/src/web/katex/katex.min.js b/RustingStrata/src/web/katex/katex.min.js
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -0,0 +1,1384 @@
+diff --git a/RustingStrata/tests/backend.rs b/RustingStrata/tests/backend.rs
+@@ -0,0 +1,325 @@
+diff --git a/RustingStrata/tests/bench_script.rs b/RustingStrata/tests/bench_script.rs
+@@ -0,0 +1,150 @@
+diff --git a/RustingStrata/tests/common/mod.rs b/RustingStrata/tests/common/mod.rs
+@@ -0,0 +1,135 @@
+diff --git a/RustingStrata/tests/cpu_moe.rs b/RustingStrata/tests/cpu_moe.rs
+@@ -0,0 +1,94 @@
+diff --git a/RustingStrata/tests/deepseek_forward.rs b/RustingStrata/tests/deepseek_forward.rs
+@@ -0,0 +1,15 @@
+diff --git a/RustingStrata/tests/deepseek_load.rs b/RustingStrata/tests/deepseek_load.rs
+@@ -0,0 +1,11 @@
+diff --git a/RustingStrata/tests/deepseek_synthetic.rs b/RustingStrata/tests/deepseek_synthetic.rs
+@@ -0,0 +1,291 @@
+diff --git a/RustingStrata/tests/fixtures/BF16.f32 b/RustingStrata/tests/fixtures/BF16.f32
+diff --git a/RustingStrata/tests/fixtures/BF16.raw b/RustingStrata/tests/fixtures/BF16.raw
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/tests/fixtures/F32.f32 b/RustingStrata/tests/fixtures/F32.f32
+diff --git a/RustingStrata/tests/fixtures/F32.raw b/RustingStrata/tests/fixtures/F32.raw
+diff --git a/RustingStrata/tests/fixtures/IQ2_XS.f32 b/RustingStrata/tests/fixtures/IQ2_XS.f32
+diff --git a/RustingStrata/tests/fixtures/IQ2_XS.raw b/RustingStrata/tests/fixtures/IQ2_XS.raw
+diff --git a/RustingStrata/tests/fixtures/IQ3_XXS.f32 b/RustingStrata/tests/fixtures/IQ3_XXS.f32
+diff --git a/RustingStrata/tests/fixtures/IQ3_XXS.raw b/RustingStrata/tests/fixtures/IQ3_XXS.raw
+diff --git a/RustingStrata/tests/fixtures/IQ4_XS.f32 b/RustingStrata/tests/fixtures/IQ4_XS.f32
+diff --git a/RustingStrata/tests/fixtures/IQ4_XS.raw b/RustingStrata/tests/fixtures/IQ4_XS.raw
+diff --git a/RustingStrata/tests/fixtures/Q2_K.f32 b/RustingStrata/tests/fixtures/Q2_K.f32
+diff --git a/RustingStrata/tests/fixtures/Q2_K.raw b/RustingStrata/tests/fixtures/Q2_K.raw
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tests/fixtures/Q3_K.f32 b/RustingStrata/tests/fixtures/Q3_K.f32
+diff --git a/RustingStrata/tests/fixtures/Q3_K.raw b/RustingStrata/tests/fixtures/Q3_K.raw
+@@ -0,0 +1,2 @@
+diff --git a/RustingStrata/tests/fixtures/Q4_K.f32 b/RustingStrata/tests/fixtures/Q4_K.f32
+diff --git a/RustingStrata/tests/fixtures/Q4_K.raw b/RustingStrata/tests/fixtures/Q4_K.raw
+diff --git a/RustingStrata/tests/fixtures/Q5_K.f32 b/RustingStrata/tests/fixtures/Q5_K.f32
+diff --git a/RustingStrata/tests/fixtures/Q5_K.raw b/RustingStrata/tests/fixtures/Q5_K.raw
+diff --git a/RustingStrata/tests/fixtures/Q6_K.f32 b/RustingStrata/tests/fixtures/Q6_K.f32
+diff --git a/RustingStrata/tests/fixtures/Q6_K.raw b/RustingStrata/tests/fixtures/Q6_K.raw
+diff --git a/RustingStrata/tests/fixtures/Q8_0.f32 b/RustingStrata/tests/fixtures/Q8_0.f32
+diff --git a/RustingStrata/tests/fixtures/Q8_0.raw b/RustingStrata/tests/fixtures/Q8_0.raw
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tests/fixtures/TQ1_0.f32 b/RustingStrata/tests/fixtures/TQ1_0.f32
+diff --git a/RustingStrata/tests/fixtures/TQ1_0.raw b/RustingStrata/tests/fixtures/TQ1_0.raw
+diff --git a/RustingStrata/tests/fixtures/TQ2_0.f32 b/RustingStrata/tests/fixtures/TQ2_0.f32
+diff --git a/RustingStrata/tests/fixtures/TQ2_0.raw b/RustingStrata/tests/fixtures/TQ2_0.raw
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/tests/fixtures/TQ2_T.f32 b/RustingStrata/tests/fixtures/TQ2_T.f32
+diff --git a/RustingStrata/tests/fixtures/TQ2_T.raw b/RustingStrata/tests/fixtures/TQ2_T.raw
+diff --git a/RustingStrata/tests/fixtures/TQK6.f32 b/RustingStrata/tests/fixtures/TQK6.f32
+diff --git a/RustingStrata/tests/fixtures/TQK6.raw b/RustingStrata/tests/fixtures/TQK6.raw
+diff --git a/RustingStrata/tests/fixtures/TQK7.f32 b/RustingStrata/tests/fixtures/TQK7.f32
+diff --git a/RustingStrata/tests/fixtures/TQK7.raw b/RustingStrata/tests/fixtures/TQK7.raw
+diff --git a/RustingStrata/tests/fixtures/chat/base.jinja b/RustingStrata/tests/fixtures/chat/base.jinja
+@@ -0,0 +1,33 @@
+diff --git a/RustingStrata/tests/fixtures/chat/minicpm5-extra-requests.json b/RustingStrata/tests/fixtures/chat/minicpm5-extra-requests.json
+@@ -0,0 +1,95 @@
+diff --git a/RustingStrata/tests/fixtures/chat/minicpm5-extra.json b/RustingStrata/tests/fixtures/chat/minicpm5-extra.json
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/tests/fixtures/chat/minicpm5.jinja b/RustingStrata/tests/fixtures/chat/minicpm5.jinja
+@@ -0,0 +1,177 @@
+diff --git a/RustingStrata/tests/fixtures/chat/minicpm5.json b/RustingStrata/tests/fixtures/chat/minicpm5.json
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/tests/fixtures/chat/qwen3-30b-2507.jinja b/RustingStrata/tests/fixtures/chat/qwen3-30b-2507.jinja
+@@ -0,0 +1,86 @@
+diff --git a/RustingStrata/tests/fixtures/chat/qwen3-30b-2507.json b/RustingStrata/tests/fixtures/chat/qwen3-30b-2507.json
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/tests/fixtures/chat/qwen3-4b-2507.jinja b/RustingStrata/tests/fixtures/chat/qwen3-4b-2507.jinja
+@@ -0,0 +1,86 @@
+diff --git a/RustingStrata/tests/fixtures/chat/qwen3-4b-2507.json b/RustingStrata/tests/fixtures/chat/qwen3-4b-2507.json
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/tests/fixtures/chat/qwen36.jinja b/RustingStrata/tests/fixtures/chat/qwen36.jinja
+@@ -0,0 +1,158 @@
+diff --git a/RustingStrata/tests/fixtures/chat/qwen36.json b/RustingStrata/tests/fixtures/chat/qwen36.json
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/tests/fixtures/chat/qwen3next.jinja b/RustingStrata/tests/fixtures/chat/qwen3next.jinja
+@@ -0,0 +1,61 @@
+diff --git a/RustingStrata/tests/fixtures/chat/qwen3next.json b/RustingStrata/tests/fixtures/chat/qwen3next.json
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/tests/fixtures/chat/requests.json b/RustingStrata/tests/fixtures/chat/requests.json
+@@ -0,0 +1,957 @@
+diff --git a/RustingStrata/tests/fixtures/mcp_echo.py b/RustingStrata/tests/fixtures/mcp_echo.py
+@@ -0,0 +1,40 @@
+diff --git a/RustingStrata/tests/fixtures/tokens-minicpm5.json b/RustingStrata/tests/fixtures/tokens-minicpm5.json
+@@ -0,0 +1,110 @@
+diff --git a/RustingStrata/tests/fixtures/tokens-qwen2.json b/RustingStrata/tests/fixtures/tokens-qwen2.json
+@@ -0,0 +1,113 @@
+diff --git a/RustingStrata/tests/fixtures/tokens.json b/RustingStrata/tests/fixtures/tokens.json
+@@ -0,0 +1,113 @@
+diff --git a/RustingStrata/tests/flint.rs b/RustingStrata/tests/flint.rs
+@@ -0,0 +1,31 @@
+diff --git a/RustingStrata/tests/gguf.rs b/RustingStrata/tests/gguf.rs
+@@ -0,0 +1,647 @@
+diff --git a/RustingStrata/tests/gigachat4_mtp.rs b/RustingStrata/tests/gigachat4_mtp.rs
+@@ -0,0 +1,34 @@
+diff --git a/RustingStrata/tests/gpu_model.rs b/RustingStrata/tests/gpu_model.rs
+@@ -0,0 +1,1640 @@
+diff --git a/RustingStrata/tests/hy4_forward.rs b/RustingStrata/tests/hy4_forward.rs
+@@ -0,0 +1,30 @@
+diff --git a/RustingStrata/tests/inkling2_attn_kv.rs b/RustingStrata/tests/inkling2_attn_kv.rs
+@@ -0,0 +1,143 @@
+diff --git a/RustingStrata/tests/inkling2_attn_tc.rs b/RustingStrata/tests/inkling2_attn_tc.rs
+@@ -0,0 +1,122 @@
+diff --git a/RustingStrata/tests/inkling2_ctrl.rs b/RustingStrata/tests/inkling2_ctrl.rs
+@@ -0,0 +1,49 @@
+diff --git a/RustingStrata/tests/inkling2_forward.rs b/RustingStrata/tests/inkling2_forward.rs
+@@ -0,0 +1,139 @@
+diff --git a/RustingStrata/tests/inkling2_prefill.rs b/RustingStrata/tests/inkling2_prefill.rs
+@@ -0,0 +1,65 @@
+diff --git a/RustingStrata/tests/inkling2_q8_attention.rs b/RustingStrata/tests/inkling2_q8_attention.rs
+@@ -0,0 +1,475 @@
+diff --git a/RustingStrata/tests/kernels.rs b/RustingStrata/tests/kernels.rs
+@@ -0,0 +1,3330 @@
+diff --git a/RustingStrata/tests/kolibri_forward.rs b/RustingStrata/tests/kolibri_forward.rs
+@@ -0,0 +1,28 @@
+diff --git a/RustingStrata/tests/kv_q8.rs b/RustingStrata/tests/kv_q8.rs
+@@ -0,0 +1,261 @@
+diff --git a/RustingStrata/tests/kv_turbo.rs b/RustingStrata/tests/kv_turbo.rs
+@@ -0,0 +1,327 @@
+diff --git a/RustingStrata/tests/llama_numerics.rs b/RustingStrata/tests/llama_numerics.rs
+@@ -0,0 +1,151 @@
+diff --git a/RustingStrata/tests/mcp.rs b/RustingStrata/tests/mcp.rs
+@@ -0,0 +1,543 @@
+diff --git a/RustingStrata/tests/model.rs b/RustingStrata/tests/model.rs
+@@ -0,0 +1,243 @@
+diff --git a/RustingStrata/tests/moe_probe.rs b/RustingStrata/tests/moe_probe.rs
+@@ -0,0 +1,112 @@
+diff --git a/RustingStrata/tests/ops.rs b/RustingStrata/tests/ops.rs
+@@ -0,0 +1,208 @@
+diff --git a/RustingStrata/tests/preload.rs b/RustingStrata/tests/preload.rs
+@@ -0,0 +1,21 @@
+diff --git a/RustingStrata/tests/quant.rs b/RustingStrata/tests/quant.rs
+@@ -0,0 +1,265 @@
+diff --git a/RustingStrata/tests/quant_ggml.rs b/RustingStrata/tests/quant_ggml.rs
+@@ -0,0 +1,22 @@
+diff --git a/RustingStrata/tests/qwen4_tokenizer.rs b/RustingStrata/tests/qwen4_tokenizer.rs
+@@ -0,0 +1,43 @@
+diff --git a/RustingStrata/tests/raon_forward.rs b/RustingStrata/tests/raon_forward.rs
+@@ -0,0 +1,274 @@
+diff --git a/RustingStrata/tests/rpc.rs b/RustingStrata/tests/rpc.rs
+@@ -0,0 +1,139 @@
+diff --git a/RustingStrata/tests/sandbox.rs b/RustingStrata/tests/sandbox.rs
+@@ -0,0 +1,116 @@
+diff --git a/RustingStrata/tests/serve.rs b/RustingStrata/tests/serve.rs
+@@ -0,0 +1,2088 @@
+diff --git a/RustingStrata/tests/tokenizer.rs b/RustingStrata/tests/tokenizer.rs
+@@ -0,0 +1,128 @@
+diff --git a/RustingStrata/tests/tq_probe.rs b/RustingStrata/tests/tq_probe.rs
+@@ -0,0 +1,83 @@
+diff --git a/RustingStrata/tests/video.rs b/RustingStrata/tests/video.rs
+@@ -0,0 +1,331 @@
+diff --git a/RustingStrata/tests/vision.rs b/RustingStrata/tests/vision.rs
+@@ -0,0 +1,634 @@
+diff --git a/RustingStrata/tests/vision_gpu.rs b/RustingStrata/tests/vision_gpu.rs
+@@ -0,0 +1,58 @@
+diff --git a/RustingStrata/tests/vulkan_split_kv.rs b/RustingStrata/tests/vulkan_split_kv.rs
+@@ -0,0 +1,232 @@
+diff --git a/RustingStrata/tools/baseline.sh b/RustingStrata/tools/baseline.sh
+@@ -0,0 +1,9 @@
+diff --git a/RustingStrata/tools/bench_2x3060.sh b/RustingStrata/tools/bench_2x3060.sh
+@@ -0,0 +1,63 @@
+diff --git a/RustingStrata/tools/bench_v100.sh b/RustingStrata/tools/bench_v100.sh
+@@ -0,0 +1,45 @@
+diff --git a/RustingStrata/tools/consistency.py b/RustingStrata/tools/consistency.py
+@@ -0,0 +1,757 @@
+diff --git a/RustingStrata/tools/convert_eagle3_to_gguf.py b/RustingStrata/tools/convert_eagle3_to_gguf.py
+@@ -0,0 +1,259 @@
+diff --git a/RustingStrata/tools/deepseek_ref/README.md b/RustingStrata/tools/deepseek_ref/README.md
+@@ -0,0 +1,8 @@
+diff --git a/RustingStrata/tools/deepseek_ref/cmp_dump.py b/RustingStrata/tools/deepseek_ref/cmp_dump.py
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/tools/deepseek_ref/cmp_trace.py b/RustingStrata/tools/deepseek_ref/cmp_trace.py
+@@ -0,0 +1,40 @@
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/bf16.blk b/RustingStrata/tools/deepseek_ref/dequant/bf16.blk
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/bf16.f32 b/RustingStrata/tools/deepseek_ref/dequant/bf16.f32
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/iq1_m.blk b/RustingStrata/tools/deepseek_ref/dequant/iq1_m.blk
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/iq1_m.f32 b/RustingStrata/tools/deepseek_ref/dequant/iq1_m.f32
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/iq2_xs.blk b/RustingStrata/tools/deepseek_ref/dequant/iq2_xs.blk
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/iq2_xs.f32 b/RustingStrata/tools/deepseek_ref/dequant/iq2_xs.f32
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/iq2_xxs.blk b/RustingStrata/tools/deepseek_ref/dequant/iq2_xxs.blk
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/iq2_xxs.f32 b/RustingStrata/tools/deepseek_ref/dequant/iq2_xxs.f32
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/iq4_nl.blk b/RustingStrata/tools/deepseek_ref/dequant/iq4_nl.blk
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/iq4_nl.f32 b/RustingStrata/tools/deepseek_ref/dequant/iq4_nl.f32
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/nvfp4.blk b/RustingStrata/tools/deepseek_ref/dequant/nvfp4.blk
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/nvfp4.f32 b/RustingStrata/tools/deepseek_ref/dequant/nvfp4.f32
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/q5_k.blk b/RustingStrata/tools/deepseek_ref/dequant/q5_k.blk
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/q5_k.f32 b/RustingStrata/tools/deepseek_ref/dequant/q5_k.f32
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/q8_0.blk b/RustingStrata/tools/deepseek_ref/dequant/q8_0.blk
+diff --git a/RustingStrata/tools/deepseek_ref/dequant/q8_0.f32 b/RustingStrata/tools/deepseek_ref/dequant/q8_0.f32
+diff --git a/RustingStrata/tools/deepseek_ref/dequant_gen.c b/RustingStrata/tools/deepseek_ref/dequant_gen.c
+@@ -0,0 +1,28 @@
+diff --git a/RustingStrata/tools/deepseek_ref/gguf_meta.txt b/RustingStrata/tools/deepseek_ref/gguf_meta.txt
+@@ -0,0 +1,77 @@
+diff --git a/RustingStrata/tools/deepseek_ref/gguf_tensors.txt b/RustingStrata/tools/deepseek_ref/gguf_tensors.txt
+@@ -0,0 +1,1043 @@
+diff --git a/RustingStrata/tools/deepseek_ref/long_prompt.txt b/RustingStrata/tools/deepseek_ref/long_prompt.txt
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/tools/deepseek_ref/prompts.txt b/RustingStrata/tools/deepseek_ref/prompts.txt
+@@ -0,0 +1,3 @@
+diff --git a/RustingStrata/tools/deepseek_ref/ref_1.json b/RustingStrata/tools/deepseek_ref/ref_1.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/deepseek_ref/ref_2.json b/RustingStrata/tools/deepseek_ref/ref_2.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/deepseek_ref/ref_3.json b/RustingStrata/tools/deepseek_ref/ref_3.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/deepseek_ref/ref_long.json b/RustingStrata/tools/deepseek_ref/ref_long.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/deepseek_ref/render_template.py b/RustingStrata/tools/deepseek_ref/render_template.py
+@@ -0,0 +1,17 @@
+diff --git a/RustingStrata/tools/deepseek_ref/render_tools.py b/RustingStrata/tools/deepseek_ref/render_tools.py
+@@ -0,0 +1,26 @@
+diff --git a/RustingStrata/tools/deepseek_ref/run_long_ref.sh b/RustingStrata/tools/deepseek_ref/run_long_ref.sh
+@@ -0,0 +1,16 @@
+diff --git a/RustingStrata/tools/deepseek_ref/run_ref.sh b/RustingStrata/tools/deepseek_ref/run_ref.sh
+@@ -0,0 +1,21 @@
+diff --git a/RustingStrata/tools/deepseek_ref/server.log b/RustingStrata/tools/deepseek_ref/server.log
+@@ -0,0 +1,37 @@
+diff --git a/RustingStrata/tools/deepseek_ref/tok_check.py b/RustingStrata/tools/deepseek_ref/tok_check.py
+@@ -0,0 +1,20 @@
+diff --git a/RustingStrata/tools/deepseek_ref/tpl_tools.json b/RustingStrata/tools/deepseek_ref/tpl_tools.json
+@@ -0,0 +1,203 @@
+diff --git a/RustingStrata/tools/gen_chat_fixtures.py b/RustingStrata/tools/gen_chat_fixtures.py
+@@ -0,0 +1,230 @@
+diff --git a/RustingStrata/tools/gen_fixtures.py b/RustingStrata/tools/gen_fixtures.py
+@@ -0,0 +1,45 @@
+diff --git a/RustingStrata/tools/gen_spirv.sh b/RustingStrata/tools/gen_spirv.sh
+@@ -0,0 +1,12 @@
+diff --git a/RustingStrata/tools/gen_tables.py b/RustingStrata/tools/gen_tables.py
+@@ -0,0 +1,40 @@
+diff --git a/RustingStrata/tools/gen_token_fixtures.py b/RustingStrata/tools/gen_token_fixtures.py
+@@ -0,0 +1,27 @@
+diff --git a/RustingStrata/tools/gen_tq_fixtures.cpp b/RustingStrata/tools/gen_tq_fixtures.cpp
+@@ -0,0 +1,40 @@
+diff --git a/RustingStrata/tools/gen_tq_lut.py b/RustingStrata/tools/gen_tq_lut.py
+@@ -0,0 +1,13 @@
+diff --git a/RustingStrata/tools/glm_ref/llama_tok.json b/RustingStrata/tools/glm_ref/llama_tok.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/glm_ref/p1_llama.json b/RustingStrata/tools/glm_ref/p1_llama.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/glm_ref/p1_req.json b/RustingStrata/tools/glm_ref/p1_req.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/glm_ref/p2_llama.json b/RustingStrata/tools/glm_ref/p2_llama.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/glm_ref/p2_req.json b/RustingStrata/tools/glm_ref/p2_req.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/glm_ref/p3_llama.json b/RustingStrata/tools/glm_ref/p3_llama.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/glm_ref/p3_req.json b/RustingStrata/tools/glm_ref/p3_req.json
+@@ -0,0 +1 @@
+diff --git a/RustingStrata/tools/glm_ref/server_llama.err b/RustingStrata/tools/glm_ref/server_llama.err
+@@ -0,0 +1,60 @@
+diff --git a/RustingStrata/tools/glm_ref/server_llama2.err b/RustingStrata/tools/glm_ref/server_llama2.err
+@@ -0,0 +1,60 @@
+diff --git a/RustingStrata/tools/glm_ref/strs.jsonl b/RustingStrata/tools/glm_ref/strs.jsonl
+@@ -0,0 +1,29 @@
+diff --git a/RustingStrata/tools/glm_ref/tpl_tools.json b/RustingStrata/tools/glm_ref/tpl_tools.json
+@@ -0,0 +1,171 @@
+diff --git a/RustingStrata/tools/greedy24.py b/RustingStrata/tools/greedy24.py
+@@ -0,0 +1,52 @@
+diff --git a/RustingStrata/tools/hip/README.md b/RustingStrata/tools/hip/README.md
+@@ -0,0 +1,22 @@
+diff --git a/RustingStrata/tools/hip/deltanet.cpp b/RustingStrata/tools/hip/deltanet.cpp
+@@ -0,0 +1,246 @@
+diff --git a/RustingStrata/tools/hip/wmma_rate.cpp b/RustingStrata/tools/hip/wmma_rate.cpp
+@@ -0,0 +1,42 @@
+diff --git a/RustingStrata/tools/hip/wmma_rescale.cpp b/RustingStrata/tools/hip/wmma_rescale.cpp
+@@ -0,0 +1,166 @@
+diff --git a/RustingStrata/tools/kld_compare.py b/RustingStrata/tools/kld_compare.py
+@@ -0,0 +1,107 @@
+diff --git a/RustingStrata/tools/knob_matrix_v100.sh b/RustingStrata/tools/knob_matrix_v100.sh
+@@ -0,0 +1,774 @@
+diff --git a/RustingStrata/tools/loadtest.py b/RustingStrata/tools/loadtest.py
+@@ -0,0 +1,71 @@
+diff --git a/RustingStrata/tools/make_prompts.py b/RustingStrata/tools/make_prompts.py
+@@ -0,0 +1,72 @@
+diff --git a/RustingStrata/tools/mtp_bench.sh b/RustingStrata/tools/mtp_bench.sh
+@@ -0,0 +1,23 @@
+diff --git a/RustingStrata/tools/ncu_gemv.sh b/RustingStrata/tools/ncu_gemv.sh
+@@ -0,0 +1,37 @@
+diff --git a/RustingStrata/tools/ncu_summary.py b/RustingStrata/tools/ncu_summary.py
+@@ -0,0 +1,133 @@
+diff --git a/RustingStrata/tools/parity.py b/RustingStrata/tools/parity.py
+@@ -0,0 +1,144 @@
+diff --git a/RustingStrata/tools/prompts.json b/RustingStrata/tools/prompts.json
+@@ -0,0 +1,22 @@
+diff --git a/RustingStrata/tools/prompts/bench-natural.txt b/RustingStrata/tools/prompts/bench-natural.txt
+@@ -0,0 +1,31 @@
+diff --git a/RustingStrata/tools/qwen4_long_context/check_code.py b/RustingStrata/tools/qwen4_long_context/check_code.py
+@@ -0,0 +1,165 @@
+diff --git a/RustingStrata/tools/qwen4_long_context/profile-qwen4exp-40x256-912.f32 b/RustingStrata/tools/qwen4_long_context/profile-qwen4exp-40x256-912.f32
+diff --git a/RustingStrata/tools/qwen4_long_context/results.jsonl b/RustingStrata/tools/qwen4_long_context/results.jsonl
+@@ -0,0 +1,19 @@
+diff --git a/RustingStrata/tools/qwen4_long_context/run.py b/RustingStrata/tools/qwen4_long_context/run.py
+@@ -0,0 +1,209 @@
+diff --git a/RustingStrata/tools/qwen4_long_context/summarize.py b/RustingStrata/tools/qwen4_long_context/summarize.py
+@@ -0,0 +1,66 @@
+diff --git a/RustingStrata/tools/qwen4_long_context/test_workload.py b/RustingStrata/tools/qwen4_long_context/test_workload.py
+@@ -0,0 +1,110 @@
+diff --git a/RustingStrata/tools/qwen4_long_context/workload.py b/RustingStrata/tools/qwen4_long_context/workload.py
+@@ -0,0 +1,144 @@
+diff --git a/RustingStrata/tools/qwen4_ref/render_template.py b/RustingStrata/tools/qwen4_ref/render_template.py
+@@ -0,0 +1,51 @@
+diff --git a/RustingStrata/tools/qwen4_ref/template.jinja b/RustingStrata/tools/qwen4_ref/template.jinja
+@@ -0,0 +1,222 @@
+diff --git a/RustingStrata/tools/requant_mtp_q4_0.py b/RustingStrata/tools/requant_mtp_q4_0.py
+@@ -0,0 +1,189 @@
+diff --git a/RustingStrata/tools/selfparity.py b/RustingStrata/tools/selfparity.py
+@@ -0,0 +1,74 @@
+diff --git a/RustingStrata/tools/test_kld_compare.py b/RustingStrata/tools/test_kld_compare.py
+@@ -0,0 +1,63 @@
+=== f111e6e
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -4,20 +4,25 @@ A Q4_0 GGUF can be paired with a KLSB v2 sidecar to get bit-exact BF16 weights a
+@@ -50,6 +55,28 @@ against the GGUF at load (names, dims, Q4_0 type, bounds).
+@@ -67,8 +94,105 @@ Avoid unfiltered `cargo test --lib`: pre-existing CUDA/NVRTC/GPU tests are slow
+diff --git a/RustingStrata/docs/KLSB_FORMAT.md b/RustingStrata/docs/KLSB_FORMAT.md
+@@ -0,0 +1,388 @@
+diff --git a/RustingStrata/docs/README.md b/RustingStrata/docs/README.md
+@@ -14,6 +14,8 @@ Install, quick start and the headline numbers are in the [README](../README.md).
+diff --git a/RustingStrata/docs/USAGE.md b/RustingStrata/docs/USAGE.md
+@@ -339,9 +339,14 @@ flags work with the Qwen-family models only.
+@@ -376,7 +381,16 @@ flags work with the Qwen-family models only.
+diff --git a/RustingStrata/examples/klsb_dot_bench.rs b/RustingStrata/examples/klsb_dot_bench.rs
+@@ -0,0 +1,302 @@
+diff --git a/RustingStrata/src/bin/klsb_tool.rs b/RustingStrata/src/bin/klsb_tool.rs
+@@ -0,0 +1,1570 @@
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -4656,6 +4656,7 @@ fn klsb_experts_active(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor) ->
+@@ -4664,6 +4665,7 @@ struct PairDot {
+@@ -4693,6 +4695,7 @@ fn expert_mat_dot(t: &Tensor, kl: Option<&KlsbSlice>, x: &[f32]) -> Vec<f32> {
+@@ -4719,7 +4722,45 @@ fn expert_pair_klsb(
+@@ -4728,24 +4769,382 @@ fn expert_outputs_klsb(
+@@ -5172,21 +5571,23 @@ impl MultiExpertScratch {
+@@ -5481,17 +5882,19 @@ impl MultiExpertScratch {
+@@ -5617,6 +6020,189 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
+@@ -6901,5 +7487,122 @@ mod tests {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -9030,6 +9030,19 @@ __device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const
+@@ -9070,15 +9083,7 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
+@@ -9120,16 +9125,55 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -20,14 +20,14 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
+@@ -2107,7 +2107,7 @@ impl Backend for Gpu {
+@@ -2178,10 +2178,21 @@ impl Backend for Gpu {
+@@ -3088,6 +3099,7 @@ mod tests {
+@@ -3121,6 +3133,21 @@ mod tests {
+@@ -3181,6 +3208,62 @@ mod tests {
+@@ -3253,7 +3336,94 @@ mod tests {
+@@ -3577,8 +3747,8 @@ mod tests {
+@@ -3592,7 +3762,7 @@ mod tests {
+diff --git a/RustingStrata/src/gguf.rs b/RustingStrata/src/gguf.rs
+@@ -10,6 +10,9 @@ use crate::quant::GgmlType;
+@@ -172,7 +175,19 @@ impl Gguf {
+@@ -180,6 +195,11 @@ impl Gguf {
+@@ -1640,4 +1660,93 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -618,7 +618,7 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) ->
+diff --git a/RustingStrata/src/inkling2/dspark.rs b/RustingStrata/src/inkling2/dspark.rs
+@@ -95,7 +95,7 @@ fn f32s(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -5,6 +5,9 @@ use memmap2::Mmap;
+@@ -16,6 +19,483 @@ const REC_FIXED: usize = 32 + 256;
+@@ -267,15 +747,7 @@ impl Klsb {
+@@ -286,6 +758,15 @@ impl Klsb {
+@@ -299,6 +780,161 @@ impl Klsb {
+@@ -312,12 +948,390 @@ impl Klsb {
+@@ -401,7 +1415,16 @@ pub fn bf16_round_f32(x: f32) -> f32 {
+@@ -409,6 +1432,14 @@ pub fn bf16_round_vec(x: &[f32]) -> Vec<f32> {
+@@ -416,15 +1447,7 @@ pub fn exact_dot_row(row: &[f32], x_bf16: &[f32]) -> f32 {
+@@ -460,9 +1483,26 @@ impl<'a> KlsbSlice<'a> {
+@@ -937,4 +1977,731 @@ mod tests {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -115,10 +115,14 @@ struct Engine {
+@@ -127,11 +131,29 @@ struct Engine {
+@@ -915,6 +937,7 @@ impl Engine {
+@@ -1143,17 +1166,34 @@ impl Engine {
+@@ -1223,13 +1263,19 @@ impl Engine {
+@@ -1237,7 +1283,7 @@ impl Engine {
+@@ -2663,8 +2709,21 @@ fn cli_command() -> clap::Command {
+@@ -3798,6 +3857,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -3863,6 +3923,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -6063,7 +6128,7 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
+@@ -8536,6 +8601,73 @@ mod calibrate_cli_tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -8,13 +8,224 @@ use crate::cpu_moe::{self, Q8K};
+@@ -154,7 +365,10 @@ impl<'a> Model<'a> {
+@@ -169,14 +383,22 @@ impl<'a> Model<'a> {
+@@ -214,7 +436,7 @@ impl<'a> Model<'a> {
+@@ -310,6 +532,33 @@ impl<'a> Model<'a> {
+@@ -319,7 +568,6 @@ impl<'a> Model<'a> {
+@@ -353,8 +601,12 @@ impl<'a> Model<'a> {
+@@ -695,13 +947,21 @@ impl<'a> Model<'a> {
+@@ -721,6 +981,39 @@ impl<'a> Model<'a> {
+@@ -999,30 +1292,48 @@ impl<'a> Model<'a> {
+@@ -1124,16 +1435,18 @@ impl<'a> Model<'a> {
+@@ -1577,8 +1890,13 @@ impl<'a> Model<'a> {
+@@ -2539,4 +2857,128 @@ mod tests {
+diff --git a/RustingStrata/src/ngram.rs b/RustingStrata/src/ngram.rs
+@@ -80,6 +80,10 @@ pub struct NgramConfig {
+@@ -95,7 +99,11 @@ impl Default for NgramConfig {
+@@ -669,7 +677,7 @@ fn get_seq_token(inp: &[u32], draft: &[u32], i: usize) -> u32 {
+@@ -687,7 +695,7 @@ fn try_draft_static(nc_static: &NgramCacheMap, ngram_static: NgramKey) -> Option
+@@ -696,7 +704,7 @@ fn try_draft_primary(
+@@ -731,8 +739,8 @@ fn try_draft_primary(
+@@ -747,6 +755,30 @@ pub fn ngram_cache_draft(
+@@ -805,10 +837,13 @@ pub fn ngram_cache_draft(
+@@ -932,6 +967,8 @@ pub struct NgramDrafter {
+@@ -964,7 +1001,7 @@ impl NgramDrafter {
+@@ -981,6 +1018,8 @@ impl NgramDrafter {
+@@ -1006,6 +1045,8 @@ impl NgramDrafter {
+@@ -1027,6 +1068,8 @@ impl NgramDrafter {
+@@ -1051,7 +1094,8 @@ impl NgramDrafter {
+@@ -1078,8 +1122,14 @@ impl NgramDrafter {
+@@ -1087,31 +1137,26 @@ impl NgramDrafter {
+@@ -1126,7 +1171,7 @@ impl NgramDrafter {
+@@ -1135,6 +1180,7 @@ impl NgramDrafter {
+@@ -1150,6 +1196,9 @@ impl NgramDrafter {
+@@ -1159,7 +1208,7 @@ impl NgramDrafter {
+@@ -1178,6 +1227,17 @@ impl NgramDrafter {
+@@ -1299,4 +1359,96 @@ mod tests {
+diff --git a/RustingStrata/src/vision/mmproj.rs b/RustingStrata/src/vision/mmproj.rs
+@@ -182,7 +182,7 @@ pub struct ClipModel {
+diff --git a/RustingStrata/tools/klsb_parity.py b/RustingStrata/tools/klsb_parity.py
+@@ -0,0 +1,452 @@
+diff --git a/RustingStrata/tools/timed_run.py b/RustingStrata/tools/timed_run.py
+@@ -0,0 +1,270 @@
+=== a8fe910
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -14,7 +14,10 @@ rustingstrata generate --model Qwen4-35B-A3B-Q4_0.gguf \
+@@ -96,7 +99,8 @@ Avoid unfiltered `cargo test --lib`: pre-existing CUDA/NVRTC/GPU tests are slow
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -5,6 +5,65 @@ use crate::quant::GgmlType;
+@@ -736,6 +795,18 @@ pub trait Backend: Send {
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -4669,15 +4669,14 @@ struct PairDot {
+@@ -4877,7 +4876,7 @@ fn klsb_expert_batch_impl(
+@@ -4892,18 +4891,15 @@ fn klsb_expert_batch_impl(
+@@ -4920,6 +4916,7 @@ fn klsb_expert_batch_impl(
+@@ -5038,7 +5035,7 @@ fn klsb_expert_batch_impl(
+@@ -5050,20 +5047,18 @@ fn klsb_expert_batch_impl(
+@@ -5079,6 +5074,7 @@ fn klsb_expert_batch_impl(
+@@ -5126,8 +5122,7 @@ fn klsb_expert_batch_impl(
+@@ -7401,6 +7396,7 @@ mod tests {
+@@ -7494,6 +7490,7 @@ mod tests {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -9191,3 +9191,62 @@ extern "C" __global__ void klsb_dequant(const u8* __restrict__ q4, const u8* __r
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -20,14 +20,14 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
+@@ -1384,6 +1384,7 @@ impl Gpu {
+@@ -1403,6 +1404,7 @@ impl Gpu {
+@@ -2045,6 +2047,8 @@ impl Backend for Gpu {
+@@ -2076,6 +2080,7 @@ impl Backend for Gpu {
+@@ -2154,6 +2159,31 @@ impl Backend for Gpu {
+@@ -3100,6 +3130,7 @@ mod tests {
+@@ -3305,6 +3336,69 @@ mod tests {
+@@ -3747,8 +3841,8 @@ mod tests {
+@@ -3762,7 +3856,7 @@ mod tests {
+@@ -4200,6 +4294,7 @@ static LIVE_GPUS: AtomicUsize = AtomicUsize::new(0);
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -89,9 +89,27 @@ fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize)
+@@ -106,18 +124,27 @@ fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat:
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -87,6 +87,31 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
+@@ -4743,11 +4768,8 @@ impl<'a> GpuModel<'a> {
+@@ -4851,7 +4873,8 @@ impl<'a> GpuModel<'a> {
+@@ -5508,8 +5531,10 @@ impl<'a> GpuModel<'a> {
+@@ -5573,7 +5598,8 @@ impl<'a> GpuModel<'a> {
+@@ -5604,7 +5630,8 @@ impl<'a> GpuModel<'a> {
+@@ -5821,12 +5848,35 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -5,7 +5,7 @@
+@@ -33,6 +33,8 @@ const STAGE: usize = 16;
+@@ -86,6 +88,75 @@ fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration
+@@ -102,25 +173,40 @@ pub(super) struct Scratch {
+@@ -166,7 +252,8 @@ fn plan(m: &Model, chunk: usize) -> Plan {
+@@ -190,6 +277,7 @@ impl Scratch {
+@@ -198,7 +286,7 @@ impl Scratch {
+@@ -219,6 +307,7 @@ impl Scratch {
+@@ -791,8 +880,8 @@ impl GpuModel<'_> {
+@@ -804,8 +893,12 @@ impl GpuModel<'_> {
+@@ -816,18 +909,12 @@ impl GpuModel<'_> {
+@@ -842,14 +929,20 @@ impl GpuModel<'_> {
+@@ -1178,8 +1271,9 @@ impl GpuModel<'_> {
+@@ -1213,7 +1307,7 @@ impl GpuModel<'_> {
+@@ -1222,19 +1316,36 @@ impl GpuModel<'_> {
+@@ -1305,21 +1416,41 @@ impl GpuModel<'_> {
+@@ -1330,15 +1461,31 @@ impl GpuModel<'_> {
+@@ -1351,31 +1498,51 @@ impl GpuModel<'_> {
+@@ -1390,20 +1557,8 @@ impl GpuModel<'_> {
+@@ -1423,14 +1578,24 @@ impl GpuModel<'_> {
+@@ -1468,10 +1633,12 @@ impl GpuModel<'_> {
+@@ -1883,6 +2050,330 @@ mod tests {
+diff --git a/RustingStrata/src/hip/mod.rs b/RustingStrata/src/hip/mod.rs
+@@ -10,7 +10,7 @@
+@@ -1209,7 +1209,80 @@ fn wmma_arch(arch: &str) -> bool {
+@@ -1507,6 +1580,9 @@ impl Backend for Gpu {
+@@ -1537,7 +1613,25 @@ impl Backend for Gpu {
+@@ -1548,7 +1642,10 @@ impl Backend for Gpu {
+@@ -1558,11 +1655,14 @@ impl Backend for Gpu {
+@@ -1583,6 +1683,18 @@ impl Backend for Gpu {
+@@ -1613,7 +1725,55 @@ impl Backend for Gpu {
+@@ -2159,7 +2319,7 @@ impl Backend for Gpu {
+@@ -3538,4 +3698,489 @@ mod tests {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -3,6 +3,7 @@
+@@ -19,6 +20,25 @@ const REC_FIXED: usize = 32 + 256;
+@@ -74,16 +94,20 @@ fn anchor_lut() -> &'static AnchorLut {
+@@ -270,6 +294,22 @@ unsafe fn accum8_safe_avx2(acc: __m256, w: __m256, x: __m256) -> __m256 {
+@@ -483,6 +523,397 @@ unsafe fn exact_dot_row_avx2(row: &[f32], x: &[f32]) -> f32 {
+@@ -631,10 +1062,13 @@ impl Klsb {
+@@ -662,6 +1096,41 @@ impl Klsb {
+@@ -935,8 +1404,9 @@ impl Klsb {
+@@ -949,25 +1419,50 @@ impl Klsb {
+@@ -975,18 +1470,14 @@ impl Klsb {
+@@ -1010,6 +1501,25 @@ impl Klsb {
+@@ -1075,23 +1585,28 @@ impl Klsb {
+@@ -1138,23 +1653,28 @@ impl Klsb {
+@@ -1236,11 +1756,19 @@ impl Klsb {
+@@ -1248,10 +1776,7 @@ impl Klsb {
+@@ -1299,11 +1824,19 @@ impl Klsb {
+@@ -1311,10 +1844,7 @@ impl Klsb {
+@@ -1332,6 +1862,141 @@ impl Klsb {
+@@ -1413,17 +2078,23 @@ pub fn bf16_round_f32(x: f32) -> f32 {
+@@ -1473,29 +2144,143 @@ impl<'a> KlsbSlice<'a> {
+@@ -1503,27 +2288,104 @@ impl<'a> KlsbSlice<'a> {
+@@ -1565,6 +2427,37 @@ mod tests {
+@@ -2418,6 +3311,323 @@ mod tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -118,8 +118,7 @@ pub fn klsb_prof_reset() { klsb_prof::reset(); }
+@@ -144,8 +143,9 @@ thread_local! {
+@@ -164,7 +164,7 @@ fn klsb_matmul_core<F: FnOnce(&mut [f32]), W: Fn(usize, usize, f32) + Sync>(
+@@ -173,20 +173,14 @@ fn klsb_matmul_core<F: FnOnce(&mut [f32]), W: Fn(usize, usize, f32) + Sync>(
+diff --git a/RustingStrata/src/vulkan/mod.rs b/RustingStrata/src/vulkan/mod.rs
+@@ -3,7 +3,7 @@
+@@ -52,6 +52,11 @@ const SPV: &[(&str, &[u8])] = &[
+@@ -1242,6 +1247,83 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
+@@ -1536,11 +1618,29 @@ impl Backend for Vk {
+@@ -1550,6 +1650,9 @@ impl Backend for Vk {
+@@ -1568,7 +1671,7 @@ impl Backend for Vk {
+@@ -1590,6 +1693,20 @@ impl Backend for Vk {
+@@ -1602,7 +1719,56 @@ impl Backend for Vk {
+@@ -2214,5 +2380,78 @@ mod tests {
+diff --git a/RustingStrata/src/vulkan/preflight.rs b/RustingStrata/src/vulkan/preflight.rs
+@@ -82,6 +82,11 @@ impl Vk {
+@@ -125,6 +130,9 @@ impl Vk {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb.glsl b/RustingStrata/src/vulkan/shaders/klsb.glsl
+@@ -0,0 +1,71 @@
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_dequant.comp b/RustingStrata/src/vulkan/shaders/klsb_dequant.comp
+@@ -0,0 +1,28 @@
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_gemm_grouped.comp b/RustingStrata/src/vulkan/shaders/klsb_gemm_grouped.comp
+@@ -0,0 +1,81 @@
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_gemv_rows.comp b/RustingStrata/src/vulkan/shaders/klsb_gemv_rows.comp
+@@ -0,0 +1,63 @@
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_matvec.comp b/RustingStrata/src/vulkan/shaders/klsb_matvec.comp
+@@ -0,0 +1,69 @@
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_moe_gemv.comp b/RustingStrata/src/vulkan/shaders/klsb_moe_gemv.comp
+@@ -0,0 +1,53 @@
+diff --git a/RustingStrata/src/vulkan/spv/klsb_dequant.spv b/RustingStrata/src/vulkan/spv/klsb_dequant.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_gemm_grouped.spv b/RustingStrata/src/vulkan/spv/klsb_gemm_grouped.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_gemv_rows.spv b/RustingStrata/src/vulkan/spv/klsb_gemv_rows.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_matvec.spv b/RustingStrata/src/vulkan/spv/klsb_matvec.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_moe_gemv.spv b/RustingStrata/src/vulkan/spv/klsb_moe_gemv.spv
+diff --git a/RustingStrata/src/vulkan/spv_smem.rs b/RustingStrata/src/vulkan/spv_smem.rs
+@@ -381,4 +381,13 @@ mod tests {
+diff --git a/RustingStrata/tests/backend.rs b/RustingStrata/tests/backend.rs
+@@ -116,6 +116,11 @@ fn shared_memory_matches_the_committed_spirv() {
+@@ -323,3 +328,439 @@ fn dflash_capture_interleaves_layers_across_tiles() {
+=== dee1c3a
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -13,11 +13,32 @@ rustingstrata generate --model Qwen4-35B-A3B-Q4_0.gguf \
+@@ -45,18 +66,24 @@ sidecars are accepted (unlisted Q4_0 tensors keep their ordinary kernels), so
+@@ -92,20 +119,53 @@ cargo test --lib gpu_model::prefill::tests
+diff --git a/RustingStrata/docs/KLSB_FORMAT.md b/RustingStrata/docs/KLSB_FORMAT.md
+@@ -186,7 +186,26 @@ required: the largest tensor (`per_layer_token_embd.weight`, 20.48 Gelem) has
+@@ -360,19 +379,22 @@ unaccepted on-disk variant mentioned in §1.
+diff --git a/RustingStrata/docs/USAGE.md b/RustingStrata/docs/USAGE.md
+@@ -163,8 +163,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
+@@ -388,7 +389,12 @@ flags work with the Qwen-family models only.
+@@ -713,7 +719,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -106,6 +106,31 @@ pub struct KlsbSide {
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -2051,40 +2051,15 @@ impl Backend for Gpu {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -112,24 +112,17 @@ pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, nam
+@@ -1344,4 +1337,76 @@ mod tests {
+diff --git a/RustingStrata/src/gguf.rs b/RustingStrata/src/gguf.rs
+@@ -1688,20 +1688,24 @@ mod tests {
+diff --git a/RustingStrata/src/hip/mod.rs b/RustingStrata/src/hip/mod.rs
+@@ -1220,37 +1220,14 @@ struct KlsbHostSide {
+@@ -3779,6 +3756,34 @@ mod tests {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -351,49 +351,138 @@ unsafe fn rank_before_avx2(bmp: *const u8, local: usize) -> usize {
+@@ -954,6 +1043,16 @@ pub struct Klsb {
+@@ -984,6 +1083,94 @@ impl<'a> Reader<'a> {
+@@ -1061,14 +1248,24 @@ impl Klsb {
+@@ -1096,41 +1293,6 @@ impl Klsb {
+@@ -1142,6 +1304,21 @@ impl Klsb {
+@@ -1184,23 +1361,144 @@ impl Klsb {
+@@ -1242,10 +1540,17 @@ impl Klsb {
+@@ -1254,32 +1559,44 @@ impl Klsb {
+@@ -1305,13 +1622,9 @@ impl Klsb {
+@@ -1355,12 +1668,10 @@ impl Klsb {
+@@ -1424,7 +1735,8 @@ impl Klsb {
+@@ -1480,23 +1792,57 @@ impl Klsb {
+@@ -1520,7 +1866,9 @@ impl Klsb {
+@@ -1561,8 +1909,8 @@ impl Klsb {
+@@ -1627,9 +1975,10 @@ impl Klsb {
+@@ -1732,8 +2081,8 @@ impl Klsb {
+@@ -1798,9 +2147,10 @@ impl Klsb {
+@@ -2008,7 +2358,8 @@ impl Klsb {
+@@ -2677,6 +3028,241 @@ mod tests {
+@@ -2695,7 +3281,19 @@ mod tests {
+@@ -3610,7 +4208,12 @@ mod tests {
+@@ -3620,7 +4223,12 @@ mod tests {
+@@ -3697,23 +4305,213 @@ mod tests {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -488,18 +488,91 @@ struct Hosting {
+@@ -535,7 +608,13 @@ impl Runner<'_> {
+@@ -559,7 +638,11 @@ impl Runner<'_> {
+@@ -632,6 +715,14 @@ impl Runner<'_> {
+@@ -647,6 +738,19 @@ fn gpu_draft_kind(g: &GpuModel) -> &'static str {
+@@ -1018,7 +1122,11 @@ impl Engine {
+@@ -3160,7 +3268,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -5295,7 +5403,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -5330,7 +5446,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -5356,7 +5472,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -5374,8 +5494,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -6317,6 +6439,10 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
+@@ -6887,7 +7013,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+@@ -7012,7 +7138,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+@@ -9195,3 +9321,306 @@ mod reply_cache_tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -321,8 +321,110 @@ impl State {
+@@ -384,6 +486,7 @@ impl<'a> Model<'a> {
+@@ -399,6 +502,7 @@ impl<'a> Model<'a> {
+@@ -412,33 +516,250 @@ impl<'a> Model<'a> {
+@@ -588,42 +909,6 @@ impl<'a> Model<'a> {
+@@ -1076,15 +1361,7 @@ impl<'a> Model<'a> {
+@@ -1120,6 +1397,37 @@ impl<'a> Model<'a> {
+@@ -2975,4 +3283,363 @@ mod tests {
+diff --git a/RustingStrata/src/vulkan/mod.rs b/RustingStrata/src/vulkan/mod.rs
+@@ -1249,6 +1249,7 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
+@@ -1257,37 +1258,14 @@ struct KlsbHostSide {
+@@ -2450,6 +2428,34 @@ mod tests {
+=== 4164a8b
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -80,11 +80,47 @@ on the development machine; it is not run by default.
+@@ -107,6 +143,43 @@ benchmarks):
+@@ -116,6 +189,33 @@ cargo test --lib expert_cache
+@@ -162,10 +262,25 @@ if feature detection is false.)
+diff --git a/RustingStrata/docs/KLSB_FORMAT.md b/RustingStrata/docs/KLSB_FORMAT.md
+@@ -390,7 +390,10 @@ unaccepted on-disk variant mentioned in §1.
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -634,18 +634,6 @@ impl<'a> Model<'a> {
+@@ -662,9 +650,10 @@ impl<'a> Model<'a> {
+@@ -689,25 +678,69 @@ impl<'a> Model<'a> {
+@@ -715,6 +748,21 @@ impl<'a> Model<'a> {
+@@ -1651,6 +1699,16 @@ impl<'a> Model<'a> {
+@@ -1666,18 +1724,16 @@ impl<'a> Model<'a> {
+@@ -3357,23 +3413,29 @@ mod tests {
+@@ -3389,25 +3451,25 @@ mod tests {
+@@ -3510,7 +3572,7 @@ mod tests {
+@@ -3575,6 +3637,65 @@ mod tests {
+@@ -3615,11 +3736,12 @@ mod tests {
+diff --git a/RustingStrata/src/vulkan/mod.rs b/RustingStrata/src/vulkan/mod.rs
+@@ -406,7 +406,9 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String>
+@@ -468,7 +470,10 @@ impl Vk {
+@@ -515,7 +520,8 @@ impl Vk {
+@@ -1741,7 +1747,7 @@ impl Backend for Vk {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_dequant.comp b/RustingStrata/src/vulkan/shaders/klsb_dequant.comp
+@@ -1,6 +1,9 @@
+@@ -12,9 +15,10 @@ layout(push_constant) uniform P {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_gemm_grouped.comp b/RustingStrata/src/vulkan/shaders/klsb_gemm_grouped.comp
+@@ -8,7 +8,9 @@ layout(local_size_x = 256) in;
+@@ -37,6 +39,10 @@ void main() {
+@@ -45,7 +51,8 @@ void main() {
+diff --git a/RustingStrata/src/vulkan/spv/klsb_dequant.spv b/RustingStrata/src/vulkan/spv/klsb_dequant.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_gemm_grouped.spv b/RustingStrata/src/vulkan/spv/klsb_gemm_grouped.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_gemv_rows.spv b/RustingStrata/src/vulkan/spv/klsb_gemv_rows.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_matvec.spv b/RustingStrata/src/vulkan/spv/klsb_matvec.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_moe_gemv.spv b/RustingStrata/src/vulkan/spv/klsb_moe_gemv.spv
+diff --git a/RustingStrata/tests/backend.rs b/RustingStrata/tests/backend.rs
+@@ -153,15 +153,19 @@ fn preflight_of_the_reference_model() {
+@@ -415,7 +419,7 @@ fn klsb_dense_ref(weights: &[f32], rows: usize, cols: usize, x: &[f32], x_stride
+@@ -586,7 +590,7 @@ fn vulkan_klsb_moe_gemv_matches_cpu() {
+@@ -646,7 +650,7 @@ fn vulkan_klsb_grouped_gemm_matches_cpu() {
+diff --git a/RustingStrata/tools/gen_spirv.sh b/RustingStrata/tools/gen_spirv.sh
+@@ -1,12 +1,27 @@
+=== 0246094
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -143,7 +143,59 @@ benchmarks):
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -138,17 +138,19 @@ pub struct GpuTensor {
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -4815,9 +4815,11 @@ fn klsb_expert_batch_impl(
+@@ -4893,7 +4895,7 @@ fn klsb_expert_batch_impl(
+@@ -5052,7 +5054,7 @@ fn klsb_expert_batch_impl(
+@@ -7521,6 +7523,14 @@ mod tests {
+diff --git a/RustingStrata/src/cpu_worker.rs b/RustingStrata/src/cpu_worker.rs
+@@ -192,7 +192,15 @@ impl CpuWorker {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -9000,18 +9000,14 @@ __device__ __forceinline__ float klsb_fadd(float a, float b) { return __fadd_rn(
+@@ -9019,30 +9015,107 @@ __device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const
+@@ -9050,7 +9123,6 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
+@@ -9062,10 +9134,21 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
+@@ -9076,14 +9159,9 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
+@@ -9100,7 +9178,6 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
+@@ -9112,22 +9189,23 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
+@@ -9137,7 +9215,6 @@ extern "C" __global__ void klsb_gemv_rows(const u8* __restrict__ q4, const u8* _
+@@ -9150,10 +9227,11 @@ extern "C" __global__ void klsb_gemv_rows(const u8* __restrict__ q4, const u8* _
+@@ -9164,14 +9242,9 @@ extern "C" __global__ void klsb_gemv_rows(const u8* __restrict__ q4, const u8* _
+@@ -9185,9 +9258,10 @@ extern "C" __global__ void klsb_dequant(const u8* __restrict__ q4, const u8* __r
+@@ -9202,7 +9276,6 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
+@@ -9219,10 +9292,11 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
+@@ -9234,14 +9308,9 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -894,7 +894,7 @@ impl Gpu {
+@@ -1392,6 +1392,38 @@ impl Gpu {
+@@ -2030,6 +2062,7 @@ impl Backend for Gpu {
+@@ -2039,7 +2072,7 @@ impl Backend for Gpu {
+@@ -2061,10 +2094,14 @@ impl Backend for Gpu {
+@@ -2079,6 +2116,7 @@ impl Backend for Gpu {
+@@ -2087,7 +2125,7 @@ impl Backend for Gpu {
+@@ -2097,7 +2135,7 @@ impl Backend for Gpu {
+@@ -2183,6 +2221,7 @@ impl Backend for Gpu {
+@@ -3460,9 +3499,34 @@ mod tests {
+@@ -3484,6 +3548,14 @@ mod tests {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -542,7 +542,15 @@ impl ExpertCache {
+@@ -557,6 +565,29 @@ impl ExpertCache {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -643,7 +643,7 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) ->
+@@ -4209,7 +4209,7 @@ impl<'a> GpuModel<'a> {
+@@ -5466,7 +5466,7 @@ impl<'a> GpuModel<'a> {
+@@ -5524,7 +5524,7 @@ impl<'a> GpuModel<'a> {
+@@ -5576,7 +5576,7 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -12,6 +12,8 @@ use std::sync::OnceLock;
+@@ -1041,6 +1043,7 @@ pub struct Klsb {
+@@ -1233,7 +1236,8 @@ impl Klsb {
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -0,0 +1,210 @@
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -1040,6 +1040,20 @@ impl Engine {
+diff --git a/RustingStrata/tools/klsb_speed.py b/RustingStrata/tools/klsb_speed.py
+@@ -0,0 +1,93 @@
+=== f776986
+diff --git a/RustingStrata/docs/BENCHMARKS.md b/RustingStrata/docs/BENCHMARKS.md
+@@ -687,6 +687,46 @@ each file.
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -105,6 +105,16 @@ on the development machine; it is not run by default.
+@@ -158,20 +168,55 @@ allocation fails, the compressed exact path remains active. Set
+diff --git a/RustingStrata/docs/USAGE.md b/RustingStrata/docs/USAGE.md
+@@ -155,7 +155,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
+@@ -181,6 +181,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
+@@ -334,13 +335,14 @@ flags work with the Qwen-family models only.
+@@ -358,6 +360,11 @@ flags work with the Qwen-family models only.
+@@ -395,6 +402,11 @@ flags work with the Qwen-family models only.
+@@ -720,6 +732,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -4734,8 +4734,6 @@ struct KlsbTask { g: u32, which: u8, r0: u32, r1: u32 }
+@@ -4752,6 +4750,9 @@ struct KlsbExpertWorkspace {
+@@ -4770,7 +4771,7 @@ fn klsb_expert_batch_impl(
+@@ -4807,10 +4808,6 @@ fn klsb_expert_batch_impl(
+@@ -4849,10 +4846,29 @@ fn klsb_expert_batch_impl(
+@@ -4861,7 +4877,20 @@ fn klsb_expert_batch_impl(
+@@ -4870,14 +4899,28 @@ fn klsb_expert_batch_impl(
+@@ -4927,136 +4970,64 @@ fn klsb_expert_batch_impl(
+@@ -5066,47 +5037,39 @@ fn klsb_expert_batch_impl(
+diff --git a/RustingStrata/src/cpu_worker.rs b/RustingStrata/src/cpu_worker.rs
+@@ -192,15 +192,25 @@ impl CpuWorker {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -8968,6 +8968,11 @@ extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* s
+@@ -9090,28 +9095,109 @@ extern "C" __global__ void klsb_unpack(const u8* q4, const u8* rec, const u64* i
+@@ -9123,42 +9209,56 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
+@@ -9208,6 +9308,55 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
+@@ -9282,15 +9431,56 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -894,7 +894,7 @@ impl Gpu {
+@@ -1397,7 +1397,7 @@ impl Gpu {
+@@ -1406,6 +1406,39 @@ impl Gpu {
+@@ -2093,6 +2126,17 @@ impl Backend for Gpu {
+@@ -2125,7 +2169,13 @@ impl Backend for Gpu {
+@@ -2135,6 +2185,9 @@ impl Backend for Gpu {
+@@ -2163,13 +2216,29 @@ impl Backend for Gpu {
+@@ -3601,6 +3670,112 @@ mod tests {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -2,7 +2,7 @@
+@@ -28,15 +28,20 @@ pub struct Mat {
+@@ -138,6 +143,40 @@ fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat:
+@@ -161,11 +200,15 @@ fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: u
+@@ -402,6 +445,8 @@ impl ExpertCache {
+@@ -414,6 +459,16 @@ impl ExpertCache {
+@@ -422,12 +477,13 @@ impl ExpertCache {
+@@ -436,7 +492,9 @@ impl ExpertCache {
+@@ -444,22 +502,32 @@ impl ExpertCache {
+@@ -809,15 +877,15 @@ impl ExpertCache {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -5496,6 +5496,7 @@ impl<'a> GpuModel<'a> {
+@@ -5579,15 +5580,31 @@ impl<'a> GpuModel<'a> {
+@@ -5635,7 +5652,11 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -16,12 +16,42 @@ pub(crate) mod experts;
+@@ -57,6 +87,12 @@ struct AnchorLut {
+@@ -79,17 +115,31 @@ fn anchor_lut() -> &'static AnchorLut {
+@@ -121,24 +171,24 @@ fn has_klsb_avx512() -> bool {
+@@ -177,6 +227,31 @@ unsafe fn patch_escapes_avx2(
+@@ -214,6 +289,65 @@ unsafe fn decode_half_avx2(
+@@ -488,6 +622,157 @@ unsafe fn resolve_block_avx2(
+@@ -525,6 +810,44 @@ unsafe fn prefetch_klsb_avx2(
+@@ -1028,6 +1351,12 @@ pub struct KlsbEntry {
+@@ -1039,13 +1368,21 @@ struct SliceRange {
+@@ -1098,22 +1435,188 @@ fn full_validation_requested_by_env() -> bool {
+@@ -1129,55 +1632,96 @@ fn validate_entry_deep(
+@@ -1187,7 +1731,8 @@ impl Klsb {
+@@ -1206,8 +1751,8 @@ impl Klsb {
+@@ -1215,8 +1760,20 @@ impl Klsb {
+@@ -1232,19 +1789,35 @@ impl Klsb {
+@@ -1279,9 +1852,12 @@ impl Klsb {
+@@ -1318,7 +1894,14 @@ impl Klsb {
+@@ -1349,9 +1932,9 @@ impl Klsb {
+@@ -1390,6 +1973,11 @@ impl Klsb {
+@@ -1412,29 +2000,33 @@ impl Klsb {
+@@ -1487,6 +2079,46 @@ impl Klsb {
+@@ -1512,11 +2144,54 @@ impl Klsb {
+@@ -1534,7 +2209,87 @@ impl Klsb {
+@@ -1548,23 +2303,510 @@ impl Klsb {
+@@ -1605,6 +2847,7 @@ impl Klsb {
+@@ -1614,31 +2857,29 @@ impl Klsb {
+@@ -1650,46 +2891,51 @@ impl Klsb {
+@@ -1698,23 +2944,19 @@ impl Klsb {
+@@ -1809,7 +3051,7 @@ impl Klsb {
+@@ -1890,6 +3132,9 @@ impl Klsb {
+@@ -2046,6 +3291,185 @@ impl Klsb {
+@@ -2064,6 +3488,9 @@ impl Klsb {
+@@ -2353,11 +3780,14 @@ impl Klsb {
+@@ -2367,13 +3797,88 @@ impl Klsb {
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -80,6 +80,33 @@ impl KlsbSlice<'_> {
+@@ -108,7 +135,7 @@ impl<'a> Matrix<'a> {
+@@ -132,11 +159,42 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -53,6 +53,74 @@ fn auto_max_chunk() -> usize {
+@@ -119,6 +187,10 @@ struct Engine {
+@@ -236,6 +308,10 @@ struct Engine {
+@@ -688,6 +764,12 @@ impl Runner<'_> {
+@@ -723,6 +805,11 @@ impl Runner<'_> {
+@@ -809,8 +896,8 @@ impl Engine {
+@@ -1030,6 +1117,7 @@ impl Engine {
+@@ -1041,17 +1129,25 @@ impl Engine {
+@@ -1062,6 +1158,7 @@ impl Engine {
+@@ -1087,14 +1184,29 @@ impl Engine {
+@@ -1115,7 +1227,7 @@ impl Engine {
+@@ -1125,7 +1237,7 @@ impl Engine {
+@@ -1140,6 +1252,7 @@ impl Engine {
+@@ -1250,6 +1363,7 @@ impl Engine {
+@@ -1287,9 +1401,14 @@ impl Engine {
+@@ -1548,7 +1667,7 @@ fn physical_cores() -> Option<usize> {
+@@ -1567,7 +1686,7 @@ fn physical_cores() -> Option<usize> {
+@@ -1578,6 +1697,27 @@ fn count_info_records(buf: &[u8]) -> usize {
+@@ -7891,6 +8031,25 @@ mod flag_tests {
+@@ -8806,6 +8965,53 @@ mod spec_cli_tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -47,6 +47,13 @@ pub mod klsb_prof {
+@@ -84,21 +91,72 @@ pub mod klsb_prof {
+@@ -106,7 +164,8 @@ pub mod klsb_prof {
+@@ -115,6 +174,9 @@ pub mod klsb_prof {
+@@ -156,7 +218,9 @@ fn klsb_matmul_core<F: FnOnce(&mut [f32]), W: Fn(usize, usize, f32) + Sync>(
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -552,6 +552,50 @@ pub fn will_need(p: usize, n: usize) {
+@@ -563,6 +607,11 @@ pub fn mapped_bytes() -> u64 {
+@@ -571,7 +620,7 @@ pub fn fits_ram() -> bool {
+@@ -1035,7 +1084,9 @@ static PRELOADING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
+=== 61f6e36
+diff --git a/RustingStrata/docs/BENCHMARKS.md b/RustingStrata/docs/BENCHMARKS.md
+@@ -687,44 +687,78 @@ each file.
+diff --git a/RustingStrata/docs/ENGRAM.md b/RustingStrata/docs/ENGRAM.md
+@@ -0,0 +1,210 @@
+diff --git a/RustingStrata/docs/IMPLEMENTATION.md b/RustingStrata/docs/IMPLEMENTATION.md
+@@ -0,0 +1,407 @@
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -1,8 +1,9 @@
+@@ -76,9 +77,12 @@ on the development machine; it is not run by default.
+@@ -168,30 +172,53 @@ allocation fails, the compressed exact path remains active. Set
+@@ -201,22 +228,163 @@ matrix that cannot fit takes the streaming exact path.
+@@ -284,8 +452,16 @@ cargo test --lib klsb                 # format, decode, exact dot, CPU/GPU exact
+@@ -378,10 +554,12 @@ if feature detection is false.)
+@@ -391,21 +569,25 @@ if feature detection is false.)
+diff --git a/RustingStrata/docs/KLSB_FORMAT.md b/RustingStrata/docs/KLSB_FORMAT.md
+@@ -13,16 +13,27 @@ specification.
+@@ -76,20 +87,32 @@ bits), so there is no rounding ambiguity in the bound calculation.
+@@ -110,6 +133,53 @@ for local i in 0..256:
+@@ -119,11 +189,11 @@ values.
+@@ -163,7 +233,45 @@ for v1 are `lo_off, bmp_off, idx_off, hi_off, hi_bytes, crc` (the last as a
+@@ -192,20 +300,22 @@ form: `idx[b+1] == idx[b] + record_len(b)` for every block and the last record
+@@ -214,11 +324,14 @@ Alignment and ordering rules used by the writer (`src/bin/klsb_tool.rs`):
+@@ -315,12 +428,19 @@ These numbers were measured by the Kaleidoscope quant parent prototype (C
+@@ -358,12 +478,14 @@ were tried and reverted in the parent:
+@@ -374,15 +496,30 @@ unaccepted on-disk variant mentioned in §1.
+diff --git a/RustingStrata/docs/README.md b/RustingStrata/docs/README.md
+@@ -16,6 +16,10 @@ Install, quick start and the headline numbers are in the [README](../README.md).
+diff --git a/RustingStrata/docs/SOLOSPEC.md b/RustingStrata/docs/SOLOSPEC.md
+@@ -0,0 +1,132 @@
+diff --git a/RustingStrata/docs/SPECULATION.md b/RustingStrata/docs/SPECULATION.md
+@@ -0,0 +1,128 @@
+diff --git a/RustingStrata/docs/USAGE.md b/RustingStrata/docs/USAGE.md
+@@ -155,10 +155,16 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
+@@ -181,7 +187,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
+@@ -351,7 +357,7 @@ flags work with the Qwen-family models only.
+@@ -733,8 +739,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
+@@ -748,6 +755,13 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -513,6 +513,15 @@ pub trait Backend: Send {
+@@ -585,6 +594,9 @@ pub trait Backend: Send {
+@@ -1036,6 +1048,17 @@ pub trait Backend: Send {
+diff --git a/RustingStrata/src/bin/klsb_tool.rs b/RustingStrata/src/bin/klsb_tool.rs
+@@ -21,8 +21,13 @@ use std::process::ExitCode;
+@@ -33,10 +38,16 @@ const SUPER_BLOCKS: u64 = 16384;
+@@ -388,6 +399,9 @@ impl KlsbEntry {
+@@ -408,7 +422,7 @@ fn parse_klsb_header(f: &mut File) -> Result<KlsbHeader> {
+@@ -428,6 +442,12 @@ fn parse_klsb_header(f: &mut File) -> Result<KlsbHeader> {
+@@ -436,10 +456,204 @@ fn parse_klsb_header(f: &mut File) -> Result<KlsbHeader> {
+@@ -477,6 +691,34 @@ impl TempIdx {
+@@ -498,6 +740,8 @@ struct BuildArgs {
+@@ -505,6 +749,8 @@ fn parse_build(args: &[OsString]) -> std::result::Result<BuildArgs, String> {
+@@ -518,15 +764,23 @@ fn parse_build(args: &[OsString]) -> std::result::Result<BuildArgs, String> {
+@@ -554,6 +808,8 @@ struct OutEntry {
+@@ -614,6 +870,7 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -622,16 +879,32 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -644,20 +917,22 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -671,8 +946,8 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -686,8 +961,9 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -823,6 +1099,146 @@ fn encode_tensor_v2(
+@@ -891,8 +1307,8 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -930,6 +1346,12 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -968,7 +1390,7 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -1010,16 +1432,25 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -1052,15 +1483,243 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -1072,10 +1731,6 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -1179,12 +1834,16 @@ struct ConvertArgs {
+@@ -1197,14 +1856,22 @@ fn parse_convert(args: &[OsString]) -> std::result::Result<ConvertArgs, String>
+@@ -1234,10 +1901,295 @@ struct ConvertEntry {
+@@ -1525,19 +2477,43 @@ fn cmd_info(args: &[OsString]) -> Result<i32> {
+diff --git a/RustingStrata/src/cpu_worker.rs b/RustingStrata/src/cpu_worker.rs
+@@ -127,10 +127,12 @@ impl CpuWorker {
+@@ -324,21 +326,129 @@ impl CpuWorker {
+@@ -347,13 +457,35 @@ fn set_affinity(cpus: &[usize]) {
+@@ -515,6 +647,54 @@ mod tests {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -9509,3 +9509,191 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -20,7 +20,7 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
+@@ -28,6 +28,7 @@ pub(crate) const KERNELS: [&str; 104] = [
+@@ -2104,8 +2105,12 @@ impl Backend for Gpu {
+@@ -2120,12 +2125,14 @@ impl Backend for Gpu {
+@@ -2222,11 +2229,17 @@ impl Backend for Gpu {
+@@ -2245,6 +2258,40 @@ impl Backend for Gpu {
+@@ -2460,6 +2507,12 @@ impl Backend for Gpu {
+@@ -3205,7 +3258,8 @@ mod tests {
+@@ -3513,6 +3567,13 @@ mod tests {
+@@ -3776,6 +3837,152 @@ mod tests {
+diff --git a/RustingStrata/src/deepseek/engram.rs b/RustingStrata/src/deepseek/engram.rs
+@@ -0,0 +1,1149 @@
+diff --git a/RustingStrata/src/deepseek/engram_mphf.rs b/RustingStrata/src/deepseek/engram_mphf.rs
+@@ -0,0 +1,829 @@
+diff --git a/RustingStrata/src/deepseek/forward.rs b/RustingStrata/src/deepseek/forward.rs
+@@ -1,6 +1,10 @@
+@@ -94,10 +98,20 @@ pub struct DsModel<'a> {
+@@ -134,7 +148,12 @@ impl<'a> DsModel<'a> {
+@@ -149,7 +168,8 @@ impl<'a> DsModel<'a> {
+@@ -212,51 +232,61 @@ impl<'a> DsModel<'a> {
+@@ -698,10 +728,23 @@ impl<'a> DsModel<'a> {
+diff --git a/RustingStrata/src/deepseek/mod.rs b/RustingStrata/src/deepseek/mod.rs
+@@ -2,6 +2,8 @@
+@@ -133,8 +135,10 @@ impl DsConfig {
+@@ -260,6 +264,11 @@ impl DsConfig {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -6,7 +6,9 @@ use crate::backend::{Backend, Buf, GpuTensor, KlsbSide};
+@@ -31,16 +33,20 @@ pub struct Mat {
+@@ -111,8 +117,134 @@ pub(crate) fn klsb_layer_side_needs(m: &Model, il: usize) -> [Option<(usize, usi
+@@ -123,10 +255,10 @@ pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, nam
+@@ -143,6 +275,18 @@ fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat:
+@@ -168,9 +312,9 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
+@@ -332,6 +476,26 @@ pub struct ExpertCache {
+@@ -445,7 +609,7 @@ impl ExpertCache {
+@@ -459,6 +623,17 @@ impl ExpertCache {
+@@ -469,15 +644,9 @@ impl ExpertCache {
+@@ -503,12 +672,10 @@ impl ExpertCache {
+@@ -524,6 +691,7 @@ impl ExpertCache {
+@@ -550,7 +718,11 @@ impl ExpertCache {
+@@ -590,8 +762,11 @@ impl ExpertCache {
+@@ -602,8 +777,9 @@ impl ExpertCache {
+@@ -633,7 +809,7 @@ impl ExpertCache {
+@@ -1023,26 +1199,45 @@ impl ExpertCache {
+@@ -1308,7 +1503,7 @@ mod tests {
+@@ -1342,7 +1537,7 @@ mod tests {
+@@ -1424,6 +1619,15 @@ mod tests {
+@@ -1466,6 +1670,17 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -58,6 +58,12 @@ use std::time::Duration;
+@@ -832,10 +838,14 @@ pub struct GpuModel<'a> {
+@@ -1679,8 +1689,10 @@ impl<'a> GpuModel<'a> {
+@@ -1990,8 +2002,9 @@ impl<'a> GpuModel<'a> {
+@@ -2001,10 +2014,15 @@ impl<'a> GpuModel<'a> {
+@@ -2531,7 +2549,19 @@ impl<'a> GpuModel<'a> {
+@@ -2576,8 +2606,9 @@ impl<'a> GpuModel<'a> {
+@@ -2940,10 +2971,22 @@ impl<'a> GpuModel<'a> {
+@@ -2953,6 +2996,25 @@ impl<'a> GpuModel<'a> {
+@@ -2962,8 +3024,9 @@ impl<'a> GpuModel<'a> {
+@@ -3073,10 +3136,9 @@ impl<'a> GpuModel<'a> {
+@@ -3108,10 +3170,9 @@ impl<'a> GpuModel<'a> {
+@@ -5223,6 +5284,7 @@ impl<'a> GpuModel<'a> {
+@@ -5495,7 +5557,7 @@ impl<'a> GpuModel<'a> {
+@@ -5532,11 +5594,14 @@ impl<'a> GpuModel<'a> {
+@@ -5578,6 +5643,10 @@ impl<'a> GpuModel<'a> {
+@@ -5615,15 +5684,32 @@ impl<'a> GpuModel<'a> {
+@@ -5638,7 +5724,7 @@ impl<'a> GpuModel<'a> {
+@@ -5647,29 +5733,54 @@ impl<'a> GpuModel<'a> {
+@@ -5858,7 +5969,12 @@ impl<'a> GpuModel<'a> {
+@@ -5875,6 +5991,16 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model/host_share.rs b/RustingStrata/src/gpu_model/host_share.rs
+@@ -1,15 +1,35 @@
+@@ -23,6 +43,92 @@ pub(super) struct HostLayer {
+@@ -42,10 +148,10 @@ impl HostShare {
+@@ -57,7 +163,7 @@ impl HostShare {
+@@ -74,6 +180,12 @@ impl HostShare {
+@@ -93,12 +205,42 @@ impl HostShare {
+@@ -106,19 +248,87 @@ impl HostShare {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -111,28 +111,36 @@ fn stage_section_bytes(bytes: &[usize; 3], sides: [Option<(usize, usize)>; 3]) -
+@@ -146,11 +154,15 @@ fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], gr
+@@ -370,9 +382,14 @@ impl GpuModel<'_> {
+@@ -881,7 +898,12 @@ impl GpuModel<'_> {
+@@ -895,8 +917,8 @@ impl GpuModel<'_> {
+@@ -909,7 +931,8 @@ impl GpuModel<'_> {
+@@ -930,8 +953,8 @@ impl GpuModel<'_> {
+@@ -941,7 +964,7 @@ impl GpuModel<'_> {
+@@ -1062,6 +1085,8 @@ impl GpuModel<'_> {
+@@ -1271,7 +1296,7 @@ impl GpuModel<'_> {
+@@ -1318,19 +1343,30 @@ impl GpuModel<'_> {
+@@ -1340,6 +1376,9 @@ impl GpuModel<'_> {
+@@ -1416,7 +1455,8 @@ impl GpuModel<'_> {
+@@ -1428,9 +1468,9 @@ impl GpuModel<'_> {
+@@ -1634,11 +1674,11 @@ impl GpuModel<'_> {
+@@ -2256,12 +2296,10 @@ mod tests {
+@@ -2303,9 +2341,10 @@ mod tests {
+@@ -2365,12 +2404,43 @@ mod tests {
+diff --git a/RustingStrata/src/hy4/forward.rs b/RustingStrata/src/hy4/forward.rs
+@@ -4,6 +4,10 @@
+@@ -30,6 +34,13 @@ struct Engram<'a> {
+@@ -102,6 +113,8 @@ pub struct Hy4Model<'a> {
+@@ -311,12 +324,17 @@ impl<'a> Hy4Model<'a> {
+@@ -325,9 +343,15 @@ impl<'a> Hy4Model<'a> {
+@@ -459,32 +483,41 @@ impl<'a> Hy4Model<'a> {
+@@ -501,15 +534,19 @@ impl<'a> Hy4Model<'a> {
+@@ -762,7 +799,15 @@ impl<'a> Hy4Model<'a> {
+@@ -811,7 +856,14 @@ impl<'a> Hy4Model<'a> {
+diff --git a/RustingStrata/src/hy4/mod.rs b/RustingStrata/src/hy4/mod.rs
+@@ -78,7 +78,9 @@ impl Hy4Config {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -23,25 +23,25 @@ const REC_FIXED: usize = 32 + 256;
+@@ -91,8 +91,6 @@ struct AnchorLut {
+@@ -116,7 +114,6 @@ fn anchor_lut() -> &'static AnchorLut {
+@@ -131,15 +128,8 @@ fn anchor_lut() -> &'static AnchorLut {
+@@ -166,8 +156,9 @@ fn has_klsb_avx512() -> bool {
+@@ -177,31 +168,14 @@ unsafe fn patch_escapes_masks_avx2(
+@@ -338,10 +312,6 @@ unsafe fn decode_half_v4_avx2(
+@@ -446,6 +416,101 @@ unsafe fn group_needs_safe_avx2(bits0: __m256i, bits1: __m256i) -> bool {
+@@ -598,30 +663,6 @@ unsafe fn validate_block_span_raw(
+@@ -706,10 +747,13 @@ fn prepare_v4_block_raw(
+@@ -796,7 +840,7 @@ unsafe fn prefetch_klsb_avx2(
+@@ -806,6 +850,12 @@ unsafe fn prefetch_klsb_avx2(
+@@ -834,7 +884,7 @@ unsafe fn prefetch_klsb_v4_avx2(
+@@ -844,6 +894,12 @@ unsafe fn prefetch_klsb_v4_avx2(
+@@ -1355,6 +1411,11 @@ pub struct KlsbEntry {
+@@ -1390,7 +1451,28 @@ pub struct KlsbBlockRange<'a> {
+@@ -1510,27 +1592,280 @@ fn v4_q0_mask_count(q4: &[u8], n_elems: u64, blk: u64) -> Result<([u8; 32], usiz
+@@ -1588,10 +1923,7 @@ fn validate_v4_record(
+@@ -1679,8 +2011,13 @@ fn validate_entry_deep(
+@@ -1705,7 +2042,11 @@ fn validate_entry_deep(
+@@ -1760,13 +2101,14 @@ impl Klsb {
+@@ -1791,6 +2133,8 @@ impl Klsb {
+@@ -1894,7 +2238,7 @@ impl Klsb {
+@@ -1948,6 +2292,78 @@ impl Klsb {
+@@ -1966,16 +2382,32 @@ impl Klsb {
+@@ -1983,6 +2415,19 @@ impl Klsb {
+@@ -2028,12 +2473,41 @@ impl Klsb {
+@@ -2047,7 +2521,7 @@ impl Klsb {
+@@ -2058,7 +2532,15 @@ impl Klsb {
+@@ -2068,7 +2550,105 @@ impl Klsb {
+@@ -2239,12 +2819,16 @@ impl Klsb {
+@@ -2267,12 +2851,16 @@ impl Klsb {
+@@ -2385,8 +2973,8 @@ impl Klsb {
+@@ -2432,8 +3020,8 @@ impl Klsb {
+@@ -2537,6 +3125,7 @@ impl Klsb {
+@@ -2546,7 +3135,7 @@ impl Klsb {
+@@ -2601,7 +3190,7 @@ impl Klsb {
+@@ -2711,8 +3300,8 @@ impl Klsb {
+@@ -2758,8 +3347,8 @@ impl Klsb {
+@@ -2859,6 +3448,7 @@ impl Klsb {
+@@ -2868,7 +3458,7 @@ impl Klsb {
+@@ -2919,7 +3509,7 @@ impl Klsb {
+@@ -3157,8 +3747,8 @@ impl Klsb {
+@@ -3170,8 +3760,10 @@ impl Klsb {
+@@ -3188,12 +3780,13 @@ impl Klsb {
+@@ -3225,8 +3818,8 @@ impl Klsb {
+@@ -3328,6 +3921,7 @@ impl Klsb {
+@@ -3336,7 +3930,7 @@ impl Klsb {
+@@ -3348,8 +3942,10 @@ impl Klsb {
+@@ -3368,10 +3964,11 @@ impl Klsb {
+@@ -3406,7 +4003,7 @@ impl Klsb {
+@@ -3511,8 +4108,8 @@ impl Klsb {
+@@ -3524,8 +4121,10 @@ impl Klsb {
+@@ -3542,12 +4141,13 @@ impl Klsb {
+@@ -3579,8 +4179,8 @@ impl Klsb {
+@@ -3806,73 +4406,26 @@ impl Klsb {
+@@ -3982,6 +4535,7 @@ fn exact_dot_row_scalar(row: &[f32], x_bf16: &[f32]) -> f32 {
+@@ -3989,6 +4543,15 @@ pub struct KlsbSlice<'a> {
+@@ -3997,6 +4560,12 @@ impl<'a> KlsbSlice<'a> {
+@@ -5123,6 +5692,511 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -2,50 +2,308 @@
+@@ -53,9 +311,14 @@ impl Klsb {
+@@ -109,6 +372,144 @@ impl KlsbSlice<'_> {
+@@ -118,17 +519,31 @@ pub(crate) struct Matrix<'a> {
+@@ -137,13 +552,21 @@ impl<'a> Matrix<'a> {
+@@ -152,6 +575,8 @@ impl<'a> Matrix<'a> {
+@@ -163,6 +588,8 @@ impl<'a> Matrix<'a> {
+@@ -242,17 +669,183 @@ mod tests {
+diff --git a/RustingStrata/src/lib.rs b/RustingStrata/src/lib.rs
+@@ -17,6 +17,8 @@ pub mod klsb;
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -55,8 +55,13 @@ fn auto_max_chunk() -> usize {
+@@ -80,12 +85,29 @@ fn klsb_auto_ngram_enabled(
+@@ -141,7 +163,8 @@ struct Engine {
+@@ -303,13 +326,35 @@ struct Engine {
+@@ -963,7 +1008,9 @@ impl Engine {
+@@ -1128,22 +1175,35 @@ impl Engine {
+@@ -1252,6 +1312,11 @@ impl Engine {
+@@ -1327,6 +1392,14 @@ impl Engine {
+@@ -2223,8 +2296,17 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static
+@@ -3320,15 +3402,20 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -8991,12 +9078,21 @@ mod spec_cli_tests {
+@@ -9841,6 +9937,39 @@ mod cpu_spec_tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -14,6 +14,7 @@ use crate::weights::{Tensor, Weights};
+@@ -117,10 +118,12 @@ pub mod klsb_prof {
+@@ -138,6 +141,7 @@ pub mod klsb_prof {
+@@ -146,7 +150,8 @@ pub mod klsb_prof {
+@@ -157,6 +162,9 @@ pub mod klsb_prof {
+@@ -168,6 +176,7 @@ pub mod klsb_prof {
+@@ -178,6 +187,19 @@ pub fn klsb_prof_summary() -> String { klsb_prof::summary() }
+@@ -301,6 +323,164 @@ pub struct Lora {
+@@ -310,6 +490,13 @@ pub struct Model<'a> {
+@@ -342,13 +529,173 @@ impl Model<'_> {
+@@ -1229,10 +1576,39 @@ impl<'a> Model<'a> {
+@@ -1242,7 +1618,23 @@ impl<'a> Model<'a> {
+@@ -1666,27 +2058,198 @@ impl<'a> Model<'a> {
+@@ -1698,8 +2261,8 @@ impl<'a> Model<'a> {
+@@ -1708,6 +2271,9 @@ impl<'a> Model<'a> {
+@@ -1719,9 +2285,90 @@ impl<'a> Model<'a> {
+@@ -1741,15 +2388,109 @@ impl<'a> Model<'a> {
+@@ -1779,12 +2520,19 @@ impl<'a> Model<'a> {
+@@ -3280,6 +4028,57 @@ mod tests {
+@@ -3431,6 +4230,13 @@ mod tests {
+@@ -3480,10 +4286,29 @@ mod tests {
+@@ -3502,19 +4327,32 @@ mod tests {
+@@ -3828,4 +4666,336 @@ mod tests {
+diff --git a/RustingStrata/src/ngram.rs b/RustingStrata/src/ngram.rs
+@@ -4,11 +4,249 @@
+@@ -490,6 +728,178 @@ impl NgramMap {
+@@ -613,6 +1023,44 @@ impl NgramMod {
+@@ -848,6 +1296,144 @@ pub fn ngram_cache_draft_p_min(
+@@ -955,6 +1541,8 @@ pub fn ngram_cache_filter_vocab(cache: &mut NgramCacheMap, n_vocab: usize) -> us
+@@ -1006,6 +1594,8 @@ impl NgramDrafter {
+@@ -1023,6 +1613,399 @@ impl NgramDrafter {
+@@ -1262,6 +2245,317 @@ impl Drop for NgramDrafter {
+@@ -1451,4 +2745,263 @@ mod tests {
+diff --git a/RustingStrata/src/ops.rs b/RustingStrata/src/ops.rs
+@@ -494,6 +494,426 @@ impl Sampler {
+@@ -617,4 +1037,187 @@ mod tests {
+diff --git a/RustingStrata/src/solospec.rs b/RustingStrata/src/solospec.rs
+@@ -0,0 +1,3309 @@
+diff --git a/RustingStrata/src/spec_tree.rs b/RustingStrata/src/spec_tree.rs
+@@ -0,0 +1,3805 @@
+diff --git a/RustingStrata/src/tokenizer.rs b/RustingStrata/src/tokenizer.rs
+@@ -8,7 +8,9 @@ use tokenizers::models::bpe::BPE;
+@@ -53,6 +55,124 @@ pub struct Tokenizer {
+@@ -148,7 +268,8 @@ impl Tokenizer {
+@@ -183,7 +304,43 @@ impl Tokenizer {
+@@ -269,4 +426,108 @@ mod tests {
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -692,6 +692,200 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
+@@ -701,17 +895,111 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
+@@ -753,6 +1041,150 @@ impl DirectRows {
+@@ -778,25 +1210,86 @@ fn btrfs_compression_reads_super_options() {
+@@ -1433,3 +1926,316 @@ fn sgemm_nt_rejects_short_output_slice() {
+diff --git a/RustingStrata/tests/engram_deepseek.rs b/RustingStrata/tests/engram_deepseek.rs
+@@ -0,0 +1,168 @@
+diff --git a/RustingStrata/tests/engram_hy4.rs b/RustingStrata/tests/engram_hy4.rs
+@@ -0,0 +1,27 @@
+diff --git a/RustingStrata/tests/solospec.rs b/RustingStrata/tests/solospec.rs
+@@ -0,0 +1,1219 @@
+=== 4cb8011
+diff --git a/RustingStrata/docs/BENCHMARKS.md b/RustingStrata/docs/BENCHMARKS.md
+@@ -690,10 +690,17 @@ Caveats: two runs a cell. The first run of a cell includes warm-up, which gives
+@@ -717,12 +724,19 @@ actual generated token counts.
+@@ -740,6 +754,11 @@ Run each pair on the same machine, profile files and page-cache conditions; keep
+diff --git a/RustingStrata/docs/ENGRAM.md b/RustingStrata/docs/ENGRAM.md
+@@ -156,7 +156,9 @@ cargo test --test engram_deepseek
+@@ -196,15 +198,54 @@ New Qwen4 PLE tests in `src/model.rs`:
+diff --git a/RustingStrata/docs/IMPLEMENTATION.md b/RustingStrata/docs/IMPLEMENTATION.md
+@@ -1,6 +1,6 @@
+@@ -17,37 +17,39 @@ Related docs: [KLSB.md](KLSB.md), [KLSB_FORMAT.md](KLSB_FORMAT.md), [USAGE.md](U
+@@ -86,9 +88,10 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
+@@ -108,13 +111,15 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
+@@ -122,8 +127,10 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
+@@ -176,25 +183,65 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
+@@ -211,24 +258,51 @@ pending). Existing format notes remain in [KLSB_FORMAT.md](KLSB_FORMAT.md); `kls
+@@ -237,12 +311,12 @@ tree.
+@@ -269,17 +343,46 @@ Detailed module/API status is in [SPECULATION.md](SPECULATION.md). Summary:
+@@ -296,15 +399,45 @@ Detailed status, gaps, API and invariants are in [ENGRAM.md](ENGRAM.md). Summary
+@@ -318,14 +451,14 @@ not re-run in this docs pass).
+@@ -348,16 +481,28 @@ to a verified release claim.
+@@ -369,12 +514,15 @@ unfiltered `cargo test --lib` (pre-existing GPU/NVRTC tests are slow).
+@@ -392,9 +540,11 @@ Use the tools already in `tools/` and existing docs:
+@@ -403,5 +553,7 @@ Use the tools already in `tools/` and existing docs:
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -76,25 +76,37 @@ on the development machine; it is not run by default.
+@@ -296,6 +308,26 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
+@@ -342,7 +374,8 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
+@@ -361,9 +394,15 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
+@@ -380,11 +419,17 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
+@@ -459,8 +504,12 @@ cargo test --test backend
+@@ -485,9 +534,12 @@ cargo test --test backend vulkan_klsb -- --nocapture --test-threads=1
+@@ -523,13 +575,14 @@ if feature detection is false.)
+@@ -559,7 +612,9 @@ if feature detection is false.)
+diff --git a/RustingStrata/docs/KLSB_FORMAT.md b/RustingStrata/docs/KLSB_FORMAT.md
+@@ -23,13 +23,17 @@ specification.
+@@ -160,9 +164,41 @@ for local i in 0..real_in_block:
+@@ -243,7 +279,9 @@ field0 = rec_off
+@@ -252,14 +290,20 @@ idx[b] = u32 or u64 byte offset of record[b] relative to rec_off
+@@ -268,8 +312,9 @@ the index drops from 8 to 4 B/block (-11% slot), while tensors whose stream
+@@ -309,8 +354,15 @@ block as validated in an atomic per-entry bitset so repeated decode/dot calls
+@@ -441,6 +493,17 @@ kept as the format's design baseline.
+@@ -497,13 +560,22 @@ and v4.
+@@ -515,9 +587,28 @@ and v4.
+diff --git a/RustingStrata/docs/README.md b/RustingStrata/docs/README.md
+@@ -14,16 +14,16 @@ Install, quick start and the headline numbers are in the [README](../README.md).
+diff --git a/RustingStrata/docs/SOLOSPEC.md b/RustingStrata/docs/SOLOSPEC.md
+@@ -15,19 +15,19 @@ re-run tests or modify source. Master tracker: [IMPLEMENTATION.md](IMPLEMENTATIO
+@@ -100,31 +100,37 @@ cargo test --lib solospec
+diff --git a/RustingStrata/docs/SPECULATION.md b/RustingStrata/docs/SPECULATION.md
+@@ -1,8 +1,10 @@
+@@ -15,13 +17,14 @@ below are recorded from the implementation work and were not re-run during this
+@@ -64,25 +67,32 @@ below are recorded from the implementation work and were not re-run during this
+@@ -104,25 +114,43 @@ cargo test --lib ops::tests::tree_ops
+diff --git a/RustingStrata/docs/USAGE.md b/RustingStrata/docs/USAGE.md
+@@ -160,7 +160,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
+@@ -356,6 +358,16 @@ flags work with the Qwen-family models only.
+@@ -408,6 +420,21 @@ flags work with the Qwen-family models only.
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -93,17 +93,124 @@ impl Buf {
+@@ -344,6 +451,9 @@ pub trait Backend: Send {
+@@ -507,19 +617,33 @@ pub trait Backend: Send {
+@@ -840,9 +964,17 @@ pub trait Backend: Send {
+@@ -960,6 +1092,23 @@ pub trait Backend: Send {
+@@ -989,6 +1138,14 @@ pub trait Backend: Send {
+@@ -1019,6 +1176,21 @@ pub trait Backend: Send {
+@@ -1059,6 +1231,15 @@ pub trait Backend: Send {
+diff --git a/RustingStrata/src/bin/klsb_tool.rs b/RustingStrata/src/bin/klsb_tool.rs
+@@ -472,13 +472,17 @@ fn validate_compact_v4_record(
+@@ -521,12 +525,14 @@ fn validate_compact_v4_record(
+diff --git a/RustingStrata/src/cpu_tree.rs b/RustingStrata/src/cpu_tree.rs
+@@ -0,0 +1,605 @@
+diff --git a/RustingStrata/src/cpu_worker.rs b/RustingStrata/src/cpu_worker.rs
+@@ -82,14 +82,20 @@ pub fn tail_skip_report() -> Option<String> {
+@@ -110,8 +116,15 @@ pub struct CpuWorker {
+@@ -120,7 +133,7 @@ impl CpuWorker {
+@@ -153,9 +166,9 @@ impl CpuWorker {
+@@ -178,7 +191,7 @@ impl CpuWorker {
+@@ -294,7 +307,7 @@ impl CpuWorker {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -7112,6 +7112,137 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
+@@ -9044,6 +9175,212 @@ __device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const
+@@ -9071,25 +9408,56 @@ __device__ __forceinline__ float klsb_dot_blocks(const u8* q4, const u8* rec, co
+@@ -9205,10 +9573,10 @@ extern "C" __global__ void klsb_bf16_pair(const u16* __restrict__ w0, const u16*
+@@ -9221,7 +9589,9 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
+@@ -9234,7 +9604,7 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
+@@ -9247,7 +9617,8 @@ extern "C" __global__ void klsb_matvec(const u8* __restrict__ q4, const u8* __re
+@@ -9277,7 +9648,7 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
+@@ -9285,21 +9656,24 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
+@@ -9360,10 +9734,11 @@ extern "C" __global__ void klsb_bf16_moe_gemv(const u8* __restrict__ w, long lon
+@@ -9377,10 +9752,12 @@ extern "C" __global__ void klsb_gemv_rows(const u8* __restrict__ q4, const u8* _
+@@ -9401,16 +9778,19 @@ extern "C" __global__ void klsb_gemv_rows(const u8* __restrict__ q4, const u8* _
+@@ -9424,7 +9804,7 @@ extern "C" __global__ void klsb_dequant(const u8* __restrict__ q4, const u8* __r
+@@ -9478,15 +9858,17 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
+@@ -9606,29 +9988,29 @@ extern "C" __global__ void klsb_moe_gemv_host(const u8* __restrict__ w, long lon
+@@ -9697,3 +10079,48 @@ extern "C" __global__ void klsb_bf16_down_combine(const u8* __restrict__ w, long
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -3,7 +3,7 @@
+@@ -20,8 +20,8 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
+@@ -432,6 +432,15 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
+@@ -895,7 +904,7 @@ impl Gpu {
+@@ -1435,8 +1444,9 @@ impl Gpu {
+@@ -1450,8 +1460,9 @@ impl Gpu {
+@@ -1466,10 +1477,11 @@ impl Gpu {
+@@ -1654,6 +1666,148 @@ impl DeviceTimer for CudaTimer {
+@@ -1736,6 +1890,9 @@ impl Backend for Gpu {
+@@ -2123,28 +2280,39 @@ impl Backend for Gpu {
+@@ -2220,9 +2388,9 @@ impl Backend for Gpu {
+@@ -2253,22 +2421,22 @@ impl Backend for Gpu {
+@@ -2278,6 +2446,15 @@ impl Backend for Gpu {
+@@ -2288,14 +2465,14 @@ impl Backend for Gpu {
+@@ -2310,7 +2487,7 @@ impl Backend for Gpu {
+@@ -2348,9 +2525,11 @@ impl Backend for Gpu {
+@@ -2371,9 +2550,10 @@ impl Backend for Gpu {
+@@ -2953,6 +3133,34 @@ impl Backend for Gpu {
+@@ -2993,6 +3201,22 @@ impl Backend for Gpu {
+@@ -3295,9 +3519,11 @@ mod tests {
+@@ -3310,9 +3536,11 @@ mod tests {
+@@ -3344,8 +3572,10 @@ mod tests {
+@@ -3459,9 +3689,10 @@ mod tests {
+@@ -3496,8 +3727,9 @@ mod tests {
+@@ -3552,7 +3784,7 @@ mod tests {
+@@ -3582,9 +3814,9 @@ mod tests {
+@@ -3669,7 +3901,7 @@ mod tests {
+@@ -3743,7 +3975,7 @@ mod tests {
+@@ -4270,8 +4502,8 @@ mod tests {
+@@ -4285,7 +4517,7 @@ mod tests {
+@@ -4677,6 +4909,44 @@ mod tests {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -30,6 +30,11 @@ pub struct Mat {
+@@ -41,6 +46,7 @@ pub struct Mat {
+@@ -48,10 +54,21 @@ impl Mat {
+@@ -66,10 +83,12 @@ fn pooled_slot_bytes(base: usize, idx: &[usize; 3], cap: &[usize; 3]) -> usize {
+@@ -87,17 +106,27 @@ fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize)
+@@ -125,12 +154,18 @@ struct KlsbRangeKey {
+@@ -182,33 +217,62 @@ fn klsb_range_fingerprint(ks: &crate::klsb::KlsbSlice<'_>, idx_s: &[u8], rec_s:
+@@ -222,13 +286,24 @@ pub(crate) fn klsb_validated_upload(
+@@ -240,7 +315,69 @@ pub(crate) fn klsb_validated_upload(
+@@ -307,7 +444,12 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
+@@ -676,6 +818,13 @@ impl ExpertCache {
+@@ -691,6 +840,10 @@ impl ExpertCache {
+@@ -1295,6 +1448,166 @@ fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::c
+@@ -1723,4 +2036,185 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -230,6 +230,24 @@ struct HcRead { norm: GpuTensor, down: GpuTensor, up: GpuTensor, inject: Option<
+@@ -810,6 +828,63 @@ pub const SNAP_STRIDE: usize = 4;
+@@ -824,6 +899,9 @@ pub struct GpuModel<'a> {
+@@ -831,6 +909,12 @@ pub struct GpuModel<'a> {
+@@ -1175,6 +1259,7 @@ impl<'a> GpuModel<'a> {
+@@ -1680,19 +1765,19 @@ impl<'a> GpuModel<'a> {
+@@ -1711,7 +1796,7 @@ impl<'a> GpuModel<'a> {
+@@ -1757,7 +1842,7 @@ impl<'a> GpuModel<'a> {
+@@ -1825,10 +1910,10 @@ impl<'a> GpuModel<'a> {
+@@ -1885,6 +1970,30 @@ impl<'a> GpuModel<'a> {
+@@ -1958,7 +2067,7 @@ impl<'a> GpuModel<'a> {
+@@ -2014,7 +2123,7 @@ impl<'a> GpuModel<'a> {
+@@ -2073,6 +2182,7 @@ impl<'a> GpuModel<'a> {
+@@ -2302,8 +2412,9 @@ impl<'a> GpuModel<'a> {
+@@ -2564,11 +2675,13 @@ impl<'a> GpuModel<'a> {
+@@ -2612,18 +2725,19 @@ impl<'a> GpuModel<'a> {
+@@ -2947,16 +3061,17 @@ impl<'a> GpuModel<'a> {
+@@ -2969,7 +3084,107 @@ impl<'a> GpuModel<'a> {
+@@ -2988,17 +3203,28 @@ impl<'a> GpuModel<'a> {
+@@ -3043,6 +3269,435 @@ impl<'a> GpuModel<'a> {
+@@ -3897,7 +4552,7 @@ impl<'a> GpuModel<'a> {
+@@ -3910,7 +4565,7 @@ impl<'a> GpuModel<'a> {
+@@ -3989,7 +4644,7 @@ impl<'a> GpuModel<'a> {
+@@ -4548,6 +5203,7 @@ impl<'a> GpuModel<'a> {
+@@ -4711,6 +5367,7 @@ impl<'a> GpuModel<'a> {
+@@ -4803,6 +5460,7 @@ impl<'a> GpuModel<'a> {
+@@ -4846,6 +5504,7 @@ impl<'a> GpuModel<'a> {
+@@ -4877,6 +5536,7 @@ impl<'a> GpuModel<'a> {
+@@ -4906,6 +5566,7 @@ impl<'a> GpuModel<'a> {
+@@ -5203,6 +5864,7 @@ impl<'a> GpuModel<'a> {
+@@ -5234,10 +5896,10 @@ impl<'a> GpuModel<'a> {
+@@ -5278,7 +5940,7 @@ impl<'a> GpuModel<'a> {
+@@ -5302,13 +5964,13 @@ impl<'a> GpuModel<'a> {
+@@ -5319,9 +5981,48 @@ impl<'a> GpuModel<'a> {
+@@ -5432,6 +6133,49 @@ impl<'a> GpuModel<'a> {
+@@ -5660,7 +6404,7 @@ impl<'a> GpuModel<'a> {
+@@ -5669,7 +6413,7 @@ impl<'a> GpuModel<'a> {
+@@ -5686,10 +6430,10 @@ impl<'a> GpuModel<'a> {
+@@ -5739,19 +6483,20 @@ impl<'a> GpuModel<'a> {
+@@ -5759,8 +6504,8 @@ impl<'a> GpuModel<'a> {
+@@ -5772,8 +6517,8 @@ impl<'a> GpuModel<'a> {
+@@ -6369,10 +7114,201 @@ mod tests {
+@@ -6537,6 +7473,406 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model/host_share.rs b/RustingStrata/src/gpu_model/host_share.rs
+@@ -30,6 +30,7 @@ pub(super) struct HostMatrix {
+@@ -113,22 +114,33 @@ fn stage_klsb_matrix(
+@@ -318,6 +330,61 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -843,6 +843,12 @@ impl GpuModel<'_> {
+@@ -852,7 +858,7 @@ impl GpuModel<'_> {
+@@ -863,7 +869,8 @@ impl GpuModel<'_> {
+@@ -1043,7 +1050,12 @@ impl GpuModel<'_> {
+@@ -1619,9 +1631,9 @@ impl GpuModel<'_> {
+@@ -1632,7 +1644,7 @@ impl GpuModel<'_> {
+@@ -1712,6 +1724,9 @@ impl GpuModel<'_> {
+@@ -2090,8 +2105,48 @@ mod tests {
+@@ -2109,10 +2164,39 @@ mod tests {
+@@ -2143,6 +2227,16 @@ mod tests {
+@@ -2208,7 +2302,7 @@ mod tests {
+@@ -2241,9 +2335,11 @@ mod tests {
+@@ -2251,8 +2347,8 @@ mod tests {
+@@ -2387,6 +2483,128 @@ mod tests {
+diff --git a/RustingStrata/src/hip/mod.rs b/RustingStrata/src/hip/mod.rs
+@@ -1210,23 +1210,35 @@ fn wmma_arch(arch: &str) -> bool {
+@@ -1253,10 +1265,11 @@ impl Gpu {
+@@ -1601,7 +1614,20 @@ impl Backend for Gpu {
+@@ -1667,9 +1693,11 @@ impl Backend for Gpu {
+@@ -1703,9 +1731,9 @@ impl Backend for Gpu {
+@@ -1714,14 +1742,14 @@ impl Backend for Gpu {
+@@ -1736,7 +1764,7 @@ impl Backend for Gpu {
+@@ -1746,9 +1774,10 @@ impl Backend for Gpu {
+@@ -2339,6 +2368,20 @@ impl Backend for Gpu {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -58,6 +58,8 @@ thread_local! {
+@@ -500,6 +502,10 @@ unsafe fn block_dot_plain_ok_avx2(
+@@ -1604,6 +1610,7 @@ fn v4_q0_mask_count(q4: &[u8], n_elems: u64, blk: u64) -> Result<([u8; 32], usiz
+@@ -1615,6 +1622,7 @@ fn compact_pool_payload_len(n_esc: usize, width: usize) -> usize {
+@@ -1736,6 +1744,12 @@ fn validate_v4_record(
+@@ -4067,6 +4081,108 @@ impl Klsb {
+@@ -4086,6 +4202,11 @@ impl Klsb {
+@@ -5958,10 +6079,26 @@ mod tests {
+@@ -7295,4 +7432,262 @@ mod tests {
+diff --git a/RustingStrata/src/lib.rs b/RustingStrata/src/lib.rs
+@@ -19,6 +19,7 @@ pub mod weights;
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -250,6 +250,53 @@ struct Engine {
+@@ -326,29 +373,38 @@ struct Engine {
+@@ -609,6 +665,35 @@ struct Hosting {
+@@ -616,13 +701,29 @@ struct CpuRunner<'a> {
+@@ -669,15 +770,535 @@ impl CpuRunner<'_> {
+@@ -883,6 +1504,16 @@ fn runner_draft_info(r: &Runner) -> Option<(&'static str, (usize, usize))> {
+@@ -933,8 +1564,21 @@ impl Engine {
+@@ -1008,8 +1652,8 @@ impl Engine {
+@@ -1234,6 +1878,8 @@ impl Engine {
+@@ -1267,6 +1913,10 @@ impl Engine {
+@@ -1308,18 +1958,39 @@ impl Engine {
+@@ -1436,8 +2107,27 @@ impl Engine {
+@@ -1477,6 +2167,44 @@ impl Engine {
+@@ -2296,17 +3024,27 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static
+@@ -2406,6 +3144,11 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
+@@ -3402,20 +4145,20 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -3511,6 +4254,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -3867,6 +4615,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -3875,6 +4625,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -5587,6 +6339,11 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
+@@ -5639,7 +6396,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -5653,6 +6410,21 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -5740,7 +6512,9 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -7279,6 +8053,18 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+@@ -9108,6 +9894,114 @@ mod spec_cli_tests {
+@@ -9771,7 +10665,213 @@ mod cpu_spec_tests {
+@@ -9796,7 +10896,7 @@ mod cpu_spec_tests {
+@@ -9809,7 +10909,7 @@ mod cpu_spec_tests {
+@@ -9826,10 +10926,10 @@ mod cpu_spec_tests {
+@@ -9840,7 +10940,7 @@ mod cpu_spec_tests {
+@@ -9874,7 +10974,7 @@ mod cpu_spec_tests {
+@@ -9918,7 +11018,7 @@ mod cpu_spec_tests {
+@@ -9937,39 +11037,202 @@ mod cpu_spec_tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -390,6 +390,16 @@ pub mod ple_cache {
+@@ -444,6 +454,204 @@ pub mod ple_cache {
+@@ -492,6 +700,9 @@ pub struct Model<'a> {
+@@ -601,6 +812,27 @@ fn env_ple_prefetch() -> bool {
+@@ -699,6 +931,7 @@ fn engram_strict_layout_declared(g: &Gguf, arch: &str) -> bool {
+@@ -706,6 +939,7 @@ pub enum LayerState {
+@@ -794,6 +1028,88 @@ pub struct StateSnapshot {
+@@ -989,6 +1305,203 @@ impl<'a> Model<'a> {
+@@ -1619,12 +2132,17 @@ impl<'a> Model<'a> {
+@@ -1636,6 +2154,15 @@ impl<'a> Model<'a> {
+@@ -2072,11 +2599,126 @@ impl<'a> Model<'a> {
+@@ -2175,9 +2817,10 @@ impl<'a> Model<'a> {
+@@ -2401,10 +3044,73 @@ impl<'a> Model<'a> {
+@@ -2448,37 +3154,78 @@ impl<'a> Model<'a> {
+@@ -3079,6 +3826,720 @@ impl<'a> Model<'a> {
+@@ -3128,7 +4589,7 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
+@@ -4251,6 +5712,16 @@ mod tests {
+@@ -4282,10 +5753,16 @@ mod tests {
+@@ -4295,6 +5772,8 @@ mod tests {
+@@ -4307,6 +5786,7 @@ mod tests {
+@@ -4317,13 +5797,16 @@ mod tests {
+@@ -4335,6 +5818,11 @@ mod tests {
+@@ -4346,21 +5834,40 @@ mod tests {
+@@ -4372,15 +5879,15 @@ mod tests {
+@@ -4388,14 +5895,23 @@ mod tests {
+@@ -4449,6 +5965,222 @@ mod tests {
+@@ -4998,4 +6730,300 @@ mod tests {
+diff --git a/RustingStrata/src/ops.rs b/RustingStrata/src/ops.rs
+@@ -15,6 +15,52 @@ pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+@@ -473,6 +519,28 @@ impl Sampler {
+diff --git a/RustingStrata/src/solospec.rs b/RustingStrata/src/solospec.rs
+@@ -984,6 +984,183 @@ impl PeftAdapter {
+@@ -2370,6 +2547,234 @@ impl SoloSpecTree {
+@@ -2712,6 +3117,12 @@ impl CarryRow {
+diff --git a/RustingStrata/src/vulkan/mod.rs b/RustingStrata/src/vulkan/mod.rs
+@@ -1261,16 +1261,28 @@ struct KlsbHostSide {
+@@ -1298,10 +1310,11 @@ impl Vk {
+@@ -1584,6 +1597,19 @@ impl Backend for Vk {
+@@ -1619,7 +1645,20 @@ impl Backend for Vk {
+@@ -1685,9 +1724,11 @@ impl Backend for Vk {
+@@ -1704,9 +1745,9 @@ impl Backend for Vk {
+@@ -1715,15 +1756,15 @@ impl Backend for Vk {
+@@ -1737,7 +1778,7 @@ impl Backend for Vk {
+@@ -1747,9 +1788,11 @@ impl Backend for Vk {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb.glsl b/RustingStrata/src/vulkan/shaders/klsb.glsl
+@@ -31,8 +31,8 @@ float klsb_round_f32_to_bf16(float s) {
+@@ -69,3 +69,210 @@ float klsb_reduce_tree(float p[32]) {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_dequant.comp b/RustingStrata/src/vulkan/shaders/klsb_dequant.comp
+@@ -12,6 +12,7 @@ layout(push_constant) uniform P {
+@@ -21,10 +22,12 @@ void main() {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_gemm_grouped.comp b/RustingStrata/src/vulkan/shaders/klsb_gemm_grouped.comp
+@@ -13,6 +13,7 @@ layout(push_constant) uniform P {
+@@ -39,14 +40,16 @@ void main() {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_gemv_rows.comp b/RustingStrata/src/vulkan/shaders/klsb_gemv_rows.comp
+@@ -11,6 +11,7 @@ layout(push_constant) uniform P {
+@@ -29,10 +30,12 @@ void main() {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_matvec.comp b/RustingStrata/src/vulkan/shaders/klsb_matvec.comp
+@@ -11,6 +11,7 @@ layout(push_constant) uniform P {
+@@ -27,10 +28,12 @@ void main() {
+diff --git a/RustingStrata/src/vulkan/shaders/klsb_moe_gemv.comp b/RustingStrata/src/vulkan/shaders/klsb_moe_gemv.comp
+@@ -10,6 +10,7 @@ layout(push_constant) uniform P {
+@@ -28,11 +29,13 @@ void main() {
+diff --git a/RustingStrata/src/vulkan/spv/klsb_dequant.spv b/RustingStrata/src/vulkan/spv/klsb_dequant.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_gemm_grouped.spv b/RustingStrata/src/vulkan/spv/klsb_gemm_grouped.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_gemv_rows.spv b/RustingStrata/src/vulkan/spv/klsb_gemv_rows.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_matvec.spv b/RustingStrata/src/vulkan/spv/klsb_matvec.spv
+diff --git a/RustingStrata/src/vulkan/spv/klsb_moe_gemv.spv b/RustingStrata/src/vulkan/spv/klsb_moe_gemv.spv
+diff --git a/RustingStrata/tests/backend.rs b/RustingStrata/tests/backend.rs
+@@ -400,7 +400,7 @@ fn vk_klsb_tensor(b: &dyn rusting_strata::backend::Backend, q4: &[u8], rec: &[u8
+@@ -768,3 +768,266 @@ fn vulkan_klsb_grouped_gemm_matches_cpu() {
+diff --git a/RustingStrata/tests/tree_runtime.rs b/RustingStrata/tests/tree_runtime.rs
+@@ -0,0 +1,380 @@
+=== d512c2d
+diff --git a/RustingStrata/docs/BENCHMARKS.md b/RustingStrata/docs/BENCHMARKS.md
+@@ -689,18 +689,69 @@ Caveats: two runs a cell. The first run of a cell includes warm-up, which gives
+@@ -724,11 +775,11 @@ actual generated token counts.
+@@ -754,8 +805,8 @@ Run each pair on the same machine, profile files and page-cache conditions; keep
+@@ -784,6 +835,9 @@ STRATA_KLSB_PREFILL_CPU=0 STRATA_KLSB_PROF=1 \
+diff --git a/RustingStrata/docs/ENGRAM.md b/RustingStrata/docs/ENGRAM.md
+@@ -1,7 +1,8 @@
+@@ -81,13 +82,14 @@ Status of the Engram/PLE workstream referencing vLLM Engram/PLE (arXiv:2601.1653
+@@ -156,9 +158,15 @@ cargo test --test engram_deepseek
+@@ -182,8 +190,10 @@ New Qwen4 PLE tests in `src/model.rs` (recorded results in this pass: `model::te
+@@ -235,17 +245,26 @@ New Qwen4 PLE tests in `src/model.rs` (recorded results in this pass: `model::te
+diff --git a/RustingStrata/docs/IMPLEMENTATION.md b/RustingStrata/docs/IMPLEMENTATION.md
+@@ -1,9 +1,11 @@
+@@ -17,39 +19,42 @@ Related docs: [KLSB.md](KLSB.md), [KLSB_FORMAT.md](KLSB_FORMAT.md), [USAGE.md](U
+@@ -91,12 +96,14 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
+@@ -111,12 +118,12 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
+@@ -183,8 +190,8 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
+@@ -222,15 +229,19 @@ blocks are decoded to exact BF16 values and dotted in the reference order descri
+@@ -280,12 +291,13 @@ GPU v4 status are also in [KLSB.md](KLSB.md).
+@@ -297,9 +309,10 @@ GPU v4 status are also in [KLSB.md](KLSB.md).
+@@ -314,9 +327,9 @@ tree.
+@@ -357,13 +370,15 @@ Detailed module/API status is in [SPECULATION.md](SPECULATION.md). Summary:
+@@ -375,10 +390,18 @@ Detailed module/API status is in [SPECULATION.md](SPECULATION.md). Summary:
+@@ -398,10 +421,10 @@ Detailed status, gaps, API and invariants are in [ENGRAM.md](ENGRAM.md). Summary
+@@ -425,19 +448,25 @@ Detailed status, gaps, API and invariants are in [ENGRAM.md](ENGRAM.md). Summary
+@@ -446,26 +475,36 @@ core is **Implemented** in `src/solospec.rs` + `tests/solospec.rs`: PEFT adapter
+@@ -481,28 +520,36 @@ to a verified release claim.
+@@ -514,15 +561,12 @@ All commands below are targets to run from `RustingStrata/`. No suites were re-r
+@@ -540,20 +584,40 @@ Use the tools already in `tools/` and existing docs:
+diff --git a/RustingStrata/docs/KLSB.md b/RustingStrata/docs/KLSB.md
+@@ -71,11 +71,12 @@ on the development machine; it is not run by default.
+@@ -130,7 +131,10 @@ on the development machine; it is not run by default.
+@@ -181,8 +185,10 @@ Once conversion completes, it releases the Q4 and record/index buffers for
+@@ -265,9 +271,14 @@ room after model allocations and `--cache-ram`.
+@@ -314,8 +325,9 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
+@@ -427,8 +439,9 @@ SUPER, isolated copy) and were not re-run by this documentation sync.
+@@ -453,8 +466,103 @@ reference quant is lossy and can produce different continuations. A change
+@@ -501,15 +609,25 @@ cargo test --lib gpu_model::host_share::tests
+@@ -580,9 +698,9 @@ if feature detection is false.)
+diff --git a/RustingStrata/docs/README.md b/RustingStrata/docs/README.md
+@@ -14,16 +14,16 @@ Install, quick start and the headline numbers are in the [README](../README.md).
+diff --git a/RustingStrata/docs/SOLOSPEC.md b/RustingStrata/docs/SOLOSPEC.md
+@@ -1,8 +1,9 @@
+@@ -15,19 +16,19 @@ re-run tests or modify source. Master tracker: [IMPLEMENTATION.md](IMPLEMENTATIO
+@@ -102,24 +103,113 @@ cargo test --test solospec
+diff --git a/RustingStrata/docs/SPECULATION.md b/RustingStrata/docs/SPECULATION.md
+@@ -1,10 +1,10 @@
+@@ -17,14 +17,14 @@ being edited by other agents.
+@@ -67,16 +67,26 @@ being edited by other agents.
+@@ -141,10 +151,22 @@ cargo test --lib gpu_model::tests::tree
+diff --git a/RustingStrata/docs/USAGE.md b/RustingStrata/docs/USAGE.md
+@@ -160,7 +160,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
+@@ -358,16 +358,16 @@ flags work with the Qwen-family models only.
+@@ -431,15 +431,33 @@ flags work with the Qwen-family models only.
+@@ -766,7 +784,8 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -138,6 +138,15 @@ pub trait PleOffload: Send + Sync {
+@@ -401,6 +410,37 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
+@@ -925,6 +965,29 @@ pub trait Backend: Send {
+@@ -1176,6 +1239,37 @@ pub trait Backend: Send {
+diff --git a/RustingStrata/src/cpu_tree.rs b/RustingStrata/src/cpu_tree.rs
+@@ -184,7 +184,7 @@ pub fn build_ngram_tree_layout(
+@@ -226,11 +226,32 @@ pub fn build_ngram_tree_layout_filtered(
+@@ -252,6 +273,17 @@ fn build_ngram_tree_layout_from_source<S: DraftSource>(
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -3167,6 +3167,127 @@ extern "C" __global__ void topk_rows(const int2* part, int n, int k, int parts,
+@@ -4526,6 +4647,33 @@ extern "C" __global__ void conv_silu(const float* qkv, float* state, const float
+@@ -4677,6 +4825,87 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
+@@ -4937,6 +5166,20 @@ extern "C" __global__ void ple_gate(const float* key, const float* query, const
+@@ -9940,7 +10183,7 @@ extern "C" __global__ void klsb_bf16_moe_gemv_multi(const u8* __restrict__ w, lo
+@@ -10124,3 +10367,321 @@ extern "C" __global__ void solospec_lora_b(const float* __restrict__ B, int rank
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -20,7 +20,10 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
+@@ -1675,13 +1678,19 @@ struct PleOffloadCuda {
+@@ -1709,12 +1718,18 @@ impl PinnedHost for CudaPinnedHost {
+@@ -1773,6 +1788,48 @@ impl PleOffload for PleOffloadCuda {
+@@ -2309,6 +2366,9 @@ impl Backend for Gpu {
+@@ -2898,6 +2958,30 @@ impl Backend for Gpu {
+@@ -3201,6 +3285,63 @@ impl Backend for Gpu {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -242,6 +242,8 @@ struct PleGpu {
+@@ -842,6 +844,7 @@ struct TreeRun {
+@@ -852,6 +855,47 @@ struct TreeRun {
+@@ -913,8 +957,14 @@ pub struct GpuModel<'a> {
+@@ -1987,7 +2037,8 @@ impl<'a> GpuModel<'a> {
+@@ -2123,7 +2174,7 @@ impl<'a> GpuModel<'a> {
+@@ -3084,6 +3135,10 @@ impl<'a> GpuModel<'a> {
+@@ -3128,13 +3183,44 @@ impl<'a> GpuModel<'a> {
+@@ -3204,11 +3290,18 @@ impl<'a> GpuModel<'a> {
+@@ -3276,6 +3369,296 @@ impl<'a> GpuModel<'a> {
+@@ -3447,6 +3830,10 @@ impl<'a> GpuModel<'a> {
+@@ -3472,13 +3859,14 @@ impl<'a> GpuModel<'a> {
+@@ -4753,6 +5141,28 @@ impl<'a> GpuModel<'a> {
+@@ -5865,6 +6275,7 @@ impl<'a> GpuModel<'a> {
+@@ -5884,6 +6295,16 @@ impl<'a> GpuModel<'a> {
+@@ -5981,46 +6402,61 @@ impl<'a> GpuModel<'a> {
+@@ -6046,6 +6482,7 @@ impl<'a> GpuModel<'a> {
+@@ -6077,6 +6514,9 @@ impl<'a> GpuModel<'a> {
+@@ -6176,6 +6616,7 @@ impl<'a> GpuModel<'a> {
+@@ -6268,17 +6709,27 @@ impl<'a> GpuModel<'a> {
+@@ -6484,7 +6935,7 @@ impl<'a> GpuModel<'a> {
+@@ -7779,6 +8230,114 @@ mod tests {
+@@ -7834,7 +8393,9 @@ mod tests {
+@@ -7871,6 +8432,218 @@ mod tests {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -687,11 +687,16 @@ impl SoloRuntimeState {
+@@ -940,7 +945,7 @@ impl CpuRunner<'_> {
+@@ -949,7 +954,7 @@ impl CpuRunner<'_> {
+@@ -1077,10 +1082,10 @@ fn apply_tree_step_outcome(
+@@ -1090,10 +1095,12 @@ impl GpuRunner<'_> {
+@@ -1103,8 +1110,10 @@ impl GpuRunner<'_> {
+@@ -1113,8 +1122,10 @@ impl GpuRunner<'_> {
+@@ -1178,7 +1189,7 @@ impl GpuRunner<'_> {
+@@ -1208,11 +1219,42 @@ impl GpuRunner<'_> {
+@@ -1247,16 +1289,18 @@ impl GpuRunner<'_> {
+@@ -1293,6 +1337,35 @@ impl Runner<'_> {
+@@ -1301,7 +1374,20 @@ impl Runner<'_> {
+@@ -1311,11 +1397,16 @@ impl Runner<'_> {
+@@ -1336,7 +1427,11 @@ impl Runner<'_> {
+@@ -1353,11 +1448,15 @@ impl Runner<'_> {
+@@ -1381,8 +1480,17 @@ impl Runner<'_> {
+@@ -1463,6 +1571,7 @@ impl Runner<'_> {
+@@ -1514,6 +1623,98 @@ fn tree_ineligibility_json(err: &ops::TreeSamplingIneligibility) -> serde_json::
+@@ -1880,6 +2081,20 @@ impl Engine {
+@@ -1913,7 +2128,7 @@ impl Engine {
+@@ -1963,9 +2178,13 @@ impl Engine {
+@@ -1983,7 +2202,7 @@ impl Engine {
+@@ -2107,16 +2326,60 @@ impl Engine {
+@@ -2127,7 +2390,7 @@ impl Engine {
+@@ -2190,6 +2453,10 @@ impl Engine {
+@@ -3145,7 +3412,8 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
+@@ -6344,6 +6612,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -6405,7 +6679,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -6414,6 +6688,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -6484,7 +6764,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -6523,6 +6807,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -8065,6 +8351,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+@@ -8235,6 +8528,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+@@ -10001,6 +10295,63 @@ mod spec_cli_tests {
+@@ -10665,7 +11016,7 @@ mod cpu_spec_tests {
+@@ -10694,7 +11045,7 @@ mod cpu_spec_tests {
+@@ -10785,7 +11136,7 @@ mod cpu_spec_tests {
+@@ -10840,7 +11191,7 @@ mod cpu_spec_tests {
+@@ -10896,7 +11247,7 @@ mod cpu_spec_tests {
+@@ -10909,7 +11260,7 @@ mod cpu_spec_tests {
+@@ -10940,7 +11291,7 @@ mod cpu_spec_tests {
+@@ -10974,7 +11325,7 @@ mod cpu_spec_tests {
+@@ -11018,7 +11369,7 @@ mod cpu_spec_tests {
+@@ -11183,7 +11534,7 @@ mod cpu_spec_tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -649,9 +649,51 @@ pub mod ple_pin {
+@@ -2928,6 +2970,73 @@ impl<'a> Model<'a> {
+@@ -3902,32 +4011,32 @@ impl<'a> Model<'a> {
+@@ -3965,7 +4074,6 @@ impl<'a> Model<'a> {
+@@ -4192,7 +4300,7 @@ impl<'a> Model<'a> {
+@@ -4235,6 +4343,21 @@ pub struct DraftBlockOutput {
+@@ -4311,6 +4434,35 @@ impl SoloSpecCarryState {
+@@ -4460,26 +4612,14 @@ impl SoloSpecRuntime {
+@@ -4493,10 +4633,27 @@ impl SoloSpecRuntime {
+@@ -4525,9 +4682,78 @@ impl SoloSpecRuntime {
+@@ -4538,6 +4764,33 @@ impl SoloSpecRuntime {
+@@ -4593,6 +4846,160 @@ pub(crate) mod tests {
+@@ -7026,4 +7433,198 @@ pub(crate) mod tests {
+diff --git a/RustingStrata/src/solospec.rs b/RustingStrata/src/solospec.rs
+@@ -16,10 +16,11 @@
+@@ -2359,6 +2360,244 @@ impl LiteTreeScorer {
+@@ -2736,6 +2975,270 @@ impl crate::spec_tree::DraftSource for SoloSpecAdapterStub {
+diff --git a/RustingStrata/tests/solospec_runtime.rs b/RustingStrata/tests/solospec_runtime.rs
+@@ -0,0 +1,831 @@
+=== f15dd8c
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -461,6 +461,15 @@ pub(crate) fn preload_with_profile(
+@@ -489,7 +498,8 @@ pub(crate) fn preload_with_profile(
+@@ -544,6 +554,11 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/tools/__pycache__/klsb_parity.cpython-314.pyc b/RustingStrata/tools/__pycache__/klsb_parity.cpython-314.pyc
+=== 920db72
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -554,11 +554,6 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -3457,6 +3457,41 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
+@@ -3474,6 +3509,34 @@ enum Cmd {
+@@ -4173,6 +4236,32 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+=== aaf32eb
+diff --git a/RustingStrata/ngram_spec_run.txt b/RustingStrata/ngram_spec_run.txt
+@@ -0,0 +1,13 @@
+diff --git a/RustingStrata/nospec_run.txt b/RustingStrata/nospec_run.txt
+@@ -0,0 +1,12 @@
+diff --git a/RustingStrata/q4only_baseline.txt b/RustingStrata/q4only_baseline.txt
+@@ -0,0 +1,11 @@
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -3794,6 +3794,10 @@ enum Cmd {
+@@ -4320,7 +4324,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -4436,6 +4440,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -4456,6 +4463,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+=== 623a632
+diff --git a/RustingStrata/build_freeze_adapt.log b/RustingStrata/build_freeze_adapt.log
+@@ -0,0 +1,2 @@
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -1344,6 +1344,7 @@ impl ExpertCache {
+=== 0b471d2
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -4759,6 +4759,12 @@ thread_local! {
+@@ -4816,7 +4822,14 @@ fn klsb_expert_batch_impl(
+@@ -4942,7 +4955,9 @@ fn klsb_expert_batch_impl(
+@@ -5012,7 +5027,11 @@ fn klsb_expert_batch_impl(
+@@ -5029,7 +5048,9 @@ fn klsb_expert_batch_impl(
+diff --git a/RustingStrata/src/cpu_worker.rs b/RustingStrata/src/cpu_worker.rs
+@@ -152,6 +152,7 @@ impl CpuWorker {
+@@ -279,6 +280,14 @@ impl CpuWorker {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -936,6 +936,16 @@ impl ExpertCache {
+@@ -1401,6 +1411,9 @@ impl ExpertCache {
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -607,6 +607,18 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -6707,6 +6707,19 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
+@@ -6759,6 +6772,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+@@ -6838,7 +6852,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -51,6 +51,9 @@ pub mod klsb_prof {
+@@ -97,6 +100,9 @@ pub mod klsb_prof {
+@@ -142,6 +148,15 @@ pub mod klsb_prof {
+@@ -149,6 +164,8 @@ pub mod klsb_prof {
+@@ -159,6 +176,8 @@ pub mod klsb_prof {
+@@ -173,6 +192,7 @@ pub mod klsb_prof {
+=== 36f3c0d
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -13,6 +13,22 @@ use std::sync::OnceLock;
+@@ -1450,6 +1466,13 @@ impl Drop for Klsb {
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -582,12 +582,19 @@ impl<'a> Matrix<'a> {
+@@ -595,12 +602,19 @@ impl<'a> Matrix<'a> {
+@@ -648,7 +662,7 @@ pub(crate) fn fill_missing<'a, 'b: 'a>(matrices: impl Iterator<Item = &'a Matrix
+@@ -881,3 +895,103 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -0,0 +1,285 @@
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -2022,6 +2022,7 @@ impl Engine {
+@@ -3509,6 +3510,23 @@ enum Cmd {
+@@ -3861,6 +3879,7 @@ enum CalibrateSub {
+@@ -3869,6 +3888,18 @@ fn main() {
+@@ -4471,6 +4502,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -521,6 +521,25 @@ pub fn trim_working_set() {
+=== f65b85d
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -90,6 +90,10 @@ impl std::error::Error for KvNoRoom {}
+@@ -5688,33 +5692,128 @@ impl<'a> GpuModel<'a> {
+@@ -5722,7 +5821,17 @@ impl<'a> GpuModel<'a> {
+@@ -5796,10 +5905,18 @@ impl<'a> GpuModel<'a> {
+@@ -5956,7 +6073,19 @@ impl<'a> GpuModel<'a> {
+@@ -6048,6 +6177,8 @@ impl<'a> GpuModel<'a> {
+@@ -6060,11 +6191,20 @@ impl<'a> GpuModel<'a> {
+=== e7f0e8e
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -5784,9 +5784,6 @@ impl<'a> GpuModel<'a> {
+@@ -5798,18 +5795,55 @@ impl<'a> GpuModel<'a> {
+@@ -5824,10 +5858,11 @@ impl<'a> GpuModel<'a> {
+@@ -5907,13 +5942,14 @@ impl<'a> GpuModel<'a> {
+@@ -6076,10 +6112,11 @@ impl<'a> GpuModel<'a> {
+@@ -6197,10 +6234,11 @@ impl<'a> GpuModel<'a> {
+=== 41ee97d
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -1217,13 +1217,13 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
+@@ -1254,7 +1254,7 @@ impl<'a> GpuModel<'a> {
+@@ -1273,7 +1273,7 @@ impl<'a> GpuModel<'a> {
+@@ -1300,19 +1300,29 @@ impl<'a> GpuModel<'a> {
+@@ -1998,11 +2008,11 @@ impl<'a> GpuModel<'a> {
+@@ -2091,7 +2101,7 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/gpu_model/rpc.rs b/RustingStrata/src/gpu_model/rpc.rs
+@@ -311,7 +311,7 @@ fn handle<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn Backen
+=== f80c850
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -5861,6 +5861,66 @@ impl<'a> GpuModel<'a> {
+@@ -6108,6 +6168,9 @@ impl<'a> GpuModel<'a> {
+=== a20ad20
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -1395,10 +1395,20 @@ impl Gpu {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -94,6 +94,13 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
+@@ -1434,10 +1441,13 @@ impl<'a> GpuModel<'a> {
+@@ -4212,8 +4222,8 @@ impl<'a> GpuModel<'a> {
+@@ -5940,6 +5950,15 @@ impl<'a> GpuModel<'a> {
+@@ -5990,6 +6009,32 @@ impl<'a> GpuModel<'a> {
+@@ -6604,6 +6649,23 @@ impl<'a> GpuModel<'a> {
+@@ -7408,6 +7470,38 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -54,7 +54,7 @@ pub(crate) fn init(m: &Model) {
+@@ -124,6 +124,17 @@ impl PackedTier {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -3147,7 +3147,7 @@ fn seed(s: Option<u64>) -> u64 {
+=== f44e8d2
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -1195,8 +1195,11 @@ pub trait Backend: Send {
+@@ -1310,9 +1313,9 @@ pub trait Backend: Send {
+@@ -1320,19 +1323,19 @@ pub trait Backend: Send {
+diff --git a/RustingStrata/src/cpu_worker.rs b/RustingStrata/src/cpu_worker.rs
+@@ -84,7 +84,7 @@ pub fn tail_skip_report() -> Option<String> {
+@@ -95,7 +95,11 @@ impl Mailbox {
+@@ -158,18 +162,11 @@ impl CpuWorker {
+@@ -235,60 +232,86 @@ impl CpuWorker {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -18,8 +18,28 @@ __device__ __forceinline__ float2 ink_h2f2(unsigned w) { return make_float2(h2f(
+@@ -7844,18 +7864,18 @@ extern "C" __global__ void dense_prefetch(const unsigned int* mb, const int* slo
+@@ -7869,11 +7889,20 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
+@@ -7882,10 +7911,11 @@ extern "C" __global__ void moe_combine_seq(float* x, const float* ye, const floa
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -2131,7 +2131,7 @@ impl Backend for Gpu {
+@@ -2514,29 +2514,21 @@ impl Backend for Gpu {
+@@ -3399,10 +3391,10 @@ impl Backend for Gpu {
+@@ -3716,6 +3708,62 @@ mod tests {
+@@ -3919,6 +3967,292 @@ mod tests {
+@@ -4298,12 +4632,12 @@ mod tests {
+@@ -4366,6 +4700,107 @@ mod tests {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -751,8 +751,12 @@ impl ExpertCache {
+@@ -1720,7 +1724,7 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -7249,7 +7249,7 @@ impl<'a> GpuModel<'a> {
+@@ -7263,7 +7263,7 @@ impl<'a> GpuModel<'a> {
+@@ -7285,10 +7285,10 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -2040,7 +2040,7 @@ mod tests {
+diff --git a/RustingStrata/src/hip/mod.rs b/RustingStrata/src/hip/mod.rs
+@@ -2408,10 +2408,10 @@ impl Backend for Gpu {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -7584,6 +7584,53 @@ mod tests {
+diff --git a/RustingStrata/src/ops.rs b/RustingStrata/src/ops.rs
+@@ -11,8 +11,32 @@ pub fn l2_norm(x: &mut [f32], eps: f32) {
+diff --git a/RustingStrata/src/vulkan/mod.rs b/RustingStrata/src/vulkan/mod.rs
+@@ -2187,22 +2187,25 @@ impl Backend for Vk {
+=== 28fb31e
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -515,6 +515,45 @@ fn rate(bytes: u64, secs: f64) -> f64 { bytes as f64 / secs.max(1e-6) / 1e9 }
+@@ -527,8 +566,8 @@ fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as
+=== 9612dbf
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -2625,12 +2625,11 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -869,8 +869,11 @@ mod tests {
+=== 78deee2
+diff --git a/RustingStrata/docs/EXACTNESS.md b/RustingStrata/docs/EXACTNESS.md
+@@ -0,0 +1,271 @@
+=== eac2b97
+diff --git a/RustingStrata/docs/EXACTNESS.md b/RustingStrata/docs/EXACTNESS.md
+@@ -175,7 +175,11 @@ is why spec lanes appear in the §7 matrix with identical hashes.
+@@ -196,6 +200,8 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -494,6 +494,10 @@ pub trait Backend: Send {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -9955,6 +9955,106 @@ extern "C" __global__ void klsb_moe_gemv(const u8* __restrict__ w, long long str
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -20,7 +20,7 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
+@@ -31,7 +31,7 @@ pub(crate) const KERNELS: [&str; 123] = [
+@@ -147,6 +147,8 @@ pub struct Gpu {
+@@ -944,7 +946,7 @@ impl Gpu {
+@@ -1889,6 +1891,7 @@ impl Backend for Gpu {
+@@ -1961,6 +1964,12 @@ impl Backend for Gpu {
+@@ -2525,8 +2534,24 @@ impl Backend for Gpu {
+@@ -4801,6 +4826,166 @@ mod tests {
+@@ -5088,8 +5273,9 @@ mod tests {
+@@ -5103,7 +5289,7 @@ mod tests {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -2,7 +2,7 @@
+@@ -384,6 +384,12 @@ pub(crate) fn klsb_dense_range(
+@@ -400,16 +406,16 @@ pub(crate) fn upload_klsb_expert_at(m: &Model, gpu: &dyn Backend, il: usize, nam
+@@ -463,6 +469,73 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
+@@ -478,7 +551,7 @@ struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
+@@ -491,9 +564,9 @@ fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: u
+@@ -659,6 +732,8 @@ pub struct ExpertCache {
+@@ -962,7 +1037,7 @@ impl ExpertCache {
+@@ -1008,6 +1083,7 @@ impl ExpertCache {
+@@ -1229,7 +1305,7 @@ impl ExpertCache {
+@@ -1238,12 +1314,16 @@ impl ExpertCache {
+@@ -1408,6 +1488,9 @@ impl ExpertCache {
+@@ -1873,7 +1956,7 @@ mod tests {
+@@ -1907,7 +1990,7 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -129,6 +129,12 @@ fn spec_draft_cap(k: usize, ngram: usize, has_delta: bool, nsnap: usize, tmax: u
+@@ -1074,6 +1080,10 @@ pub struct GpuModel<'a> {
+@@ -2198,7 +2208,7 @@ impl<'a> GpuModel<'a> {
+@@ -5933,7 +5943,8 @@ impl<'a> GpuModel<'a> {
+@@ -6052,6 +6063,7 @@ impl<'a> GpuModel<'a> {
+@@ -6167,7 +6179,8 @@ impl<'a> GpuModel<'a> {
+@@ -6190,6 +6203,7 @@ impl<'a> GpuModel<'a> {
+@@ -6225,6 +6239,7 @@ impl<'a> GpuModel<'a> {
+@@ -6268,6 +6283,7 @@ impl<'a> GpuModel<'a> {
+@@ -6292,7 +6308,8 @@ impl<'a> GpuModel<'a> {
+@@ -6318,6 +6335,7 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -12,6 +12,7 @@ use std::sync::OnceLock;
+@@ -26,8 +27,8 @@ pub fn packed_report() {
+diff --git a/RustingStrata/src/klsb/ent.rs b/RustingStrata/src/klsb/ent.rs
+@@ -0,0 +1,407 @@
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -589,7 +589,7 @@ impl<'a> Matrix<'a> {
+@@ -609,7 +609,7 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -11,6 +11,7 @@ use crate::model::Model;
+@@ -18,8 +19,13 @@ use std::sync::OnceLock;
+@@ -28,9 +34,16 @@ static TIER_CALLS: AtomicU64 = AtomicU64::new(0);
+@@ -54,14 +67,23 @@ pub(crate) fn init(m: &Model) {
+@@ -84,15 +106,18 @@ impl PackedTier {
+@@ -107,10 +132,22 @@ impl PackedTier {
+@@ -118,11 +155,18 @@ impl PackedTier {
+@@ -137,26 +181,38 @@ impl PackedTier {
+@@ -178,7 +234,7 @@ pub(crate) fn report() {
+@@ -187,7 +243,7 @@ pub(crate) fn build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts:
+@@ -198,7 +254,7 @@ struct Built {
+@@ -248,45 +304,78 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>) -> anyhow::R
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -3526,6 +3526,9 @@ enum Cmd {
+@@ -4504,8 +4507,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+diff --git a/RustingStrata/tests/kernels.rs b/RustingStrata/tests/kernels.rs
+@@ -1406,7 +1406,7 @@ fn moe_combine_ungated_shared_multitoken() {
+@@ -1469,7 +1469,7 @@ fn moe_mailbox_round_trip() {
+@@ -1512,7 +1512,7 @@ fn moe_mailbox_round_trip() {
+@@ -1526,7 +1526,7 @@ fn moe_mailbox_round_trip() {
+=== e099eeb
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -1091,6 +1091,14 @@ pub struct GpuModel<'a> {
+@@ -1234,13 +1242,13 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
+@@ -1271,7 +1279,7 @@ impl<'a> GpuModel<'a> {
+@@ -1290,7 +1298,7 @@ impl<'a> GpuModel<'a> {
+@@ -1310,22 +1318,23 @@ impl<'a> GpuModel<'a> {
+@@ -1452,9 +1461,11 @@ impl<'a> GpuModel<'a> {
+@@ -1469,11 +1480,14 @@ impl<'a> GpuModel<'a> {
+@@ -2028,11 +2042,11 @@ impl<'a> GpuModel<'a> {
+@@ -2123,6 +2137,17 @@ impl<'a> GpuModel<'a> {
+@@ -2208,7 +2233,7 @@ impl<'a> GpuModel<'a> {
+@@ -5421,11 +5446,92 @@ impl<'a> GpuModel<'a> {
+@@ -5454,6 +5560,8 @@ impl<'a> GpuModel<'a> {
+@@ -5906,7 +6014,7 @@ impl<'a> GpuModel<'a> {
+@@ -5942,9 +6050,11 @@ impl<'a> GpuModel<'a> {
+@@ -6142,6 +6252,8 @@ impl<'a> GpuModel<'a> {
+@@ -6178,7 +6290,7 @@ impl<'a> GpuModel<'a> {
+@@ -6190,10 +6302,11 @@ impl<'a> GpuModel<'a> {
+@@ -6229,6 +6342,7 @@ impl<'a> GpuModel<'a> {
+@@ -6270,10 +6384,11 @@ impl<'a> GpuModel<'a> {
+@@ -6302,18 +6417,22 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/gpu_model/rpc.rs b/RustingStrata/src/gpu_model/rpc.rs
+@@ -311,7 +311,7 @@ fn handle<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn Backen
+=== 20538a5
+diff --git a/RustingStrata/docs/H_REF_MANIFEST.md b/RustingStrata/docs/H_REF_MANIFEST.md
+@@ -0,0 +1,52 @@
+=== 5448cf1
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -21,6 +21,11 @@ pub fn packed_init(m: &crate::model::Model) {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -90,6 +90,11 @@ fn tier() -> Option<&'static PackedTier> {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -2037,7 +2037,16 @@ impl Engine {
+@@ -2046,6 +2055,8 @@ impl Engine {
+=== c39dce8
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -584,6 +584,8 @@ impl<'a> Matrix<'a> {
+@@ -592,18 +594,24 @@ impl<'a> Matrix<'a> {
+@@ -612,14 +620,18 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -54,6 +54,10 @@ pub mod klsb_prof {
+@@ -103,6 +107,14 @@ pub mod klsb_prof {
+@@ -155,6 +167,12 @@ pub mod klsb_prof {
+@@ -165,6 +183,7 @@ pub mod klsb_prof {
+@@ -177,6 +196,7 @@ pub mod klsb_prof {
+@@ -193,6 +213,7 @@ pub mod klsb_prof {
+=== 125b9cc
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -250,6 +250,13 @@ struct Engine {
+@@ -2517,6 +2524,8 @@ impl Engine {
+diff --git a/RustingStrata/src/ngram.rs b/RustingStrata/src/ngram.rs
+@@ -324,6 +324,11 @@ pub struct NgramConfig {
+@@ -344,6 +349,8 @@ impl Default for NgramConfig {
+@@ -1538,6 +1545,98 @@ pub fn ngram_cache_filter_vocab(cache: &mut NgramCacheMap, n_vocab: usize) -> us
+@@ -1570,6 +1669,21 @@ impl NgramDrafter {
+@@ -2594,6 +2708,19 @@ mod tests {
+=== eb11e51
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -257,6 +257,12 @@ struct Engine {
+@@ -2526,6 +2532,8 @@ impl Engine {
+diff --git a/RustingStrata/src/ngram.rs b/RustingStrata/src/ngram.rs
+@@ -329,6 +329,11 @@ pub struct NgramConfig {
+@@ -351,6 +356,8 @@ impl Default for NgramConfig {
+@@ -1224,6 +1231,44 @@ pub fn ngram_cache_draft(
+@@ -1274,23 +1319,31 @@ pub fn ngram_cache_draft_p_min(
+@@ -1637,6 +1690,34 @@ pub fn ngram_cache_seed_files(
+@@ -1669,23 +1750,35 @@ impl NgramDrafter {
+@@ -2721,6 +2814,83 @@ mod tests {
+=== a440d8b
+diff --git a/RustingStrata/.cargo/config.toml b/RustingStrata/.cargo/config.toml
+@@ -0,0 +1,2 @@
+diff --git a/RustingStrata/Cargo.toml b/RustingStrata/Cargo.toml
+@@ -46,9 +46,13 @@ indexmap = "2"
+=== 930e0f0
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -26,6 +26,80 @@ pub fn packed_active() -> bool {
+@@ -38,7 +112,7 @@ pub fn packed_build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts:
+@@ -2407,7 +2481,7 @@ impl Klsb {
+@@ -3657,7 +3731,9 @@ impl Klsb {
+@@ -3667,7 +3743,8 @@ impl Klsb {
+@@ -3683,31 +3760,51 @@ impl Klsb {
+@@ -3717,13 +3814,13 @@ impl Klsb {
+@@ -3738,11 +3835,12 @@ impl Klsb {
+@@ -3768,14 +3866,12 @@ impl Klsb {
+@@ -3946,18 +4042,15 @@ impl Klsb {
+@@ -4126,15 +4219,13 @@ impl Klsb {
+@@ -4238,14 +4329,12 @@ impl Klsb {
+@@ -5148,6 +5237,45 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -97,20 +97,54 @@ pub(crate) fn active() -> bool {
+@@ -176,23 +210,29 @@ impl PackedTier {
+@@ -388,3 +428,206 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: boo
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -2036,6 +2036,7 @@ impl Engine {
+=== 5b4d074
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -398,6 +398,21 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -143,9 +143,20 @@ fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], gr
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -48,6 +48,7 @@ pub(crate) struct PinRange {
+@@ -74,8 +75,11 @@ impl PinArena {
+@@ -91,6 +95,19 @@ pub(crate) fn pin_arena() -> Option<&'static PinArena> {
+@@ -3511,7 +3528,26 @@ impl Klsb {
+@@ -3529,25 +3565,27 @@ impl Klsb {
+@@ -3556,13 +3594,9 @@ impl Klsb {
+@@ -5267,6 +5301,9 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -484,13 +484,13 @@ fn pin_slice_copy(
+@@ -597,7 +597,7 @@ pub(crate) fn pin_init(m: &Model) {
+=== 3ff4483
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -590,8 +590,18 @@ impl<'a> Matrix<'a> {
+@@ -602,8 +612,16 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -484,13 +484,14 @@ fn pin_slice_copy(
+=== 6794e86
+diff --git a/RustingStrata/.cargo/config.toml b/RustingStrata/.cargo/config.toml
+@@ -1,2 +1,9 @@
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -26,11 +26,30 @@ pub fn packed_active() -> bool {
+@@ -70,13 +89,14 @@ impl PinArena {
+@@ -5284,7 +5304,7 @@ mod tests {
+@@ -5313,6 +5333,34 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -39,6 +39,9 @@ pub(crate) struct PackedTier {
+@@ -95,6 +98,11 @@ pub(crate) fn active() -> bool {
+@@ -233,7 +241,7 @@ impl PackedTier {
+@@ -482,11 +490,60 @@ fn pin_slice_copy(
+@@ -499,6 +556,17 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -515,13 +583,23 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -559,23 +637,25 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -593,17 +673,54 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -631,4 +748,19 @@ mod tests {
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -1631,16 +1631,21 @@ pub fn drop_cached(b: &[u8]) {
+=== 8fa8511
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -135,12 +135,88 @@ fn source_sides(m: &Model, il: usize) -> ([Option<(usize, usize, usize)>; 3], [O
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -559,9 +559,7 @@ impl<'a> Matrix<'a> {
+@@ -665,22 +663,61 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -53,8 +53,9 @@ fn auto_max_chunk() -> usize {
+@@ -113,7 +114,7 @@ fn resolve_klsb_cache_mb(
+@@ -10366,10 +10367,10 @@ mod spec_cli_tests {
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -1641,7 +1641,20 @@ pub struct Prefetch { tx: Option<std::sync::mpsc::SyncSender<Vec<(usize, usize)>
+=== 651bd88
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -2228,12 +2228,16 @@ impl<'a> GpuModel<'a> {
+=== 73a8523
+diff --git a/RustingStrata/Cargo.toml b/RustingStrata/Cargo.toml
+@@ -51,8 +51,15 @@ strip = true
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -8925,6 +8925,11 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -103,6 +103,97 @@ pub(crate) fn arena_bytes() -> u64 {
+@@ -135,16 +226,10 @@ impl PackedTier {
+@@ -763,4 +848,18 @@ mod tests {
+=== bbf5c41
+diff --git a/RustingStrata/.cargo/config.toml b/RustingStrata/.cargo/config.toml
+@@ -1,4 +1,8 @@
+=== 9753818
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -2236,7 +2236,12 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -30,10 +30,13 @@ pub fn packed_active() -> bool {
+@@ -46,13 +49,53 @@ impl PinStorage {
+@@ -63,6 +106,10 @@ pub(crate) struct PinRange {
+@@ -85,11 +132,28 @@ impl PinArena {
+@@ -115,6 +179,12 @@ pub(crate) fn pin_arena() -> Option<&'static PinArena> {
+@@ -5300,16 +5370,18 @@ mod tests {
+@@ -5342,17 +5414,19 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -9,7 +9,7 @@ use super::{Klsb, KlsbSlice};
+@@ -522,19 +522,19 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: boo
+@@ -557,7 +557,7 @@ fn pin_slice_copy(
+@@ -572,7 +572,20 @@ fn pin_slice_copy(
+@@ -601,31 +614,13 @@ fn pin_cap(avail: Option<u64>, tier_bytes: u64, headroom: u64, file_backed: bool
+@@ -673,16 +668,7 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -705,9 +691,9 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -722,7 +708,9 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -730,16 +718,13 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -752,6 +737,10 @@ pub(crate) fn pin_init(m: &Model) {
+@@ -764,48 +753,50 @@ pub(crate) fn pin_init(m: &Model) {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -491,7 +491,7 @@ struct Engine {
+@@ -2173,7 +2173,10 @@ impl Engine {
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -509,7 +509,9 @@ pub fn munlock(_: usize, _: usize) {}
+=== d628d88
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -686,12 +686,6 @@ pub(crate) fn prefetch_ranges(ranges: Vec<(usize, usize)>) {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -212,6 +212,16 @@ impl PackedTier {
+@@ -232,7 +242,14 @@ impl PackedTier {
+=== 0733720
+diff --git a/RustingStrata/Cargo.toml b/RustingStrata/Cargo.toml
+@@ -55,11 +55,14 @@ lto = false
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -31,6 +31,8 @@ const CHUNK: usize = 4096;
+@@ -124,6 +126,55 @@ fn alloc_arena(len: usize) -> Option<&'static mut [u8]> {
+@@ -142,6 +193,7 @@ fn alloc_large_pages(len: usize) -> Option<&'static mut [u8]> {
+@@ -162,33 +214,45 @@ fn alloc_large_pages(len: usize) -> Option<&'static mut [u8]> {
+@@ -241,7 +305,13 @@ impl PackedTier {
+=== 228eab1
+diff --git a/RustingStrata/Cargo.toml b/RustingStrata/Cargo.toml
+@@ -64,5 +64,5 @@ lto = false
+diff --git a/RustingStrata/src/backend.rs b/RustingStrata/src/backend.rs
+@@ -167,8 +167,14 @@ pub const KLSB_KERNEL_V4: u32 = 1;
+diff --git a/RustingStrata/src/bin/klsb_tool.rs b/RustingStrata/src/bin/klsb_tool.rs
+@@ -22,6 +22,9 @@ const KLSB_MAGIC: &[u8; 4] = b"KLSB";
+@@ -45,7 +48,7 @@ Usage:
+@@ -399,9 +402,10 @@ impl KlsbEntry {
+@@ -422,7 +426,7 @@ fn parse_klsb_header(f: &mut File) -> Result<KlsbHeader> {
+@@ -442,11 +446,21 @@ fn parse_klsb_header(f: &mut File) -> Result<KlsbHeader> {
+@@ -461,7 +475,9 @@ fn validate_compact_v4_record(
+@@ -516,6 +532,82 @@ fn validate_compact_v4_record(
+@@ -1313,8 +1405,8 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -1354,8 +1446,9 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -1490,6 +1583,7 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -1500,12 +1594,13 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -1513,7 +1608,7 @@ fn run_verify(a: VerifyArgs) -> Result<i32> {
+@@ -2485,12 +2580,16 @@ fn cmd_info(args: &[OsString]) -> Result<i32> {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -9449,11 +9449,22 @@ __device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const
+@@ -9481,6 +9492,7 @@ struct KlsbV4Block {
+@@ -9516,6 +9528,7 @@ __device__ __forceinline__ void klsb_v4_prepare(KlsbV4Block& b, const u8* rec, c
+@@ -9559,7 +9572,37 @@ __device__ __forceinline__ void klsb_v4_prepare(KlsbV4Block& b, const u8* rec, c
+@@ -9569,18 +9612,22 @@ __device__ __forceinline__ void klsb_v4_prepare(KlsbV4Block& b, const u8* rec, c
+@@ -9624,8 +9671,26 @@ __device__ __forceinline__ float klsb_v4_group_lane(const KlsbV4Block& b, const
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -1474,6 +1474,7 @@ impl Gpu {
+@@ -4093,6 +4094,76 @@ mod tests {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -106,7 +106,7 @@ fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize)
+@@ -120,7 +120,7 @@ fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize)
+@@ -249,7 +249,7 @@ pub(crate) fn klsb_validated_upload_info(
+@@ -294,7 +294,7 @@ pub(crate) fn klsb_validated_upload_info(
+@@ -354,7 +354,7 @@ pub(crate) fn klsb_dense_range(
+@@ -392,6 +392,8 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
+@@ -467,7 +469,7 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
+diff --git a/RustingStrata/src/gpu_model/host_share.rs b/RustingStrata/src/gpu_model/host_share.rs
+@@ -114,20 +114,20 @@ fn stage_klsb_matrix(
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -220,6 +220,7 @@ pub fn packed_build_cmd(model: &Path, klsb: Option<&Path>, skip: usize, experts:
+@@ -228,6 +229,12 @@ const Q4_0_BLOCK_BYTES: usize = 18;
+@@ -957,11 +964,13 @@ fn prepare_v4_block_raw(
+@@ -1625,6 +1634,9 @@ pub struct KlsbEntry {
+@@ -1914,6 +1926,113 @@ fn decode_compact_pool(
+@@ -1931,8 +2050,10 @@ fn validate_v4_record(
+@@ -2019,6 +2140,11 @@ fn validate_v4_record(
+@@ -2234,14 +2360,14 @@ fn validate_entry_deep(
+@@ -2268,7 +2394,7 @@ fn validate_entry_deep(
+@@ -2296,8 +2422,8 @@ impl Klsb {
+@@ -2325,16 +2451,26 @@ impl Klsb {
+@@ -2359,6 +2495,7 @@ impl Klsb {
+@@ -2422,7 +2559,7 @@ impl Klsb {
+@@ -2462,7 +2599,7 @@ impl Klsb {
+@@ -2630,7 +2767,7 @@ impl Klsb {
+@@ -2641,11 +2778,11 @@ impl Klsb {
+@@ -2697,9 +2834,9 @@ impl Klsb {
+@@ -2721,7 +2858,7 @@ impl Klsb {
+@@ -2883,7 +3020,7 @@ impl Klsb {
+@@ -2981,7 +3118,7 @@ impl Klsb {
+@@ -2989,7 +3126,7 @@ impl Klsb {
+@@ -3013,7 +3150,7 @@ impl Klsb {
+@@ -3043,7 +3180,7 @@ impl Klsb {
+@@ -3051,7 +3188,7 @@ impl Klsb {
+@@ -3075,7 +3212,7 @@ impl Klsb {
+@@ -3083,7 +3220,7 @@ impl Klsb {
+@@ -3129,7 +3266,7 @@ impl Klsb {
+@@ -3349,7 +3486,7 @@ impl Klsb {
+@@ -3359,7 +3496,7 @@ impl Klsb {
+@@ -3414,7 +3551,7 @@ impl Klsb {
+@@ -3689,7 +3826,7 @@ impl Klsb {
+@@ -3699,7 +3836,7 @@ impl Klsb {
+@@ -3750,7 +3887,7 @@ impl Klsb {
+@@ -3987,7 +4124,7 @@ impl Klsb {
+@@ -4181,7 +4318,7 @@ impl Klsb {
+@@ -4190,7 +4327,7 @@ impl Klsb {
+@@ -4263,7 +4400,7 @@ impl Klsb {
+@@ -4357,7 +4494,7 @@ impl Klsb {
+@@ -4365,7 +4502,7 @@ impl Klsb {
+@@ -4445,7 +4582,7 @@ impl Klsb {
+@@ -4767,15 +4904,15 @@ impl Klsb {
+@@ -6399,7 +6536,8 @@ mod tests {
+@@ -6413,6 +6551,8 @@ mod tests {
+@@ -6431,11 +6571,11 @@ mod tests {
+@@ -6470,6 +6610,102 @@ mod tests {
+@@ -7848,7 +8084,7 @@ mod tests {
+diff --git a/RustingStrata/src/vulkan/mod.rs b/RustingStrata/src/vulkan/mod.rs
+@@ -1639,6 +1639,8 @@ impl Backend for Vk {
+=== 52e509f
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -9594,7 +9594,6 @@ __device__ __forceinline__ void klsb_v4_prepare(KlsbV4Block& b, const u8* rec, c
+@@ -9666,13 +9665,14 @@ __device__ __forceinline__ float klsb_v4_group_lane(const KlsbV4Block& b, const
+@@ -9685,10 +9685,6 @@ __device__ __forceinline__ float klsb_v4_group_lane(const KlsbV4Block& b, const
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -1474,7 +1474,6 @@ impl Gpu {
+@@ -4135,15 +4134,6 @@ mod tests {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -160,7 +160,11 @@ impl PinArena {
+@@ -5530,9 +5534,10 @@ mod tests {
+@@ -5566,7 +5571,7 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -927,6 +927,61 @@ mod tests {
+=== 6a7e07e
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -2748,6 +2748,72 @@ mod tests {
+=== ad045a8
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -72,6 +72,11 @@ fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
+@@ -8878,6 +8883,7 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -447,6 +447,12 @@ impl GpuModel<'_> {
+@@ -1275,11 +1281,24 @@ impl GpuModel<'_> {
+@@ -1331,11 +1350,24 @@ impl GpuModel<'_> {
+@@ -1401,11 +1433,21 @@ impl GpuModel<'_> {
+@@ -2695,6 +2737,7 @@ mod tests {
+@@ -2723,8 +2766,10 @@ mod tests {
+@@ -2754,6 +2799,7 @@ mod tests {
+@@ -2787,8 +2833,8 @@ mod tests {
+@@ -2803,7 +2849,7 @@ mod tests {
+=== 196946d
+diff --git a/RustingStrata/docs/EXACTNESS.md b/RustingStrata/docs/EXACTNESS.md
+@@ -1,6 +1,7 @@
+@@ -14,6 +15,9 @@ For KLSB-exact models (`Q4_0` GGUF + `engram.v4.klsb` sidecar) executed by the G
+@@ -115,6 +119,36 @@ Miss weights: `moe_route` zeroes the *device* `wh` entries of CPU picks
+@@ -158,6 +192,13 @@ by request size inside capacity-sized regions. The kernel's weights offset uses
+@@ -172,7 +213,9 @@ is why spec lanes appear in the §7 matrix with identical hashes.
+@@ -212,6 +255,11 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
+@@ -229,6 +277,14 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
+@@ -264,12 +320,18 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`,
+diff --git a/RustingStrata/docs/H_REF_MANIFEST.md b/RustingStrata/docs/H_REF_MANIFEST.md
+@@ -46,6 +46,24 @@ Additional locked lengths:
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -4656,6 +4656,66 @@ fn klsb_experts_active(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor) ->
+@@ -5143,6 +5203,14 @@ pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32
+@@ -5273,6 +5341,14 @@ impl DecodeExpertScratch {
+@@ -5479,6 +5555,12 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
+@@ -5573,6 +5655,21 @@ impl MultiExpertScratch {
+@@ -5942,6 +6039,10 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
+@@ -6182,6 +6283,186 @@ pub(crate) mod klsb_test_util {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -1375,6 +1375,16 @@ impl<'a> GpuModel<'a> {
+@@ -7218,6 +7228,14 @@ impl<'a> GpuModel<'a> {
+@@ -7239,7 +7257,7 @@ impl<'a> GpuModel<'a> {
+@@ -7257,7 +7275,7 @@ impl<'a> GpuModel<'a> {
+@@ -7307,16 +7325,16 @@ impl<'a> GpuModel<'a> {
+@@ -7324,8 +7342,8 @@ impl<'a> GpuModel<'a> {
+@@ -7393,16 +7411,16 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -447,12 +447,12 @@ impl GpuModel<'_> {
+@@ -2811,7 +2811,7 @@ mod tests {
+@@ -2831,9 +2831,14 @@ mod tests {
+@@ -2841,25 +2846,81 @@ mod tests {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -5038,6 +5038,54 @@ fn exact_dot_row_scalar(row: &[f32], x_bf16: &[f32]) -> f32 {
+@@ -6675,6 +6723,53 @@ mod tests {
+@@ -8118,6 +8213,92 @@ mod tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -334,6 +334,14 @@ fn klsb_matmul_vecs<F: FnOnce(&mut [f32])>(
+@@ -1267,10 +1275,18 @@ impl<'a> Model<'a> {
+@@ -1309,6 +1325,12 @@ impl<'a> Model<'a> {
+@@ -1903,9 +1925,11 @@ impl<'a> Model<'a> {
+@@ -6068,6 +6092,66 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -49,6 +49,14 @@ impl<'a> Tensor<'a> {
+=== 19ed24b
+diff --git a/RustingStrata/docs/EXACTNESS.md b/RustingStrata/docs/EXACTNESS.md
+@@ -1,7 +1,9 @@
+@@ -15,8 +17,9 @@ For KLSB-exact models (`Q4_0` GGUF + `engram.v4.klsb` sidecar) executed by the G
+@@ -137,10 +140,15 @@ operation thereafter is the same op sequence.
+@@ -192,13 +200,16 @@ by request size inside capacity-sized regions. The kernel's weights offset uses
+@@ -259,7 +270,11 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
+@@ -277,14 +292,17 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
+@@ -307,10 +325,21 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`,
+@@ -321,7 +350,8 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`,
+@@ -331,7 +361,8 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`,
+diff --git a/RustingStrata/docs/H_REF_MANIFEST.md b/RustingStrata/docs/H_REF_MANIFEST.md
+@@ -55,7 +55,7 @@ diff token streams before touching anchors.
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -4657,12 +4657,17 @@ fn klsb_experts_active(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor) ->
+@@ -4680,9 +4685,10 @@ fn bf16_canonical_pair(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor, e:
+@@ -4692,7 +4698,7 @@ fn bf16_canonical_pair(m: &Model, gate: &Tensor, up: &Tensor, down: &Tensor, e:
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -37,6 +37,14 @@ pub(crate) const KERNELS: [&str; 124] = [
+@@ -2452,6 +2460,8 @@ impl Backend for Gpu {
+@@ -2471,6 +2481,8 @@ impl Backend for Gpu {
+@@ -2581,6 +2593,8 @@ impl Backend for Gpu {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -392,8 +392,10 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
+@@ -2287,6 +2289,12 @@ mod tests {
+@@ -2370,6 +2378,10 @@ mod tests {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -2790,6 +2790,18 @@ impl<'a> GpuModel<'a> {
+@@ -7236,6 +7248,10 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -412,6 +412,17 @@ impl Scratch {
+@@ -452,7 +463,10 @@ impl GpuModel<'_> {
+@@ -809,6 +823,33 @@ impl GpuModel<'_> {
+@@ -1960,7 +2001,21 @@ impl GpuModel<'_> {
+@@ -2809,6 +2864,7 @@ mod tests {
+@@ -2818,7 +2874,7 @@ mod tests {
+@@ -2838,14 +2894,21 @@ mod tests {
+@@ -2864,6 +2927,79 @@ mod tests {
+@@ -2901,7 +3037,11 @@ mod tests {
+@@ -2918,6 +3058,155 @@ mod tests {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -5072,6 +5072,18 @@ pub fn exact_dot_row_bf16_canonical(row: &[u8], x_bf16: &[f32]) -> f32 {
+@@ -7681,6 +7693,8 @@ mod tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -1283,6 +1283,10 @@ impl<'a> Model<'a> {
+@@ -1325,6 +1329,8 @@ impl<'a> Model<'a> {
+@@ -1998,6 +2004,32 @@ impl<'a> Model<'a> {
+diff --git a/RustingStrata/src/vulkan/mod.rs b/RustingStrata/src/vulkan/mod.rs
+@@ -1639,8 +1639,11 @@ impl Backend for Vk {
+=== b801525
+diff --git a/RustingStrata/docs/EXACTNESS.md b/RustingStrata/docs/EXACTNESS.md
+@@ -299,9 +299,11 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
+diff --git a/RustingStrata/docs/H_REF_MANIFEST.md b/RustingStrata/docs/H_REF_MANIFEST.md
+@@ -30,7 +30,7 @@ rechecking). Binary: Pass-16 build (lazy snap), 2026-12-21.
+@@ -46,7 +46,7 @@ Additional locked lengths:
+@@ -56,9 +56,9 @@ diff token streams before touching anchors.
+diff --git a/RustingStrata/src/bin/klsb_tool.rs b/RustingStrata/src/bin/klsb_tool.rs
+@@ -41,7 +41,7 @@ const SUPER_BLOCKS: u64 = 16384;
+@@ -839,6 +839,7 @@ struct BuildArgs {
+@@ -848,6 +849,7 @@ fn parse_build(args: &[OsString]) -> std::result::Result<BuildArgs, String> {
+@@ -863,7 +865,8 @@ fn parse_build(args: &[OsString]) -> std::result::Result<BuildArgs, String> {
+@@ -872,12 +875,16 @@ fn parse_build(args: &[OsString]) -> std::result::Result<BuildArgs, String> {
+@@ -968,7 +975,7 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -977,7 +984,19 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -1016,7 +1035,13 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -1044,8 +1069,8 @@ fn run_build(a: BuildArgs) -> Result<()> {
+@@ -1337,6 +1362,158 @@ fn encode_tensor_v4(
+=== 857b837
+diff --git a/RustingStrata/docs/H_REF_MANIFEST.md b/RustingStrata/docs/H_REF_MANIFEST.md
+@@ -4,6 +4,12 @@ Canonical greedy-output references for regression-checking exactness across
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -1,8492 +1,8673 @@
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -499,36 +499,40 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: boo
+@@ -549,59 +553,99 @@ fn build(m: &Model, skip: usize, take: usize, out: Option<PathBuf>, entropy: boo
+@@ -771,7 +815,10 @@ pub(crate) fn pin_init(m: &Model) {
+=== 32bd2dd
+diff --git a/RustingStrata/docs/EXACTNESS.md b/RustingStrata/docs/EXACTNESS.md
+@@ -1,8 +1,10 @@
+@@ -17,9 +19,10 @@ For KLSB-exact models (`Q4_0` GGUF + `engram.v4.klsb` sidecar) executed by the G
+@@ -200,16 +203,24 @@ by request size inside capacity-sized regions. The kernel's weights offset uses
+@@ -270,8 +281,8 @@ Unit/integration tests (all in `--lib` unless noted). Run single-threaded for GP
+@@ -295,6 +306,8 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
+@@ -332,20 +345,40 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`,
+@@ -364,7 +397,7 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`,
+diff --git a/RustingStrata/src/bin/klsb_tool.rs b/RustingStrata/src/bin/klsb_tool.rs
+@@ -45,6 +45,7 @@ Usage:
+@@ -69,6 +70,7 @@ fn main() -> ExitCode {
+@@ -2707,6 +2709,34 @@ fn parse_info(args: &[OsString]) -> std::result::Result<InfoArgs, String> {
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -1,6 +1,7 @@
+@@ -10,10 +11,13 @@ use crate::weights::Tensor;
+@@ -27,7 +31,11 @@ static SIGNS: [[i8; 8]; 128] = {
+@@ -39,28 +47,174 @@ fn quantize_q8k_block(b: &[f32]) -> Q8K {
+@@ -570,6 +724,7 @@ fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
+@@ -912,6 +1067,7 @@ mod ssse3 {
+@@ -2977,6 +3133,7 @@ mod avx2 {
+@@ -3495,45 +3652,55 @@ mod avx512 {
+@@ -3545,6 +3712,7 @@ pub fn float_dot(ty: GgmlType) -> Option<fn(&[u8], &[f32]) -> f32> {
+@@ -4156,92 +4324,45 @@ fn prefer_shared_int() -> bool {
+@@ -4254,132 +4375,45 @@ fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
+@@ -4403,10 +4437,8 @@ pub const Q8_X8_BLOCK: usize = 288;
+@@ -4424,8 +4456,10 @@ pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
+@@ -5364,7 +5398,7 @@ impl DecodeExpertScratch {
+@@ -5758,7 +5792,7 @@ impl MultiExpertScratch {
+@@ -6415,7 +6449,7 @@ pub(crate) mod klsb_test_util {
+@@ -6428,7 +6462,9 @@ pub(crate) mod klsb_test_util {
+@@ -6452,7 +6488,7 @@ pub(crate) mod klsb_test_util {
+@@ -6658,31 +6694,20 @@ mod tests {
+@@ -6714,6 +6739,8 @@ mod tests {
+@@ -6755,7 +6782,8 @@ mod tests {
+@@ -6840,15 +6868,8 @@ mod tests {
+@@ -6898,21 +6919,23 @@ mod tests {
+@@ -6943,11 +6966,10 @@ mod tests {
+@@ -7194,17 +7216,23 @@ mod tests {
+@@ -7229,6 +7257,7 @@ mod tests {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -7306,7 +7306,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
+@@ -7467,7 +7467,7 @@ __device__ void attn_tree_t(const float* q, const u16* kc, const u16* vc, float*
+@@ -7568,10 +7568,10 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
+@@ -7625,7 +7625,7 @@ __device__ void minicpm5_topk_warp(const float* p, const float* bias, int n, int
+@@ -7674,7 +7674,7 @@ __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int l
+@@ -7682,7 +7682,7 @@ __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int l
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -2792,7 +2792,7 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -412,15 +412,37 @@ impl Scratch {
+@@ -458,14 +480,13 @@ impl GpuModel<'_> {
+@@ -826,7 +847,7 @@ impl GpuModel<'_> {
+@@ -1083,6 +1104,7 @@ impl GpuModel<'_> {
+@@ -1324,7 +1346,7 @@ impl GpuModel<'_> {
+@@ -1394,7 +1416,7 @@ impl GpuModel<'_> {
+@@ -1418,7 +1440,17 @@ impl GpuModel<'_> {
+@@ -1450,20 +1482,35 @@ impl GpuModel<'_> {
+@@ -1477,7 +1524,7 @@ impl GpuModel<'_> {
+@@ -1496,8 +1543,19 @@ impl GpuModel<'_> {
+@@ -1844,7 +1902,15 @@ impl GpuModel<'_> {
+@@ -2004,7 +2070,7 @@ impl GpuModel<'_> {
+@@ -2821,10 +2887,11 @@ mod tests {
+@@ -2947,14 +3014,13 @@ mod tests {
+@@ -3003,6 +3069,77 @@ mod tests {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -5209,6 +5209,13 @@ impl<'a> KlsbSlice<'a> {
+@@ -5237,6 +5244,13 @@ impl<'a> KlsbSlice<'a> {
+@@ -5252,6 +5266,13 @@ impl<'a> KlsbSlice<'a> {
+@@ -5304,6 +5325,14 @@ impl<'a> KlsbSlice<'a> {
+@@ -5443,6 +5472,263 @@ impl<'a> KlsbSlice<'a> {
+@@ -5452,6 +5738,74 @@ mod tests {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -845,17 +845,12 @@ impl CpuRunner<'_> {
+@@ -931,17 +926,12 @@ impl CpuRunner<'_> {
+@@ -1023,16 +1013,17 @@ fn check_tree_backend_support(backend: &str, supports: bool, capacity_rows: usiz
+@@ -2036,6 +2027,19 @@ impl Engine {
+@@ -8526,7 +8530,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+@@ -11590,7 +11594,7 @@ mod cpu_spec_tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -1250,6 +1250,203 @@ impl Default for Mtp {
+@@ -1267,7 +1464,9 @@ impl<'a> Model<'a> {
+@@ -1297,6 +1496,18 @@ impl<'a> Model<'a> {
+@@ -1343,12 +1554,17 @@ impl<'a> Model<'a> {
+@@ -2650,7 +2866,7 @@ impl<'a> Model<'a> {
+@@ -2675,7 +2891,7 @@ impl<'a> Model<'a> {
+@@ -3818,8 +4034,8 @@ impl<'a> Model<'a> {
+@@ -3870,7 +4086,7 @@ impl<'a> Model<'a> {
+@@ -3922,23 +4138,32 @@ impl<'a> Model<'a> {
+diff --git a/RustingStrata/src/ops.rs b/RustingStrata/src/ops.rs
+@@ -1,13 +1,86 @@
+@@ -94,6 +167,14 @@ pub fn softmax(x: &mut [f32]) {
+@@ -114,11 +195,34 @@ pub fn rope_neox(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
+@@ -193,8 +297,12 @@ pub struct Sampler {
+@@ -234,7 +342,7 @@ const DRY_MAX_MATCH: usize = 64;
+@@ -579,13 +687,29 @@ impl Sampler {
+@@ -1027,6 +1151,42 @@ mod tests {
+=== 1162c8b
+diff --git a/RustingStrata/build.rs b/RustingStrata/build.rs
+@@ -0,0 +1,20 @@
+diff --git a/RustingStrata/docs/EXACTNESS.md b/RustingStrata/docs/EXACTNESS.md
+@@ -4,7 +4,9 @@ Status: **canonical since Pass 14 (2026-12-21)**; amended Pass 57 (2026-12-23, 
+@@ -306,7 +308,7 @@ Prompt: `"The capital of France is"`, `--temp 0 --ctx 2048 --klsb-cache-mb 0`,
+@@ -338,13 +340,20 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`,
+@@ -365,20 +374,28 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`,
+diff --git a/RustingStrata/docs/H_REF_MANIFEST.md b/RustingStrata/docs/H_REF_MANIFEST.md
+@@ -4,6 +4,19 @@ Canonical greedy-output references for regression-checking exactness across
+@@ -35,14 +48,14 @@ rechecking). Binary: Pass-16 build (lazy snap), 2026-12-21.
+@@ -61,10 +74,10 @@ diff token streams before touching anchors.
+diff --git a/RustingStrata/src/cpu_moe.rs b/RustingStrata/src/cpu_moe.rs
+@@ -166,13 +166,16 @@ fn gpu_dot<const MIN: bool>(ty: GgmlType, row: &[u8], xq: &[Q8K]) -> f32 {
+@@ -3671,9 +3674,10 @@ fn gpu_float_dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -9457,8 +9457,9 @@ __device__ __forceinline__ float klsb_w_lane(const u8* qb, const u8* rec, const
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -404,9 +404,12 @@ pub(crate) fn gemv_block_from(global: Option<&str>, family: Option<&str>) -> u32
+@@ -442,7 +445,8 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
+diff --git a/RustingStrata/src/cuda/nvrtc.rs b/RustingStrata/src/cuda/nvrtc.rs
+@@ -125,7 +125,12 @@ pub fn missing() -> anyhow::Error {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -3089,7 +3089,7 @@ mod tests {
+diff --git a/RustingStrata/src/hip/mod.rs b/RustingStrata/src/hip/mod.rs
+@@ -183,7 +183,7 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
+@@ -222,7 +222,8 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -235,10 +235,11 @@ const V4_FLAG_BITMAP_MODE: u64 = 1;
+@@ -5578,7 +5579,9 @@ impl Sha256 {
+@@ -5738,6 +5741,14 @@ mod tests {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -2014,6 +2014,11 @@ impl Engine {
+diff --git a/RustingStrata/src/memory.rs b/RustingStrata/src/memory.rs
+@@ -82,6 +82,48 @@ fn cgroup_limit() -> Option<u64> {
+@@ -94,6 +136,14 @@ pub fn ram_cap(margin: u64, max_ram: u64) -> Option<u64> {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -1,8012 +1,8044 @@
+diff --git a/RustingStrata/src/ops.rs b/RustingStrata/src/ops.rs
+@@ -165,6 +165,20 @@ pub fn softmax(x: &mut [f32]) {
+@@ -1151,6 +1165,23 @@ mod tests {
+=== 6908f66
+diff --git a/RustingStrata/src/cuda/kernels.cu b/RustingStrata/src/cuda/kernels.cu
+@@ -40,7 +40,30 @@ __device__ __forceinline__ float exp_rn(float x) {
+@@ -4804,7 +4827,7 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
+@@ -4889,7 +4912,7 @@ extern "C" __global__ void solospec_deltanet_tree(const float* y, float* stack,
+diff --git a/RustingStrata/src/cuda/mod.rs b/RustingStrata/src/cuda/mod.rs
+@@ -4841,6 +4841,150 @@ mod tests {
+diff --git a/RustingStrata/src/gigachat4/forward.rs b/RustingStrata/src/gigachat4/forward.rs
+@@ -379,7 +379,7 @@ impl<'a> GigaChat4Model<'a> {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -3347,6 +3347,102 @@ mod tests {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -26,6 +26,19 @@ pub fn packed_active() -> bool {
+@@ -5474,11 +5487,12 @@ impl<'a> KlsbSlice<'a> {
+@@ -5609,6 +5623,63 @@ pub fn binding_manifest_path(klsb_path: &Path) -> PathBuf {
+@@ -5629,6 +5700,7 @@ pub fn write_hash_manifest(klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow
+@@ -5649,19 +5721,27 @@ fn check_manifest_entry(doc: &serde_json::Value, key: &str, path: &Path) -> anyh
+@@ -5782,14 +5862,21 @@ mod tests {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -59,9 +59,42 @@ fn fnv(bytes: &[u8]) -> u64 {
+@@ -77,13 +110,41 @@ pub(crate) fn init(m: &Model) {
+@@ -105,6 +166,12 @@ pub(crate) fn arena_bytes() -> u64 {
+@@ -269,13 +336,9 @@ impl PackedTier {
+@@ -937,6 +1000,37 @@ pub(crate) fn pin_init(m: &Model) {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -1610,6 +1610,34 @@ fn cpu_draft_kind(c: &CpuRunner) -> Option<&'static str> {
+@@ -1796,7 +1824,7 @@ impl Engine {
+@@ -1872,7 +1900,7 @@ impl Engine {
+@@ -2014,11 +2042,6 @@ impl Engine {
+@@ -2032,21 +2055,55 @@ impl Engine {
+@@ -2091,9 +2148,42 @@ impl Engine {
+@@ -2191,7 +2281,7 @@ impl Engine {
+@@ -2753,6 +2843,26 @@ struct ImageInput {
+@@ -4287,7 +4397,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+@@ -11788,3 +11898,21 @@ mod cpu_spec_tests {
+diff --git a/RustingStrata/src/memory.rs b/RustingStrata/src/memory.rs
+@@ -88,6 +88,15 @@ fn cgroup_limit() -> Option<u64> {
+@@ -95,7 +104,11 @@ pub fn apply_working_set_cap_from_env() -> bool {
+@@ -124,6 +137,79 @@ fn apply_working_set_cap(max_bytes: u64) -> bool {
+@@ -144,6 +230,24 @@ mod tests {
+diff --git a/RustingStrata/src/model.rs b/RustingStrata/src/model.rs
+@@ -1446,6 +1446,61 @@ fn qsa_head_dot(qh: &[f32], k: &[f32]) -> f32 {
+@@ -3798,10 +3853,17 @@ impl<'a> Model<'a> {
+@@ -3888,25 +3950,18 @@ impl<'a> Model<'a> {
+@@ -3934,7 +3989,7 @@ impl<'a> Model<'a> {
+@@ -3988,19 +4043,12 @@ impl<'a> Model<'a> {
+diff --git a/RustingStrata/src/model/delta_avx2.rs b/RustingStrata/src/model/delta_avx2.rs
+@@ -1,5 +1,7 @@
+@@ -23,9 +25,21 @@ fn transpose(v: [__m256; 8]) -> [__m256; 8] {
+@@ -39,29 +53,47 @@ pub(super) fn update(
+@@ -87,13 +119,11 @@ mod tests {
+diff --git a/RustingStrata/src/ops.rs b/RustingStrata/src/ops.rs
+@@ -48,6 +48,18 @@ pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+@@ -110,7 +122,51 @@ pub fn exp_rn(x: f32) -> f32 {
+=== 6545e81
+diff --git a/RustingStrata/src/cpu_worker.rs b/RustingStrata/src/cpu_worker.rs
+@@ -214,6 +214,14 @@ impl CpuWorker {
+diff --git a/RustingStrata/src/expert_cache.rs b/RustingStrata/src/expert_cache.rs
+@@ -498,14 +498,23 @@ pub(crate) struct DmaStage {
+@@ -515,7 +524,7 @@ impl DmaStage {
+@@ -1083,31 +1092,49 @@ impl ExpertCache {
+@@ -1506,6 +1533,16 @@ impl ExpertCache {
+@@ -1519,8 +1556,11 @@ impl ExpertCache {
+diff --git a/RustingStrata/src/gpu_model.rs b/RustingStrata/src/gpu_model.rs
+@@ -2243,6 +2243,12 @@ impl<'a> GpuModel<'a> {
+diff --git a/RustingStrata/src/gpu_model/prefill.rs b/RustingStrata/src/gpu_model/prefill.rs
+@@ -464,7 +464,10 @@ impl GpuModel<'_> {
+@@ -514,8 +517,14 @@ impl GpuModel<'_> {
+@@ -1068,7 +1077,10 @@ impl GpuModel<'_> {
+@@ -1679,7 +1691,10 @@ impl GpuModel<'_> {
+diff --git a/RustingStrata/src/klsb.rs b/RustingStrata/src/klsb.rs
+@@ -5226,9 +5226,9 @@ impl<'a> KlsbSlice<'a> {
+@@ -5258,10 +5258,11 @@ impl<'a> KlsbSlice<'a> {
+@@ -5280,10 +5281,11 @@ impl<'a> KlsbSlice<'a> {
+@@ -5339,11 +5341,12 @@ impl<'a> KlsbSlice<'a> {
+diff --git a/RustingStrata/src/klsb/experts.rs b/RustingStrata/src/klsb/experts.rs
+@@ -587,20 +587,21 @@ impl<'a> Matrix<'a> {
+@@ -631,10 +632,11 @@ impl<'a> Matrix<'a> {
+diff --git a/RustingStrata/src/klsb/packed.rs b/RustingStrata/src/klsb/packed.rs
+@@ -44,6 +44,13 @@ pub(crate) struct PackedTier {
+@@ -217,8 +224,11 @@ fn virtual_lock_arena(bytes: &[u8]) -> usize {
+@@ -476,7 +486,16 @@ impl PackedTier {
+@@ -497,6 +516,79 @@ impl PackedTier {
+@@ -505,6 +597,20 @@ pub(crate) fn tier_row(slice: &KlsbSlice<'_>, r: usize, cols: usize) -> Option<C
+@@ -826,6 +932,13 @@ pub(crate) fn pin_init(m: &Model) {
+diff --git a/RustingStrata/src/main.rs b/RustingStrata/src/main.rs
+@@ -2160,18 +2160,22 @@ impl Engine {
+@@ -2232,6 +2236,19 @@ impl Engine {
+diff --git a/RustingStrata/src/memory.rs b/RustingStrata/src/memory.rs
+@@ -167,47 +167,94 @@ pub fn bounded_cap(mapped_bytes: u64) -> usize {
+diff --git a/RustingStrata/src/weights.rs b/RustingStrata/src/weights.rs
+@@ -981,7 +981,7 @@ fn read_span_at(_: &std::fs::File, _: u64, _: &mut [u8]) -> std::io::Result<usiz

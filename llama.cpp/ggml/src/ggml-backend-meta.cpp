@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -2685,6 +2686,25 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     };
 
 
+    // GGML_META_PROFILE=1: time the all-reduces between subgraphs. Each one is timed from a point where every backend
+    // has finished the preceding subgraph to the point where the all-reduce has completed on every backend. The extra
+    // synchronizations cost speed, so use this to attribute time, not to benchmark. Printed every 64 graphs.
+    // GGML_META_PROFILE=2: no added synchronization; time the CPU's own work in this call (recording and submitting)
+    // and the gap until the next call (the caller waiting for the backends, sampling). A gap near zero means the CPU
+    // is the bottleneck; a gap near the whole graph means the backends are.
+    static const int profile = getenv("GGML_META_PROFILE") != nullptr ? atoi(getenv("GGML_META_PROFILE")) : 0;
+    static int64_t prof_graphs = 0, prof_reduces = 0, prof_reduce_us = 0, prof_reduce_bytes = 0, prof_graph_us = 0;
+    static int64_t prof_submit_us = 0, prof_gap_us = 0, prof_t_prev_end = 0;
+    const int64_t prof_t_graph = profile ? ggml_time_us() : 0;
+    if (profile == 2 && prof_t_prev_end != 0) {
+        prof_gap_us += prof_t_graph - prof_t_prev_end;
+    }
+    auto sync_all = [&]() {
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_backend_synchronize(backend_ctx->backend_configs[j].backend);
+        }
+    };
+
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
@@ -2695,6 +2715,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
 
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
+            int64_t prof_t_reduce = 0;
+            if (profile == 1) {
+                sync_all();
+                prof_t_reduce = ggml_time_us();
+            }
+
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
                 std::vector<ggml_tensor *> nodes;
@@ -2713,6 +2739,37 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     return status;
                 }
             }
+
+            if (profile == 1) {
+                sync_all();
+                prof_reduce_us += ggml_time_us() - prof_t_reduce;
+                prof_reduces++;
+                const ggml_cgraph * cg = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main;
+                prof_reduce_bytes += ggml_nbytes(cg->nodes[cg->n_nodes - 1]);
+            }
+        }
+    }
+
+    if (profile == 1) {
+        sync_all();
+        prof_graph_us += ggml_time_us() - prof_t_graph;
+        if (++prof_graphs % 64 == 0) {
+            // straight to stderr: llama-bench silences the ggml log unless -v
+            fprintf(stderr, "%s: last 64 graphs: %.1f all-reduces/graph, %.1f us each (%.1f KB), %.0f us/graph, all-reduce share %.0f%%\n",
+                __func__, prof_reduces / 64.0, prof_reduces ? (double) prof_reduce_us / prof_reduces : 0.0,
+                prof_reduces ? prof_reduce_bytes / 1024.0 / prof_reduces : 0.0, prof_graph_us / 64.0,
+                prof_graph_us ? 100.0 * prof_reduce_us / prof_graph_us : 0.0);
+            prof_reduces = prof_reduce_us = prof_reduce_bytes = prof_graph_us = 0;
+        }
+    } else if (profile == 2) {
+        prof_t_prev_end = ggml_time_us();
+        prof_submit_us += prof_t_prev_end - prof_t_graph;
+        if (++prof_graphs % 64 == 0) {
+            fprintf(stderr, "%s: last 64 graphs: CPU submit %.0f us/graph, gap to next graph %.0f us/graph (%.0f%% of the %.0f us total)\n",
+                __func__, prof_submit_us / 64.0, prof_gap_us / 64.0,
+                (prof_submit_us + prof_gap_us) ? 100.0 * prof_gap_us / (prof_submit_us + prof_gap_us) : 0.0,
+                (prof_submit_us + prof_gap_us) / 64.0);
+            prof_submit_us = prof_gap_us = 0;
         }
     }
     return GGML_STATUS_SUCCESS;

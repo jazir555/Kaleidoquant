@@ -628,9 +628,8 @@ static int klsb_pool_decode(const uint8_t * pl, size_t plen, int expected, uint1
 static int klsb_prepare_block(const ggml_klsb_view * v, int64_t blk,
                               const uint8_t * rec, size_t rec_len, KlsbBlock * b) {
     const int64_t block_start = blk << 8;
-    int real = (int) (v->nelems - block_start);
-    if (real > 256) real = 256;
-    if (real < 0) real = 0;
+    const int64_t real64 = v->nelems - block_start;
+    const int real = real64 > 256 ? 256 : (real64 > 0 ? (int) real64 : 0);
     if (real % 32 != 0) return -1;
 
     if (v->flags & KLSB_FLAG_BITMAP_MODE) { // v4 explicit bitmap
@@ -750,8 +749,8 @@ static int klsb_prepare_block(const ggml_klsb_view * v, int64_t blk,
 static void klsb_walk_block(const ggml_klsb_view * v, int64_t blk, const KlsbBlock * b,
                             int64_t g_from, int64_t g_to, int64_t out_base, uint16_t * out) {
     const int64_t block_start = blk << 8;
-    int real = (int) (v->nelems - block_start);
-    if (real > 256) real = 256;
+    const int64_t real64 = v->nelems - block_start;
+    const int real = real64 > 256 ? 256 : (real64 > 0 ? (int) real64 : 0);
     int rank = 0, lo_off = 0;
     for (int g = 0; g < real / 32; g++) {
         const uint8_t * qb = v->qbase + (blk * 8 + g) * 18;

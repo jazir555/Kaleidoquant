@@ -27,10 +27,12 @@ pub fn packed_active() -> bool {
 }
 
 /// Anonymous RAM committed by the packed-tier RAM arena plus a RAM pin arena
-/// (0 when both are mmap/file-backed or off) — the floor for any working-set
-/// cap, so trimming never spills resident arena pages to the pagefile (Pass 63).
+/// plus the bounded-mode tier matrix cache (0 when both are mmap/file-backed
+/// or off) — the floor for any working-set cap, so trimming never spills
+/// resident arena pages to the pagefile (Pass 63/64).
 pub fn arena_ram_bytes() -> u64 {
     packed::arena_bytes() + pin_ram_bytes()
+        + packed::MATRIX_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Active packed-tier file size in bytes (0 when off) — mapped-footprint input

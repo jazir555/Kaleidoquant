@@ -151,13 +151,15 @@ pub fn bounded_mode(mapped_bytes: u64) -> bool {
     bounded_mode_for(mapped_bytes, available_ram())
 }
 
-/// Concurrent token-thread cap in bounded mode (Pass 63): 2 when the mapped
-/// footprint exceeds 4x available RAM (deep-bound: staging reads must stay a
-/// slow sequential stream), 4 when it merely exceeds 2x, else unbounded.
+/// Concurrent token-thread cap in bounded mode (Pass 63; raised Pass 64):
+/// 4 when the mapped footprint exceeds 4x available RAM, 6 when it merely
+/// exceeds 2x, else unbounded. The cap bounds fault/read concurrency; with
+/// `pread` tier serving (no WS faults) and byte-budgeted caches this rate is
+/// RAM-safe — verified by perf counters (zero page writes at cap 4).
 pub fn bounded_cap_for(mapped_bytes: u64, available: Option<u64>) -> usize {
     match available {
-        Some(a) if mapped_bytes > a.saturating_mul(4) => 2,
-        Some(a) if mapped_bytes > a.saturating_mul(2) => 4,
+        Some(a) if mapped_bytes > a.saturating_mul(4) => 4,
+        Some(a) if mapped_bytes > a.saturating_mul(2) => 6,
         _ => usize::MAX,
     }
 }
@@ -280,8 +282,8 @@ mod tests {
     #[test]
     fn bounded_cap_scales_with_footprint() {
         let gib = 1u64 << 30;
-        assert_eq!(bounded_cap_for(120 * gib, Some(21 * gib)), 2);
-        assert_eq!(bounded_cap_for(50 * gib, Some(21 * gib)), 4);
+        assert_eq!(bounded_cap_for(120 * gib, Some(21 * gib)), 4);
+        assert_eq!(bounded_cap_for(50 * gib, Some(21 * gib)), 6);
         assert_eq!(bounded_cap_for(30 * gib, Some(21 * gib)), usize::MAX);
         assert_eq!(bounded_cap_for(u64::MAX, None), usize::MAX);
     }

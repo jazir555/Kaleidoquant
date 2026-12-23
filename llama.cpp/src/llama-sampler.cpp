@@ -351,6 +351,25 @@ static uint32_t get_rng_seed(uint32_t seed) {
     return seed;
 }
 
+// Position-keyed RNG (RustingStrata ops.rs:759-781), opt in with LLAMA_SAMPLER_RNG=splitmix64.
+// The default stays std::mt19937 so existing sampler behavior is unchanged.
+static bool llama_rng_splitmix64(void) {
+    const char * env = getenv("LLAMA_SAMPLER_RNG");
+    return env != nullptr && strcmp(env, "splitmix64") == 0;
+}
+
+// SplitMix64-finalized uniform in [0, 1) keyed by (seed, *draws); advances the counter.
+// A pure function of the seed and the draw counter, so the sampled sequence depends only
+// on the seed and the logits, not on scheduling or interleaving of the draws.
+static double llama_rng_uniform_splitmix64(uint64_t seed, uint64_t * draws) {
+    uint64_t z = seed ^ (*draws * 0x9E3779B97F4A7C15ULL);
+    *draws += 1;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return double(z >> 40) / double(1ULL << 24);
+}
+
 // llama_sampler API
 
 struct llama_sampler * llama_sampler_init(
@@ -1128,6 +1147,12 @@ struct llama_sampler_dist : public llama_sampler_backend {
 
     std::mt19937 rng;
 
+    // position-keyed RNG option (LLAMA_SAMPLER_RNG=splitmix64): draws are keyed by
+    // (seed_cur, counter) instead of the mt19937 state
+    bool     splitmix;
+    uint64_t draws;
+    uint64_t draws_backend;
+
     // TODO: refactor + fix naming
     //       https://github.com/ggml-org/llama.cpp/pull/25532/changes#r3749906719
     // use a temporary RNG for multi-output sampling so rejected tokens do not advance rng
@@ -1139,10 +1164,22 @@ struct llama_sampler_dist : public llama_sampler_backend {
     // inputs for the current sampling graph
     std::vector<ggml_tensor *> inp_uniforms;
 
+    // one uniform draw in [0, 1) from the engine, or from the position-keyed RNG
+    double uniform(std::mt19937 & engine, uint64_t & counter) {
+        if (splitmix) {
+            return llama_rng_uniform_splitmix64(seed_cur, &counter);
+        }
+        std::uniform_real_distribution<double> dist(0.0f, 1.0f);
+        return dist(engine);
+    }
+
     void copy_state(const llama_sampler_dist & src) {
         // note: inp_uniforms and backend_transactional belong to the current sampling graph
         seed_cur                  = src.seed_cur;
         rng                       = src.rng;
+        splitmix                  = src.splitmix;
+        draws                     = src.draws;
+        draws_backend             = src.draws_backend;
         rng_backend               = src.rng_backend;
         n_backend_draws_generated = src.n_backend_draws_generated;
         n_backend_draws_committed = src.n_backend_draws_committed;
@@ -1165,11 +1202,9 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
 
     cur_p->selected = 0;
 
-    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
-
     if (cur_p->size == 1) {
         // keep the RNG state aligned with backend sampling, which draws once per output
-        (void) dist(ctx->rng);
+        (void) ctx->uniform(ctx->rng, ctx->draws);
         cur_p->data[0].p = 1.0f;
         return;
     }
@@ -1194,7 +1229,7 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
     // sample from the obtained probabilities and normalize the probs in a single pass
     // this is ~3x faster on Mac with full gpt-oss vocab than the version below
     //
-    const double rnd = dist(ctx->rng);
+    const double rnd = ctx->uniform(ctx->rng, ctx->draws);
 
           double sum_run = 0.0f;
     const double sum_tgt = sum_cum*rnd;
@@ -1234,6 +1269,8 @@ static void llama_sampler_dist_reset(struct llama_sampler * smpl) {
     ctx->seed_cur = get_rng_seed(ctx->seed);
     ctx->rng.seed(ctx->seed_cur);
     ctx->rng_backend = ctx->rng;
+    ctx->draws = 0;
+    ctx->draws_backend = 0;
     ctx->n_backend_draws_generated = 0;
     ctx->n_backend_draws_committed = 0;
 }
@@ -1248,6 +1285,9 @@ static struct llama_sampler * llama_sampler_dist_clone(const struct llama_sample
 
         result_ctx->seed_cur                  = ctx->seed_cur;
         result_ctx->rng                       = ctx->rng;
+        result_ctx->splitmix                  = ctx->splitmix;
+        result_ctx->draws                     = ctx->draws;
+        result_ctx->draws_backend             = ctx->draws_backend;
         result_ctx->backend_transactional     = ctx->backend_transactional;
         result_ctx->rng_backend               = ctx->rng_backend;
         result_ctx->n_backend_draws_generated = ctx->n_backend_draws_generated;
@@ -1272,6 +1312,7 @@ static bool llama_sampler_dist_backend_init(
     sctx->init(res);
     sctx->backend_transactional = n_outputs_max_per_seq > 1;
     sctx->rng_backend = sctx->rng;
+    sctx->draws_backend = sctx->draws;
     sctx->n_backend_draws_generated = 0;
     sctx->n_backend_draws_committed = 0;
 
@@ -1352,14 +1393,13 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
     // std::uniform_real_distribution<double> and
     // std::uniform_real_distribution<float> with same rng will produce
     // different sequences).
-    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
-
     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
+    auto & draws = sctx->backend_transactional ? sctx->draws_backend : sctx->draws;
 
     for (auto * inp_uniform : sctx->inp_uniforms) {
         GGML_ASSERT(inp_uniform != nullptr);
 
-        const float rnd = dist(rng);
+        const float rnd = sctx->uniform(rng, draws);
         ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
 
         if (sctx->backend_transactional) {
@@ -1383,8 +1423,7 @@ static void llama_sampler_dist_accept(struct llama_sampler * smpl, llama_token t
         return;
     }
 
-    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
-    (void) dist(sctx->rng);
+    (void) sctx->uniform(sctx->rng, sctx->draws);
     ++sctx->n_backend_draws_committed;
 }
 
@@ -1412,6 +1451,9 @@ struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
             /* .seed                      = */ seed,
             /* .seed_cur                  = */ seed_cur,
             /* .rng                       = */ std::mt19937(seed_cur),
+            /* .splitmix                  = */ llama_rng_splitmix64(),
+            /* .draws                     = */ 0,
+            /* .draws_backend             = */ 0,
             /* .backend_transactional     = */ false,
             /* .rng_backend               = */ std::mt19937(seed_cur),
             /* .n_backend_draws_generated = */ 0,
@@ -1436,6 +1478,7 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
         auto * ctx = (llama_sampler_dist *) sampler->ctx;
         if (ctx->backend_transactional) {
             ctx->rng_backend = ctx->rng;
+            ctx->draws_backend = ctx->draws;
             ctx->n_backend_draws_generated = 0;
             ctx->n_backend_draws_committed = 0;
         }
@@ -2120,6 +2163,176 @@ struct llama_sampler * llama_sampler_init_temp(float temp) {
         /* .ctx   = */ new llama_sampler_temp {
             ("temp"),
             /*.temp = */ temp,
+        }
+    );
+}
+
+// phase-temp
+
+// Switches the temperature between the reasoning ("think") phase and the answer phase
+// (RustingStrata ops.rs:402-406, 421-423). The think boundary is matched on the accepted
+// token stream against the model's think tags, so the phase follows the reply as it is
+// generated. A negative phase temperature keeps the base temperature for that phase.
+struct llama_sampler_phase_temp : public llama_sampler_backend {
+    const float temp;       // the request's base temperature
+    const float think_temp; // inside the think block; < 0: keep temp
+    const float answer_temp; // after the think block; < 0: keep temp
+
+    std::vector<llama_token> think_open;
+    std::vector<llama_token> think_close;
+
+    std::vector<llama_token> tail; // the last accepted tokens, for boundary matching
+    bool in_think = false;
+    bool closed   = false; // the first think block ended: the answer phase stays
+
+    float phase() const {
+        if (closed || !in_think) {
+            return answer_temp >= 0.0f ? answer_temp : temp;
+        }
+        return think_temp >= 0.0f ? think_temp : temp;
+    }
+
+    void copy_state(const llama_sampler_phase_temp & src) {
+        tail     = src.tail;
+        in_think = src.in_think;
+        closed   = src.closed;
+    }
+};
+
+// defined below; declared here for the clone
+LLAMA_API struct llama_sampler * llama_sampler_init_phase_temp(
+        float temp,
+        float think_temp,
+        float answer_temp,
+        const llama_token * think_open,  size_t n_think_open,
+        const llama_token * think_close, size_t n_think_close);
+
+static bool phase_temp_ends_with(const std::vector<llama_token> & tokens, const std::vector<llama_token> & suffix) {
+    return suffix.size() <= tokens.size() &&
+        std::equal(suffix.begin(), suffix.end(), tokens.end() - suffix.size());
+}
+
+static const char * llama_sampler_phase_temp_name(const struct llama_sampler * smpl) {
+    auto * sctx = (llama_sampler_phase_temp *) smpl->ctx;
+    return sctx->get_name();
+}
+
+static void llama_sampler_phase_temp_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_phase_temp *) smpl->ctx;
+
+    if (ctx->closed) {
+        return;
+    }
+
+    const size_t max_len = std::max(ctx->think_open.size(), ctx->think_close.size());
+    if (max_len == 0) {
+        return;
+    }
+
+    ctx->tail.push_back(token);
+    if (ctx->tail.size() > max_len) {
+        ctx->tail.erase(ctx->tail.begin());
+    }
+
+    // as RustingStrata main.rs:6950-6975: the open tag while answering, then the close tag
+    if (!ctx->in_think && phase_temp_ends_with(ctx->tail, ctx->think_open)) {
+        ctx->in_think = true;
+        return;
+    }
+    if (ctx->in_think && phase_temp_ends_with(ctx->tail, ctx->think_close)) {
+        ctx->in_think = false;
+        ctx->closed   = true;
+    }
+}
+
+static void llama_sampler_phase_temp_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    const auto * ctx = (llama_sampler_phase_temp *) smpl->ctx;
+    llama_sampler_temp_impl(cur_p, ctx->phase());
+}
+
+static void llama_sampler_phase_temp_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_phase_temp *) smpl->ctx;
+    ctx->tail.clear();
+    ctx->in_think = false;
+    ctx->closed   = false;
+}
+
+static struct llama_sampler * llama_sampler_phase_temp_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_phase_temp *) smpl->ctx;
+    auto * result = llama_sampler_init_phase_temp(
+            ctx->temp,
+            ctx->think_temp,
+            ctx->answer_temp,
+            ctx->think_open.data(),  ctx->think_open.size(),
+            ctx->think_close.data(), ctx->think_close.size());
+    auto * result_ctx = (llama_sampler_phase_temp *) result->ctx;
+    result_ctx->tail     = ctx->tail;
+    result_ctx->in_think = ctx->in_think;
+    result_ctx->closed   = ctx->closed;
+    return result;
+}
+
+static void llama_sampler_phase_temp_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_phase_temp *) smpl->ctx;
+}
+
+static bool llama_sampler_phase_temp_backend_init(
+        struct llama_sampler       * smpl,
+        ggml_backend_buffer_type_t   buft,
+        uint32_t                     n_outputs_max_per_seq) {
+    auto * sctx = (llama_sampler_phase_temp *) smpl->ctx;
+    GGML_UNUSED(n_outputs_max_per_seq);
+
+    const bool res = llama_sampler_backend_support(smpl, buft);
+
+    sctx->init(res);
+
+    return res;
+}
+
+static void llama_sampler_phase_temp_backend_apply(
+        struct llama_sampler      * smpl,
+        struct ggml_context       * ctx,
+        struct ggml_cgraph        * gf,
+        struct llama_sampler_data * data) {
+    auto * sctx = (llama_sampler_phase_temp *) smpl->ctx;
+    llama_sampler_backend_temp_sampling(ctx, gf, data, sctx->phase());
+}
+
+static struct llama_sampler_i llama_sampler_phase_temp_i = {
+    /* .name              = */ llama_sampler_phase_temp_name,
+    /* .accept            = */ llama_sampler_phase_temp_accept,
+    /* .apply             = */ llama_sampler_phase_temp_apply,
+    /* .reset             = */ llama_sampler_phase_temp_reset,
+    /* .clone             = */ llama_sampler_phase_temp_clone,
+    /* .free              = */ llama_sampler_phase_temp_free,
+    /* .backend_init      = */ llama_sampler_phase_temp_backend_init,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ llama_sampler_phase_temp_backend_apply,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_phase_temp>,
+};
+
+// note: exposed from llama-sampler.cpp only; llama.h (owned elsewhere) should declare it
+LLAMA_API struct llama_sampler * llama_sampler_init_phase_temp(
+        float temp,
+        float think_temp,
+        float answer_temp,
+        const llama_token * think_open,  size_t n_think_open,
+        const llama_token * think_close, size_t n_think_close) {
+    return llama_sampler_init(
+        /* .iface = */ &llama_sampler_phase_temp_i,
+        /* .ctx   = */ new llama_sampler_phase_temp {
+            ("phase-temp"),
+            temp,
+            think_temp,
+            answer_temp,
+            think_open  != nullptr ? std::vector<llama_token>(think_open,  think_open  + n_think_open)  : std::vector<llama_token>(),
+            think_close != nullptr ? std::vector<llama_token>(think_close, think_close + n_think_close) : std::vector<llama_token>(),
+            {},
+            false,
+            false,
         }
     );
 }
@@ -2838,6 +3051,12 @@ struct llama_sampler_penalties : public llama_sampler_backend {
     // a frequency map to count token occurrences
     std::unordered_map<llama_token, int> token_count;
 
+    // tokens inside a tool-call span are exempt from penalties and are not counted
+    // (RustingStrata ops.rs:559, 611-619); -1: no tool tags
+    llama_token tool_open  = -1;
+    llama_token tool_close = -1;
+    bool        in_tool    = false;
+
     // backend graph inputs
     ggml_tensor * inp_token_ids = nullptr;
     ggml_tensor * inp_counts    = nullptr;
@@ -2853,6 +3072,9 @@ struct llama_sampler_penalties : public llama_sampler_backend {
         // note: inp_token_ids/inp_counts belong to the current sampling graph
         prev        = src.prev;
         token_count = src.token_count;
+        tool_open   = src.tool_open;
+        tool_close  = src.tool_close;
+        in_tool     = src.in_tool;
     }
 
     static bool is_disabled(
@@ -2895,6 +3117,19 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
         return;
     }
 
+    // the tool tags themselves and the tokens between them stay out of the history
+    if (ctx->tool_open >= 0 && token == ctx->tool_open) {
+        ctx->in_tool = true;
+        return;
+    }
+    if (ctx->tool_close >= 0 && token == ctx->tool_close) {
+        ctx->in_tool = false;
+        return;
+    }
+    if (ctx->in_tool) {
+        return;
+    }
+
     ctx->token_count[token]++;
 
     // if the ring buffer is full, remove the oldest token
@@ -2923,7 +3158,7 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
 static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_penalties *) smpl->ctx;
 
-    if (ctx->is_disabled()) {
+    if (ctx->is_disabled() || ctx->in_tool) {
         return;
     }
 
@@ -2956,6 +3191,7 @@ static void llama_sampler_penalties_reset(struct llama_sampler * smpl) {
     auto * ctx = (llama_sampler_penalties *) smpl->ctx;
     ctx->prev.clear();
     ctx->token_count.clear();
+    ctx->in_tool = false;
 }
 
 static struct llama_sampler * llama_sampler_penalties_clone(const struct llama_sampler * smpl) {
@@ -2973,6 +3209,9 @@ static struct llama_sampler * llama_sampler_penalties_clone(const struct llama_s
 
         result_ctx->prev        = ctx->prev;
         result_ctx->token_count = ctx->token_count;
+        result_ctx->tool_open   = ctx->tool_open;
+        result_ctx->tool_close  = ctx->tool_close;
+        result_ctx->in_tool     = ctx->in_tool;
     }
 
     return result;
@@ -3107,11 +3346,14 @@ static void llama_sampler_penalties_backend_set_input(struct llama_sampler * smp
     // fill active entries from the map
     int32_t n_active = 0;
 
-    for (const auto & it : sctx->token_count) {
-        GGML_ASSERT(n_active < sctx->n_max);
-        sctx->host_token_ids[n_active] = it.first;
-        sctx->host_counts   [n_active] = it.second;
-        ++n_active;
+    // inside a tool-call span penalties are off (RustingStrata ops.rs:559): no active entries
+    if (!sctx->in_tool) {
+        for (const auto & it : sctx->token_count) {
+            GGML_ASSERT(n_active < sctx->n_max);
+            sctx->host_token_ids[n_active] = it.first;
+            sctx->host_counts   [n_active] = it.second;
+            ++n_active;
+        }
     }
 
     // Sorting is required because backend_apply uses ggml_set_rows (a scatter-back operation)
@@ -3297,6 +3539,12 @@ struct llama_sampler_dry {
     std::vector<int> dry_repeat_count;
     std::unordered_map<llama_token, int> dry_max_token_repeat;
     ring_buffer<llama_token> last_tokens;
+
+    // tokens inside a tool-call span are exempt from DRY and are not recorded
+    // (RustingStrata ops.rs:559, 611-619); -1: no tool tags
+    llama_token tool_open  = -1;
+    llama_token tool_close = -1;
+    bool        in_tool    = false;
 };
 
 // Ported from Koboldcpp, original PR: https://github.com/LostRuins/koboldcpp/pull/982 (Original author: pi6am)
@@ -3360,6 +3608,19 @@ static void llama_sampler_dry_accept(struct llama_sampler * smpl, llama_token to
         return;
     }
 
+    // the tool tags themselves and the tokens between them stay out of the history
+    if (ctx->tool_open >= 0 && token == ctx->tool_open) {
+        ctx->in_tool = true;
+        return;
+    }
+    if (ctx->tool_close >= 0 && token == ctx->tool_close) {
+        ctx->in_tool = false;
+        return;
+    }
+    if (ctx->in_tool) {
+        return;
+    }
+
     ctx->last_tokens.push_back(token);
 }
 
@@ -3367,7 +3628,7 @@ static void llama_sampler_dry_accept(struct llama_sampler * smpl, llama_token to
 static void llama_sampler_dry_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_dry *) smpl->ctx;
 
-    if (ctx->dry_multiplier == 0.0f || ctx->dry_base < 1.0f || ctx->dry_penalty_last_n == 0) {
+    if (ctx->dry_multiplier == 0.0f || ctx->dry_base < 1.0f || ctx->dry_penalty_last_n == 0 || ctx->in_tool) {
         return;
     }
 
@@ -3576,6 +3837,7 @@ static void llama_sampler_dry_reset(struct llama_sampler * smpl) {
     ctx->last_tokens.clear();
     ctx->dry_repeat_count.clear();
     ctx->dry_max_token_repeat.clear();
+    ctx->in_tool = false;
 }
 
 static struct llama_sampler * llama_sampler_dry_clone(const struct llama_sampler * smpl) {
@@ -3593,6 +3855,9 @@ static struct llama_sampler * llama_sampler_dry_clone(const struct llama_sampler
         result_ctx->dry_repeat_count = ctx->dry_repeat_count;
         result_ctx->dry_max_token_repeat = ctx->dry_max_token_repeat;
         result_ctx->last_tokens = ctx->last_tokens;
+        result_ctx->tool_open   = ctx->tool_open;
+        result_ctx->tool_close  = ctx->tool_close;
+        result_ctx->in_tool     = ctx->in_tool;
     }
 
     return result;
@@ -3680,6 +3945,25 @@ struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, 
             /* .last_tokens            = */ dry_enabled ? ring_buffer<llama_token>(dry_penalty_last_n) : ring_buffer<llama_token>(0),
         }
     );
+}
+
+// Exempts the span between two tool-call tags from the penalty history of the
+// penalties and DRY samplers (RustingStrata ops.rs:559, 611-619).
+// note: exposed from llama-sampler.cpp only; llama.h (owned elsewhere) should declare it
+LLAMA_API void llama_sampler_set_tool_tags(struct llama_sampler * smpl, llama_token tool_open, llama_token tool_close) {
+    if (smpl == nullptr) {
+        return;
+    }
+
+    if (smpl->iface == &llama_sampler_penalties_i) {
+        auto * ctx = (llama_sampler_penalties *) smpl->ctx;
+        ctx->tool_open  = tool_open;
+        ctx->tool_close = tool_close;
+    } else if (smpl->iface == &llama_sampler_dry_i) {
+        auto * ctx = (llama_sampler_dry *) smpl->ctx;
+        ctx->tool_open  = tool_open;
+        ctx->tool_close = tool_close;
+    }
 }
 
 // wrapper for test-sampling.cpp

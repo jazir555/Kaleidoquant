@@ -89,8 +89,13 @@ BLOCKED-WITH-EVIDENCE.
 - Batch 1b (dispatched 12-23 21:47, user asked for a FULL RS feature audit): deep dives A5 GPU/offload,
   A6 MoE/weights/memory, A7 attention/KV/decoding, A8 product layer + model families. Every RS file
   must be covered by exactly one audit; consolidated feature matrix to be produced when reports land.
-- Batch 2+: implementation, file-disjoint per agent; builds serialized or per-agent mirrors;
-  then fresh-eyes verify per item; fix rounds; repeat until table empty of pending.
+- Batch 2 (dispatched 12-23 22:2x, wave 1 remainder after the A9 matrix): KV1 `kv-elastic-turbo`,
+  MOE1 `moe-profile-prefetch`, LOAD1 `loader-memory`, SAM1 `sampling-grammar`, CAR1 `carson-tooling`
+  as five parallel implementers with private build mirrors (`llama-q12b-<batch>`; build script now
+  takes `-Src` with per-mirror log names). SB1/B1 v6 CPU runtime still in flight on the shared mirror.
+  Each finished item gets a fresh-eyes verifier before DONE.
+- Batch 3+: per RS_FEATURE_MATRIX.md waves 2-5; file-disjoint per agent; then fresh-eyes verify per
+  item; fix rounds; repeat until table empty of pending.
 
 ## Status log
 - 12-23 21:1x — baseline verified; mirror+timed_run restored; sidecar identified as v6; EXACTNESS.md
@@ -152,3 +157,25 @@ BLOCKED-WITH-EVIDENCE.
 - 12-23 22:05 — A9 consolidation dispatched: merge the 9 reports into one deduplicated feature
   matrix (`RS_FEATURE_MATRIX.md`) with unique IDs, merged evidence, deps, effort and a file-disjoint
   implementation batching plan. B1 v6 CPU runtime impl still running.
+- 12-23 22:2x — A9 consolidation COMPLETE → `RS_FEATURE_MATRIX.md` (126 unique PORT rows from ~199
+  raw recommendations; 21 file-disjoint batches / 5 waves; critical path = v6 sidecar chain
+  SIDE-VIEW→PARSE→SEG→DECODE/VALID→GUARD→FUSED→CUDA, then the TTFT unblock). Wave 1 remainder
+  dispatched as 5 parallel implementers (KV1, MOE1, LOAD1, SAM1, CAR1); build script parameterized
+  with `-Src` + per-mirror logs.
+- 12-23 22:32 — CAR1 impl returned: Q12-PROFILE applied to `ggml-backend-meta.cpp` (0001 profile=1 +
+  0004 profile=2 semantics; unset = no-op), CPU build green; Q12-RPCDCT BLOCKED-with-evidence: the
+  0013 `next_is_rpc` hunk extends a Carson-only DCT-overlap scheduler (`dct_overlap`/`gv_head`/
+  `gv_tail`/`max_prod`) that never existed in this fork at baseline. Fresh-eyes verifier dispatched
+  (`verify-CAR1.md`). Profile runtime output not yet demonstrated (needs multi-device split).
+- 12-23 22:36 — CAR1 verified PASS by fresh-eyes verifier: profile diff = exact union of 0001+0004
+  (57 insertions, identical strings/args), gating/1/2/no-op semantics confirmed, RPC-DCT blocked
+  claim independently confirmed (feature absent from tree and history), mirror build exit 0.
+  Q12-PROFILE → DONE (runtime output demo pending a multi-device box); Q12-RPCDCT → BLOCKED-CONFIRMED
+  (needs the absent Carson DCT-overlap scheduler ported first).
+- 12-23 22:45 — five wave-1 batches (B1/KV1/MOE1/LOAD1/SAM1) failed mid-flight: the subagent model
+  was deprecated in flight. Re-dispatched all five as FRESH sessions (not resumes) with partial-work
+  reconciliation instructions.
+- 12-23 23:13 — SAM1 impl reported: continued prior partial work (4 files, ~555 lines reviewed),
+  SAM-RNG (SplitMix64, opt-in), SAM-PHASETEMP (phase-temp sampler + env wiring), SAM-TOOLPEN
+  (tool-span penalty exemption), SAM-GRAMBUDGET (all 7 constants + schema budgets); fixed 3 prior
+  defects; build exit 0; IMPL note written. Fresh-eyes verifier dispatched (`verify-SAM1.md`).

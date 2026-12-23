@@ -1645,6 +1645,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
+        // LOAD-DEFERPF: defer background page-cache preload until after GPU upload/warm-up
+        // (STRATA_PRELOAD_DEFER=0 restores the legacy synchronous preload at mapping time)
+        const char * defer_env = getenv("STRATA_PRELOAD_DEFER");
+        const bool defer_preload = prefetch && use_mmap && (!defer_env || strcmp(defer_env, "0") != 0);
         for (uint32_t idx = 0; idx < files.size(); idx++) {
             const auto & file = files[idx];
 
@@ -1659,10 +1663,23 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            // LOAD-NETFST: never preload or read ahead on a network filesystem; the server
+            // would get every read at once and the link would be taken from all programs
+            const bool netfs = llama_path_is_network_fs(file->path());
+
+            size_t prefetch_size = 0;
+            if (prefetch && use_mmap && !netfs && !defer_preload) {
+                prefetch_size = -1;
+            }
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
+            if (defer_preload && !netfs && !is_numa) {
+                llama_preload_register_range(mapping->addr(), mapping->size(), 0, mapping->size());
+            }
+            if (!netfs) {
+                llama_warn_compressed_fs(file->path(), llama_mapped_bytes());
+            }
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
@@ -1900,6 +1917,11 @@ bool llama_model_loader::load_all_data(
         tensors.push_back(cur);
     }
 
+    // LOAD-COLD: ranges copied out of a mapping (host/GPU copies issued synchronously);
+    // once copied, the host pages are dropped so a >RAM model does not crowd out the
+    // experts that decode still reads from the file
+    std::vector<mapping_ranges> copied_ranges(files.size());
+
     // without mmap, tensors in non-host buffers are staged through a temporary buffer sized like the tensor
     // load them biggest-first so the largest staging buffer is allocated while the fewest weights are resident
     if (!use_mmap) {
@@ -1975,6 +1997,7 @@ bool llama_model_loader::load_all_data(
             } else {
                 if (!is_virtual_tensor) {
                     ggml_backend_tensor_set(cur, data, 0, n_size);
+                    copied_ranges.at(weight->idx).emplace_back(weight->offs, weight->offs + n_size);
                 }
             }
             if (cur->data && engram_owner) {
@@ -2100,6 +2123,19 @@ bool llama_model_loader::load_all_data(
     }
     ggml_backend_free(upload_backend);
 
+    // LOAD-COLD: drop the host pages of ranges whose copies are now uploaded
+    if (use_mmap) {
+        for (size_t idx = 0; idx < copied_ranges.size(); ++idx) {
+            if (copied_ranges[idx].empty()) {
+                continue;
+            }
+            mapping_ranges merged = merge_ranges(std::move(copied_ranges[idx]));
+            for (const auto & range : merged) {
+                mappings.at(idx)->drop_cached(range.first, range.second);
+            }
+        }
+    }
+
     // check validation results
     bool validation_failed = false;
     for (auto & future : validation_result) {
@@ -2126,6 +2162,30 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
+
+        // LOAD-DEFERPF: the upload is done; start the deferred page-cache preload.
+        // STRATA_PRELOAD_DEFER=2 leaves it to the caller (llama-model.cpp) to start
+        // after warm-up via llama_preload_start() / cancel via llama_preload_cancel().
+        const char * defer_env = getenv("STRATA_PRELOAD_DEFER");
+        if (!defer_env || strcmp(defer_env, "2") != 0) {
+            llama_preload_start();
+        }
+
+        // MEM-WSCAP / MEM-GOVERNOR: apply the working-set cap and start the 4 s governor.
+        // TODO(MOE1): pass the resident tier/pin arena as the floor once the MoE arenas exist.
+        llama_apply_working_set_cap_from_env(0);
+        llama_spawn_ws_governor(0);
+
+        // MEM-BOUNDED / MEM-THREADCAP: report the pacing regime (enforcement of the
+        // token-thread cap lives in the callers that set n_threads)
+        const uint64_t mapped_now = llama_mapped_bytes();
+        if (llama_bounded_mode(mapped_now)) {
+            const size_t thread_cap = llama_bounded_thread_cap(mapped_now);
+            LLAMA_LOG_WARN("%s: bounded-memory mode: %" PRIu64 " MiB mapped (> 2x available RAM); "
+                    "concurrent token threads capped to %s\n", __func__, mapped_now >> 20,
+                    thread_cap == (size_t) -1 ? "none" : std::to_string(thread_cap).c_str());
+        }
+
         if (progress_callback) {
             // Even though the model is done loading, we still honor
             // cancellation since we need to free allocations.
