@@ -67,6 +67,9 @@ pub(crate) struct PackedTier {
     /// one cold matrix coalesces onto a single `pread` instead of every claiming
     /// thread staging its own copy (thundering herd on cold experts).
     inflight: std::sync::Mutex<std::collections::HashMap<(usize, u64), std::sync::Arc<Inflight>>>,
+    /// Tier loader pace bucket (wave 2 refined): (tokens, last refill) bounding
+    /// aggregate loader `pread` rate — see `pace_loader`.
+    pace: std::sync::Mutex<(f64, std::time::Instant)>,
     /// Tier file length in bytes (footprint accounting; `bits.len()` counts u16
     /// elements for PKT1 and is empty for PKT2 — never use it for footprints).
     file_len: u64,
@@ -636,12 +639,20 @@ impl PackedTier {
             eprintln!("packed tier: bounded mode — serving rows via pread (no mmap faults into the working set)");
         }
         let matrix_cache = pread_ok.then(|| {
-            let cap = (6u64 << 30).min(crate::memory::available_ram().map_or(6u64 << 30, |a| a / 3));
+            // Wave 2 refined: cap 2.5 GiB (avail/6) — the cache is dirty anon
+            // RAM (spill fuel under pressure, and empirically the main
+            // avail-RAM consumer during decode in-sandbox where WS-quota
+            // trimming is unavailable: err 203). 2.5 GiB holds ~1250 matrices
+            // ≈ 2-3 tokens of CPU-expert working set; CLOCK keeps the hottest.
+            // (2 GiB measured plateau avail ~5.3-6 GiB calm at loader pace 256;
+            // 3 GiB at pace 512 dipped to the watchdog floor unfrozen.)
+            let cap = (5u64 << 29).min(crate::memory::available_ram().map_or(5u64 << 29, |a| a / 6));
             std::sync::Mutex::new(MatrixCache::new(cap))
         });
         let tier: &'static PackedTier = Box::leak(Box::new(PackedTier {
             entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok, matrix_cache,
             inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pace: std::sync::Mutex::new((128.0 * 1024.0 * 1024.0, std::time::Instant::now())),
             file_len: len,
             warm: std::sync::Mutex::new((std::collections::VecDeque::new(), std::collections::HashSet::new())),
             warm_cv: std::sync::Condvar::new(),
@@ -731,6 +742,30 @@ impl PackedTier {
         Some(f(&self.bits[at..at + cols]))
     }
 
+    /// Tier loader pacing (wave 2 refined): shared token bucket bounding
+    /// aggregate loader `pread` rate (512 MiB/s, 128 MiB burst) — demand
+    /// clustering otherwise reads tier matrices from disk at >1 GB/s during
+    /// decode, saturating RAM/standby. Charged before the read; the loader
+    /// thread sleeps its debt (its chunk's compute waits — the intended
+    /// calm-over-speed tradeoff in bounded mode). Singleflight makes the
+    /// loader unique per matrix, so charges never duplicate.
+    fn pace_loader(&self, bytes: usize) {
+        const RATE: f64 = 512.0 * 1024.0 * 1024.0;
+        const BURST: f64 = 128.0 * 1024.0 * 1024.0;
+        let debt = {
+            let mut p = lock(&self.pace);
+            let now = std::time::Instant::now();
+            let elapsed = now.duration_since(p.1).as_secs_f64();
+            p.1 = now;
+            p.0 = (p.0 + elapsed * RATE).min(BURST);
+            p.0 -= bytes as f64;
+            if p.0 < 0.0 { -p.0 / RATE } else { 0.0 }
+        };
+        if debt > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(debt));
+        }
+    }
+
     /// Bounded-mode row source: whole-matrix `pread` into the shared matrix cache.
     /// `off` is an element offset into the whole-file `bits` view, so the matrix
     /// starts at file byte `off * 2`. Matrices over 32 MiB miss to the slice path.
@@ -761,10 +796,13 @@ impl PackedTier {
     /// one cold matrix stages it exactly once; the staging buffer is
     /// uninitialized until the read fills it (no 2 MiB zero-fill per miss).
     /// Wave 2: singleflight WAITERS no longer block for the loader's whole
-    /// pread — they return None at once and serve their own rows from the mmap
-    /// slice (byte-identical; kernel coalesces their page faults with the
-    /// loader's cache fills, and only clean reclaimable file pages enter the
-    /// WS, for contended matrices only). `Failed` is sticky (entry retained)
+    /// pread — they wait a bounded 500 µs (a page-cache-resident loader
+    /// finishes well inside that and waiters take the cache hit), then return
+    /// None and serve their own rows from the mmap slice (byte-identical;
+    /// kernel coalesces their page faults with the loader's cache fills).
+    /// Immediate fallback (the first wave-2 cut) faulted ~9.4M rows/run into
+    /// the WS and saturated RAM — the bounded wait keeps fallbacks to
+    /// genuinely cold matrices only. `Failed` is sticky (entry retained)
     /// so a doomed matrix costs one failed attempt, not one per row. Warmers
     /// pass `from_warm` to skip the TL get (a TL hit would not reinsert into
     /// the shared cache, silently discarding the warming work).
@@ -800,21 +838,34 @@ impl PackedTier {
             }
         };
         if !is_loader {
-            // One-shot check (wave 2): Ready now -> use it; Loading/Failed ->
-            // None immediately, caller mmap-fallbacks its own rows.
-            let st = lock(&inflight.state);
-            return match &*st {
-                InflightState::Ready(arc) => {
-                    let arc = arc.clone();
-                    drop(st);
-                    tl_stage_set(tier_id, key, arc.clone());
-                    Some(arc)
+            // Bounded wait (wave 2 refined): Ready within 500 µs -> cache hit;
+            // still Loading after the deadline (genuinely cold matrix) ->
+            // None, caller mmap-fallbacks its own rows, coalesced by the
+            // kernel with the loader's fills. Failed sticky -> None at once.
+            let mut st = lock(&inflight.state);
+            loop {
+                match &*st {
+                    InflightState::Ready(arc) => {
+                        let arc = arc.clone();
+                        drop(st);
+                        tl_stage_set(tier_id, key, arc.clone());
+                        return Some(arc);
+                    }
+                    InflightState::Failed => {
+                        TIER_WAITER_SKIPS.fetch_add(1, Relaxed);
+                        return None;
+                    }
+                    InflightState::Loading => {}
                 }
-                _ => {
+                let (guard, timeout) = inflight.cv
+                    .wait_timeout(st, std::time::Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if timeout.timed_out() && matches!(&*st, InflightState::Loading) {
                     TIER_WAITER_SKIPS.fetch_add(1, Relaxed);
-                    None
+                    return None;
                 }
-            };
+            }
         }
         let mut guard = LoaderGuard { inflight: inflight.clone(), armed: true };
         // Re-check after registration: a thread preempted between the cache
@@ -830,6 +881,7 @@ impl PackedTier {
             return Some(arc);
         }
         TIER_LOADS.fetch_add(1, Relaxed);
+        self.pace_loader(bytes);
         let t0 = std::time::Instant::now();
         let staged: Option<Vec<u16>> = (|| {
             let mut buf: Box<[std::mem::MaybeUninit<u16>]> = Box::new_uninit_slice(len_elems as usize);

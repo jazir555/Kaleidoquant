@@ -2180,6 +2180,9 @@ impl Engine {
                 if rusting_strata::memory::spawn_ws_governor(extra) {
                     say!("bounded mode: working-set governor active (sole quota owner; STRATA_WS_CAP_MB folds into its target)");
                 }
+                // Wave 2: hard RAM-pressure watchdog — automated kill before
+                // pagefile spill if available RAM crosses the floor anyway.
+                rusting_strata::memory::spawn_ram_watchdog();
             }
         }
         // Working-set cap (env only, non-bounded runs): applied once the tier/pin

@@ -433,20 +433,25 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   bounded mode engages automatically every run — no operator flags: token
   threads capped (8 deep-bound / 12 bound, by footprint ratio — measured
   optimum on the dev box), tier rows served by `pread` of whole matrices into a
-  shared byte-capped CLOCK cache (avail/3, ≤6 GiB, charged to the anon budget)
+  shared byte-capped CLOCK cache (avail/6, ≤2.5 GiB, charged to the anon budget)
   with singleflight staging (one `pread` per cold matrix; contended waiters
   serve their own rows from the mmap slice instead of blocking) and async
   warming threads staging upcoming misses behind GPU compute, instead of
-  exclusive mmap faults; placements (fill, adapt, settle) rate-paced by one
-  persistent token bucket at 1 GiB/s of actual copied bytes (256 MiB burst,
-  prefetch batch skipped at load), adapt staged-byte budget 192 MiB/adapt with
+  exclusive mmap faults; placements (fill, adapt, settle, prefill/step staging) rate-paced by one
+  persistent token bucket at 384 MiB/s of actual copied bytes (128 MiB burst,
+  prefetch batch skipped at load), tier loader `pread`s by a second bucket at
+  512 MiB/s, adapt staged-byte budget 192 MiB/adapt with
   round-robin pool service, settle total-exempt but rate-paced, direct
   side-stream staging (Pass 63 pinned-ring forcing removed — pacing bounds
   the fault rate, the ring did not), speculative prefill hints and early staging
   disabled, pin arena disabled, default prefill chunk floored at 1024, and a
   working-set governor as sole quota owner (true-WS measurement, live floored
-  target = resident anon arenas + matrix cache + baked/cache budgets + 6 GiB;
-  `STRATA_WS_CAP_MB` folds into its target). Anonymous arena admission is capped
+  target = resident anon arenas + matrix cache + baked/cache budgets + 3 GiB,
+  1 s tick, trim at +12.5%; `STRATA_WS_CAP_MB` folds into its target), and a
+  RAM watchdog that exits the process (code 3) if available RAM falls below
+  3072 MiB (`STRATA_RAM_FLOOR_MB` overrides) — a hard automated kill before
+  pagefile spill, proven in anger 2026-12-24 (fired at 3,042 MiB available,
+  page writes still 0). Anonymous arena admission is capped
   at avail/3 + 8 GiB headroom (tier) / pin budget, leaving the majority of RAM
   open for the OS. Verified by perf counters on the production pair: zero page
   writes across load+decode, modified list flat, load input-rate paced ~6x below

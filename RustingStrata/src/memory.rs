@@ -213,18 +213,51 @@ pub fn set_ws_governor_evict(bytes: u64) {
     GOV_EVICT.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// RAM-pressure watchdog (wave 2): a hard automated kill BEFORE pagefile
+/// spill. The governor trims the working set, but total committed anon
+/// (matrix cache, arenas, staging buffers) plus OS/app pressure can still
+/// exhaust available RAM — at that point the memory manager writes dirty
+/// anon pages to the pagefile (the saturation/spill loop bounded mode exists
+/// to prevent). This thread samples available RAM every 500 ms in bounded
+/// mode and exits the process (code 3) the moment it crosses the floor
+/// (default 3072 MiB, `STRATA_RAM_FLOOR_MB` overrides, clamped 512-16384),
+/// while seconds of headroom remain at observed consumption rates.
+/// Unconditional on success paths: it never fires above the floor.
+pub fn spawn_ram_watchdog() {
+    static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SPAWNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let floor_mb: u64 = std::env::var("STRATA_RAM_FLOOR_MB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(3072)
+        .clamp(512, 16384);
+    let _ = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Some(a) = available_ram()
+            && a < floor_mb << 20
+        {
+            eprintln!("*** RAM WATCHDOG: available RAM {} MiB below floor {} MiB — aborting before pagefile spill (raise STRATA_RAM_FLOOR_MB to tolerate more pressure)", a >> 20, floor_mb);
+            std::process::exit(3);
+        }
+    });
+}
+
 /// Spawn the working-set governor (Windows; no-op elsewhere, returns false).
 /// The governor is the SINGLE owner of the WS quota in bounded mode (Pass 63
 /// round-2 audits): `STRATA_WS_CAP_MB` folds into its target instead of a
 /// competing one-shot writer, spawn is once-per-process, and the first tick runs
 /// immediately (re-asserting after any load-time trim reset the quota). Every
-/// 4 s it measures the true working set (`K32GetProcessMemoryInfo` — NOT
+/// 1 s it measures the true working set (`K32GetProcessMemoryInfo` — NOT
 /// `GetProcessWorkingSetSize`, which returns min/max *quotas*) and, when WS
-/// exceeds the live target by 25%, sets the quota toward it with a sanitized
+/// exceeds the live target by 12.5%, sets the quota toward it with a sanitized
 /// minimum (`SIZE_MAX` sentinel -> 0, clamped <= target; failures logged once).
 /// Target = live anonymous arena RAM (floored there so trimming never spills
 /// arena pages) + `extra_bytes` (baked tensors + expert-cache/parked budgets +
-/// misc pools, supplied by the caller) + 6 GiB file-page room; an env cap can
+/// misc pools, supplied by the caller) + 3 GiB file-page room (wave 2: was
+/// 6 GiB — with the +25% trigger the WS ceiling reached ~21 GiB on the dev
+/// box and available RAM cratered before the first trim); an env cap can
 /// only tighten it, never below arena + extra + 2 GiB (Pass 65 — the old floor
 /// omitted `extra`, so an env cap could spill baked/cache anon pages). Applied
 /// trims are counted and logged at most once a minute (Pass 65; previously
@@ -280,7 +313,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // Live extras (wave 2): runner publishes per load.
                         let extra_bytes = GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed)
                             + GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed);
-                        let mut target = arena + extra_bytes + (6u64 << 30);
+                        let mut target = arena + extra_bytes + (3u64 << 30);
                         // Env cap folds in as a tightening-only ceiling (floored at
                         // arena + extra + 2 GiB so it can never spill counted anon).
                         if let Ok(v) = std::env::var("STRATA_WS_CAP_MB")
@@ -290,7 +323,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             target = target.min((mb << 20).max(arena + extra_bytes + (2u64 << 30)));
                         }
                         let target = target as usize;
-                        if c.ws > target + target / 4 {
+                        if c.ws > target + target / 8 {
                             let (mut cur_min, mut _cur_max) = (0usize, 0usize);
                             if GetProcessWorkingSetSize(proc, &mut cur_min, &mut _cur_max) == 0 {
                                 cur_min = 0;
@@ -311,7 +344,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_secs(4));
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         });
         spawn.is_ok()

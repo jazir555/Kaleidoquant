@@ -517,9 +517,9 @@ pub(crate) struct DmaStage {
     pace_last: std::time::Instant,
 }
 
-/// Pace-bucket burst allowance (wave 2): 256 MiB of placements may run ahead
+/// Pace-bucket burst allowance (wave 2): 128 MiB of placements may run ahead
 /// of the sustained rate before `pace_wait` sleeps.
-const PACE_BURST: f64 = 256.0 * 1024.0 * 1024.0;
+const PACE_BURST: f64 = 128.0 * 1024.0 * 1024.0;
 
 impl DmaStage {
     pub(crate) fn new() -> Self {
@@ -1173,22 +1173,14 @@ impl ExpertCache {
         // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
         let hot = order.len() * 2 / 3;
         self.dma.mark(gpu)?;
-        // Bounded-mode pacing (Pass 63; token bucket wave 2): persistent bucket
-        // on `dma` at 1 GiB/s of ACTUAL placed bytes (snapshot of `dma.copied`
-        // around each place), 256 MiB burst, sleep-before-place — replaces the
-        // per-call cumulative deadline that charged slot capacity (incl. RAM
-        // hits), allowed no burst, reset per fill, and slept after the last
-        // slot. The bucket is shared with swap/settle pacing below.
-        let pace_rate = if bounded { 1024.0 * 1024.0 * 1024.0 } else { f64::INFINITY };
+        // Bounded-mode pacing (wave 2 refined): `place()` charges the shared
+        // persistent token bucket (384 MiB/s actual bytes, 128 MiB burst) for
+        // every placement — fill included — at the choke point.
         for (k, i) in order.into_iter().enumerate() {
             let p = self.layers[i / n].as_ref().unwrap().pool;
             let slot = self.pools[p].owner.len();
             self.pools[p].owner.push((i / n, i % n));
-            self.dma.pace_wait(pace_rate);
-            let copied0 = self.dma.copied;
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
-            let placed = self.dma.copied - copied0;
-            self.dma.pace_charge(placed);
         }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
         if load && std::env::var("STRATA_KLSB_PRELOAD").as_deref() != Ok("0")
@@ -1401,7 +1393,26 @@ impl ExpertCache {
         self.full = (self.specs.iter().map(|&(b, k)| b * k).sum(), self.specs.iter().map(|&(_, k)| k).sum());
     }
 
+    /// Bounded pace rate for placements (wave 2 refined): 384 MiB/s of
+    /// actually-copied bytes (256 measured calm but crushed prompt/settle to
+    /// 0.5 tok/s; 512 let the unfrozen settle burst dip available RAM to the
+    /// watchdog floor with validation overhead uncharged). Latched-mode
+    /// lookup keeps this cheap per call.
+    fn pace_rate_bounded(&self) -> f64 {
+        if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
+            384.0 * 1024.0 * 1024.0
+        } else {
+            f64::INFINITY
+        }
+    }
+
     /// Copy expert `e` of layer `il` into `slot` of its pool and point the table at it.
+    /// Wave 2 refined: EVERY placement (fill, settle, adapt, prefill/step
+    /// staging) is charged to the shared pace bucket here — the choke point.
+    /// The RAM evict-hit path copies host RAM (no disk fault) and stays
+    /// uncharged. Validation-pass fault reads inside `place_in` are not
+    /// byte-charged (they re-read cache-warm pages in steady state); the
+    /// copied-bytes charge bounds the dominant stream.
     fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool, pages: Pages) -> anyhow::Result<()> {
         debug_assert!(!self.mapped, "a mapped cache reads every expert in place");
         if let Some(ev) = self.evict.as_mut() {
@@ -1417,7 +1428,11 @@ impl ExpertCache {
             }
         }
         let n = self.n_expert;
+        self.dma.pace_wait(self.pace_rate_bounded());
+        let copied0 = self.dma.copied;
         place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, slot, pages, &mut self.dma)?;
+        let placed = self.dma.copied - copied0;
+        self.dma.pace_charge(placed);
         if sync { self.sync_table(gpu, il)?; }
         Ok(())
     }
@@ -1619,13 +1634,6 @@ impl ExpertCache {
         let npools = self.pools.len();
         let start = if npools > 0 { self.pool_cursor % npools } else { 0 };
         let mut exhausted = false;
-        // Wave 2: rate-pace swap placements (1 GiB/s bounded, bucket shared
-        // with fill and persists across calls).
-        let pace_rate = if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
-            1024.0 * 1024.0 * 1024.0
-        } else {
-            f64::INFINITY
-        };
         for pi in 0..npools {
             let p = (start + pi) % npools;
             let heat = |i: usize, me: &Self| me.counts[i] + 0.01 * me.long[i];
@@ -1647,15 +1655,9 @@ impl ExpertCache {
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
-                // Wave 2: rate-pace every swap placement (settle/adapt share
-                // this loop; settle stays total-exempt but bucket-paced at
-                // 1 GiB/s in bounded mode, so its ~5.8 GB placement streams
-                // instead of faulting at memcpy speed).
-                self.dma.pace_wait(pace_rate);
-                let copied0 = self.dma.copied;
+                // place() charges the shared pace bucket (wave 2 choke point):
+                // settle/adapt placements stream at the bounded rate.
                 self.place(m, gpu, h / n, h % n, slot, false, Pages::Cold)?;
-                let placed = self.dma.copied - copied0;
-                self.dma.pace_charge(placed);
                 touched.extend([oil, h / n]);
                 swapped[h / n].push((h % n) as i32);
                 self.swaps += 1;
