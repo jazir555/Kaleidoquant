@@ -806,6 +806,10 @@ pub struct ExpertCache {
     profile: Option<PathBuf>,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
+    /// Total routed picks recorded since load (wave 3): profile saves require
+    /// >= 262144 picks (~819 tokens) so tiny samples cannot ratchet-churn the
+    /// corpus profile's borderline placements.
+    recorded_picks: u64,
     pub swaps: usize,
     /// Round-robin pool cursor (Pass 65): budgeted `swap` passes start here so a
     /// tight byte budget rotates across pools instead of starving all but pool 0.
@@ -829,12 +833,18 @@ fn swap_wins(hot: f32, cold: f32, ratio: f32, bias: f32) -> bool {
     hot.is_finite() && cold.is_finite() && hot >= ratio * cold + bias
 }
 
-fn swap_thresholds() -> (f32, f32) {
-    fn get(name: &str, default: f32) -> f32 {
+fn swap_thresholds(ease: bool) -> (f32, f32) {
+    fn get(name: &str, default: f32, min: f32) -> f32 {
         std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v >= 1.0).unwrap_or(default)
+            .filter(|v| v.is_finite() && *v >= min).unwrap_or(default)
     }
-    (get("STRATA_ADAPT_RATIO", SWAP_RATIO_DEFAULT), get("STRATA_ADAPT_BIAS", SWAP_BIAS_DEFAULT))
+    // Short-generation easing (wave 3): while pos < 64 a newly-hot expert cannot
+    // reach the standard 1.2x+1.0 threshold before the run ends; defaults drop
+    // to 1.05/+0.0 (explicit env overrides still win). The bias filter now
+    // admits 0.0 (wave 3 fix: >= 1.0 silently ignored STRATA_ADAPT_BIAS<1).
+    let rd = if ease { 1.05 } else { SWAP_RATIO_DEFAULT };
+    let bd = if ease { 0.0 } else { SWAP_BIAS_DEFAULT };
+    (get("STRATA_ADAPT_RATIO", rd, 1.0), get("STRATA_ADAPT_BIAS", bd, 0.0))
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -1119,7 +1129,7 @@ impl ExpertCache {
         let prefetch_ids = if gpu.moe_prefetch_supported() && std::env::var("STRATA_ADAPT_PREFETCH").as_deref() != Ok("0") {
             Some(gpu.zeros::<i32>(n.max(1))?)
         } else { None };
-        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, pool_cursor: 0, mapped,
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, recorded_picks: 0, swaps: 0, pool_cursor: 0, mapped,
             arena: arena.is_some() && !mapped, prefetch_ids, dma: DmaStage::new() };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
@@ -1508,6 +1518,7 @@ impl ExpertCache {
 
     pub fn record(&mut self, il: usize, ids: &[i32]) {
         self.recorded = true;
+        self.recorded_picks += ids.len() as u64;
         for &e in ids {
             self.counts[il * self.n_expert + e as usize] += 1.0;
             self.long[il * self.n_expert + e as usize] += 1.0;
@@ -1516,7 +1527,15 @@ impl ExpertCache {
 
     /// Routing of a prefill chunk, for `settle`.
     pub fn record_prompt(&mut self, il: usize, ids: &[i32]) {
+        self.recorded_picks += ids.len() as u64;
         for &e in ids { self.prompt[il * self.n_expert + e as usize] += 1.0; }
+    }
+
+    /// Whether any prompt routing is waiting for a settle (wave 3 gate:
+    /// post-prefill settle runs iff pending — chunked prefills already settled
+    /// and cleared the accumulator, step prefills have not).
+    pub fn prompt_pending(&self) -> bool {
+        self.prompt.iter().any(|&x| x > 0.0)
     }
 
     /// After a prefill: the prompt's routing joins `counts`, scaled back to steady-state size, and the placement
@@ -1546,23 +1565,32 @@ impl ExpertCache {
             // prompt-adapted ~83%). The protect cap above already bounds serve;
             // non-protect settle places up to resident-count swaps per pool, as
             // pre-Pass-63: one-shot placement, not a recurring fault rate.
-            self.swap(m, gpu, max_swaps, u64::MAX)?;
+            self.swap(m, gpu, max_swaps, u64::MAX, false)?;
             if let Some(k) = kept { self.counts = k; }
         }
         self.prompt.fill(0.0);
         Ok(())
     }
 
-    /// `settle`'s blend: per layer, add the prompt's routing (capped at 25% of steady state when `protect`) to
-    /// `counts` and scale the layer back to steady-state size.
+    /// `settle`'s blend: per layer, fold the prompt's routing into `counts` and scale the layer back
+    /// to steady-state size. Protect mode caps the prompt at 25% of steady state. Non-protect mode
+    /// (wave 3) NORMALIZES the prompt distribution to steady state with a 10% load-profile prior,
+    /// instead of adding raw counts (a 28-token prompt otherwise blends 15:85 against the profile
+    /// and cannot move placement; long prompts were already prompt-dominated, so this generalizes
+    /// the mechanism the cited 83% relied on).
     fn blend_prompt(&mut self, protect: bool) {
         let n = self.n_expert;
         let prompt_cap = if protect { 0.25 * self.steady } else { f32::INFINITY };
         for il in 0..self.layers.len() {
             let r = il * n..(il + 1) * n;
             let psum: f32 = self.prompt[r.clone()].iter().sum();
-            let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
-            for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; }
+            if protect {
+                let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
+                for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; }
+            } else if psum > 0.0 {
+                let scale = self.steady / psum;
+                for i in r.clone() { self.counts[i] = self.counts[i] * 0.1 + self.prompt[i] * scale; }
+            }
             let sum = self.counts[r.clone()].iter().sum::<f32>();
             if sum > self.steady { for i in r { self.counts[i] *= self.steady / sum; } }
         }
@@ -1599,7 +1627,7 @@ impl ExpertCache {
     }
 
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
-    pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+    pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize, pos: u64) -> anyhow::Result<()> {
         if self.mapped { return Ok(()); }
         if std::env::var_os("STRATA_FREEZE_ADAPT").is_some() { return Ok(()); }
         if self.profile.is_none() { return Ok(()); }
@@ -1617,12 +1645,12 @@ impl ExpertCache {
         } else {
             u64::MAX
         };
-        self.swap(m, gpu, max_swaps, byte_budget)
+        self.swap(m, gpu, max_swaps, byte_budget, pos < 64)
     }
 
-    fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize, byte_budget: u64) -> anyhow::Result<()> {
+    fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize, byte_budget: u64, ease: bool) -> anyhow::Result<()> {
         let n = self.n_expert;
-        let (ratio, bias) = swap_thresholds();
+        let (ratio, bias) = swap_thresholds(ease);
         let mut spent: u64 = 0;
         let mut swapped: Vec<Vec<i32>> = vec![Vec::new(); self.layers.len()];
         // Staged fills below wait these main-queue events on the side stream: they cannot overwrite pool
@@ -1680,7 +1708,7 @@ impl ExpertCache {
                     ids.clear();
                 }
             }
-            if exhausted { self.pool_cursor = p; break; }
+            if exhausted { self.pool_cursor = p + 1; break; }
         }
         if !exhausted && npools > 0 { self.pool_cursor = (start + 1) % npools; }
         Ok(())
@@ -1691,6 +1719,10 @@ impl ExpertCache {
         // A run that recorded nothing (a fully resident cache skips `record`) leaves the saved profile alone: writing
         // it back would at best repeat what was loaded and, on a first run without one, replace it with zeros (R2b).
         if !self.recorded { return Ok(()); }
+        // Wave 3 (B3 ratchet guard): tiny samples don't rewrite the corpus
+        // profile — borderline placements cannot churn on a single short run
+        // (262144 picks ≈ 819 tokens at k=8 x 40 layers).
+        if self.recorded_picks < 262144 { return Ok(()); }
         // STRATA_FREEZE_ADAPT also freezes the profile write: a run that saves its routing counts changes the next
         // run's 880 VRAM slots, which moves layers between the GPU and CPU expert kernels and flips output bits.
         if std::env::var("STRATA_FREEZE_ADAPT").as_deref() == Ok("1") { return Ok(()); }
@@ -2117,7 +2149,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, pool_cursor: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled() };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, recorded_picks: 0, swaps: 0, pool_cursor: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled() };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -2151,7 +2183,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, pool_cursor: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, recorded_picks: 0, swaps: 0, pool_cursor: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

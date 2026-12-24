@@ -464,10 +464,12 @@ impl GpuModel<'_> {
             return Ok(logits);
         }
         let r = self.prefill_with(tokens, &mut |_| Ok(()));
-        // Bounded mode: prefill_with already settled once at its end; the
-        // post-pf_end settle would immediately redo the same placement work.
-        let bounded_pf_end = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
-        let done = self.pf_end().and_then(|rest| if rest && !bounded_pf_end { self.adapt_experts() } else { Ok(()) });
+        // Wave 3: settle after pf_end whenever prompt routing is pending
+        // (step-path prefills record to prompt[] and never settle inside
+        // prefill_with — the old bounded dedupe left them unplaced forever;
+        // chunked prefills settled already and cleared prompt[], and
+        // adapt_experts gates on pending, so this is a no-op there).
+        let done = self.pf_end().and_then(|_| self.adapt_experts());
         let r = r?;
         if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
         if fresh {
@@ -729,7 +731,7 @@ impl GpuModel<'_> {
         while let Some(q) = p {
             let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() && cache.prompt_pending() { cache.settle(q.m, &*q.gpu, keep)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -776,8 +778,8 @@ impl GpuModel<'_> {
             }
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
-        let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
-        if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
+        let _resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
+        if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
@@ -937,7 +939,18 @@ impl GpuModel<'_> {
         Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
     }
 
+    /// Step prefill wrapper (wave 3): routing during the prompt records into
+    /// `prompt[]` (settle's accumulator) instead of decode `counts`, and adapt
+    /// swaps pause — the post-prefill settle then places the prompt's hot set
+    /// before decode starts. Restores the flag on every exit path.
     fn step_all(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let prev = self.prompt_recording.replace(true);
+        let r = self.step_all_inner(tokens);
+        self.prompt_recording.set(prev);
+        r
+    }
+
+    fn step_all_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
         // Hyper-connection / mHC models: TMAX tokens per forward (prompts too short for the chunked GEMM prefill).
         if self.m.cfg.hc_n > 0 || self.m.cfg.mhc_streams > 0 {

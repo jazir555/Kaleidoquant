@@ -985,6 +985,9 @@ pub struct GpuModel<'a> {
     draft_scratch: Option<DraftScratch>,
     /// Test hook: force the exact per-path fallback even when the native tree forward is supported.
     tree_force_fallback: std::cell::Cell<bool>,
+    /// Step-prefill in progress (wave 3): routing records into the prompt
+    /// accumulator for settle instead of decode counts, and adapt swaps pause.
+    prompt_recording: std::cell::Cell<bool>,
     /// Test hook: run the SoloSpec draft forward uncaptured (parity check against CUDA graph replay).
     draft_force_uncaptured: std::cell::Cell<bool>,
     x: Buf,
@@ -1998,7 +2001,17 @@ impl<'a> GpuModel<'a> {
                 Err(e) => crate::say!("--chunk dynamic: no single {} MB block for the expert arena ({e:#}); the prefill buffer gets its own VRAM", arena_bytes >> 20),
             }
         }
-        let pf = if chunk > 0 && !lora_host {
+        // Wave 3 (B1): exact-sequential models never touch the chunked prefill
+        // slab on the default path, so don't allocate it before the expert
+        // budget is measured (~498 MiB ≈ 105 slots at chunk 1024). `pf_set`
+        // allocates lazily (shrinking the cache) if chunked prefill is ever
+        // forced (STRATA_FORCE_CHUNKED_PREFILL clears this prediction).
+        let exact_seq_slab_skip = pf_arena.is_none() && auto.is_none()
+            && std::env::var_os("STRATA_FORCE_CHUNKED_PREFILL").is_none_or(|v| v == "0")
+            && (m.w.g.klsb().is_some() || crate::model::canonical_bf16_asked())
+            && !(m.w.g.klsb().is_some() && c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0
+                && layers.iter().all(|l| matches!(l.mixer, Mixer::Attn { .. }) && l.mhc.is_none()));
+        let pf = if chunk > 0 && !lora_host && !exact_seq_slab_skip {
             match &pf_arena {
                 Some(a) => {
                     let base = (a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15;
@@ -2270,7 +2283,7 @@ impl<'a> GpuModel<'a> {
         {
             crate::weights::trim_working_set();
         }
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0,
@@ -2462,8 +2475,8 @@ impl<'a> GpuModel<'a> {
         }
         let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), between)?;
         self.rope_offset = p.next_position - self.pos as i32;
-        let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
-        if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
+        let _resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
+        if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); }
         Ok((logits, reused))
     }
 
@@ -7704,17 +7717,24 @@ impl<'a> GpuModel<'a> {
                 self.hits += hits;
                 self.misses += misses;
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
-                cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+                // Wave 3: step-prefill routing feeds settle's prompt accumulator
+                // (placed by the post-prefill settle in prefill()); decode routing
+                // feeds the adapt counts as before.
+                if self.prompt_recording.get() {
+                    cache.record_prompt(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+                } else {
+                    cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+                }
             }
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
             let (before, count) = (count - nt, count);
             let every_before = adapt_interval(self.adapt_every, before);
             let every_after = adapt_interval(self.adapt_every, count);
-            if !fast && every_after > 0
+            if !fast && every_after > 0 && !self.prompt_recording.get()
                 && (before / every_before < count / every_after || every_before != every_after)
             {
-                cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?;
+                cache.adapt(self.m, &*self.gpu, self.adapt_swaps, count as u64)?;
             }
         }
         Ok(())
