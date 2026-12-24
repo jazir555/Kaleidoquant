@@ -1174,7 +1174,7 @@ impl ExpertCache {
         let hot = order.len() * 2 / 3;
         self.dma.mark(gpu)?;
         // Bounded-mode pacing (wave 2 refined): `place()` charges the shared
-        // persistent token bucket (384 MiB/s actual bytes, 128 MiB burst) for
+        // persistent token bucket (768 MiB/s actual bytes, 128 MiB burst) for
         // every placement — fill included — at the choke point.
         for (k, i) in order.into_iter().enumerate() {
             let p = self.layers[i / n].as_ref().unwrap().pool;
@@ -1393,14 +1393,14 @@ impl ExpertCache {
         self.full = (self.specs.iter().map(|&(b, k)| b * k).sum(), self.specs.iter().map(|&(_, k)| k).sum());
     }
 
-    /// Bounded pace rate for placements (wave 2 refined): 384 MiB/s of
+    /// Bounded pace rate for placements (wave 2 refined): 768 MiB/s of
     /// actually-copied bytes (256 measured calm but crushed prompt/settle to
-    /// 0.5 tok/s; 512 let the unfrozen settle burst dip available RAM to the
-    /// watchdog floor with validation overhead uncharged). Latched-mode
-    /// lookup keeps this cheap per call.
+    /// 0.5 tok/s; 384 completed unfrozen with avail >= 4,390 MB at polls;
+    /// 768 restores prompt/settle speed with the governor trim now working
+    /// and the watchdog as backstop). Latched-mode lookup keeps this cheap.
     fn pace_rate_bounded(&self) -> f64 {
         if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
-            384.0 * 1024.0 * 1024.0
+            768.0 * 1024.0 * 1024.0
         } else {
             f64::INFINITY
         }
@@ -1705,13 +1705,20 @@ impl ExpertCache {
     }
 }
 
-/// The counts to save: `existing` (the file's, other caches' layers included) with every layer this cache holds
-/// replaced by its `long` counts. Pure, so the "do not clobber the profile" rule is tested without a device.
+/// The counts to save: `existing` (the file's, other caches' layers included) with every layer this
+/// cache holds merged elementwise-max against its `long` counts (wave 2: a short run can only ADD
+/// hot experts — saved counts never decrease, so small samples cannot evict corpus knowledge or
+/// churn borderline placements/hash the way wholesale replacement did). Pure, so the
+/// "do not clobber the profile" rule is tested without a device.
 fn profile_update(existing: &[f32], n_expert: usize, long: &[f32], moe: &[bool]) -> Vec<f32> {
     let mut all = existing.to_vec();
     all.resize(all.len().max(long.len()), 0.0);
     for (il, &held) in moe.iter().enumerate() {
-        if held { all[il * n_expert..(il + 1) * n_expert].copy_from_slice(&long[il * n_expert..(il + 1) * n_expert]); }
+        if held {
+            for i in il * n_expert..(il + 1) * n_expert {
+                if long[i] > all[i] { all[i] = long[i]; }
+            }
+        }
     }
     all
 }
@@ -2192,18 +2199,19 @@ mod tests {
         c.record(0, &[1, 3]);
         c.save_profile().unwrap();
         let after: Vec<f32> = std::fs::read(&f).unwrap().chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
-        assert_eq!(&after[..4], &[0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(&after[..4], &[1.0, 1.0, 1.0, 1.0], "elementwise max: saved counts never decrease");
         assert_eq!(&after[4..], &[1.0; 4], "the other layer still holds its saved counts");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// R2b: the merge keeps the counts of layers owned by another cache (a model split over devices).
+    /// R2b: the merge keeps the counts of layers owned by another cache (a model split over devices),
+    /// and held layers merge elementwise-max (wave 2: saved counts never decrease).
     #[test]
     fn profile_update_keeps_other_caches_layers() {
         let existing = [9.0f32; 8];
         let long = [1.0f32; 8];
         let all = profile_update(&existing, 4, &long, &[true, false]);
-        assert_eq!(&all[..4], &[1.0; 4]);
+        assert_eq!(&all[..4], &[9.0; 4], "held layer: elementwise max keeps the larger saved count");
         assert_eq!(&all[4..], &[9.0; 4]);
         let longer = profile_update(&existing, 4, &[1.0; 12], &[true, false, true]);
         assert_eq!(longer.len(), 12, "a longer profile grows without losing the file's counts");

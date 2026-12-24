@@ -2,7 +2,8 @@
 //! pools are pre-decoded to raw BF16 bits into one read-only, page-aligned file. The CPU bypass dispatches
 //! their rows straight to `packed_dot` over a read-only mapping: clean file pages the OS can drop freely, no
 //! anonymous heap, no `fill`, no pagefile backing. `build-packed-tier` writes the file against a frozen
-//! routing profile; the header stores that profile's hash and the tier disables itself on a mismatch.
+//! routing profile; the header stores that profile's hash and the tier warns (but still serves —
+//! placement mismatch is perf-only, entry bytes are exact) on a mismatch.
 
 use super::experts::{profile_path, RoutingProfile};
 use super::{Klsb, KlsbSlice};
@@ -559,13 +560,15 @@ impl PackedTier {
             eprintln!("packed tier: {} has a bad index, ignoring", path.display());
             return None;
         }
-        // The tier is only valid for the routing profile it was ranked from: a different profile would put a
-        // different expert set on the GPU and change which misses the tier should hold.
+        // The tier was ranked from a specific routing profile: a different profile puts a different
+        // expert set on the GPU, so coverage is suboptimal — but every entry's bytes are exact for
+        // its (entry_index, elem_base) key regardless of placement. Wave 2 fix: serve anyway with
+        // a loud warning (a routine profile save used to disable the whole tier, forcing slow
+        // bypass serving at ~1/3 speed); rebuild with `build-packed-tier` to re-rank.
         let count = m.cfg.n_layer.checked_mul(m.cfg.n_expert).unwrap_or(0) * 4;
         let profile_hash = std::fs::read(profile_path(m)).map(|p| fnv(&p[..p.len().min(count)])).unwrap_or(0);
         if stored_hash != profile_hash {
-            eprintln!("packed tier: {} was built for a different routing profile, ignoring", path.display());
-            return None;
+            eprintln!("packed tier: {} was built for a different routing profile — serving anyway (placement mismatch is perf-only; rebuild tier to re-rank)", path.display());
         }
         let table = if ent {
             let mut lengths = [0u8; crate::klsb::ent::NSYM];
@@ -633,10 +636,18 @@ impl PackedTier {
         // when the footprint dwarfs available RAM; rows then stream through thread-local
         // buffers instead of faulting into the process working set.
         let src = if !ram && !ent { file.try_clone().ok() } else { None };
-        let pread_ok = src.is_some()
-            && crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + len);
+        // Wave 2 parity result (2026-12-24): mmap slice serving + governor
+        // trim (variant-proven in-sandbox) + RAM watchdog measured 3.45 tok/s
+        // calm vs paced-pread best 1.67 tok/s — mmap is now the bounded-mode
+        // default; STRATA_TIER_PREAD=1 opts back into paced pread serving
+        // (no WS faults, for environments where quota trimming is refused).
+        let pread_env = std::env::var("STRATA_TIER_PREAD").unwrap_or_default();
+        let bounded_here = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + len);
+        let pread_ok = src.is_some() && bounded_here && pread_env == "1";
         if pread_ok {
-            eprintln!("packed tier: bounded mode — serving rows via pread (no mmap faults into the working set)");
+            eprintln!("packed tier: bounded mode — serving rows via pread (STRATA_TIER_PREAD=1; no mmap faults into the working set)");
+        } else if src.is_some() && bounded_here {
+            eprintln!("packed tier: bounded mode — serving rows via mmap slices (governor-trimmed; STRATA_TIER_PREAD=1 forces pread)");
         }
         let matrix_cache = pread_ok.then(|| {
             // Wave 2 refined: cap 2.5 GiB (avail/6) — the cache is dirty anon
@@ -652,7 +663,7 @@ impl PackedTier {
         let tier: &'static PackedTier = Box::leak(Box::new(PackedTier {
             entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok, matrix_cache,
             inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
-            pace: std::sync::Mutex::new((128.0 * 1024.0 * 1024.0, std::time::Instant::now())),
+            pace: std::sync::Mutex::new((256.0 * 1024.0 * 1024.0, std::time::Instant::now())),
             file_len: len,
             warm: std::sync::Mutex::new((std::collections::VecDeque::new(), std::collections::HashSet::new())),
             warm_cv: std::sync::Condvar::new(),
@@ -743,15 +754,18 @@ impl PackedTier {
     }
 
     /// Tier loader pacing (wave 2 refined): shared token bucket bounding
-    /// aggregate loader `pread` rate (512 MiB/s, 128 MiB burst) — demand
+    /// aggregate loader `pread` rate (1.5 GiB/s, 256 MiB burst; cache-hit
+    /// preads are RAM-speed copies that do not consume available RAM — the
+    /// bucket bounds disk-miss bursts, and 512 MiB/s measured as crushing
+    /// decode to ~1 tok/s) — demand
     /// clustering otherwise reads tier matrices from disk at >1 GB/s during
     /// decode, saturating RAM/standby. Charged before the read; the loader
     /// thread sleeps its debt (its chunk's compute waits — the intended
     /// calm-over-speed tradeoff in bounded mode). Singleflight makes the
     /// loader unique per matrix, so charges never duplicate.
     fn pace_loader(&self, bytes: usize) {
-        const RATE: f64 = 512.0 * 1024.0 * 1024.0;
-        const BURST: f64 = 128.0 * 1024.0 * 1024.0;
+        const RATE: f64 = 1536.0 * 1024.0 * 1024.0;
+        const BURST: f64 = 256.0 * 1024.0 * 1024.0;
         let debt = {
             let mut p = lock(&self.pace);
             let now = std::time::Instant::now();

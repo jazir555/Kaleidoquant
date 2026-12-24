@@ -431,42 +431,51 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
 - **Bounded memory mode (permanent, flag-free; Pass 63, tuned Pass 64, retuned Pass 65)**: when
   the mapped footprint (GGUF + sidecar + tier) exceeds twice the available RAM,
   bounded mode engages automatically every run — no operator flags: token
-  threads capped (8 deep-bound / 12 bound, by footprint ratio — measured
-  optimum on the dev box), tier rows served by `pread` of whole matrices into a
-  shared byte-capped CLOCK cache (avail/6, ≤2.5 GiB, charged to the anon budget)
-  with singleflight staging (one `pread` per cold matrix; contended waiters
-  serve their own rows from the mmap slice instead of blocking) and async
-  warming threads staging upcoming misses behind GPU compute, instead of
-  exclusive mmap faults; placements (fill, adapt, settle, prefill/step staging) rate-paced by one
-  persistent token bucket at 384 MiB/s of actual copied bytes (128 MiB burst,
-  prefetch batch skipped at load), tier loader `pread`s by a second bucket at
-  512 MiB/s, adapt staged-byte budget 192 MiB/adapt with
-  round-robin pool service, settle total-exempt but rate-paced, direct
+  threads capped (12 deep-bound / 16 bound, by footprint ratio), tier rows
+  served by mmap slices by default (zero-copy faults bounded by the governor
+  trim below; `STRATA_TIER_PREAD=1` opts into paced whole-matrix `pread`
+  serving via a shared byte-capped CLOCK cache (avail/6, ≤2.5 GiB, charged to
+  the anon budget) with singleflight staging (one `pread` per cold matrix;
+  contended waiters wait a bounded 500 µs then serve their own rows from the
+  mmap slice) and async warming threads); placements (fill, adapt, settle,
+  prefill/step staging) rate-paced by one persistent token bucket at
+  768 MiB/s of actual copied bytes charged at the `place()` choke point
+  (128 MiB burst, prefetch batch skipped at load), tier loader `pread`s (opt-in
+  path) by a second bucket at 1.5 GiB/s, adapt staged-byte budget 192 MiB/adapt
+  with round-robin pool service, settle total-exempt but rate-paced, direct
   side-stream staging (Pass 63 pinned-ring forcing removed — pacing bounds
   the fault rate, the ring did not), speculative prefill hints and early staging
   disabled, pin arena disabled, default prefill chunk floored at 1024, and a
-  working-set governor as sole quota owner (true-WS measurement, live floored
-  target = resident anon arenas + matrix cache + baked/cache budgets + 3 GiB,
-  1 s tick, trim at +12.5%; `STRATA_WS_CAP_MB` folds into its target), and a
-  RAM watchdog that exits the process (code 3) if available RAM falls below
-  3072 MiB (`STRATA_RAM_FLOOR_MB` overrides) — a hard automated kill before
-  pagefile spill, proven in anger 2026-12-24 (fired at 3,042 MiB available,
-  page writes still 0). Anonymous arena admission is capped
-  at avail/3 + 8 GiB headroom (tier) / pin budget, leaving the majority of RAM
-  open for the OS. Verified by perf counters on the production pair: zero page
-  writes across load+decode, modified list flat, load input-rate paced ~6x below
-  the unbounded spike; decode ~1.7 tok/s prose (vs 3.7–4.2 tok/s unbounded
-  mmap-fault mode, which saturated/spilled on this box and is not available).
+  working-set governor as sole quota owner (true-WS measurement, privileges
+  enabled in-token with trim-variant fallback — variant 1 proven working even
+  in the sandbox job 2026-12-24; live floored target = resident anon arenas +
+  matrix cache + baked/cache budgets + 5 GiB, 1 s tick, trim at +25%;
+  `STRATA_WS_CAP_MB` folds into its target), and a RAM watchdog that exits the
+  process (code 3) if available RAM falls below 3072 MiB
+  (`STRATA_RAM_FLOOR_MB` overrides) — a hard automated kill before pagefile
+  spill, proven in anger 2026-12-24 (fired at 3,042 MiB and 2,700 MiB
+  available in tuning experiments, page writes still 0). Anonymous arena
+  admission is capped at avail/3 + 8 GiB headroom (tier) / pin budget, leaving
+  the majority of RAM open for the OS. Verified by perf counters on the
+  production pair (2026-12-24, shipped config): zero page writes across
+  load+decode at every poll, modified list flat, governor trims logged and
+  effective, watchdog silent at the shipped governor room; decode
+  3.15–3.45 tok/s prose (parity class vs the historical 3.7–4.2 tok/s
+  unbounded mmap-fault mode — whose saturation/spill episodes are now
+  prevented by the governor+watchdog bound instead of operator luck).
   Residual: with a ~120 GiB universe on 32 GiB, cold expert reads still stream
   from disk at a bounded steady rate (physics, not thrash). `STRATA_WS_CAP_MB`
   remains as an operator tightening knob on top of the governor target. The
   mode decision is latched per load (keyed by mapped footprint) so all sites
   agree; the governor's `extra` is published live per load (baked + parked +
   exact-cache capacity + PLE budget + evict reservation) and its trims are
-  logged. Pass 65 audit fixes: CLOCK eviction, singleflight + waiter fallback,
-  thread-local stage cache, warm-queue dedup, true tier file-length footprint,
-  settle exemption (placement was budget-starved to pool 0), adapt cadence
-  floor removal with pool rotation.
+  logged. Pass 65 audit fixes: CLOCK eviction, singleflight + bounded-waiter
+  fallback, thread-local stage cache, warm-queue dedup, true tier file-length
+  footprint, settle exemption (placement was budget-starved to pool 0), adapt
+  cadence floor removal with pool rotation, tier serves on profile mismatch
+  (placement is perf-only; entry bytes exact), profile save merges
+  elementwise-max (short runs cannot evict corpus knowledge), governor
+  privilege-enable + trim-variant fallback (err 203 fix).
 - **`--tail-skip`**: explicitly lossy opt-in (dropped CPU picks contribute zero rows by design).
   With it enabled, §1 does not apply. Default off.
 - **Draft models**: proposal-only (§3.4); their internal numerics are unconstrained.

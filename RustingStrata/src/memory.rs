@@ -173,18 +173,19 @@ pub fn bounded_mode(mapped_bytes: u64) -> bool {
     }
 }
 
-/// Concurrent token-thread cap in bounded mode (Pass 63; raised Pass 64):
-/// 8 when the mapped footprint exceeds 4x available RAM, 12 when it merely
+/// Concurrent token-thread cap in bounded mode (Pass 63; raised Pass 64/65):
+/// 12 when the mapped footprint exceeds 4x available RAM, 16 when it merely
 /// exceeds 2x, else unbounded. The cap bounds fault/read concurrency; with
-/// `pread` tier serving (no WS faults) and byte-budgeted caches this rate is
-/// RAM-safe — verified by perf counters (zero page writes at caps 4, 6 and 8
-/// on the warm-cache production path). The production footprint (~4.75x on the
-/// 32 GiB dev box) lands in the 8 band, the measured optimum there; 12 applies
-/// only to the 2x-4x band.
+/// `pread` tier serving (no WS faults), byte-budgeted caches, token-bucket
+/// read pacing (aggregate rates bounded regardless of thread count) and the
+/// RAM watchdog as backstop, this rate is RAM-safe — verified by perf
+/// counters (zero page writes at caps 4, 6, 8 and 12 on the warm-cache
+/// production path). The production footprint (~5.5x on the 32 GiB dev box)
+/// lands in the 12 band.
 pub fn bounded_cap_for(mapped_bytes: u64, available: Option<u64>) -> usize {
     match available {
-        Some(a) if mapped_bytes > a.saturating_mul(4) => 8,
-        Some(a) if mapped_bytes > a.saturating_mul(2) => 12,
+        Some(a) if mapped_bytes > a.saturating_mul(4) => 12,
+        Some(a) if mapped_bytes > a.saturating_mul(2) => 16,
         _ => usize::MAX,
     }
 }
@@ -251,13 +252,24 @@ pub fn spawn_ram_watchdog() {
 /// immediately (re-asserting after any load-time trim reset the quota). Every
 /// 1 s it measures the true working set (`K32GetProcessMemoryInfo` — NOT
 /// `GetProcessWorkingSetSize`, which returns min/max *quotas*) and, when WS
-/// exceeds the live target by 12.5%, sets the quota toward it with a sanitized
-/// minimum (`SIZE_MAX` sentinel -> 0, clamped <= target; failures logged once).
+/// exceeds the live target by 25%, sets the quota toward it. Wave 2 fix for
+/// err 203 (ERROR_ENVVAR_NOT_FOUND) on quota raises: the governor first
+/// ENABLES `SeIncreaseWorkingSetPrivilege`/`SeIncreaseQuotaPrivilege` in the
+/// process token (granted-but-disabled by default; raising the max quota
+/// requires it), then tries trim variants in order — `SetEx(qmin, target, 0)`
+/// (qmin floored at the 204800 default minimum; a literal 0 min is rejected
+/// with err 87 where a quota floor exists), `SetEx(0, target, 0)`,
+/// `SetProcessWorkingSetSize(qmin, target)` — remembers the first that works
+/// and logs it; total failure is logged once (the RAM watchdog still bounds
+/// the run). Verified in-sandbox 2026-12-24: SetEx with min=current quota
+/// minimum succeeds where min=0 fails.
 /// Target = live anonymous arena RAM (floored there so trimming never spills
 /// arena pages) + `extra_bytes` (baked tensors + expert-cache/parked budgets +
-/// misc pools, supplied by the caller) + 3 GiB file-page room (wave 2: was
-/// 6 GiB — with the +25% trigger the WS ceiling reached ~21 GiB on the dev
-/// box and available RAM cratered before the first trim); an env cap can
+/// misc pools, supplied by the caller) + 5 GiB file-page room (wave 2: 3 GiB
+/// with a +12.5% trigger trimmed every second and evicted pages decode then
+/// re-faulted; 5 GiB measured 3.45 tok/s calm with trim variant 1 active;
+/// 7 GiB died to the watchdog once and 10 GiB at 2,700 MiB available —
+/// 5 GiB is the measured ceiling, watchdog as hard bound); an env cap can
 /// only tighten it, never below arena + extra + 2 GiB (Pass 65 — the old floor
 /// omitted `extra`, so an env cap could spill baked/cache anon pages). Applied
 /// trims are counted and logged at most once a minute (Pass 65; previously
@@ -293,11 +305,41 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                 fn GetCurrentProcess() -> *mut core::ffi::c_void;
                 fn GetProcessWorkingSetSize(proc: *mut core::ffi::c_void, min: *mut usize, max: *mut usize) -> i32;
                 fn SetProcessWorkingSetSizeEx(proc: *mut core::ffi::c_void, min: usize, max: usize, flags: u32) -> i32;
+                fn SetProcessWorkingSetSize(proc: *mut core::ffi::c_void, min: usize, max: usize) -> i32;
                 fn K32GetProcessMemoryInfo(proc: *mut core::ffi::c_void, counters: *mut CountersEx, cb: u32) -> i32;
                 fn GetLastError() -> u32;
             }
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn OpenProcessToken(proc: *mut core::ffi::c_void, access: u32, tok: *mut *mut core::ffi::c_void) -> i32;
+                fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut (u32, i32)) -> i32;
+                fn AdjustTokenPrivileges(tok: *mut core::ffi::c_void, disable_all: i32, new_state: *const u32, len: u32, prev: *mut core::ffi::c_void, ret_len: *mut u32) -> i32;
+            }
+            // Enable WS-quota privileges (wave 2, err-203 fix; see doc above).
+            unsafe {
+                #[repr(C)]
+                struct TokenPrivs { count: u32, low: u32, high: i32, attr: u32 }
+                let mut tok: *mut core::ffi::c_void = core::ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), 0x28, &mut tok) != 0 {
+                    for name in ["SeIncreaseWorkingSetPrivilege", "SeIncreaseQuotaPrivilege"] {
+                        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                        let mut luid = (0u32, 0i32);
+                        if LookupPrivilegeValueW(core::ptr::null(), wide.as_ptr(), &mut luid) != 0 {
+                            let mut tp = TokenPrivs { count: 1, low: luid.0, high: luid.1, attr: 2 };
+                            let ok = AdjustTokenPrivileges(tok, 0, &mut tp as *mut TokenPrivs as *const u32, std::mem::size_of::<TokenPrivs>() as u32, core::ptr::null_mut(), core::ptr::null_mut());
+                            let err = GetLastError();
+                            if ok != 0 && err == 0 {
+                                eprintln!("working-set governor: {name} enabled");
+                            } else {
+                                eprintln!("working-set governor: {name} not enabled (ok={ok} err={err}; 1300=not assigned in token)");
+                            }
+                        }
+                    }
+                }
+            }
             let mut logged_fail = false;
             let mut trims: u64 = 0;
+            let mut variant: u8 = 0;
             let mut last_log: Option<std::time::Instant> = None;
             loop {
                 unsafe {
@@ -313,7 +355,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // Live extras (wave 2): runner publishes per load.
                         let extra_bytes = GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed)
                             + GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed);
-                        let mut target = arena + extra_bytes + (3u64 << 30);
+                        let mut target = arena + extra_bytes + (5u64 << 30);
                         // Env cap folds in as a tightening-only ceiling (floored at
                         // arena + extra + 2 GiB so it can never spill counted anon).
                         if let Ok(v) = std::env::var("STRATA_WS_CAP_MB")
@@ -323,15 +365,37 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             target = target.min((mb << 20).max(arena + extra_bytes + (2u64 << 30)));
                         }
                         let target = target as usize;
-                        if c.ws > target + target / 8 {
+                        if c.ws > target + target / 4 {
                             let (mut cur_min, mut _cur_max) = (0usize, 0usize);
                             if GetProcessWorkingSetSize(proc, &mut cur_min, &mut _cur_max) == 0 {
                                 cur_min = 0;
                             }
-                            if cur_min == usize::MAX || cur_min > target {
-                                cur_min = 0;
+                            // A literal 0 minimum is rejected (err 87) where a
+                            // quota floor exists; 204800 is the observed
+                            // default minimum quota.
+                            let qmin = if cur_min == usize::MAX || cur_min > target || cur_min == 0 {
+                                204800usize.min(target)
+                            } else {
+                                cur_min
+                            };
+                            // Variant fallback (wave 2): first success wins and
+                            // is remembered; logged once per variant discovery.
+                            let mut ok = false;
+                            let mut used = variant;
+                            if variant == 0 || variant == 1 {
+                                if SetProcessWorkingSetSizeEx(proc, qmin, target, 0) != 0 { ok = true; used = 1; }
                             }
-                            if SetProcessWorkingSetSizeEx(proc, cur_min, target, 0) == 0 {
+                            if !ok && (variant == 0 || variant == 2) {
+                                if SetProcessWorkingSetSizeEx(proc, 0, target, 0) != 0 { ok = true; used = 2; }
+                            }
+                            if !ok && (variant == 0 || variant == 3) {
+                                if SetProcessWorkingSetSize(proc, qmin, target) != 0 { ok = true; used = 3; }
+                            }
+                            if ok {
+                                if variant == 0 {
+                                    variant = used;
+                                    eprintln!("working-set governor: trim variant {variant} active (target {} MiB)", target >> 20);
+                                }
                                 trims += 1;
                                 if last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
                                     last_log = Some(std::time::Instant::now());
@@ -339,7 +403,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 }
                             } else if !logged_fail {
                                 logged_fail = true;
-                                eprintln!("working-set governor: SetProcessWorkingSetSizeEx to {} MiB refused (err {})", target >> 20, GetLastError());
+                                eprintln!("working-set governor: all trim variants refused (target {} MiB, err {})", target >> 20, GetLastError());
                             }
                         }
                     }
@@ -376,8 +440,8 @@ mod tests {
     #[test]
     fn bounded_cap_scales_with_footprint() {
         let gib = 1u64 << 30;
-        assert_eq!(bounded_cap_for(120 * gib, Some(21 * gib)), 8);
-        assert_eq!(bounded_cap_for(50 * gib, Some(21 * gib)), 12);
+        assert_eq!(bounded_cap_for(120 * gib, Some(21 * gib)), 12);
+        assert_eq!(bounded_cap_for(50 * gib, Some(21 * gib)), 16);
         assert_eq!(bounded_cap_for(30 * gib, Some(21 * gib)), usize::MAX);
         assert_eq!(bounded_cap_for(u64::MAX, None), usize::MAX);
     }

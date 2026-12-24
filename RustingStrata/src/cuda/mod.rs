@@ -3671,6 +3671,11 @@ mod tests {
              __device__ __forceinline__ float silu(float x) {{ return x / (1.0f + expf(-x)); }}\n\
              __device__ __forceinline__ float sigmoid(float x) {{ return 1.0f / (1.0f + expf(-x)); }}\n{}",
             &kernels[pos..]);
+        // Same build.rs placeholder substitution as the production compile
+        // path (`source_with`): the truncated slice carries the raw
+        // __V6_QW_VALUES__ placeholder (wave 2 fix — this test was broken
+        // since the width table went build-generated).
+        let src = src.replace("__V6_QW_VALUES__", super::V6_QW_CUDA_VALUES);
         let cubin = super::nvrtc::cubin(&src, arch).expect("truncated KLSB kernels compile");
         let module = ctx.load_module(cudarc::nvrtc::Ptx::from_binary(cubin)).unwrap();
         let f_matvec = module.load_function("klsb_matvec").unwrap();
