@@ -205,6 +205,10 @@ pub fn bounded_cap(mapped_bytes: u64) -> usize {
 /// `set_ws_governor_extra`; the evict reservation publishes itself.
 static GOV_EXTRA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GOV_EVICT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pinned host bytes the zero-copy bus path (`HostShare`, Pass 66 item 5) has registered with the device. The
+/// governor adds this to its target each tick (it is published live by `HostShare::new`), so the bus arena never
+/// pushes the working set into a pagefile spill. 0 when the bus path is off (the default).
+static HOST_SHARE_PINNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn set_ws_governor_extra(extra: u64) {
     GOV_EXTRA.store(extra, std::sync::atomic::Ordering::Relaxed);
@@ -212,6 +216,16 @@ pub fn set_ws_governor_extra(extra: u64) {
 
 pub fn set_ws_governor_evict(bytes: u64) {
     GOV_EVICT.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Charge the zero-copy bus path's pinned host arena into the governor's working-set budget (Pass 66 item 5).
+pub fn add_host_share_pinned(bytes: u64) {
+    HOST_SHARE_PINNED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The pinned host bytes currently charged to the bus path.
+pub fn host_share_pinned() -> u64 {
+    HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// RAM-pressure watchdog (wave 2): a hard automated kill BEFORE pagefile
@@ -355,9 +369,11 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                     };
                     if K32GetProcessMemoryInfo(proc, &mut c, c.cb) != 0 {
                         let arena = crate::klsb::arena_ram_bytes();
-                        // Live extras (wave 2): runner publishes per load.
+                        // Live extras (wave 2): runner publishes per load. The bus path's pinned host arena
+                        // (Pass 66 item 5) is charged here too, so the governor never trims it into the pagefile.
                         let extra_bytes = GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed)
-                            + GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed);
+                            + GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed)
+                            + HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed);
                         let mut target = arena + extra_bytes + (5u64 << 30);
                         // Env cap folds in as a tightening-only ceiling (floored at
                         // arena + extra + 2 GiB so it can never spill counted anon).

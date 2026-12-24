@@ -49,13 +49,37 @@ pub(super) struct HostLayer {
     pub(super) klsb: Option<[HostMatrix; 3]>,
 }
 
+/// `STRATA_BUS_SHARE` (Pass 66, items 3/5): the share of VRAM-missed experts routed to the zero-copy PCIe bus
+/// (the GPU computes them from pinned host memory, bitwise-identical to the CPU exact worker) instead of the CPU.
+/// `0` is the kill-switch — it forces `hmin` to 0, disabling the bus path entirely and falling back to the CPU for
+/// every miss (the pre-Pass-66 behavior). A value in `(0, 1]` enables the bus path when the underlying share would
+/// otherwise be off. Unset keeps the existing `--host-share` / `STRATA_KLSB_HOST_SHARE` policy, so the default run is
+/// byte-for-byte unchanged. The adaptive bus/CPU split (EMA of measured `cpu_us`/`bus_us`) refines this threshold;
+/// see `BusSplit`.
+pub fn bus_share() -> Option<f32> {
+    std::env::var("STRATA_BUS_SHARE").ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| (0.0..=1.0).contains(v))
+}
+
 fn host_hmin(m: &Model) -> i32 {
-    if m.w.g.klsb().is_some()
+    // Kill-switch: STRATA_BUS_SHARE=0 disables the zero-copy bus path regardless of the other knobs.
+    if let Some(share) = bus_share() && share <= 0.0 {
+        return 0;
+    }
+    let base = if m.w.g.klsb().is_some()
         && let Some(v) = std::env::var("STRATA_KLSB_HOST_SHARE").ok().and_then(|v| v.trim().parse::<i32>().ok())
     {
-        return v;
+        v
+    } else {
+        m.w.g.moe.host_share
+    };
+    // STRATA_BUS_SHARE in (0, 1] turns the bus path on when it would otherwise be off (hmin < 2 leaves the GPU
+    // nothing to share). The bitwise-exact host GEMV makes this placement-only: no token moves.
+    if let Some(share) = bus_share() && share > 0.0 && base < 2 {
+        return 2;
     }
-    m.w.g.moe.host_share
+    base
 }
 
 /// Copy `bytes` into a 4 KiB-aligned pinned host allocation registered with the device; returns the device address
@@ -263,6 +287,11 @@ impl HostShare {
             "host share: {n} MoE layers read a missed expert over PCIe when a token misses at least {hmin} (--host-share){}",
             if klsb_model { format!("; KLSB sidecar {} MB pinned", staged_bytes >> 20) } else { String::new() }
         );
+        // Pass 66 item 5: charge the pinned bus arena into the governor's working-set budget so the zero-copy
+        // host reads never push the resident set into a pagefile spill. 0 when the bus path is off.
+        if staged_bytes > 0 {
+            crate::memory::add_host_share_pinned(staged_bytes as u64);
+        }
         Ok(Some(HostShare {
             hid: gpu.zeros::<i32>(Self::device_bytes(m) / 4)?,
             hmin,

@@ -221,6 +221,9 @@ pub struct Gpu {
     cs: std::sync::OnceLock<CudaSlice<f32>>,
     /// `mla_attn`'s split partials, grow-only (not for a graph capture: a grown buffer frees the old one).
     mla_part: std::sync::Mutex<Option<Buf>>,
+    /// `lora_delta`'s temp buffer (buffer, capacity): allocated on the first draft-lane call and grown only when a
+    /// wider request needs it, so the decode hot path carries no per-call `cudaMalloc` (Pass 66 audit).
+    lora_tmp: std::sync::Mutex<(Option<Buf>, usize)>,
     /// Host ranges pinned by `host_register` (address, length), unpinned on drop.
     pinned: std::sync::Mutex<Vec<(usize, usize, bool)>>,
     /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
@@ -958,7 +961,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), dma_stage: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), dma_stage: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), lora_tmp: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1938,6 +1941,7 @@ impl Backend for Gpu {
             fr: Default::default(),
             cs: Default::default(),
             mla_part: Default::default(),
+            lora_tmp: Default::default(),
             pinned: Default::default(),
             // A handle on the same device: no floor until one is set, as on a backend from `new`. `load_part`, which
             // loads the draft through this handle, calls `set_vram_margin` on it.
@@ -3394,12 +3398,21 @@ impl Backend for Gpu {
         anyhow::ensure!(rank > 0 && in_dim > 0 && out_dim > 0, "lora_delta: rank/in_dim/out_dim must be positive");
         anyhow::ensure!(scale.is_finite(), "lora_delta: scale must be finite");
         if rows == 0 || scale == 0.0 { return Ok(()); }
-        let tmp = self.alloc(rows.checked_mul(rank).and_then(|n| n.checked_mul(4)).context("lora_delta temp overflow")?)?;
+        let need = rows.checked_mul(rank).and_then(|n| n.checked_mul(4)).context("lora_delta temp overflow")?;
+        // Grow-only temp: the first call allocates it, later calls reuse it (Pass 66 audit: no per-call cudaMalloc).
+        let mut slot = self.lora_tmp.lock().unwrap();
+        if slot.0.as_ref().is_none_or(|b| b.len() < need) {
+            let b = self.alloc(need)?;
+            *slot = (Some(b), need);
+        }
+        let tmp = slot.0.as_ref().unwrap();
+        let tmp_addr = tmp.addr();
+        drop(slot);
         let ga = (rows.checked_mul(rank).context("lora_delta A grid overflow")? .div_ceil(256)) as u32;
         let gb = (rows.checked_mul(out_dim).context("lora_delta B grid overflow")? .div_ceil(256)) as u32;
         anyhow::ensure!(ga > 0 && gb > 0 && ga <= 0x7FFF_FFFF && gb <= 0x7FFF_FFFF, "lora_delta grid overflow");
-        launch!(self, "solospec_lora_a", cfg((ga, 1), 256, 0), a, rank as i32, in_dim as i32, x, x_stride as i32, tmp.addr(), rows as i32);
-        launch!(self, "solospec_lora_b", cfg((gb, 1), 256, 0), b, rank as i32, out_dim as i32, tmp.addr(), y, y_stride as i32, rows as i32, scale);
+        launch!(self, "solospec_lora_a", cfg((ga, 1), 256, 0), a, rank as i32, in_dim as i32, x, x_stride as i32, tmp_addr, rows as i32);
+        launch!(self, "solospec_lora_b", cfg((gb, 1), 256, 0), b, rank as i32, out_dim as i32, tmp_addr, y, y_stride as i32, rows as i32, scale);
         Ok(())
     }
 

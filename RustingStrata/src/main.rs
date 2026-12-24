@@ -1534,6 +1534,9 @@ impl Runner<'_> {
             resident: sum(&|p| p.cache.as_ref().map_or(0, |c| c.resident_count())),
             total: sum(&|p| p.cache.as_ref().map_or(0, |c| c.total_experts())),
             bytes_per_token: sum(&|p| p.expert_bytes_per_token()),
+            hit_ready: sum(&|p| p.hit_ready),
+            hit_late: sum(&|p| p.hit_late),
+            bus_picks: sum(&|p| p.bus_picks),
             cached: !cached.is_empty(),
             all_fast: cached.iter().all(|p| p.expert_fast_path()),
         })
@@ -1559,7 +1562,10 @@ impl Runner<'_> {
                 say!("{kind} drafts accepted {}/{} ({:.1}%)", g.drafts.1, g.drafts.0, 100.0 * g.drafts.1 as f64 / g.drafts.0 as f64);
             }
             term::quality(Some((st.hits, st.misses)), None);
-            if st.cached { say!("expert hit rate {:.1}% ({} misses), cache swaps {}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps); }
+            if st.cached {
+                say!("expert hit rate {:.1}% ({} misses), cache swaps {}, worker ready/late {}/{}, bus picks {}",
+                    100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps, st.hit_ready, st.hit_late, st.bus_picks);
+            }
             // With STRATA_VERBOSE a fully resident run prints a measured 0, not an absent line. `tokens` counts the
             // token forwards the worker could have been asked about.
             let tokens = sum(&|p| p.tokens);
@@ -3532,6 +3538,12 @@ struct ExpertStats {
     resident: usize,
     total: usize,
     bytes_per_token: usize,
+    /// Worker-slack proxy (Pass 66, item 3): missed layers the CPU worker had answered before the next token
+    /// began (`hit_ready`) vs those still pending (`hit_late`). See `GpuModel::hit_ready`.
+    hit_ready: usize,
+    hit_late: usize,
+    /// Picks the zero-copy bus path served (Pass 66 items 3/5). See `GpuModel::bus_picks`.
+    bus_picks: usize,
     /// At least one part has an expert cache.
     cached: bool,
     /// Every part with a cache takes the fully-resident fast path.
@@ -3640,6 +3652,9 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
             "total": e.total,
             "bytes_per_token": e.bytes_per_token,
             "mb_per_token": round1(e.bytes_per_token as f64 / 1048576.0),
+            "hit_ready": e.hit_ready,
+            "hit_late": e.hit_late,
+            "bus_picks": e.bus_picks,
         });
     }
     v
@@ -5742,6 +5757,9 @@ fn big_expert_stats(layers: usize, n_expert: usize) -> Option<ExpertStats> {
         resident,
         total: 3 * layers * n_expert,
         bytes_per_token: 0,
+        hit_ready: 0,
+        hit_late: 0,
+        bus_picks: 0,
         cached: true,
         all_fast: false,
     })
@@ -9779,7 +9797,7 @@ mod bench_tests {
     fn bench_record_expert_object_uses_the_printed_numbers() {
         let stats = ExpertStats {
             hits: 1024, misses: 0, swaps: 3, resident: 10240, total: 10240,
-            bytes_per_token: 329_006_694, cached: true, all_fast: true,
+            bytes_per_token: 329_006_694, hit_ready: 0, hit_late: 0, bus_picks: 0, cached: true, all_fast: true,
         };
         let mut r = result(512, Stat { mean: 2135.7, min: 2129.6, max: 2144.9 }, Stat { mean: 129.5, min: 128.9, max: 129.8 });
         r.bytes_per_token = 329_006_694;

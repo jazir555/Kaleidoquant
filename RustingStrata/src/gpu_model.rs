@@ -1056,6 +1056,17 @@ pub struct GpuModel<'a> {
     pub misses: usize,
     /// Forwards this part ran (decode tokens): the base of the per-token stats `Runner::finish` prints.
     pub tokens: usize,
+    /// Worker-slack proxy (Pass 66, item 3): missed layers of the previous token the CPU worker had already
+    /// answered before this token's request was raised (`hit_ready` = fetched-ready-before-needed) vs those still
+    /// pending (`hit_late` = the next combine will wait). Token-granularity proxy: the combine's own wait is
+    /// in-kernel and not observable host-side without touching the exactness path.
+    pub hit_ready: usize,
+    pub hit_late: usize,
+    /// Routed picks the zero-copy bus path served (mailbox slot -2: the GPU computed them from pinned host memory,
+    /// bitwise-identical to the CPU worker). Pass 66 items 3/5 observability for `STRATA_BUS_SHARE`.
+    pub bus_picks: usize,
+    /// Per-layer miss counts of the previous token (indexed `il - first`), for `begin_seq`'s worker-slack check.
+    last_misses: Vec<usize>,
     /// `moe_route` calls that wrote the mailbox (a GPU mailbox write) and `routing()` calls that read it back.
     pub mailbox_writes: std::cell::Cell<usize>,
     pub mailbox_reads: std::cell::Cell<usize>,
@@ -2283,7 +2294,8 @@ impl<'a> GpuModel<'a> {
         {
             crate::weights::trim_working_set();
         }
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        let nlay = layers.len();
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, hit_ready: 0, hit_late: 0, bus_picks: 0, last_misses: vec![0; nlay], mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0,
@@ -7542,7 +7554,23 @@ impl<'a> GpuModel<'a> {
     /// The worker sequence number to publish in `step_buf`: 0 on the fast path, where the GPU asks the worker nothing.
     fn begin_seq(&mut self) -> u32 {
         let fast = self.expert_fast_path();
-        match self.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 }
+        match self.worker.as_mut() {
+            Some(w) if !fast => {
+                // Worker-slack proxy (Pass 66, item 3): before raising this token's request, count how many of the
+                // previous token's missed layers the worker had already answered. Answered before the next token
+                // began = that fetch was ready before it was needed (`hit_ready`); still pending = this token's
+                // combine will wait (`hit_late`). See the field docs for why this is a token-granularity proxy.
+                let prev = w.seq();
+                if prev > 0 {
+                    for (i, &m) in self.last_misses.iter().enumerate() {
+                        if m == 0 { continue; }
+                        if w.answered(self.first + i, prev) { self.hit_ready += 1; } else { self.hit_late += 1; }
+                    }
+                }
+                w.begin()
+            }
+            _ => 0,
+        }
     }
 
     /// Bytes of routed-expert weights one decode token reads from this part (0: no expert cache).
@@ -7716,6 +7744,11 @@ impl<'a> GpuModel<'a> {
                 let (hits, misses) = tally(&r);
                 self.hits += hits;
                 self.misses += misses;
+                // Pass 66 (items 3/5): picks the zero-copy bus path served (slot -2) are still cache misses for the
+                // hit rate, but the GPU computed them from pinned host memory. Count them for `STRATA_BUS_SHARE`.
+                self.bus_picks += r.iter().filter(|x| x.2 == -2).count();
+                // Pass 66 (item 3): remember this token's per-layer misses for `begin_seq`'s worker-slack check.
+                self.last_misses[il - self.first] = misses;
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
                 // Wave 3: step-prefill routing feeds settle's prompt accumulator
                 // (placed by the post-prefill settle in prefill()); decode routing

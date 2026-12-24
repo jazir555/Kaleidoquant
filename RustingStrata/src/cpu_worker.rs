@@ -356,6 +356,16 @@ impl CpuWorker {
         self.seq
     }
 
+    /// The sequence number of the request the GPU last raised (the value before the next `begin`).
+    pub fn seq(&self) -> u32 { self.seq }
+
+    /// Whether layer `il`'s request with sequence `seq` has been answered: its DONE word matches `seq`. A layer
+    /// that skipped (no miss) never writes DONE, so callers check only layers that actually missed (Pass 66).
+    pub fn answered(&self, il: usize, seq: u32) -> bool {
+        let d = unsafe { (self.host as *const u32).add(il * self.layout.stride + DONE).read_volatile() };
+        d == seq
+    }
+
     /// Routing of layer `il` from the last finished request, all its tokens: (expert id, routed weight, slot or -1).
     pub fn routing(&self, il: usize) -> Vec<(i32, f32, i32)> {
         let b = il * self.layout.stride;
