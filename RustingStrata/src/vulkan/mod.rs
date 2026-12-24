@@ -1325,12 +1325,7 @@ impl Vk {
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
-    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && {
-        #[cfg(feature = "cuda")]
-        { crate::cuda::Gpu::mmq(ty) }
-        #[cfg(not(feature = "cuda"))]
-        { false }
-    } }
+    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())

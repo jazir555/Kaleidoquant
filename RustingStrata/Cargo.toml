@@ -20,38 +20,27 @@ pkg-fmt = "bin"
 [[bin]]
 name = "rustingstrata"
 path = "src/main.rs"
-required-features = ["cuda", "vulkan", "hip", "vision", "tokenizer", "chat", "serve"]
-
-[features]
-default = ["cuda", "vulkan", "hip", "vision", "tokenizer", "chat", "serve"]
-cuda = ["dep:cudarc"]
-vulkan = ["dep:ash"]
-hip = []
-vision = ["dep:image"]
-tokenizer = ["dep:tokenizers"]
-chat = ["dep:minijinja"]
-serve = ["cuda", "vulkan"]
 
 [dependencies]
 anyhow = "1"
 memmap2 = "0.9"
 rayon = "1"
 half = "2"
-tokenizers = { version = "0.20", default-features = false, features = ["onig"], optional = true }
+tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
-cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13010"], optional = true }
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
 # Same version cudarc already pulls in; loads NVRTC by our own name list (src/cuda/nvrtc.rs).
 libloading = "0.9"
-ash = { version = "0.38", optional = true }
+ash = "0.38"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 base64 = "0.22"
 indicatif = { version = "0.18.6", default-features = false }
 console = { version = "0.16.6", default-features = false, features = ["std"] }
 socket2 = { version = "0.6", features = ["all"] }
-minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "loop_controls", "adjacent_loop_items", "preserve_order"], optional = true }
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "loop_controls", "adjacent_loop_items", "preserve_order"] }
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 indexmap = "2"
 
