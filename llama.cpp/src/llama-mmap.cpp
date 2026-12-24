@@ -785,6 +785,8 @@ void llama_preload_start() {
                 pieces.push_back({ (const char *) range.first + off, std::min(piece, range.second - off) });
             }
         }
+        // the ranges are consumed by this start: a later registration cycle can re-arm
+        st.ranges.clear();
     }
     if (pieces.empty()) {
         return;
@@ -1994,4 +1996,186 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     GGML_UNUSED(mr);
 #endif
+}
+
+// large-page / random / dontdump advice for a read-only sidecar mapping
+// (RS weights.rs advise_sidecar_mapping: HUGEPAGE 14, RANDOM 1, DONTDUMP 16)
+void llama_advise_sidecar_mapping(const void * addr, size_t size) {
+#if defined(__linux__) && defined(_POSIX_MAPPED_FILES)
+    static const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    if (page == 0 || size == 0 || !addr) {
+        return;
+    }
+    const uintptr_t p = (uintptr_t) addr;
+    const uintptr_t a = (p + page - 1) & ~(uintptr_t)(page - 1);
+    const uintptr_t e = (p + size) & ~(uintptr_t)(page - 1);
+    if (e <= a) {
+        return;
+    }
+    madvise((void *) a, e - a, MADV_HUGEPAGE);
+    madvise((void *) a, e - a, MADV_RANDOM);
+    madvise((void *) a, e - a, MADV_DONTDUMP);
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+#endif
+}
+
+// coalesced span row reader: positioned reads over a llama_file that merge the
+// page-aligned windows of the requested rows and issue one read per span
+// (RS weights.rs DirectRows::read_many / read_rows)
+
+struct llama_span_reader::impl {
+    llama_file * file;
+    std::vector<uint8_t> scratch;
+    impl(struct llama_file * file) : file(file) {}
+};
+
+llama_span_reader::llama_span_reader(struct llama_file * file) : pimpl(std::make_unique<impl>(file)) {}
+llama_span_reader::~llama_span_reader() = default;
+
+// positioned read that does not disturb the file's logical cursor
+static void llama_read_at(struct llama_file * file, uint64_t offset, void * dst, size_t len) {
+    uint8_t * const out = (uint8_t *) dst;
+#if defined(_WIN32)
+    HANDLE h = (HANDLE) _get_osfhandle(file->file_id());
+    size_t done = 0;
+    while (done < len) {
+        OVERLAPPED ov{};
+        const uint64_t cur = offset + done;
+        ov.Offset     = (DWORD) cur;
+        ov.OffsetHigh = (DWORD) (cur >> 32);
+        DWORD got = 0;
+        if (!ReadFile(h, out + done, (DWORD) (len - done), &got, &ov)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF || err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA) {
+                break;
+            }
+            throw std::runtime_error(format("span read at %" PRIu64 " failed: %s",
+                    cur, llama_format_win_err(err).c_str()));
+        }
+        if (got == 0) {
+            break;
+        }
+        done += got;
+    }
+    if (done < len) {
+        throw std::runtime_error(format("span read at %" PRIu64 " hit EOF after %zu of %zu bytes",
+                offset, done, len));
+    }
+#elif defined(_POSIX_VERSION)
+    const int fd = file->file_id();
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n;
+        do {
+            n = pread(fd, out + done, len - done, (off_t) (offset + done));
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            break;
+        }
+        done += (size_t) n;
+    }
+    if (done < len) {
+        throw std::runtime_error(format("span read at %" PRIu64 " hit EOF after %zu of %zu bytes",
+                offset, done, len));
+    }
+#else
+    GGML_UNUSED(file);
+    GGML_UNUSED(offset);
+    GGML_UNUSED(dst);
+    GGML_UNUSED(len);
+    throw std::runtime_error("span reads are not supported on this platform");
+#endif
+}
+
+void llama_span_reader::read(uint64_t offset, void * dst, size_t len) {
+    llama_read_at(pimpl->file, offset, dst, len);
+}
+
+void llama_span_reader::read_rows(uint64_t table_offset, size_t row_size, const size_t * rows, size_t n_rows, void * dst) {
+    if (n_rows == 0) {
+        return;
+    }
+    if (row_size == 0) {
+        throw std::runtime_error("llama_span_reader: row size is zero");
+    }
+    constexpr uint64_t PAGE = 4096;
+
+    struct plan {
+        size_t   idx;
+        uint64_t a;            // page-aligned window start
+        uint64_t end;          // page-aligned window end
+        uint64_t required_end; // exact end of the row bytes
+        size_t   start_in;     // row offset inside the window
+    };
+    std::vector<plan> plans;
+    plans.reserve(n_rows);
+    for (size_t i = 0; i < n_rows; ++i) {
+        const uint64_t r = (uint64_t) rows[i];
+        if (r > (std::numeric_limits<uint64_t>::max() - table_offset) / row_size) {
+            throw std::runtime_error("llama_span_reader: row offset overflow");
+        }
+        const uint64_t off = table_offset + r * row_size;
+        const uint64_t end = off + row_size;
+        if (end < off) {
+            throw std::runtime_error("llama_span_reader: row end overflow");
+        }
+        plans.push_back(plan {
+            i,
+            off & ~(PAGE - 1),
+            (end + PAGE - 1) & ~(PAGE - 1),
+            end,
+            (size_t) (off & (PAGE - 1)),
+        });
+    }
+    std::sort(plans.begin(), plans.end(), [](const plan & x, const plan & y) {
+        if (x.a != y.a) return x.a < y.a;
+        if (x.end != y.end) return x.end < y.end;
+        return x.idx < y.idx;
+    });
+
+    struct span {
+        uint64_t a;
+        uint64_t end;
+        uint64_t required_end;
+        size_t   start;
+        size_t   count;
+        size_t   scratch_off;
+    };
+    std::vector<span> spans;
+    size_t total = 0;
+    for (size_t i = 0; i < plans.size(); ) {
+        span s{ plans[i].a, plans[i].end, plans[i].required_end, i, 1, total };
+        uint64_t end = s.end;
+        uint64_t req = s.required_end;
+        ++i;
+        while (i < plans.size() && plans[i].a <= end) {
+            end = std::max(end, plans[i].end);
+            req = std::max(req, plans[i].required_end);
+            ++i;
+            ++s.count;
+        }
+        total += (size_t) (end - s.a);
+        spans.push_back(s);
+    }
+
+    // one page-aligned scratch for all spans; each span reads only the bytes its rows need
+    pimpl->scratch.resize(total + 4096);
+    const uintptr_t mis = (uintptr_t) pimpl->scratch.data() & (uintptr_t) (4096 - 1);
+    const size_t align_off = mis == 0 ? 0 : 4096 - (size_t) mis;
+    for (const auto & s : spans) {
+        const size_t span_len = (size_t) (s.end - s.a);
+        const size_t required = (size_t) (s.required_end - s.a);
+        if (align_off + s.scratch_off + span_len > pimpl->scratch.size()) {
+            throw std::runtime_error("llama_span_reader: scratch size overflow");
+        }
+        uint8_t * const base = pimpl->scratch.data() + align_off + s.scratch_off;
+        llama_read_at(pimpl->file, s.a, base, required);
+        for (size_t j = s.start; j < s.start + s.count; ++j) {
+            const plan & p = plans[j];
+            uint8_t * const row_dst = (uint8_t *) dst + p.idx * row_size;
+            memcpy(row_dst, base + (size_t) (p.a - s.a) + p.start_in, row_size);
+        }
+    }
 }

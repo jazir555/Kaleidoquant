@@ -18,6 +18,14 @@ static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
 
+// define a comparator for the buft -> ctx map to ensure that the order is well-defined:
+// shared by the constructor and the on-demand growth resize (KV1) so both place the tensors the same way
+struct ggml_backend_buft_comparator {
+    bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
+        return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+    }
+};
+
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -97,16 +105,91 @@ llama_kv_cache::llama_kv_cache(
             LLAMA_LOG_WARN("%s: kv_size = %u overridden to %u to match the shared source cache\n", __func__, kv_size, size_other);
             kv_size = size_other;
         }
+
+        // [KV1] this cache mirrors the source's cells: its cell indices address the source's rows,
+        // so the source must not grow while this mirror exists
+        other->kv_mirrors++;
     }
+
+    // [KV1] KV-GROW: the K/V tensors start small and grow toward kv_size on demand instead of
+    // allocating all of it up front (RS gpu_model.rs:1448-1471). The cells metadata still covers
+    // kv_size rows; only the tensors grow (kv_resize). Growth is off for a mirror (kv_mirrors on
+    // the source blocks it), for a simulated allocation, and for the lightning indexer, whose size
+    // the kpool reservation of the hybrid-idx memory reads once.
+    kv_size_max = kv_size;
+
+    const char * env_grow = getenv("LLAMA_KV_GROW");
+
+    kv_grow = !no_alloc && !other && !is_indexer && kv_size > KV_START &&
+        (env_grow == nullptr || atoi(env_grow) != 0);
+
+    const char * env_window = getenv("LLAMA_KV_WINDOW");
+
+    kv_window = kv_grow && env_window != nullptr && atoi(env_window) != 0;
+
+    kv_grow0 = kv_grow ? std::min(kv_size, KV_START) : kv_size;
+
+    // RS gpu_model.rs:1457-1471: fit the initial KV into the VRAM the load left; a start that does
+    // not fit falls back to KV_MIN, then halves until it fits (a genuine OOM still fails the
+    // buffer allocation below)
+    if (kv_grow) {
+        ggml_backend_buffer_type_t probe_buft = ggml_backend_cpu_buffer_type();
+
+        if (offload) {
+            for (uint32_t il = 0; il < hparams.n_layer_all; il++) {
+                if (hparams.has_kv(il) && (!filter || filter(il))) {
+                    probe_buft = ggml_backend_dev_buffer_type(model.dev_layer(il));
+                    break;
+                }
+            }
+        }
+
+        size_t free_vram = 0;
+        size_t total_vram = 0;
+
+        if (auto * dev = ggml_backend_buft_get_device(probe_buft)) {
+            ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+        }
+
+        // the bytes one row of the whole cache's K/V tensors takes, all streams
+        size_t row_bytes = 0;
+
+        for (uint32_t il = 0; il < hparams.n_layer_all; il++) {
+            if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                continue;
+            }
+
+            row_bytes += ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
+
+            if (!hparams.is_mla()) {
+                row_bytes += ggml_row_size(type_v, v_trans ? hparams.n_embd_v_gqa_max() : hparams.n_embd_v_gqa(il));
+            }
+        }
+
+        row_bytes *= n_stream;
+
+        auto fits = [&](uint32_t cap) {
+            return free_vram == 0 || row_bytes * (size_t) cap <= free_vram;
+        };
+
+        if (!fits(kv_grow0)) {
+            kv_grow0 = KV_MIN;
+
+            while (kv_grow0 > 32 && !fits(kv_grow0)) {
+                kv_grow0 /= 2;
+            }
+        }
+
+        kv_cap = std::min(kv_size, kv_grow0);
+    } else {
+        kv_cap = kv_size;
+    }
+
+    kv_win.assign(n_stream, 0);
+    kv_drop.assign(n_stream, 0);
 
     const uint32_t n_layer = hparams.n_layer_all;
 
-    // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
-    struct ggml_backend_buft_comparator {
-        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
-            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
-        }
-    };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
 
     // create a context for each buffer type
@@ -230,8 +313,9 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        // [KV1] the tensors start at kv_cap rows and grow toward kv_size_max on demand
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_cap, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_cap, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -240,8 +324,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_cap, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_cap, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -288,6 +372,12 @@ llama_kv_cache::llama_kv_cache(
                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+
+        // [KV1] RS gpu_model.rs:1448-1471: the KV grows on demand, so short requests do not each hold kv_size of VRAM
+        if (kv_grow) {
+            LLAMA_LOG_INFO("%s: KV growth enabled: %u rows of %u, growing toward %u (window fallback %s)\n", __func__,
+                    kv_cap, kv_size_max, kv_size_max, kv_window ? "on" : "off");
+        }
     }
 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -426,6 +516,11 @@ void llama_kv_cache::clear(bool data) {
         v_cells[s].reset();
         v_heads[s] = 0;
     }
+
+    // [KV1] a sliding window stays until the cache is reset (RS: "the window stays until reset")
+    std::fill(kv_win.begin(), kv_win.end(), 0);
+    std::fill(kv_drop.begin(), kv_drop.end(), 0);
+    kv_max_nt = 0;
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -798,6 +893,17 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     bool success = true;
 
+    // [KV1] make room for the ubatches before placing them (RS kv_room, gpu_model.rs:2695-2729):
+    // grow the cache toward what they need (KV-GROW), halving-retry and fund from the expert pool
+    // when the growth finds no VRAM (KV-LADDER/KV-SHRINK), or slide a window and drop the rows
+    // before it (KV-WINDOW). The drops are real cell changes, so they happen before the trial
+    // placements below save and restore their state.
+    if (kv_grow) {
+        for (const auto & ubatch : ubatches) {
+            kv_room(ubatch);
+        }
+    }
+
     for (const auto & ubatch : ubatches) {
         // only find a suitable slot for the ubatch. don't modify the cells yet
         const auto sinfo_new = find_slot(ubatch, false);
@@ -1035,6 +1141,10 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         const auto & cells = v_cells[seq_to_stream[seq_id]];
 
+        // [KV1] the cells metadata covers kv_size rows, but the tensors hold kv_rows: only those
+        // may be assigned (the rest would write past the K/V tensors while the cache grows on demand)
+        const uint32_t kv_rows = get_size();
+
         uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
 
         // if we have enough unused cells before the current head ->
@@ -1043,8 +1153,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             head_cur = 0;
         }
 
-        if (n_tokens > cells.size()) {
-            LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
+        if (n_tokens > kv_rows) {
+            LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, kv_rows);
             return { };
         }
 
@@ -1055,8 +1165,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         const uint32_t n_test = cont ? n_tokens : 1;
 
         while (true) {
-            if (head_cur + n_test > cells.size()) {
-                n_tested += cells.size() - head_cur;
+            if (head_cur + n_test > kv_rows) {
+                n_tested += kv_rows - head_cur;
                 head_cur = 0;
                 continue;
             }
@@ -1130,7 +1240,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 res.idxs[s].clear();
             }
 
-            if (n_tested >= cells.size()) {
+            if (n_tested >= kv_rows) {
                 //LLAMA_LOG_ERROR("%s: failed to find a slot for %d tokens\n", __func__, n_tokens);
                 return { };
             }
@@ -1253,9 +1363,43 @@ bool llama_kv_cache::get_can_shift() const {
 }
 
 uint32_t llama_kv_cache::get_size() const {
-    const auto & cells = v_cells[seq_to_stream[0]];
+    // [KV1] the K/V tensors may hold fewer rows than the cells metadata covers (on-demand growth):
+    // the size is the rows the tensors hold, which is what the cell indices may address
+    return kv_cap;
+}
 
-    return cells.size();
+uint32_t llama_kv_cache::get_kv_cap() const {
+    return kv_cap;
+}
+
+uint32_t llama_kv_cache::get_kv_size_max() const {
+    return kv_size_max;
+}
+
+bool llama_kv_cache::get_kv_grow_enabled() const {
+    return kv_grow;
+}
+
+void llama_kv_cache::set_kv_sync_cb(std::function<void()> cb) {
+    kv_sync_cb = std::move(cb);
+}
+
+void llama_kv_cache::set_kv_graph_reset_cb(std::function<void()> cb) {
+    kv_graph_reset_cb = std::move(cb);
+}
+
+void llama_kv_cache::set_kv_shrink_cb(std::function<bool(size_t)> cb) {
+    kv_shrink_cb = std::move(cb);
+}
+
+ggml_backend_dev_t llama_kv_cache::kv_buffer_device() const {
+    for (const auto & [_, buf] : ctxs_bufs) {
+        if (auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf.get()))) {
+            return dev;
+        }
+    }
+
+    return nullptr;
 }
 
 uint32_t llama_kv_cache::get_n_seq_max() const {
@@ -1323,7 +1467,9 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        // [KV1] bound by the tensor rows, not the cells metadata: the padded length may not
+        // exceed the rows the K/V tensors hold while the cache grows on demand
+        result = std::max(std::min(get_size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
 
     return result;
@@ -1683,11 +1829,14 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
 
     int32_t * data = (int32_t *) dst->data;
 
+    // [KV1] the shift tensor is sized by get_size(), the tensor rows, not the cells metadata
+    const uint32_t kv_rows = get_size();
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            data[s*cells.size() + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
+        for (uint32_t i = 0; i < kv_rows; ++i) {
+            data[s*kv_rows + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
         }
     }
 }
@@ -2654,7 +2803,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
     if (dest_seq_id != -1) {
         // single sequence
-        if (cell_count > cells.size()) {
+        // [KV1] a state larger than the current rows grows the cache first (the KV grows toward the need)
+        if (cell_count > get_size() && (cell_count > cells.size() || !kv_grow || !kv_resize(cell_count))) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
@@ -2731,7 +2881,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             for (uint32_t i = 0; i < cell_count; ++i) {
                 const uint32_t idx = sinfo.idxs[0][i];
 
-                if (idx >= cells.size() || !cells.is_empty(idx)) {
+                // [KV1] the mirrored layout must fit the tensor rows of this cache too
+                if (idx >= get_size() || !cells.is_empty(idx)) {
                     LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
                     return false;
                 }
@@ -2770,7 +2921,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     } else {
         // whole KV cache restore
 
-        if (cell_count > cells.size()) {
+        // [KV1] the cells go in from 0, so they must fit the tensor rows of this cache:
+        // a larger state grows the cache first (the KV grows toward the need)
+        if (cell_count > get_size() && (cell_count > cells.size() || !kv_grow || !kv_resize(cell_count))) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
@@ -2862,8 +3015,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
-    if (cell_count > cells.size()) {
-        LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, cells.size());
+    // [KV1] the rows the data goes into are the tensor rows, not the cells metadata
+    if (cell_count > get_size()) {
+        LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, get_size());
         return false;
     }
 

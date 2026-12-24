@@ -179,3 +179,23 @@ BLOCKED-WITH-EVIDENCE.
   SAM-RNG (SplitMix64, opt-in), SAM-PHASETEMP (phase-temp sampler + env wiring), SAM-TOOLPEN
   (tool-span penalty exemption), SAM-GRAMBUDGET (all 7 constants + schema budgets); fixed 3 prior
   defects; build exit 0; IMPL note written. Fresh-eyes verifier dispatched (`verify-SAM1.md`).
+- 12-23 23:38 — B1 impl reported: continued the interrupted agent's Phase 1 (user had committed it as
+  WIP checkpoint `ac14d07`); reviewed all against klsb.rs; fixed a real segment-cache OOB
+  (`v->nelems = slab` at 3 engram.c fill sites; GCC-only path); build exit 0; oracle run:
+  "klsb(msvc) active: 557 tensors", v6 fallback notice once, coherent 64-token output
+  ("The answer: Paris..."), 0.2 t/s expected for cold-cache scalar path. Oracle hash convention
+  undocumented fork-side; continuation SHA recorded instead. Deferred: B2 fused AVX2, B3 CUDA.
+  Fresh-eyes verifier dispatched (`verify-B1.md`). NOTE: commits `ac14d07`/`a95fe78` were made BY
+  THE USER as checkpoints, not by agents.
+- 12-23 23:42 — SAM1 verified PASS (all 4 rows: RNG bit-exact vs ops.rs, phase-temp semantics,
+  tool-penalty mirror, all 7 grammar constants + exhaustion-commits-partial-stacks; build exit 0).
+  → SAM1 DONE. Verifier flag on `a95fe78` investigated: reflog shows it created 23:24 UTC mid-
+  verification; it swept all batch WIP + docs + the other agent's RustingStrata WIP; author/style
+  match the user's own checkpoint commits (only the user would stage RS-side WIP); content
+  preserved, active agents' later edits show as new diffs. No action needed beyond the note.
+- 12-23 23:44 — LOAD1 impl reported: reused ~70% of prior partial work after critical review;
+  completed mmap prefetch/cold/drop_cached + span reader + sidecar advice + loader wiring
+  (netfs, btrfs, deferred preload, WS cap, 4 s governor, bounded mode); thread caps per
+  memory.rs Pass-64 (4/6) over stale matrix text; build exit 0; 5 cross-file needs documented
+  (not implemented out-of-scope). Fresh-eyes verifier dispatched (`verify-LOAD1.md`), incl.
+  explicit check that LOAD-PREFQ exists or is documented as deferred.

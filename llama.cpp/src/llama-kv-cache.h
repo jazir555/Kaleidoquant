@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -233,6 +234,28 @@ public:
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
     //
+    // [KV1] on-demand KV growth (RS parity: gpu_model.rs kv_need/kv_reserve/kv_resize/kv_room)
+    //
+
+    // the rows the K/V tensors currently hold; they grow toward get_kv_size_max() on demand (KV-GROW)
+    uint32_t get_kv_cap() const;
+
+    // the full cell count the cache was sized for (n_ctx): the growth ceiling
+    uint32_t get_kv_size_max() const;
+
+    // true when the K/V tensors grow on demand instead of being allocated at the full size
+    bool get_kv_grow_enabled() const;
+
+    // set by llama_context: called before a resize reads the old rows (synchronize the context)
+    // and after it, to drop the graphs that reference the old buffers (RS graph_clear)
+    void set_kv_sync_cb(std::function<void()> cb);
+    void set_kv_graph_reset_cb(std::function<void()> cb);
+
+    // KV-SHRINK: a growth that found no VRAM is funded by shrinking the expert pool; the callback
+    // gives up enough bytes for a full retry and returns true when it did (RS kv_growth_shrink)
+    void set_kv_shrink_cb(std::function<bool(size_t)> cb);
+
+    //
     // input API
     //
 
@@ -345,6 +368,63 @@ private:
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
+
+    //
+    // [KV1] on-demand KV growth (RS parity: gpu_model.rs:26-48, 1448-1471, 2626-2786)
+    //
+
+    // positions a growing cache starts with; the start when the initial size does not fit the VRAM
+    static constexpr uint32_t KV_START     = 512;
+    static constexpr uint32_t KV_MIN       = 256;
+    // halving retries after a failed growth, so a failed reserve does not leave the cache at the start size
+    static constexpr uint32_t KV_LADDER    = 4;
+    // a sliding window drops rows in multiples of this, keeping the alignment of every period the kernels index by
+    static constexpr uint32_t KV_DROP_STEP = 128;
+
+    // the full cell count the cache was sized for: the growth ceiling
+    uint32_t kv_size_max = 0;
+
+    // the rows the K/V tensors currently hold, and the initial row count (the growth granularity)
+    uint32_t kv_cap   = 0;
+    uint32_t kv_grow0 = 0;
+
+    // env LLAMA_KV_GROW (default on when it applies) and LLAMA_KV_WINDOW (default off)
+    bool kv_grow   = false;
+    bool kv_window = false;
+
+    // per stream (RS kv_win/kv_drop, gpu_model.rs:1147-1151): the sliding window a stream keeps after
+    // a failed growth (0 = none), and the positions its window has dropped from the front of its rows.
+    // Position p of a windowed stream is row p - drop; positions stay absolute everywhere else.
+    std::vector<uint32_t> kv_win;
+    std::vector<uint32_t> kv_drop;
+
+    // the most tokens one forward wrote, for the window slack (RS sizes its slack from the max
+    // prefill chunk and verify width, which the cache does not know; llama.cpp derives it from the
+    // ubatches it sees)
+    uint32_t kv_max_nt = 0;
+
+    // caches that mirror this one's cells (and may share its layer tensors): their cell indices
+    // address this cache's rows, so this cache must not grow while a mirror exists
+    uint32_t kv_mirrors = 0;
+
+    // set by llama_context; see the setters above
+    std::function<void()>       kv_sync_cb;
+    std::function<void()>       kv_graph_reset_cb;
+    std::function<bool(size_t)> kv_shrink_cb;
+
+    // KV-RESIZE (RS kv_resize, gpu_model.rs:2731-2786): all-or-nothing reallocation of the K/V
+    // tensors to new_cap rows, keeping the existing rows; on failure nothing changes and it
+    // returns false. The recorded graphs, which hold the old addresses, go (kv_graph_reset_cb).
+    bool kv_resize(uint32_t new_cap);
+
+    // KV-GROW/KV-LADDER/KV-SHRINK/KV-WINDOW (RS kv_need/kv_reserve/kv_room, gpu_model.rs:2626-2729):
+    // make room for a ubatch: grow toward its need, halving-retry and fund from the expert pool when
+    // the growth finds no VRAM, or slide a window and drop the rows before it in steps of
+    // KV_DROP_STEP. Never throws; on total failure the batch fails as before.
+    void kv_room(const llama_ubatch & ubatch);
+
+    // the device of the first KV buffer, for the free-VRAM probe of the growth shortfall
+    ggml_backend_dev_t kv_buffer_device() const;
 
     std::vector<kv_layer> layers;
 

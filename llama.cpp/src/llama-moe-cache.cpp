@@ -123,7 +123,11 @@ struct moe_cache_lru {
 
     // routing profile state, adapted from RustingStrata expert_cache.rs (counts/long/prompt/steady)
     std::vector<float> long_crf;  // [n_layer*n_expert] counts with a long memory, saved as the profile and used to place at load
+    std::vector<int64_t> long_tick; // [n_layer] clock at the last long_crf decay, decaying it like RustingStrata's LONG_KEEP
     std::vector<float> prompt;    // [n_layer*n_expert] routing of the prompt being processed, folded in by settle_prompt()
+    std::vector<float> crf_snapshot; // [n_layer*n_expert] the decode counts before a prompt blend
+    std::vector<char>  blend_pending; // [n_layer] this layer's crf carries the prompt blend, restore it after its next plan()
+    int32_t n_blend_pending = 0;
     bool  has_prompt     = false;
     bool  recorded       = false; // a decode use was recorded: a fully resident run must not rewrite the profile
     bool  protect        = false; // prefill protection: the prompt routing blends in at a quarter of steady state
@@ -152,6 +156,7 @@ struct moe_cache_lru {
         list_of.assign(n_slots, 0);
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         long_crf.assign((size_t) n_layer*n_expert, 0.0f);
+        long_tick.assign(n_layer, 0);
         prompt.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
@@ -192,10 +197,10 @@ struct moe_cache_lru {
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
     // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
-    // a key that was never used has CRF 0 and is in class 0
+    // a key that was never used, or that warm_start scaled below 1, has CRF <= 1 and is in class 0
     int class_of(int32_t key) const {
         const float c = crf[key];
-        return c > 0.0f ? std::min(n_class - 1, (int) std::log2(c)) : 0;
+        return c > 0.0f ? std::clamp((int) std::log2(c), 0, n_class - 1) : 0;
     }
 
     // the CRF of a key, decayed by the time since its last use
@@ -213,12 +218,21 @@ struct moe_cache_lru {
 
     // after a prompt: fold its routing into crf, at most a quarter of steady state per layer, then scale each layer
     // back to steady state, RustingStrata blend_prompt. strict discards the prompt routing instead.
+    // The decode counts are snapshotted before the blend; each layer's first plan() places its victims with the
+    // blended counts (RustingStrata's settle swap follows the prompt) and then restores the snapshot, so a prompt
+    // moves the placement without erasing what decode learned (#139).
     void settle_prompt() {
         if (!has_prompt) {
             return;
         }
         has_prompt = false;
-        const bool discard = protect_strict;
+        if (protect_strict) {
+            prompt.assign(prompt.size(), 0.0f);
+            return;
+        }
+        crf_snapshot = crf;
+        blend_pending.assign(clock.size(), 1);
+        n_blend_pending = (int32_t) clock.size();
         const float cap = 0.25f*steady;
         for (size_t il = 0; il < clock.size(); ++il) {
             const size_t first = (size_t) il*n_expert;
@@ -227,10 +241,10 @@ struct moe_cache_lru {
             for (size_t i = first; i < last; ++i) {
                 sum_p += prompt[i];
             }
-            const float pscale = !discard && sum_p > cap ? cap/sum_p : 1.0f;
+            const float pscale = sum_p > cap ? cap/sum_p : 1.0f;
             float sum = 0.0f;
             for (size_t i = first; i < last; ++i) {
-                crf[i] += discard ? 0.0f : prompt[i]*pscale;
+                crf[i] += prompt[i]*pscale;
                 prompt[i] = 0.0f;
                 sum += crf[i];
             }
@@ -411,7 +425,37 @@ struct moe_cache_lru {
             move(s, class_of(key));
             fills.push_back({ e, s });
         }
+
+        // the placement followed the prompt blend, now the counts go back to what decode learned: RustingStrata
+        // settle restores them after the swap. This plan's uses stay, they are decode counts of the current token.
+        if (blend_pending[il]) {
+            blend_pending[il] = 0;
+            if (--n_blend_pending == 0) {
+                std::vector<float>().swap(crf_snapshot);
+            }
+            const size_t first = (size_t) il*n_expert;
+            for (size_t e = 0; e < (size_t) n_expert; ++e) {
+                if (seen[e] != seen_gen) {
+                    crf[first + e] = crf_snapshot[first + e];
+                }
+            }
+        }
+
         clock[il] += n_tokens;
+
+        // the long counts forget like RustingStrata's LONG_KEEP of 0.999 per 8-token adapt: one factor per elapsed
+        // window, applied at the first plan() after the window. A prompt plan only moves the tick, its routing is
+        // not decode, and adapt does not run over a prompt there either.
+        if (is_prompt) {
+            long_tick[il] = clock[il];
+        } else if (clock[il] - long_tick[il] >= 8) {
+            const float factor = std::exp2(-(float) (clock[il] - long_tick[il])/long_half_life);
+            const size_t first = (size_t) il*n_expert;
+            for (size_t i = first; i < first + (size_t) n_expert; ++i) {
+                long_crf[i] *= factor;
+            }
+            long_tick[il] = clock[il];
+        }
         return true;
     }
 };
@@ -1073,8 +1117,7 @@ struct llama_moe_cache::impl {
     bool    profile_fixed = false; // LLAMA_MOE_CACHE_FIXED_EXPERTS: ignore the saved profile and do not write it
     bool    freeze_adapt  = false; // LLAMA_MOE_CACHE_FREEZE_ADAPT: do not write the profile
     bool    prefetch_next = true;  // readahead of the next layer's hot experts
-    size_t  l2_prefetch_slots = 0; // slots touched into L2 after a swap, 0 = off
-    std::vector<uint8_t> l2_touch; // host scratch of the L2 touches
+    size_t  l2_prefetch_slots = 0; // slots written back into L2 after a swap, 0 = off
     std::vector<int32_t> prefetch_cand;
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
@@ -1672,22 +1715,23 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // Hint the swapped-in slots into L2: llama.cpp has no host-callable device prefetch, so the first sector of a few
-    // filled slots is written back unchanged, which brings its lines into L2 before the GEMV reads them
-    // (RustingStrata expert_cache.rs prefetch_geom/moe_prefetch). LLAMA_MOE_CACHE_L2_PREFETCH sets the slot count.
+    // Hint the swapped-in slots into L2 before the GEMV reads them (RustingStrata expert_cache.rs swap, the
+    // gpu.moe_prefetch call after the tables sync). That hint is a device kernel and llama.cpp has no
+    // host-callable counterpart for it, so the first sector of a few filled slots is written back unchanged,
+    // which puts its lines through the device copy path. Opt-in like RustingStrata's STRATA_MOE_PREFETCH:
+    // LLAMA_MOE_CACHE_L2_PREFETCH sets the slots touched per swap, 0 (the default) turns it off.
     void touch_slots(ggml_backend_t backend, group & g, const layer & l, const std::vector<moe_cache_lru::fill> & fills) {
-        if (l2_prefetch_slots == 0 || fills.empty() || g.banks.empty()) {
+        if (l2_prefetch_slots == 0 || fills.empty()) {
             return;
         }
-        ggml_tensor * bank = g.banks[0];
-        const ggml_tensor * w = l.experts[0];
-        const size_t sector = std::min<size_t>(128, bank->nb[2]);
-        size_t n = 0;
-        for (const moe_cache_lru::fill & f : fills) {
-            if (n++ >= l2_prefetch_slots) {
-                break;
+        const size_t n = std::min(l2_prefetch_slots, fills.size());
+        for (size_t ip = 0; ip < g.banks.size() && ip < l.experts.size(); ++ip) {
+            ggml_tensor * bank = g.banks[ip];
+            const ggml_tensor * w = l.experts[ip];
+            const size_t sector = std::min<size_t>(128, bank->nb[2]);
+            for (size_t i = 0; i < n; ++i) {
+                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + (size_t) fills[i].expert*w->nb[2], (size_t) fills[i].slot*bank->nb[2], sector);
             }
-            ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + (size_t) f.expert*w->nb[2], (size_t) f.slot*bank->nb[2], sector);
         }
     }
 
@@ -1695,7 +1739,10 @@ struct llama_moe_cache::impl {
     // expert_cache.rs:1502): the non-resident experts the next lookup will likely read are paged in through
     // llama_prefetch. Skipped with direct I/O, whose reads bypass the page cache, and for the pinned experts.
     void prefetch_next_experts(int32_t il, int64_t n_tokens) {
-        if (!prefetch_next || reader) {
+        // the readahead only pays when the experts do not all stay in the page cache: with the model in RAM the
+        // pages never leave it and the madvise calls only cost CPU time (RustingStrata cpu_worker.rs gates its
+        // miss prefetch on !fits_ram), and it is skipped with direct I/O, whose reads bypass the page cache
+        if (!prefetch_next || reader || llama_mapped_fits_ram()) {
             return;
         }
         int32_t next_il = -1;
@@ -1739,8 +1786,8 @@ struct llama_moe_cache::impl {
             top_k *= 2;
         }
 #ifdef _WIN32
-        // PrefetchVirtualMemory stalls the caller even when the pages are cached (RustingStrata cpu_worker.rs):
-        // only a small decode prefetch is worth it, a verify window is skipped
+        // PrefetchVirtualMemory stalls the caller even when the pages are cached, and MTP 2/3 decode lost 25-30%
+        // with it (RustingStrata cpu_worker.rs): only a small decode prefetch is worth it, a verify window is skipped
         top_k = n_tokens > 2 ? 0 : std::min<size_t>(top_k, 2);
 #endif
         static constexpr size_t max_bytes = 32ull << 20;
@@ -1814,22 +1861,25 @@ struct llama_moe_cache::impl {
                 lru.n_filled++;
             }
 
-            // readahead in the profile order, then upload the experts of the slots
+            // readahead in the profile order, then upload the experts of the slots; skipped in bounded mode, where
+            // a bulk readahead batch races demand faults for the drive (RustingStrata fill, bounded mode)
             llama_memory_ranges ranges;
-            for (size_t s = 0; s < std::min<size_t>(cand.size(), 16); ++s) {
-                const int32_t il = lru.key_layer(cand[s].second);
-                const int32_t e  = lru.key_expert(cand[s].second);
-                for (const ggml_tensor * w : layers[il].experts) {
-                    if (pins.has(w)) {
-                        continue;
-                    }
-                    const uint8_t * p = (const uint8_t *) w->data + (size_t) e*w->nb[2];
-                    if (in_mapping(p, w->nb[2])) {
-                        ranges.push_back({ p, w->nb[2] });
+            if (!llama_bounded_mode(llama_mapped_bytes())) {
+                for (size_t s = 0; s < std::min<size_t>(cand.size(), 16); ++s) {
+                    const int32_t il = lru.key_layer(cand[s].second);
+                    const int32_t e  = lru.key_expert(cand[s].second);
+                    for (const ggml_tensor * w : layers[il].experts) {
+                        if (pins.has(w)) {
+                            continue;
+                        }
+                        const uint8_t * p = (const uint8_t *) w->data + (size_t) e*w->nb[2];
+                        if (in_mapping(p, w->nb[2])) {
+                            ranges.push_back({ p, w->nb[2] });
+                        }
                     }
                 }
+                llama_prefetch(ranges);
             }
-            llama_prefetch(ranges);
 
             ggml_backend_t backend = devices[g.id].backend;
             for (size_t s = 0; s < cand.size(); ++s) {
@@ -1902,9 +1952,9 @@ struct llama_moe_cache::impl {
             for (int32_t il : g.layers) {
                 for (int32_t e = 0; e < n_expert; ++e) {
                     const int32_t key = g.lru.make_key(il, e);
-                    // the long counts forget like RustingStrata's LONG_KEEP, measured from the last use
-                    const float age = g.lru.last_use[key] >= 0 ? (float) (g.lru.clock[il] - g.lru.last_use[key]) : 0.0f;
-                    all[(size_t) il*n_expert + e] = g.lru.long_crf[key]*std::exp2(-age/moe_cache_lru::long_half_life);
+                    // long_crf carries the LONG_KEEP decay of the run, plan() applied it per 8-token window,
+                    // RustingStrata saves its long counts as they are
+                    all[(size_t) il*n_expert + e] = g.lru.long_crf[key];
                 }
             }
         }

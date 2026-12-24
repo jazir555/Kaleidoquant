@@ -216,10 +216,15 @@ impl CpuWorker {
                                 }
                                 // Tier-served experts are computed from the packed tier;
                                 // prefetching their Q4+sidecar spans too double-faults
-                                // every miss and evicts tier pages (Pass 63).
+                                // every miss and evicts tier pages (Pass 63). Instead,
+                                // warm the tier matrix cache asynchronously (Pass 64):
+                                // the warming thread stages it while the GPU computes
+                                // the current layer, hiding pread latency.
                                 if ks.as_ref().is_some_and(|ks| {
                                     crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base)
                                 }) {
+                                    let ks = ks.as_ref().unwrap();
+                                    crate::klsb::packed::tier_warm_enqueue(ks.entry.entry_index, ks.elem_base);
                                     return Vec::new();
                                 }
                                 let mut ranges = vec![(mat.data.as_ptr() as usize, mat.data.len())];

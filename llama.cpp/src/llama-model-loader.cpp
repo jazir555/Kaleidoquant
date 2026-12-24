@@ -1997,7 +1997,7 @@ bool llama_model_loader::load_all_data(
             } else {
                 if (!is_virtual_tensor) {
                     ggml_backend_tensor_set(cur, data, 0, n_size);
-                    copied_ranges.at(weight->idx).emplace_back(weight->offs, weight->offs + n_size);
+                    copied_ranges.at(weight->idx).push_back({ weight->offs, weight->offs + n_size });
                 }
             }
             if (cur->data && engram_owner) {
@@ -2131,7 +2131,7 @@ bool llama_model_loader::load_all_data(
             }
             mapping_ranges merged = merge_ranges(std::move(copied_ranges[idx]));
             for (const auto & range : merged) {
-                mappings.at(idx)->drop_cached(range.first, range.second);
+                mappings.at(idx)->drop_cached(range.first, range.last);
             }
         }
     }

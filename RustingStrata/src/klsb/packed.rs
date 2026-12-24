@@ -55,18 +55,22 @@ pub(crate) struct PackedTier {
     /// experts every token, so resident matrices turn repeat misses into RAM hits.
     /// Byte-capped FIFO; `None` unless `pread_ok`.
     matrix_cache: Option<std::sync::Mutex<MatrixCache>>,
+    /// Async warming queue (Pass 64-speed): the CPU worker enqueues tier-served
+    /// miss matrices here; a dedicated thread stages them while the GPU computes
+    /// the current layer, hiding `pread` latency behind compute.
+    warm: std::sync::Mutex<std::collections::VecDeque<(usize, u64)>>,
+    warm_cv: std::sync::Condvar,
 }
 
-/// Byte-capped cache of 32-row tier blocks staged by `pread` (Pass 64; block
-/// granularity Pass 64-speed: whole-matrix staging re-read ~2 MiB to serve
-/// 8-row tasks and FIFO-thrashed on cyclic per-token working sets — blocks are
-/// 32x smaller and the token working set fits). The cap is anonymous RAM: it is
-/// charged into `klsb::arena_ram_bytes` (the governor floor + admission budgets
-/// read it), so trimming never spills it. Keys: (entry_index, elem_base, block).
-/// Eviction is approximate LRU: hits re-push the key, stale duplicates tolerated.
+/// Byte-capped FIFO cache of whole tier matrices staged by `pread` (Pass 64).
+/// The cap is anonymous RAM: it is charged into `klsb::arena_ram_bytes` (the
+/// governor floor + admission budgets read it), so trimming never spills it.
+/// Whole-matrix staging (measured): sequential ~2 MiB reads beat 128 KiB block
+/// reads at equal bytes — disk latency, not bytes, is the cost; the cache plus
+/// async warming (below) hide it.
 struct MatrixCache {
-    map: HashMap<(usize, u64, u64), std::sync::Arc<Vec<u16>>>,
-    order: std::collections::VecDeque<(usize, u64, u64)>,
+    map: HashMap<(usize, u64), std::sync::Arc<Vec<u16>>>,
+    order: std::collections::VecDeque<(usize, u64)>,
     bytes: u64,
     cap: u64,
 }
@@ -74,18 +78,14 @@ struct MatrixCache {
 /// Live matrix-cache bytes, for the anon-RAM accounting in `klsb::arena_ram_bytes`.
 pub(crate) static MATRIX_CACHE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Rows per staged tier block (matches the 32-row task granularity of the
-/// grouped CPU kernels).
-const TIER_ROWS_PER_BLOCK: usize = 32;
-
 impl MatrixCache {
     fn new(cap: u64) -> Self {
         Self { map: HashMap::new(), order: std::collections::VecDeque::new(), bytes: 0, cap }
     }
-    fn get(&self, key: &(usize, u64, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+    fn get(&self, key: &(usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
         self.map.get(key).cloned()
     }
-    fn insert(&mut self, key: (usize, u64, u64), v: std::sync::Arc<Vec<u16>>) {
+    fn insert(&mut self, key: (usize, u64), v: std::sync::Arc<Vec<u16>>) {
         let nbytes = (v.len() * 2) as u64;
         if let Some(old) = self.map.insert(key, v) {
             self.bytes = self.bytes - (old.len() * 2) as u64 + nbytes;
@@ -550,7 +550,35 @@ impl PackedTier {
             let cap = (6u64 << 30).min(crate::memory::available_ram().map_or(6u64 << 30, |a| a / 3));
             std::sync::Mutex::new(MatrixCache::new(cap))
         });
-        Some(Box::leak(Box::new(PackedTier { entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok, matrix_cache })))
+        let tier: &'static PackedTier = Box::leak(Box::new(PackedTier {
+            entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok, matrix_cache,
+            warm: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            warm_cv: std::sync::Condvar::new(),
+        }));
+        if pread_ok {
+            // Warming threads (Pass 64-speed): stage queued matrices ahead of
+            // demand while the GPU computes; two threads keep pread latency
+            // overlapped at deep-bound thread caps (measured optimum).
+            for _ in 0..2 {
+                let thread_tier = tier;
+                let _ = std::thread::Builder::new().name("strata-tier-warm".into()).spawn(move || loop {
+                    let key = {
+                        let mut q = thread_tier.warm.lock().unwrap();
+                        loop {
+                            if let Some(k) = q.pop_front() { break k; }
+                            q = thread_tier.warm_cv.wait(q).unwrap();
+                        }
+                    };
+                    if thread_tier.matrix_cache.as_ref().is_some_and(|c| c.lock().unwrap().get(&key).is_some()) {
+                        continue;
+                    }
+                    if let Some(&(off, len, _, _, _)) = thread_tier.entries.get(&key) {
+                        let _ = thread_tier.stage_matrix(key, off, len, (len * 2) as usize);
+                    }
+                });
+            }
+        }
+        Some(tier)
     }
 
     fn row(&self, key: (usize, u64), r: usize, cols: usize) -> Option<Cow<'static, [u16]>> {
@@ -607,50 +635,41 @@ impl PackedTier {
         Some(f(&self.bits[at..at + cols]))
     }
 
-    /// Bounded-mode row source: 32-row block `pread` into the shared block cache
-    /// (Pass 64-speed). `off` is an element offset into the whole-file `bits` view,
-    /// so the block starts at file byte `(off + block_start) * 2`. The closure is
-    /// handed back unconsumed on every miss path (slice fallback, identical bytes).
+    /// Bounded-mode row source: whole-matrix `pread` into the shared matrix cache.
+    /// `off` is an element offset into the whole-file `bits` view, so the matrix
+    /// starts at file byte `off * 2`. Matrices over 32 MiB miss to the slice path.
+    /// The closure is handed back unconsumed on every miss path.
     fn row_pread<R, F: FnOnce(&[u16]) -> R>(&self, key: (usize, u64), off: u64, len_elems: u64, r: usize, cols: usize, f: F) -> RowPread<R, F> {
-        // Block geometry must use the entry's stored cols (the file layout); a
-        // caller asking for a different width falls back to the slice path.
-        if self.entries.get(&key).map(|e| e.3 as usize) != Some(cols) {
+        let Some(bytes) = len_elems.checked_mul(2) else { return RowPread::Miss(f) };
+        if bytes > (32 << 20) {
             return RowPread::Miss(f);
         }
-        let block = (r / TIER_ROWS_PER_BLOCK) as u64;
-        let local_r = r % TIER_ROWS_PER_BLOCK;
-        let block_start = block * TIER_ROWS_PER_BLOCK as u64 * cols as u64;
-        if block_start >= len_elems {
-            return RowPread::Miss(f);
-        }
-        let block_elems = (len_elems - block_start).min(TIER_ROWS_PER_BLOCK as u64 * cols as u64);
-        match self.stage_block((key.0, key.1, block), off + block_start, block_elems) {
+        match self.stage_matrix(key, off, len_elems, bytes as usize) {
             Some(arc) => {
-                let at = local_r * cols;
+                let at = r * cols;
                 RowPread::Hit(f(&arc[at..at + cols]))
             }
             None => RowPread::Miss(f),
         }
     }
 
-    /// Stage one 32-row tier block into the shared cache: hit returns the resident
-    /// `Arc`; miss `pread`s the block span unlocked, inserts, returns. The lock is
-    /// held only for lookup/insert, never across compute. None on read failure
+    /// Stage a whole tier matrix into the shared cache: hit returns the resident
+    /// `Arc`; miss `pread`s the full span unlocked, inserts, returns. The lock is
+    /// held only for lookup/insert, never across compute. None on any read failure
     /// (caller falls back to the mmap slice with identical bytes).
-    fn stage_block(&self, key: (usize, u64, u64), off_elems: u64, len_elems: u64) -> Option<std::sync::Arc<Vec<u16>>> {
+    fn stage_matrix(&self, key: (usize, u64), off: u64, len_elems: u64, bytes: usize) -> Option<std::sync::Arc<Vec<u16>>> {
         if let Some(cache) = &self.matrix_cache
             && let Some(arc) = cache.lock().unwrap().get(&key)
         {
             return Some(arc);
         }
         let src = self.src.as_ref()?;
-        let bytes = (len_elems.checked_mul(2)?) as usize;
         let mut buf = vec![0u16; len_elems as usize];
         {
             let byte_buf: &mut [u8] = unsafe {
                 std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, bytes)
             };
-            crate::weights::read_span_until_required(src, off_elems * 2, byte_buf, bytes).ok()?;
+            crate::weights::read_span_until_required(src, off * 2, byte_buf, bytes).ok()?;
         }
         let arc = std::sync::Arc::new(buf);
         if let Some(cache) = &self.matrix_cache {
@@ -679,6 +698,21 @@ pub(crate) fn tier_row(slice: &KlsbSlice<'_>, r: usize, cols: usize) -> Option<C
 pub(crate) fn tier_row_with<R>(slice: &KlsbSlice<'_>, r: usize, cols: usize, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
     let t = tier()?;
     t.row_with((slice.entry.entry_index, slice.elem_base), r, cols, f)
+}
+
+/// Enqueue a tier matrix for async staging (Pass 64-speed warming): the warming
+/// thread `pread`s it into the shared cache ahead of demand. Bounded queue —
+/// drops silently when full or when pread serving is off (demand path stages).
+pub(crate) fn tier_warm_enqueue(entry_index: usize, elem_base: u64) {
+    let Some(t) = tier() else { return };
+    if !t.pread_ok {
+        return;
+    }
+    let mut q = t.warm.lock().unwrap();
+    if q.len() < 4096 {
+        q.push_back((entry_index, elem_base));
+        t.warm_cv.notify_one();
+    }
 }
 
 /// Whether the tier holds this expert slice (the CPU-worker's prefetch skip and
