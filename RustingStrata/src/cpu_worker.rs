@@ -146,7 +146,10 @@ impl CpuWorker {
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
         // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes. On Windows
         // hybrid CPUs the dedicated expert pool also prefers P-cores when the thread count fits them.
-        let mut threads = rayon::current_num_threads();
+        // Wave 2: clamp the inherited pool size — serve/first-load pools can
+        // exceed the bounded cap; mapped footprint is complete by now.
+        let mut threads = rayon::current_num_threads()
+            .min(crate::memory::bounded_cap(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()));
         let cores = worker_cores(threads, m.w.g.moe.pin, &mut threads);
         #[cfg(target_os = "linux")]
         if cores.is_some() && m.w.g.moe.pin { pin_host(); }
@@ -203,9 +206,13 @@ impl CpuWorker {
                         missed.sort_unstable();
                         missed.dedup();
                         // Gate and up first: they are read first.
-                        let rs: Vec<_> = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
-                            .filter_map(|s| m.w.layer(il, s).ok())
-                            .flat_map(|t| missed.iter().flat_map(move |&e| {
+                        // Wave 2: expert-outer order (gate,up,down per expert) so the
+                        // warm queue / prefetch ranges lead with what demand claims
+                        // first (down(e0) third, not ~11th behind all gates/ups).
+                        let rs: Vec<_> = missed.iter().flat_map(|&e| {
+                            ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+                                .filter_map(|s| m.w.layer(il, s).ok())
+                                .flat_map(move |t| {
                                 let mat = t.expert(e, m.cfg.n_expert);
                                 let n_elems = mat.rows * mat.cols;
                                 let ks = m.klsb_slice(&mat);
@@ -236,8 +243,9 @@ impl CpuWorker {
                                     if idx.1 > 0 { ranges.push(idx); }
                                 }
                                 ranges
-                            }))
-                            .collect();
+                                })
+                        })
+                        .collect();
                         // A verify of more than two tokens reads many experts: queueing all their reads before the
                         // compute threads fault on them reads a cold drive about twice as fast as racing them (the
                         // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).

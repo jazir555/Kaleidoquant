@@ -39,7 +39,7 @@ impl InkWorker {
         let (st, bn, cfg) = (stop.clone(), busy_ns.clone(), cfg.clone());
         let lay = Mailbox::new(cfg.n_used, cfg.n_embd);
         // Its own pool, as `CpuWorker`'s: the expert passes start on the spinning thread at once.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads())
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads().min(crate::memory::bounded_cap(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes())))
             .thread_name(|i| format!("inkling-experts-{i}")).build()?;
         let thread = std::thread::Builder::new().name("inkling-cpu-experts".into()).spawn(move || pool.install(move || {
             let w = |i: usize| (host + 4 * i) as *mut u32;

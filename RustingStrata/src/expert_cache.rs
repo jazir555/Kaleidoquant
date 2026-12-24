@@ -502,19 +502,69 @@ pub(crate) struct DmaStage {
     /// copies from pageable mmap sources stage synchronously in the driver at
     /// fault×memcpy speed with unbounded in-flight bytes; the ring CPU-copies
     /// through a bounded 64 MiB pinned buffer, pacing faults to DMA drain.
+    /// Dropped in Pass 65 wave 2 (`new` always sets false): the ring never
+    /// reduced fault rate (host memcpy faults the same pages synchronously),
+    /// serialized copies onto the main stream defeating side-stream overlap,
+    /// and was a no-op on HIP/Vulkan (no `dma_staging` impl). The token-bucket
+    /// pacing below (fill + swap, actual bytes) bounds the fault rate instead.
     ring_only: bool,
+    /// Actual bytes driven through `copy` (pace charge source, wave 2).
+    copied: u64,
+    /// Token-bucket pacing state (wave 2): persists across fill/swap calls so
+    /// bursts are bounded globally, not per call. Tokens may go negative
+    /// (debt); `pace_wait` sleeps the debt off before the next placement.
+    pace_tokens: f64,
+    pace_last: std::time::Instant,
 }
+
+/// Pace-bucket burst allowance (wave 2): 256 MiB of placements may run ahead
+/// of the sustained rate before `pace_wait` sleeps.
+const PACE_BURST: f64 = 256.0 * 1024.0 * 1024.0;
 
 impl DmaStage {
     pub(crate) fn new() -> Self {
         Self {
             enabled: std::env::var_os("STRATA_DMA_STAGE").is_none_or(|v| v != "0"),
             offload: None, next: 0, used: 0,
-            ring_only: crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()),
+            ring_only: false,
+            copied: 0,
+            pace_tokens: PACE_BURST,
+            pace_last: std::time::Instant::now(),
         }
     }
 
-    pub(crate) fn disabled() -> Self { Self { enabled: false, offload: None, next: 0, used: 0, ring_only: false } }
+    pub(crate) fn disabled() -> Self {
+        Self {
+            enabled: false, offload: None, next: 0, used: 0, ring_only: false,
+            copied: 0, pace_tokens: PACE_BURST, pace_last: std::time::Instant::now(),
+        }
+    }
+
+    /// Sleep until the token bucket covers the next placement (wave 2).
+    /// `rate` bytes/sec; non-finite rate (unbounded mode) is a no-op besides
+    /// refreshing the refill timestamp. Sleep-before-place: no trailing sleep
+    /// after the last placement of a fill/settle.
+    fn pace_wait(&mut self, rate: f64) {
+        if !rate.is_finite() {
+            self.pace_last = std::time::Instant::now();
+            return;
+        }
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.pace_last).as_secs_f64();
+        self.pace_last = now;
+        self.pace_tokens = (self.pace_tokens + elapsed * rate).min(PACE_BURST);
+        if self.pace_tokens < 0.0 {
+            let debt = -self.pace_tokens / rate;
+            std::thread::sleep(std::time::Duration::from_secs_f64(debt));
+            self.pace_tokens = 0.0;
+            self.pace_last = std::time::Instant::now();
+        }
+    }
+
+    /// Charge one placement's actual copied bytes against the bucket (wave 2).
+    fn pace_charge(&mut self, bytes: u64) {
+        self.pace_tokens -= bytes as f64;
+    }
 
     fn resolve(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
         if self.enabled && self.offload.is_none() && !gpu.capturing() {
@@ -531,10 +581,12 @@ impl DmaStage {
                 if p.copy_host_to_slot(src, dst, off, s)? {
                     self.next += 1;
                     self.used |= 1 << s;
+                    self.copied += src.len() as u64;
                     return Ok(());
                 }
             }
         }
+        self.copied += src.len() as u64;
         gpu.htod(src, dst, off)
     }
 
@@ -755,6 +807,9 @@ pub struct ExpertCache {
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
     pub swaps: usize,
+    /// Round-robin pool cursor (Pass 65): budgeted `swap` passes start here so a
+    /// tight byte budget rotates across pools instead of starving all but pool 0.
+    pool_cursor: usize,
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
     arena: bool,
@@ -1064,7 +1119,7 @@ impl ExpertCache {
         let prefetch_ids = if gpu.moe_prefetch_supported() && std::env::var("STRATA_ADAPT_PREFETCH").as_deref() != Ok("0") {
             Some(gpu.zeros::<i32>(n.max(1))?)
         } else { None };
-        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, pool_cursor: 0, mapped,
             arena: arena.is_some() && !mapped, prefetch_ids, dma: DmaStage::new() };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
@@ -1118,24 +1173,22 @@ impl ExpertCache {
         // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
         let hot = order.len() * 2 / 3;
         self.dma.mark(gpu)?;
-        // Bounded-mode pacing (Pass 63; rate raised Pass 64): token bucket at
-        // 1 GiB/s of placed slots so the fill streams instead of faulting 5.5 GB
-        // at memcpy speed in ~3 s (ring staging bounds in-flight bytes regardless).
-        let pace_t0 = std::time::Instant::now();
-        let mut pace_bytes: u64 = 0;
+        // Bounded-mode pacing (Pass 63; token bucket wave 2): persistent bucket
+        // on `dma` at 1 GiB/s of ACTUAL placed bytes (snapshot of `dma.copied`
+        // around each place), 256 MiB burst, sleep-before-place — replaces the
+        // per-call cumulative deadline that charged slot capacity (incl. RAM
+        // hits), allowed no burst, reset per fill, and slept after the last
+        // slot. The bucket is shared with swap/settle pacing below.
+        let pace_rate = if bounded { 1024.0 * 1024.0 * 1024.0 } else { f64::INFINITY };
         for (k, i) in order.into_iter().enumerate() {
             let p = self.layers[i / n].as_ref().unwrap().pool;
             let slot = self.pools[p].owner.len();
             self.pools[p].owner.push((i / n, i % n));
+            self.dma.pace_wait(pace_rate);
+            let copied0 = self.dma.copied;
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
-            if bounded {
-                pace_bytes += self.pools[p].slot_bytes as u64;
-                let want = std::time::Duration::from_secs_f64(pace_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
-                let elapsed = pace_t0.elapsed();
-                if want > elapsed {
-                    std::thread::sleep(want - elapsed);
-                }
-            }
+            let placed = self.dma.copied - copied0;
+            self.dma.pace_charge(placed);
         }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
         if load && std::env::var("STRATA_KLSB_PRELOAD").as_deref() != Ok("0")
@@ -1205,6 +1258,9 @@ impl ExpertCache {
         crate::say!("prefill host cache: {} MB of RAM reserved{p} ({:.1} s)", bytes >> 20, t.elapsed().as_secs_f64(),
             p = if pinned { ", page-locked" } else { "" });
         self.evict = Some(Evicted { buf, cap: bytes, used: 0, blocks: Vec::new(), at: std::collections::HashMap::new() });
+        // Wave 2: publish the evict-cache reservation to the WS governor's live
+        // extra (its floor must never trim these anon pages into the pagefile).
+        crate::memory::set_ws_governor_evict(bytes as u64);
         true
     }
 
@@ -1469,7 +1525,13 @@ impl ExpertCache {
             } else {
                 usize::MAX
             };
-            self.swap(m, gpu, max_swaps)?;
+            // Pass 65: settle is EXEMPT from the bounded byte budget (Pass 63 capped
+            // it at 128 MiB = 24 swaps into pool 0 only, so the prompt's hot set was
+            // never placed — hit rate stayed at the load-profile 40% instead of the
+            // prompt-adapted ~83%). The protect cap above already bounds serve;
+            // non-protect settle places up to resident-count swaps per pool, as
+            // pre-Pass-63: one-shot placement, not a recurring fault rate.
+            self.swap(m, gpu, max_swaps, u64::MAX)?;
             if let Some(k) = kept { self.counts = k; }
         }
         self.prompt.fill(0.0);
@@ -1528,27 +1590,44 @@ impl ExpertCache {
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
-        self.swap(m, gpu, max_swaps)
-    }
-
-    fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
-        let n = self.n_expert;
-        let (ratio, bias) = swap_thresholds();
-        // Bounded mode (Pass 63): cap staged bytes per adapt across all pools —
+        // Bounded mode (Pass 63, retuned Pass 65): cap staged bytes per adapt —
         // each place() faults a whole slot across GGUF+sidecar (validation pass
         // included), and 64 swaps/pool every few tokens is a multi-hundred-MB
-        // read burst. The budget is global here, not per pool.
+        // read burst. 192 MiB per adapt at the default 8-token cadence bounds
+        // sustained fault traffic to ~4.5 swaps/token while the pool cursor
+        // rotation in `swap` guarantees every pool is served within a few
+        // adapts. Settle passes u64::MAX (one-shot placement, exempt).
         let byte_budget: u64 = if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
-            128 << 20
+            192 << 20
         } else {
             u64::MAX
         };
+        self.swap(m, gpu, max_swaps, byte_budget)
+    }
+
+    fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize, byte_budget: u64) -> anyhow::Result<()> {
+        let n = self.n_expert;
+        let (ratio, bias) = swap_thresholds();
         let mut spent: u64 = 0;
         let mut swapped: Vec<Vec<i32>> = vec![Vec::new(); self.layers.len()];
         // Staged fills below wait these main-queue events on the side stream: they cannot overwrite pool
         // slots the in-flight step is still reading, and they DMA beside the step's remaining layers.
         self.dma.mark(gpu)?;
-        for p in 0..self.pools.len() {
+        // Pass 65: rotate pool service from the cursor — the Pass 63 global
+        // budget with a fixed 0..n loop starved every pool after the first
+        // whenever its hot candidates won (always, at cold start).
+        let npools = self.pools.len();
+        let start = if npools > 0 { self.pool_cursor % npools } else { 0 };
+        let mut exhausted = false;
+        // Wave 2: rate-pace swap placements (1 GiB/s bounded, bucket shared
+        // with fill and persists across calls).
+        let pace_rate = if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
+            1024.0 * 1024.0 * 1024.0
+        } else {
+            f64::INFINITY
+        };
+        for pi in 0..npools {
+            let p = (start + pi) % npools;
             let heat = |i: usize, me: &Self| me.counts[i] + 0.01 * me.long[i];
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
@@ -1559,13 +1638,24 @@ impl ExpertCache {
             let mut touched = Vec::new();
             let slot_cost = self.pools[p].slot_bytes as u64;
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if spent + slot_cost > byte_budget { break; }
+                // Wave 2: evaluate swap_wins BEFORE the budget — a losing
+                // candidate is not a budget event and must not stick the pool
+                // cursor on this pool.
                 if !swap_wins(heat(h, self), heat_slot(slot, self), ratio, bias) { break; }
+                if spent.saturating_add(slot_cost) > byte_budget { exhausted = true; break; }
                 spent += slot_cost;
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
+                // Wave 2: rate-pace every swap placement (settle/adapt share
+                // this loop; settle stays total-exempt but bucket-paced at
+                // 1 GiB/s in bounded mode, so its ~5.8 GB placement streams
+                // instead of faulting at memcpy speed).
+                self.dma.pace_wait(pace_rate);
+                let copied0 = self.dma.copied;
                 self.place(m, gpu, h / n, h % n, slot, false, Pages::Cold)?;
+                let placed = self.dma.copied - copied0;
+                self.dma.pace_charge(placed);
                 touched.extend([oil, h / n]);
                 swapped[h / n].push((h % n) as i32);
                 self.swaps += 1;
@@ -1588,7 +1678,9 @@ impl ExpertCache {
                     ids.clear();
                 }
             }
+            if exhausted { self.pool_cursor = p; break; }
         }
+        if !exhausted && npools > 0 { self.pool_cursor = (start + 1) % npools; }
         Ok(())
     }
 
@@ -2016,7 +2108,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled() };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, pool_cursor: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled() };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -2050,7 +2142,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, pool_cursor: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

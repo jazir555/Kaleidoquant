@@ -7,6 +7,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -188,6 +190,29 @@ llama_context::llama_context(
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
+    }
+
+    // [KV1] KV-SNAP, RS gpu_model.rs:1478-1489: the snapshot depth is bounded (SNAP_MAX = 16;
+    // STRATA_SNAP_MAX overrides it downward). The snapshots bound the speculative burst width and,
+    // on DeltaNet models, the per-layer snapshot buffers; LLAMA_RS_SNAP_MAX can only lower the cap.
+    {
+        static constexpr uint32_t RS_SNAP_MAX = 16;
+
+        uint32_t snap_cap = RS_SNAP_MAX;
+
+        if (const char * env_snap = getenv("LLAMA_RS_SNAP_MAX")) {
+            const uint32_t v = (uint32_t) atoi(env_snap);
+
+            if (v > 0) {
+                snap_cap = std::min(v, RS_SNAP_MAX);
+            }
+        }
+
+        if (cparams.n_rs_seq > snap_cap) {
+            LLAMA_LOG_INFO("%s: n_rs_seq = %u clamped to the snapshot cap %u\n", __func__, cparams.n_rs_seq, snap_cap);
+
+            cparams.n_rs_seq = snap_cap;
+        }
     }
 
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
@@ -527,6 +552,50 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // [KV1] wire the on-demand KV growth hooks: synchronize before a resize reads the old rows,
+        // drop the graphs that reference the old buffers after it (RS graph_clear, gpu_model.rs:2785),
+        // and fund a failed growth by shrinking the expert pool (RS kv_growth_shrink, gpu_model.rs:41-48).
+        // The growth lives in the attention cache of every memory module that holds one. The iswa/dsa/
+        // msa/dsv4 wrappers are left out: their sub-caches must keep the same size (see the get_size()
+        // equality asserts in those files).
+        {
+            auto wire_kv = [this](llama_kv_cache * kv) {
+                if (kv == nullptr || !kv->get_kv_grow_enabled()) {
+                    return;
+                }
+
+                kv->set_kv_sync_cb([this] { synchronize(); });
+
+                kv->set_kv_graph_reset_cb([this] {
+                    // the allocated graphs reference the old K/V buffers; the previous graph results
+                    // hold views of them too (as memory_update() does after a shift)
+                    ggml_backend_sched_reset(sched.get());
+
+                    for (auto & res : gf_res_prev) {
+                        res->reset();
+                    }
+
+                    gf_res_prev_active = nullptr;
+                });
+
+                kv->set_kv_shrink_cb([this](size_t short_bytes) {
+                    // RS gpu_model.rs:2757-2771: the expert pool gives up the shortfall so the growth
+                    // fits with the margin and 64 MiB of slack. The pool resize itself lives in the
+                    // MoE cache (audit C10: it has no resize yet) - the MOE1 batch wires it; until
+                    // then a failed growth fails as before.
+                    GGML_UNUSED(short_bytes);
+
+                    return false;
+                });
+            };
+
+            wire_kv(dynamic_cast<llama_kv_cache *>(memory.get()));
+
+            if (auto * mem_hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+                wire_kv(mem_hybrid->get_mem_attn());
+            }
+        }
     }
 
     // init backends

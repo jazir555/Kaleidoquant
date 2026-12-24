@@ -199,3 +199,10 @@ BLOCKED-WITH-EVIDENCE.
   memory.rs Pass-64 (4/6) over stale matrix text; build exit 0; 5 cross-file needs documented
   (not implemented out-of-scope). Fresh-eyes verifier dispatched (`verify-LOAD1.md`), incl.
   explicit check that LOAD-PREFQ exists or is documented as deferred.
+- 12-24 01:2x — LOAD1 verified PASS (resumed verifier): all 13 rows implemented or API-complete,
+  LOAD-PREFQ exists at `llama-mmap.cpp:659-722`, scope clean (+1198/-3, 3 allowlisted files),
+  thread caps 4/6 per committed memory.rs Pass-64, build exit 0, static review clean. → LOAD1
+  DONE. Optional follow-ups: Linux preload read_at parity, PreloadPermit semantics, re-arm edge
+  case, MEM-THREADCAP re-check if the RS 8/12 change commits. NOTE: the resumes of verify-B1,
+  KV1, MOE1 were cancelled by the user; those three remain in flight-pending and are NOT
+  re-dispatched until directed.

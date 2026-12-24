@@ -2148,12 +2148,23 @@ impl Engine {
                     if cache_bytes > 0 { "; lower --klsb-cache-mb or set STRATA_KLSB_CACHE_MB=0" } else { "" });
             }
         }
+        // Governor extra components (wave 2): baked tensors + parked-state budget
+        // + exact CPU expert-cache capacity + PLE row-cache budget; published
+        // live every load (the governor thread reads it per tick, never frozen).
+        let gov_extra = |cr_bytes: u64| {
+            m.ram_estimate() as u64 + cr_bytes
+                + rusting_strata::model::klsb_cache_stats().capacity_bytes
+                + m.ple_cache_stats().budget_bytes as u64
+        };
         // Bounded mode (Pass 63, permanent): clamp the requested thread count itself
         // so load-time pools sized from `self.threads` obey the same cap as the token
         // pool, and start the working-set governor so resident file pages never fill
         // RAM (leaving it open for the OS instead of triggering pagefile bursts).
         {
             let mapped = rusting_strata::weights::total_mapped_bytes() + rusting_strata::klsb::packed_tier_bytes();
+            // Wave 2: latch (mapped, available) so every later bounded check
+            // this load agrees instead of re-reading live RAM.
+            rusting_strata::memory::latch_bounded_mode(mapped);
             let cap = rusting_strata::memory::bounded_cap(mapped);
             if cap != usize::MAX && self.threads.is_none_or(|n| n > cap) {
                 say!("bounded mode: mapped footprint {} MiB vs {} MiB available RAM — token threads capped at {cap} (permanent disk-thrash prevention)", mapped >> 20, memory::available_ram().map_or(0, |a| a >> 20));
@@ -2163,7 +2174,9 @@ impl Engine {
                 // Governor (single quota owner in bounded mode): live target =
                 // resident anonymous arenas (floored, never trimmed into the
                 // pagefile) + baked/cache budgets + 6 GiB misc/file working room.
-                let extra = m.ram_estimate() as u64 + ((self.cache_ram as u64) << 20);
+                let extra = gov_extra((self.cache_ram as u64) << 20);
+                rusting_strata::memory::set_ws_governor_extra(extra);
+                rusting_strata::memory::set_ws_governor_evict(0);
                 if rusting_strata::memory::spawn_ws_governor(extra) {
                     say!("bounded mode: working-set governor active (sole quota owner; STRATA_WS_CAP_MB folds into its target)");
                 }
@@ -2466,6 +2479,8 @@ impl Engine {
         if let Some(p) = &self.prompt_cache {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
+                // Wave 2: the bumped parked-state budget joins the governor extra.
+                rusting_strata::memory::set_ws_governor_extra(gov_extra(g.cache_ram as u64));
             }
             let path = prompt_cache_path(p, model);
             if let Err(e) = g.load_prompt_cache(&path) {
@@ -2862,7 +2877,8 @@ struct ImageInput {
 
 /// Token-thread count under the permanent bounded-memory mode (Pass 63): when the
 /// mapped footprint (GGUF + sidecar + tier) exceeds twice the available RAM, cap
-/// concurrent faulting threads at 4 so expert staging reads stay a bounded,
+/// concurrent faulting threads (8 deep-bound / 12 bound, `memory::bounded_cap_for`)
+/// so expert staging reads stay a bounded,
 /// sequential stream instead of a disk-saturating random-read storm. No flags —
 /// the footprint arithmetic decides every run, and it lifts automatically when
 /// the footprint fits RAM. Logged once per process.
@@ -5627,7 +5643,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 } else { Ok(()) };
                 // The page's CPU threads: the load runs in a pool of its own, as rayon's global pool is built once.
                 let run = cal.and_then(|()| match engine.threads.filter(|_| engine.threads != threads0) {
-                    Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("strata-cpu-{i}"))
+                    Some(n) => rayon::ThreadPoolBuilder::new().num_threads(bounded_threads(n)).thread_name(|i| format!("strata-cpu-{i}"))
                         .stack_size(8 << 20).build()?.install(|| serve_model(&p, engine.clone(), &s, &mut w)),
                     None => serve_model(&p, engine.clone(), &s, &mut w),
                 });

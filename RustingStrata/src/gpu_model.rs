@@ -2243,12 +2243,12 @@ impl<'a> GpuModel<'a> {
         }
         let mtp = mtp_head;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-        // Bounded mode (Pass 63): adapt at most every 16 tokens unless the operator
-        // set STRATA_ADAPT_EVERY — each adapt faults whole staged slots (the swap
-        // byte budget in expert_cache::swap bounds the burst itself).
-        let adapt_every = if std::env::var_os("STRATA_ADAPT_EVERY").is_none()
-            && crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes())
-        { adapt_every.max(16) } else { adapt_every };
+        // Pass 65: the Pass 63 bounded 16-token cadence floor is REMOVED — it
+        // stacked multiplicatively with the swap byte budget (16-token windows ×
+        // 24 swaps = 1.5 swaps/token) and doubled the per-adapt decay half-life
+        // in tokens (0.95/adapt), freezing stale residents against promotion.
+        // The per-adapt byte budget in expert_cache::swap bounds fault rate by
+        // itself; STRATA_ADAPT_EVERY still overrides the cadence.
         // Prompts below this many tokens go through `step` instead of batched prefill. 8 (was 32): the batched
         // path amortizes routed-expert weight reads over the whole prompt, which matters most exactly on the
         // 8..32-token prompts that measured 1.3-2.3 tok/s step-by-step (Pass 32). `STRATA_PF_SHORT` overrides.
@@ -2260,7 +2260,14 @@ impl<'a> GpuModel<'a> {
         // Trimming empties the working set: file-backed weight pages go to standby (fine), but a
         // resident anonymous tier arena (or RAM pin arena) would have its dirty private pages
         // written to pagefile.sys and refaulted during decode — load/gen disk thrash (Pass 38).
-        if crate::klsb::packed::arena_bytes() == 0 && crate::klsb::pin_ram_bytes() == 0 {
+        // Pass 65: the guard now covers ALL resident anon arenas (`arena_ram_bytes` includes
+        // the tier matrix cache, which the old arena/pin-only check missed — it could spill
+        // a populated matrix cache on serve reload) and skips entirely in bounded mode,
+        // where the WS governor is the sole quota owner (a trim resets the quota to
+        // unlimited until its next tick).
+        if crate::klsb::arena_ram_bytes() == 0
+            && !crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes())
+        {
             crate::weights::trim_working_set();
         }
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,

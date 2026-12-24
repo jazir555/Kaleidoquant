@@ -464,8 +464,8 @@ impl GpuModel<'_> {
             return Ok(logits);
         }
         let r = self.prefill_with(tokens, &mut |_| Ok(()));
-        // Bounded mode: prefill_with already settled once at its end (128 MiB budget);
-        // the post-pf_end settle would immediately spend a second full budget.
+        // Bounded mode: prefill_with already settled once at its end; the
+        // post-pf_end settle would immediately redo the same placement work.
         let bounded_pf_end = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
         let done = self.pf_end().and_then(|rest| if rest && !bounded_pf_end { self.adapt_experts() } else { Ok(()) });
         let r = r?;
@@ -517,14 +517,13 @@ impl GpuModel<'_> {
         // adapting between chunks (the staged stream is large and re-staging hot experts every chunk dominates);
         // other models keep 0 (off) unless the env requests it.
         let nchunks = tokens.len().div_ceil(chunk);
-        // Bounded mode (Pass 63): no intermediate settles during prefill — each one
-        // stages up to the swap budget again (per-call budget × chunks). The single
-        // end-of-prefill settle below (128 MiB budget) remains.
-        let bounded_pf = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
+        // Pass 65: intermediate settles restored in bounded mode (Pass 63 zeroed
+        // them, leaving only the single end-of-prefill settle — which the old
+        // per-call budget then capped at 24 swaps into pool 0). Settle is now
+        // budget-exempt and self-limiting: after the first settle the pools match
+        // the prompt, so later settles mostly fail swap_wins instead of staging.
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| if bounded_pf {
-                0
-            } else if self.m.w.g.klsb().is_some() && nchunks > 1 && self.next.is_none() {
+            .unwrap_or_else(|| if self.m.w.g.klsb().is_some() && nchunks > 1 && self.next.is_none() {
                 if nchunks <= 4 { 1 } else { 4 }
             } else { 0 });
         if self.pipe_ok(every, nchunks) {

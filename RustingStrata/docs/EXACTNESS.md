@@ -428,17 +428,21 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   run outside §1; at engine start the runner prints a prominent
   `*** EXACTNESS §1 DOES NOT APPLY` banner listing every active invalidator
   (`exactness_invalidators`), so no such run carries a silent exactness claim.
-- **Bounded memory mode (permanent, flag-free; Pass 63, tuned Pass 64)**: when
+- **Bounded memory mode (permanent, flag-free; Pass 63, tuned Pass 64, retuned Pass 65)**: when
   the mapped footprint (GGUF + sidecar + tier) exceeds twice the available RAM,
   bounded mode engages automatically every run — no operator flags: token
   threads capped (8 deep-bound / 12 bound, by footprint ratio — measured
   optimum on the dev box), tier rows served by `pread` of whole matrices into a
-  shared byte-capped cache (avail/3, ≤6 GiB, charged to the anon budget) with
-  async warming threads staging upcoming misses behind GPU compute, instead of
-  mmap faults; GPU staging forced through the pinned ring, load fill paced
-  (1 GiB/s token bucket, prefetch batch skipped), adapt/settle staged-byte
-  budgets (128 MiB per adapt; intermediate prefill settles suppressed, one
-  bounded settle per prompt), speculative prefill hints and early staging
+  shared byte-capped CLOCK cache (avail/3, ≤6 GiB, charged to the anon budget)
+  with singleflight staging (one `pread` per cold matrix; contended waiters
+  serve their own rows from the mmap slice instead of blocking) and async
+  warming threads staging upcoming misses behind GPU compute, instead of
+  exclusive mmap faults; placements (fill, adapt, settle) rate-paced by one
+  persistent token bucket at 1 GiB/s of actual copied bytes (256 MiB burst,
+  prefetch batch skipped at load), adapt staged-byte budget 192 MiB/adapt with
+  round-robin pool service, settle total-exempt but rate-paced, direct
+  side-stream staging (Pass 63 pinned-ring forcing removed — pacing bounds
+  the fault rate, the ring did not), speculative prefill hints and early staging
   disabled, pin arena disabled, default prefill chunk floored at 1024, and a
   working-set governor as sole quota owner (true-WS measurement, live floored
   target = resident anon arenas + matrix cache + baked/cache budgets + 6 GiB;
@@ -450,7 +454,14 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   mmap-fault mode, which saturated/spilled on this box and is not available).
   Residual: with a ~120 GiB universe on 32 GiB, cold expert reads still stream
   from disk at a bounded steady rate (physics, not thrash). `STRATA_WS_CAP_MB`
-  remains as an operator tightening knob on top of the governor target.
+  remains as an operator tightening knob on top of the governor target. The
+  mode decision is latched per load (keyed by mapped footprint) so all sites
+  agree; the governor's `extra` is published live per load (baked + parked +
+  exact-cache capacity + PLE budget + evict reservation) and its trims are
+  logged. Pass 65 audit fixes: CLOCK eviction, singleflight + waiter fallback,
+  thread-local stage cache, warm-queue dedup, true tier file-length footprint,
+  settle exemption (placement was budget-starved to pool 0), adapt cadence
+  floor removal with pool rotation.
 - **`--tail-skip`**: explicitly lossy opt-in (dropped CPU picks contribute zero rows by design).
   With it enabled, §1 does not apply. Default off.
 - **Draft models**: proposal-only (§3.4); their internal numerics are unconstrained.

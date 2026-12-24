@@ -1038,6 +1038,392 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+// [KV1] RS parity: gpu_model.rs:2731-2786 (kv_resize)
+// All-or-nothing reallocation of the K/V tensors to new_cap rows, keeping the existing rows: the
+// old buffers stay live until every replacement has been allocated, and the recorded graphs -
+// which hold the old addresses - go. On failure nothing changes and it returns false.
+bool llama_kv_cache::kv_resize(uint32_t new_cap) {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    GGML_ASSERT(kv_grow && !other);
+    GGML_ASSERT(new_cap > kv_cap && "only growth is supported");
+
+    // the previous forward may still be writing the old rows
+    if (kv_sync_cb) {
+        kv_sync_cb();
+    }
+
+    // the replacement tensors and their per-stream views, one context per buffer type as in the
+    // constructor: the views are created before the allocation so that it initializes them too
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> fresh_ctxs;
+
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = fresh_ctxs.find(buft);
+        if (it != fresh_ctxs.end()) {
+            return it->second.get();
+        }
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ size_t(2u*(1 + n_stream)*hparams.n_layer_all*ggml_tensor_overhead()),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) {
+            return nullptr;
+        }
+
+        fresh_ctxs.emplace(buft, ctx);
+
+        return ctx;
+    };
+
+    std::vector<ggml_tensor *> k_new(layers.size(), nullptr);
+    std::vector<ggml_tensor *> v_new(layers.size(), nullptr);
+
+    // the per-stream views of the replacements, kept local until the allocation succeeds
+    std::vector<std::vector<ggml_tensor *>> k_stream_new(layers.size());
+    std::vector<std::vector<ggml_tensor *>> v_stream_new(layers.size());
+
+    for (size_t i = 0; i < layers.size(); ++i) {
+        auto & layer = layers[i];
+
+        if (layer.k) {
+            auto * ctx = ctx_for_buft(ggml_backend_buffer_get_type(layer.k->buffer));
+
+            if (!ctx) {
+                LLAMA_LOG_ERROR("%s: failed to create ggml context for the KV cache resize\n", __func__);
+                return false;
+            }
+
+            k_new[i] = ggml_new_tensor_3d(ctx, layer.k->type, layer.k->ne[0], new_cap, layer.k->ne[2]);
+            ggml_format_name(k_new[i], "%s", layer.k->name);
+
+            auto & views = k_stream_new[i];
+            views.reserve(n_stream);
+
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                views.push_back(ggml_view_2d(ctx, k_new[i], layer.k->ne[0], new_cap, k_new[i]->nb[1], s*k_new[i]->nb[2]));
+            }
+        }
+
+        if (layer.v) {
+            auto * ctx = ctx_for_buft(ggml_backend_buffer_get_type(layer.v->buffer));
+
+            if (!ctx) {
+                LLAMA_LOG_ERROR("%s: failed to create ggml context for the KV cache resize\n", __func__);
+                return false;
+            }
+
+            v_new[i] = ggml_new_tensor_3d(ctx, layer.v->type, layer.v->ne[0], new_cap, layer.v->ne[2]);
+            ggml_format_name(v_new[i], "%s", layer.v->name);
+
+            auto & views = v_stream_new[i];
+            views.reserve(n_stream);
+
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                views.push_back(ggml_view_2d(ctx, v_new[i], layer.v->ne[0], new_cap, v_new[i]->nb[1], s*v_new[i]->nb[2]));
+            }
+        }
+    }
+
+    // RS gpu_model.rs:2740-2751: allocate every replacement before any of them is kept - all or nothing
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> fresh;
+
+    for (auto & [buft, ctx] : fresh_ctxs) {
+        ggml_backend_buffer_t buf = nullptr;
+
+        try {
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        } catch (...) {
+            buf = nullptr;
+        }
+
+        if (!buf) {
+            LLAMA_LOG_WARN("%s: no room for the %u-row KV cache replacement on %s\n", __func__, new_cap,
+                    ggml_backend_buft_name(buft));
+
+            // fresh_ctxs and any partial fresh buffers go here; the old tensors and buffers are untouched
+            return false;
+        }
+
+        // initialize the buffer to avoid NaNs in the padding
+        ggml_backend_buffer_clear(buf, 0);
+
+        fresh.emplace_back(std::move(ctx), ggml_backend_buffer_ptr(buf));
+    }
+
+    // copy the existing rows into the replacements, per stream (growth only: the old rows fit)
+    ggml_init_params vparams = {
+        /*.mem_size   =*/ size_t((2*layers.size()*n_stream + 16)*ggml_tensor_overhead()),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr vctx(ggml_init(vparams));
+
+    if (!vctx) {
+        LLAMA_LOG_ERROR("%s: failed to create ggml context for the KV cache resize copies\n", __func__);
+        return false;
+    }
+
+    auto copy_rows = [&](ggml_tensor * t_old, ggml_tensor * t_new) {
+        for (uint32_t s = 0; s < (uint32_t) t_old->ne[2]; ++s) {
+            auto * sv = ggml_view_2d(vctx.get(), t_old, t_old->ne[0], kv_cap, t_old->nb[1], (int64_t) s * t_old->nb[2]);
+            auto * dv = ggml_view_2d(vctx.get(), t_new, t_old->ne[0], kv_cap, t_new->nb[1], (int64_t) s * t_new->nb[2]);
+
+            // the views are created after the allocation: initialize them like the buffer allocation does
+            if (ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
+                GGML_ABORT("failed to initialize the KV cache resize copy views");
+            }
+
+            ggml_backend_tensor_copy(sv, dv);
+        }
+    };
+
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i].k) {
+            copy_rows(layers[i].k, k_new[i]);
+        }
+
+        if (layers[i].v) {
+            copy_rows(layers[i].v, v_new[i]);
+        }
+    }
+
+    // swap in the replacements; the old buffers go with the old contexts
+    for (size_t i = 0; i < layers.size(); ++i) {
+        auto & layer = layers[i];
+
+        if (layer.k) {
+            layer.k         = k_new[i];
+            layer.k_stream  = std::move(k_stream_new[i]);
+        }
+
+        if (layer.v) {
+            layer.v         = v_new[i];
+            layer.v_stream  = std::move(v_stream_new[i]);
+        }
+    }
+
+    const uint32_t old_cap = kv_cap;
+
+    kv_cap = new_cap;
+
+    ctxs_bufs.bufs = std::move(fresh);
+
+    LLAMA_LOG_INFO("%s: KV cache grew from %u to %u rows\n", __func__, old_cap, kv_cap);
+
+    // RS gpu_model.rs:2785: the recorded graphs hold the old caches' addresses
+    if (kv_graph_reset_cb) {
+        kv_graph_reset_cb();
+    }
+
+    return true;
+}
+
+// [KV1] RS parity: gpu_model.rs:2626-2729 (kv_need/kv_reserve/kv_room)
+// Make room for a ubatch that find_slot could not place: grow the cache toward its need (KV-GROW),
+// halving-retry and fund from the expert pool when the growth finds no VRAM (KV-LADDER/KV-SHRINK),
+// or slide a window and drop the rows before it in steps of KV_DROP_STEP (KV-WINDOW). Never
+// throws; on total failure the batch fails as before.
+void llama_kv_cache::kv_room(const llama_ubatch & ubatch) {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    GGML_ASSERT(kv_grow && !other);
+
+    // growth needs the context hooks: without them a resize could not synchronize or drop the
+    // graphs that reference the old buffers (the wrappers that keep sub-caches of equal size do
+    // not wire them, so their caches never grow)
+    if (!kv_sync_cb || !kv_graph_reset_cb) {
+        return;
+    }
+
+    // a cache with a mirror must keep the mirror's row count: the mirror's cell indices address its rows
+    if (kv_mirrors > 0) {
+        return;
+    }
+
+    // RS kv_room: the slack the window leaves for the forwards that follow
+    kv_max_nt = std::max(kv_max_nt, ubatch.n_tokens);
+
+    // the streams the ubatch writes and the tokens each of them contributes
+    std::vector<uint32_t> strm_tok(n_stream, 0);
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        strm_tok[seq_to_stream[ubatch.seq_id[i][0]]]++;
+    }
+
+    std::vector<uint32_t> strms;
+    uint32_t rows_needed = 0;
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (strm_tok[s] == 0) {
+            continue;
+        }
+
+        strms.push_back(s);
+
+        rows_needed = std::max(rows_needed, v_cells[s].used_max_p1() + strm_tok[s]);
+    }
+
+    if (strms.empty()) {
+        return;
+    }
+
+    // RS kv_reserve:2667 - a windowed stream never reserves again; its rows are dropped instead
+    const bool windowed = std::any_of(strms.begin(), strms.end(), [&](uint32_t s) { return kv_win[s] > 0; });
+
+    // RS kv_need:2631-2639 - double toward the need, at most the ceiling, in multiples of the start size
+    if (!windowed && rows_needed > kv_cap && kv_cap < kv_size_max) {
+        const uint32_t target = std::min(kv_size_max, std::max(2u*kv_cap, GGML_PAD(rows_needed, kv_grow0)));
+
+        if (target > kv_cap) {
+            bool grew = kv_resize(target);
+
+            // RS kv_resize:2757-2771 - fund the growth by shrinking the expert pool: give up the
+            // shortfall plus 64 MiB of slack, then retry the whole growth
+            if (!grew && kv_shrink_cb) {
+                // RS kv_replacement_bytes: the bytes the replacement tensors would take
+                const size_t need = total_size() / kv_cap * target;
+
+                size_t short_bytes = need;
+
+                if (auto * dev = kv_buffer_device()) {
+                    size_t free_vram = 0;
+                    size_t total_vram = 0;
+
+                    ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+
+                    // RS kv_growth_shrink: need + margin - free + 64 MiB; llama.cpp has no --vram-margin yet
+                    if (need + (64ull << 20) > free_vram) {
+                        short_bytes = need + (64ull << 20) - free_vram;
+                    }
+                }
+
+                if (kv_shrink_cb(short_bytes > 0 ? short_bytes : need)) {
+                    grew = kv_resize(target);
+                }
+            }
+
+            // RS kv_reserve:2677-2686 - halving retries, so a failed reserve does not leave the
+            // cache at the start size; the ladder runs only when a window may open
+            if (!grew && kv_window) {
+                uint32_t size = target;
+
+                for (uint32_t i = 0; i < KV_LADDER; ++i) {
+                    const uint32_t cap = kv_cap;
+
+                    size = GGML_PAD(cap + (size - cap)/2, kv_grow0);
+
+                    if (size <= cap) {
+                        break;
+                    }
+
+                    if (kv_resize(size)) {
+                        break;
+                    }
+                }
+            }
+
+            // RS kv_reserve:2687-2692 - the window keeps the rows and slides; it stays until clear()
+            if (!grew && kv_window) {
+                const uint32_t slack = GGML_PAD(kv_max_nt + KV_DROP_STEP, KV_DROP_STEP);
+
+                if (kv_cap >= 2*slack) {
+                    for (uint32_t s : strms) {
+                        if (kv_win[s] == 0) {
+                            kv_win[s] = kv_cap - slack;
+                        }
+                    }
+
+                    LLAMA_LOG_INFO("%s: KV window: streams keep the last %u positions in %u rows; older ones are dropped\n",
+                            __func__, kv_cap - slack, kv_cap);
+                } else {
+                    LLAMA_LOG_WARN("%s: KV growth failed and %u rows are too few for a sliding window of the rest\n",
+                            __func__, kv_cap);
+                }
+            }
+        }
+    }
+
+    // RS kv_room:2702-2709 - under a window, drop the rows before the window of the forward's first
+    // query, in steps of KV_DROP_STEP. The cells are the indirection layer, so freeing them is the
+    // row shift: RS moves rows (kv_shift, gpu_model.rs:2712-2729) because its slots have no cells.
+    for (uint32_t s : strms) {
+        if (kv_win[s] == 0) {
+            continue;
+        }
+
+        auto & cells = v_cells[s];
+
+        // the positions this ubatch writes per sequence of the stream
+        std::unordered_map<llama_seq_id, std::pair<llama_pos, llama_pos>> seq_range;
+
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch.seq_id[i][0];
+
+            if (seq_to_stream[seq_id] != s) {
+                continue;
+            }
+
+            auto it = seq_range.find(seq_id);
+
+            if (it == seq_range.end()) {
+                seq_range.emplace(seq_id, std::make_pair(ubatch.pos[i], ubatch.pos[i]));
+            } else {
+                it->second.first  = std::min(it->second.first,  ubatch.pos[i]);
+                it->second.second = std::max(it->second.second, ubatch.pos[i]);
+            }
+        }
+
+        for (const auto & [seq_id, range] : seq_range) {
+            const llama_pos p_first = range.first;
+            const llama_pos p_upto  = range.second + 1;
+
+            // RS:2704 gates on rows (its slots are position-indexed); the cells are the truth here:
+            // the stream's used cells plus this ubatch's tokens must fit the rows
+            if (cells.get_used() + strm_tok[s] <= kv_cap) {
+                continue;
+            }
+
+            // RS:2705 - the drop position, aligned to KV_DROP_STEP
+            llama_pos w_cur = (llama_pos) kv_win[s];
+            llama_pos to    = std::max<llama_pos>(0, (p_first + 1) - w_cur) / (llama_pos) KV_DROP_STEP * (llama_pos) KV_DROP_STEP;
+
+            // RS:2706 - the window must hold the forward's rows; a window opened for a smaller
+            // forward is re-opened with a slack that covers this one
+            if (p_upto - to > (llama_pos) kv_cap) {
+                const uint32_t slack = GGML_PAD(kv_max_nt + KV_DROP_STEP, KV_DROP_STEP);
+
+                if (kv_cap >= 2*slack && (llama_pos) (kv_cap - slack) < w_cur) {
+                    kv_win[s] = kv_cap - slack;
+
+                    w_cur = (llama_pos) kv_win[s];
+                    to    = std::max<llama_pos>(0, (p_first + 1) - w_cur) / (llama_pos) KV_DROP_STEP * (llama_pos) KV_DROP_STEP;
+                }
+            }
+
+            if (w_cur <= 0 || to <= (llama_pos) kv_drop[s] || p_upto - to > (llama_pos) kv_cap) {
+                LLAMA_LOG_ERROR("%s: no K/V rows for positions %d .. %lld (cap %u, window %lld, drop %u)\n",
+                        __func__, (int) p_first, (long long) p_upto, kv_cap, (long long) w_cur, kv_drop[s]);
+                continue;
+            }
+
+            // RS:2707-2708 - drop the rows before the window: free the sequence's cells below `to`
+            const llama_pos p_min = cells.seq_pos_min(seq_id);
+
+            if (p_min >= 0 && p_min < to) {
+                seq_rm(seq_id, p_min, to);
+            }
+
+            kv_drop[s] = std::max(kv_drop[s], (uint32_t) to);
+
+            LLAMA_LOG_DEBUG("%s: KV window: stream %u dropped positions [%d, %lld) of sequence %d\n",
+                    __func__, s, (int) p_min, (long long) to, (int) seq_id);
+        }
+    }
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -2804,7 +3190,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     if (dest_seq_id != -1) {
         // single sequence
         // [KV1] a state larger than the current rows grows the cache first (the KV grows toward the need)
-        if (cell_count > get_size() && (cell_count > cells.size() || !kv_grow || !kv_resize(cell_count))) {
+        if (cell_count > get_size() && (cell_count > cells.size() || !kv_grow || !kv_sync_cb || !kv_graph_reset_cb || !kv_resize(cell_count))) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }
@@ -2923,7 +3309,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
         // [KV1] the cells go in from 0, so they must fit the tensor rows of this cache:
         // a larger state grows the cache first (the KV grows toward the need)
-        if (cell_count > get_size() && (cell_count > cells.size() || !kv_grow || !kv_resize(cell_count))) {
+        if (cell_count > get_size() && (cell_count > cells.size() || !kv_grow || !kv_sync_cb || !kv_graph_reset_cb || !kv_resize(cell_count))) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
         }

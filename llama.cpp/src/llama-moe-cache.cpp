@@ -158,6 +158,7 @@ struct moe_cache_lru {
         long_crf.assign((size_t) n_layer*n_expert, 0.0f);
         long_tick.assign(n_layer, 0);
         prompt.assign((size_t) n_layer*n_expert, 0.0f);
+        blend_pending.assign(n_layer, 0);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
@@ -1100,13 +1101,14 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
 
-    // page advice of uploaded experts, applied once their upload completed (RustingStrata place_in)
+    // page advice of uploaded experts, applied once their upload completed (RustingStrata place_in); per device,
+    // a device's advice runs after that device's next lookup synchronized its uploads
     struct advice {
         const uint8_t * ptr;
         size_t          size;
         bool            drop;
     };
-    std::vector<advice> pending_advice;
+    std::vector<std::vector<advice>> pending_advice;
     bool page_advice = true;
 
     // the model files, for the page advice and the expert readahead
@@ -1299,13 +1301,6 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
-        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
-            trace = fopen(path, "wb");
-            if (trace == nullptr) {
-                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
-            }
-            write_trace_header(split_sum);
-        }
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
@@ -1458,6 +1453,15 @@ struct llama_moe_cache::impl {
             }
             throw moe_cache_alloc_error();
         }
+        // opened after the allocations: a refused budget retries the whole constructor, and a trace opened here
+        // would leak its handle on every retry, the failed impl's destructor never runs
+        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
+            trace = fopen(path, "wb");
+            if (trace == nullptr) {
+                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
+            }
+            write_trace_header(split_sum);
+        }
         if (!no_alloc) {
             ggml_backend_buffer_clear(buf_host.get(), 0xff); // the CPU maps are -1
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
@@ -1486,11 +1490,6 @@ struct llama_moe_cache::impl {
                         g.lru.slot_map[il] = slots;
                     }
                 }
-            }
-
-            // warm start: place the experts of the saved routing profile, hottest first
-            if (!profile.empty()) {
-                warm_start(profile);
             }
         }
 
@@ -1535,6 +1534,12 @@ struct llama_moe_cache::impl {
             size_t newly_pinned = 0;
             for (const auto & [reg, experts] : reg_experts) {
                 newly_pinned += pins.pin(model, reg, experts, mappings);
+            }
+
+            // warm start after the pinning: place the experts of the saved routing profile, hottest first, uploading
+            // from the pinned pages; the page advice and readahead of warm_start skip the pinned tensors
+            if (!profile.empty()) {
+                warm_start(profile);
             }
 
             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
@@ -1688,18 +1693,24 @@ struct llama_moe_cache::impl {
 
     // Page advice of uploaded experts, queued until the backend synchronized: the upload reads the pages.
     // RustingStrata expert_cache.rs place_in applies it right after the copy.
-    void apply_page_advice() {
-        for (const advice & a : pending_advice) {
+    void apply_page_advice(int32_t id) {
+        if (id < 0 || id >= (int32_t) pending_advice.size()) {
+            return;
+        }
+        for (const advice & a : pending_advice[id]) {
             moe_cache_page_advice(a.ptr, a.size, a.drop);
         }
-        pending_advice.clear();
+        pending_advice[id].clear();
     }
 
     // drop: the pages of an expert that is placed in the cache and will not be read again soon (MADV_PAGEOUT),
     // else they stay cached but are the first reclaimed (MADV_COLD)
-    void queue_page_advice(const layer & l, const std::vector<moe_cache_lru::fill> & fills, bool drop) {
+    void queue_page_advice(int32_t id, const layer & l, const std::vector<moe_cache_lru::fill> & fills, bool drop) {
         if (!page_advice) {
             return;
+        }
+        if ((size_t) id >= pending_advice.size()) {
+            pending_advice.resize(id + 1);
         }
         for (const moe_cache_lru::fill & f : fills) {
             for (const ggml_tensor * w : l.experts) {
@@ -1710,7 +1721,7 @@ struct llama_moe_cache::impl {
                 if (!in_mapping(p, w->nb[2])) {
                     continue;
                 }
-                pending_advice.push_back({ p, w->nb[2], drop });
+                pending_advice[id].push_back({ p, w->nb[2], drop });
             }
         }
     }
@@ -1908,9 +1919,9 @@ struct llama_moe_cache::impl {
                 const int32_t il = lru.key_layer(cand[s].second);
                 const int32_t e  = lru.key_expert(cand[s].second);
                 std::vector<moe_cache_lru::fill> f = { { e, (int32_t) s } };
-                queue_page_advice(layers[il], f, s < 2*cand.size()/3);
+                queue_page_advice(g.id, layers[il], f, s < 2*cand.size()/3);
             }
-            apply_page_advice();
+            apply_page_advice(g.id);
             LLAMA_LOG_INFO("%s: expert routing profile: %zu of %d slots of %zu layers filled hottest first\n", __func__,
                 cand.size(), g.n_slots, g.layers.size());
         }
@@ -2058,7 +2069,7 @@ struct llama_moe_cache::impl {
         ggml_backend_synchronize(backend);
 
         // the previous lookup's uploads are done: their page advice can run now
-        apply_page_advice();
+        apply_page_advice(g.id);
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -2126,7 +2137,7 @@ struct llama_moe_cache::impl {
         }
 
         // the swapped-in experts keep their pages for the next swap, or get them dropped once the cache is warm
-        queue_page_advice(l, fills, false);
+        queue_page_advice(g.id, l, fills, false);
         touch_slots(backend, g, l, fills);
         prefetch_next_experts(il, n_tokens);
 
@@ -2164,17 +2175,20 @@ struct llama_moe_cache::impl {
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) {
     // a refused allocation gives up 2% of the budget and retries instead of failing the context
-    // (RustingStrata alloc_pools/retry_frac): the driver's free-memory estimate can be more than it will allocate
+    // (RustingStrata alloc_pools, RETRY_STEP 0.98): the driver's free-memory estimate can be more than it will
+    // allocate, and the refusal comes before the allocation work, so a retry costs no device work. There is no
+    // --vram-margin equivalent here, the budget is the user's --moe-cache-mib, so the step is always the 2%
+    const size_t min_budget = std::max<size_t>(1, size/100);
     size_t budget = size;
     for (;;) {
         try {
             pimpl.reset(new impl(model, no_alloc, backends, bufts, budget, cpu_share));
             break;
         } catch (const moe_cache_alloc_error &) {
-            if (no_alloc || budget <= size/100) {
+            if (no_alloc || budget <= min_budget) {
                 throw;
             }
-            budget -= budget/50; // 2% less per retry
+            budget -= std::max<size_t>(1, budget/50); // 2% less per retry, at least 1 byte so the loop progresses
             LLAMA_LOG_WARN("%s: MoE cache allocation failed, retrying with %.2f MiB\n", __func__, budget/1024.0/1024.0);
         }
     }

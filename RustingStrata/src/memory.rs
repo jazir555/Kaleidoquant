@@ -146,9 +146,31 @@ pub fn bounded_mode_for(mapped_bytes: u64, available: Option<u64>) -> bool {
     available.is_some_and(|a| mapped_bytes > a.saturating_mul(2))
 }
 
-/// `bounded_mode_for` against the live available RAM.
+/// Keyed latch (wave 2): `runner` snapshots (mapped, available) once per load
+/// via `latch_bounded_mode`; every later site with the same mapped expression
+/// then agrees (creation-time ring_only vs per-adapt budget vs prefill gates),
+/// instead of re-reading live RAM at dozens of moments and flipping in the
+/// borderline band. Keyed by mapped footprint so serve reloads with a
+/// different model re-latch; mismatched keys fall back to live values
+/// (pre-latch sites: tier open, early pools).
+static BOUNDED_LATCH: std::sync::Mutex<Option<(u64, Option<u64>)>> = std::sync::Mutex::new(None);
+
+pub fn latch_bounded_mode(mapped_bytes: u64) {
+    if let Ok(mut l) = BOUNDED_LATCH.lock() {
+        *l = Some((mapped_bytes, available_ram()));
+    }
+}
+
+fn latched_avail(mapped_bytes: u64) -> Option<Option<u64>> {
+    BOUNDED_LATCH.lock().ok().and_then(|l| l.as_ref().filter(|(k, _)| *k == mapped_bytes).map(|(_, a)| *a))
+}
+
+/// `bounded_mode_for` against the latched (or live) available RAM.
 pub fn bounded_mode(mapped_bytes: u64) -> bool {
-    bounded_mode_for(mapped_bytes, available_ram())
+    match latched_avail(mapped_bytes) {
+        Some(a) => bounded_mode_for(mapped_bytes, a),
+        None => bounded_mode_for(mapped_bytes, available_ram()),
+    }
 }
 
 /// Concurrent token-thread cap in bounded mode (Pass 63; raised Pass 64):
@@ -156,8 +178,9 @@ pub fn bounded_mode(mapped_bytes: u64) -> bool {
 /// exceeds 2x, else unbounded. The cap bounds fault/read concurrency; with
 /// `pread` tier serving (no WS faults) and byte-budgeted caches this rate is
 /// RAM-safe — verified by perf counters (zero page writes at caps 4, 6 and 8
-/// on the warm-cache production path; cap 12 measured slower under contention
-/// and was reverted — 8 is the measured optimum on the 32 GiB dev box).
+/// on the warm-cache production path). The production footprint (~4.75x on the
+/// 32 GiB dev box) lands in the 8 band, the measured optimum there; 12 applies
+/// only to the 2x-4x band.
 pub fn bounded_cap_for(mapped_bytes: u64, available: Option<u64>) -> usize {
     match available {
         Some(a) if mapped_bytes > a.saturating_mul(4) => 8,
@@ -166,9 +189,28 @@ pub fn bounded_cap_for(mapped_bytes: u64, available: Option<u64>) -> usize {
     }
 }
 
-/// Live available-RAM thread cap: `bounded_cap_for(mapped, available_ram())`.
+/// Latched (or live) available-RAM thread cap: `bounded_cap_for(mapped, avail)`.
 pub fn bounded_cap(mapped_bytes: u64) -> usize {
-    bounded_cap_for(mapped_bytes, available_ram())
+    match latched_avail(mapped_bytes) {
+        Some(a) => bounded_cap_for(mapped_bytes, a),
+        None => bounded_cap_for(mapped_bytes, available_ram()),
+    }
+}
+
+/// Live governor extras (wave 2): `extra_bytes` was frozen into the governor
+/// thread at first spawn, so serve reloads / later budget changes (exact CPU
+/// cache, PLE, prompt-cache bump, evict cache) never reached the trim target.
+/// `runner` publishes the full component sum every load via
+/// `set_ws_governor_extra`; the evict reservation publishes itself.
+static GOV_EXTRA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GOV_EVICT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_ws_governor_extra(extra: u64) {
+    GOV_EXTRA.store(extra, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn set_ws_governor_evict(bytes: u64) {
+    GOV_EVICT.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Spawn the working-set governor (Windows; no-op elsewhere, returns false).
@@ -183,10 +225,16 @@ pub fn bounded_cap(mapped_bytes: u64) -> usize {
 /// Target = live anonymous arena RAM (floored there so trimming never spills
 /// arena pages) + `extra_bytes` (baked tensors + expert-cache/parked budgets +
 /// misc pools, supplied by the caller) + 6 GiB file-page room; an env cap can
-/// only tighten it, never below arena + 2 GiB. Backstop only: bounded-mode
+/// only tighten it, never below arena + extra + 2 GiB (Pass 65 — the old floor
+/// omitted `extra`, so an env cap could spill baked/cache anon pages). Applied
+/// trims are counted and logged at most once a minute (Pass 65; previously
+/// silent, trim-thrash undiagnosable). Backstop only: bounded-mode
 /// `pread` serving keeps file pages out of the WS on the hot path. Thread lives
 /// until process exit.
 pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
+    // Publish first (wave 2): later calls (serve reloads) still update the
+    // live extra even though the thread spawns only once.
+    set_ws_governor_extra(extra_bytes);
     static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SPAWNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return false;
@@ -216,6 +264,8 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                 fn GetLastError() -> u32;
             }
             let mut logged_fail = false;
+            let mut trims: u64 = 0;
+            let mut last_log: Option<std::time::Instant> = None;
             loop {
                 unsafe {
                     let proc = GetCurrentProcess();
@@ -227,14 +277,17 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                     };
                     if K32GetProcessMemoryInfo(proc, &mut c, c.cb) != 0 {
                         let arena = crate::klsb::arena_ram_bytes();
+                        // Live extras (wave 2): runner publishes per load.
+                        let extra_bytes = GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed)
+                            + GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed);
                         let mut target = arena + extra_bytes + (6u64 << 30);
                         // Env cap folds in as a tightening-only ceiling (floored at
-                        // arena + 2 GiB so it can never spill arena pages).
+                        // arena + extra + 2 GiB so it can never spill counted anon).
                         if let Ok(v) = std::env::var("STRATA_WS_CAP_MB")
                             && let Ok(mb) = v.trim().parse::<u64>()
                             && mb > 0
                         {
-                            target = target.min(((mb << 20).max(arena + (2u64 << 30))).max(arena + (2u64 << 30)));
+                            target = target.min((mb << 20).max(arena + extra_bytes + (2u64 << 30)));
                         }
                         let target = target as usize;
                         if c.ws > target + target / 4 {
@@ -245,7 +298,13 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             if cur_min == usize::MAX || cur_min > target {
                                 cur_min = 0;
                             }
-                            if SetProcessWorkingSetSizeEx(proc, cur_min, target, 0) == 0 && !logged_fail {
+                            if SetProcessWorkingSetSizeEx(proc, cur_min, target, 0) == 0 {
+                                trims += 1;
+                                if last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+                                    last_log = Some(std::time::Instant::now());
+                                    eprintln!("working-set governor: trim #{trims}: ws {} MiB above target {} MiB (arena {} MiB), quota lowered", c.ws >> 20, target >> 20, arena >> 20);
+                                }
+                            } else if !logged_fail {
                                 logged_fail = true;
                                 eprintln!("working-set governor: SetProcessWorkingSetSizeEx to {} MiB refused (err {})", target >> 20, GetLastError());
                             }
