@@ -433,13 +433,14 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   bounded mode engages automatically every run — no operator flags: token
   threads capped (12 deep-bound / 16 bound, by footprint ratio), tier rows
   served by mmap slices by default (zero-copy faults bounded by the governor
-  trim below; `STRATA_TIER_PREAD=1` opts into paced whole-matrix `pread`
+  trim below; a bounded profile-pinned exact BF16 cache (avail/32, ≤384 MiB)
+  serves the hottest CPU misses from RAM; `STRATA_TIER_PREAD=1` opts into paced whole-matrix `pread`
   serving via a shared byte-capped CLOCK cache (avail/6, ≤2.5 GiB, charged to
   the anon budget) with singleflight staging (one `pread` per cold matrix;
   contended waiters wait a bounded 500 µs then serve their own rows from the
   mmap slice) and async warming threads); placements (fill, adapt, settle,
   prefill/step staging) rate-paced by one persistent token bucket at
-  768 MiB/s of actual copied bytes charged at the `place()` choke point
+  512 MiB/s of actual copied bytes charged at the `place()` choke point
   (128 MiB burst, prefetch batch skipped at load), tier loader `pread`s (opt-in
   path) by a second bucket at 1.5 GiB/s, adapt staged-byte budget 192 MiB/adapt
   with round-robin pool service, settle total-exempt but rate-paced, direct
@@ -451,10 +452,11 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   in the sandbox job 2026-12-24; live floored target = resident anon arenas +
   matrix cache + baked/cache budgets + 5 GiB, 1 s tick, trim at +25%;
   `STRATA_WS_CAP_MB` folds into its target), and a RAM watchdog that exits the
-  process (code 3) if available RAM falls below 3072 MiB
-  (`STRATA_RAM_FLOOR_MB` overrides) — a hard automated kill before pagefile
-  spill, proven in anger 2026-12-24 (fired at 3,042 MiB and 2,700 MiB
-  available in tuning experiments, page writes still 0). Anonymous arena
+  process (code 3) if available RAM falls below 2048 MiB
+  (`STRATA_RAM_FLOOR_MB` overrides; 3,072 measured false-tripping legit
+  settle bursts against ±2 GiB of other-app fluctuation) — a hard automated
+  kill before pagefile spill, proven in anger 2026-12-24 (fired at
+  2,700–3,042 MiB available in tuning experiments, page writes still 0). Anonymous arena
   admission is capped at avail/3 + 8 GiB headroom (tier) / pin budget, leaving
   the majority of RAM open for the OS. Verified by perf counters on the
   production pair (2026-12-24, shipped config): zero page writes across
@@ -474,8 +476,19 @@ Before merging any change touching `kernels.cu`, `cpu_worker.rs`, `cpu_moe.rs`, 
   footprint, settle exemption (placement was budget-starved to pool 0), adapt
   cadence floor removal with pool rotation, tier serves on profile mismatch
   (placement is perf-only; entry bytes exact), profile save merges
-  elementwise-max (short runs cannot evict corpus knowledge), governor
-  privilege-enable + trim-variant fallback (err 203 fix).
+  elementwise-max behind a 262,144-pick gate (short runs cannot churn the
+  corpus profile), governor privilege-enable + trim-variant fallback (err 203
+  fix, in-sandbox proven), dead 498 MiB prefill slab skipped on
+  exact-sequential models (+113 fitted slots), settle actually runs on the
+  step-prefill path with prompt-normalized blending (it was dead code there:
+  15:85 dilution + step-path bypass; measured hit 52.6% → 60.6% n=64,
+  63.9% aggregate / 4.09 tok/s at n=512). Note on hit-rate history: the
+  oft-cited 85–90% figures are spec-draft acceptance (todolist Pass 7) and an
+  inherited 83% comment from a different model with an 8k-token prompt; the
+  only ≥75% expert-hit log on this box is the 4,500-slot GGUF-only Q4 run
+  (96.1%). The genuine Pass 63 regression (adapt capped to 24 swaps into
+  pool 0, hit pinned at 40.6%) is reversed; 52.6%→60.6%+ is the measured
+  recovery on the production config.
 - **`--tail-skip`**: explicitly lossy opt-in (dropped CPU picks contribute zero rows by design).
   With it enabled, §1 does not apply. Default off.
 - **Draft models**: proposal-only (§3.4); their internal numerics are unconstrained.

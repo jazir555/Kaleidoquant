@@ -306,10 +306,14 @@ pub fn open_all(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<Vec<Box
 
 pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend>> {
     match kind {
+        #[cfg(feature = "cuda")]
         Some("cuda") => Ok(Box::new(crate::cuda::Gpu::new(device)?)),
+        #[cfg(feature = "vulkan")]
         Some("vulkan") => Ok(Box::new(crate::vulkan::Vk::new(device)?)),
+        #[cfg(feature = "hip")]
         Some("hip") => Ok(Box::new(crate::hip::Gpu::new(device)?)),
         Some(k) => anyhow::bail!("unknown backend {k:?} (cuda, vulkan or hip)"),
+        #[cfg(all(feature = "cuda", feature = "vulkan"))]
         None => match crate::cuda::Gpu::new(device) {
             Ok(g) => Ok(Box::new(g)),
             Err(c) if format!("{c}") == "CUDA init" => {
@@ -319,6 +323,8 @@ pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend
             }
             Err(c) => Err(c),
         },
+        #[cfg(not(all(feature = "cuda", feature = "vulkan")))]
+        None => anyhow::bail!("no GPU backend features enabled"),
     }
 }
 
@@ -566,7 +572,10 @@ pub trait Backend: Send {
     /// Whether the prefill GEMM for `ty` runs on int8 tensor cores on this backend: the type policy of `Gpu::mmq`,
     /// gated on the device. Tests build their reference math from this, since the CUDA launcher takes the f16
     /// `gemm_*` path where the arch has no int8 tensor cores (sm_70) even for an int8 type.
+    #[cfg(feature = "cuda")]
     fn mmq(&self, ty: GgmlType) -> bool { crate::cuda::Gpu::mmq(ty) }
+    #[cfg(not(feature = "cuda"))]
+    fn mmq(&self, _ty: GgmlType) -> bool { false }
     /// Whether this backend runs the Volta (sm_70) CUDA fallbacks, whose kernels sum the same f16 products in
     /// another order than `mma.sync`. A cross-backend comparison against or from such a backend is by tolerance.
     fn volta(&self) -> bool { false }

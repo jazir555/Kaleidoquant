@@ -221,7 +221,10 @@ pub fn set_ws_governor_evict(bytes: u64) {
 /// anon pages to the pagefile (the saturation/spill loop bounded mode exists
 /// to prevent). This thread samples available RAM every 500 ms in bounded
 /// mode and exits the process (code 3) the moment it crosses the floor
-/// (default 3072 MiB, `STRATA_RAM_FLOOR_MB` overrides, clamped 512-16384),
+/// (default 2048 MiB, `STRATA_RAM_FLOOR_MB` overrides, clamped 512-16384;
+/// 3072 measured false-tripping legit settle bursts in-sandbox where other
+/// apps fluctuate available RAM by ±2 GiB — 2048 still leaves >= 1.5 GiB
+/// above spill onset at observed fall rates),
 /// while seconds of headroom remain at observed consumption rates.
 /// Unconditional on success paths: it never fires above the floor.
 pub fn spawn_ram_watchdog() {
@@ -232,7 +235,7 @@ pub fn spawn_ram_watchdog() {
     let floor_mb: u64 = std::env::var("STRATA_RAM_FLOOR_MB")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(3072)
+        .unwrap_or(2048)
         .clamp(512, 16384);
     let _ = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));

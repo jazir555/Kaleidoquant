@@ -1184,7 +1184,7 @@ impl ExpertCache {
         let hot = order.len() * 2 / 3;
         self.dma.mark(gpu)?;
         // Bounded-mode pacing (wave 2 refined): `place()` charges the shared
-        // persistent token bucket (768 MiB/s actual bytes, 128 MiB burst) for
+        // persistent token bucket (512 MiB/s actual bytes, 128 MiB burst) for
         // every placement — fill included — at the choke point.
         for (k, i) in order.into_iter().enumerate() {
             let p = self.layers[i / n].as_ref().unwrap().pool;
@@ -1403,14 +1403,14 @@ impl ExpertCache {
         self.full = (self.specs.iter().map(|&(b, k)| b * k).sum(), self.specs.iter().map(|&(_, k)| k).sum());
     }
 
-    /// Bounded pace rate for placements (wave 2 refined): 768 MiB/s of
+    /// Bounded pace rate for placements (wave 2 refined): 512 MiB/s of
     /// actually-copied bytes (256 measured calm but crushed prompt/settle to
-    /// 0.5 tok/s; 384 completed unfrozen with avail >= 4,390 MB at polls;
-    /// 768 restores prompt/settle speed with the governor trim now working
-    /// and the watchdog as backstop). Latched-mode lookup keeps this cheap.
+    /// 0.5 tok/s; 384 completed unfrozen; 768 let the settle burst dip avail
+    /// RAM into the watchdog in-sandbox — 512 balances TTFT against the
+    /// governor trim cadence). Latched-mode lookup keeps this cheap per call.
     fn pace_rate_bounded(&self) -> f64 {
         if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
-            768.0 * 1024.0 * 1024.0
+            512.0 * 1024.0 * 1024.0
         } else {
             f64::INFINITY
         }

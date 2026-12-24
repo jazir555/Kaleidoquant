@@ -2118,13 +2118,21 @@ impl Engine {
             let profile_exists = !fixed && rusting_strata::model::klsb_profile_has_routing(m);
             let auto_budget = self.klsb_cache_mb.is_none()
                 && env_mb.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none();
-            // With a packed tier active the default CPU cache only thrashes on top of the tier (Pass 17
-            // A/B, PKT1 on: 2.75% hit rate, 15-27 s fill wall, ~half the tok/s of cache=0; tokens identical
-            // either way). Bypass reads serve tier rows directly, so the auto default is 0 when a tier is
-            // active; an explicit flag/env still wins.
+            // With a packed tier active the exact-cache auto default was 0 (Pass 17
+            // A/B: unbounded cache thrashed on top of the tier; tokens identical
+            // either way). Wave 3: a BOUNDED profile-pinned subset instead
+            // (avail/32, <=384 MiB, room-capped — 1536/768 MiB measured tripping
+            // the RAM watchdog during the settle burst in-sandbox) — its capacity
+            // counts in the governor `extra` and the RAM watchdog bounds
+            // available RAM, so the Pass-17 thrash loop cannot recur.
+            // Explicit flag/env still wins.
             let packed_active = rusting_strata::klsb::packed_active();
             let mb = if auto_budget && packed_active {
-                0
+                if profile_exists {
+                    ((available_now >> 20) / 32).min(384).min(room >> 20)
+                } else {
+                    0
+                }
             } else {
                 resolve_klsb_cache_mb(self.klsb_cache_mb, env_mb.as_deref(), room, available_now, profile_exists)?
             };
@@ -2137,7 +2145,7 @@ impl Engine {
                     say!("KLSB: caching exact CPU expert weights on demand, up to {mb} MiB (--klsb-cache-mb / STRATA_KLSB_CACHE_MB)");
                 }
             } else if auto_budget && packed_active {
-                say!("KLSB: packed tier active; exact CPU expert cache defaults to 0 (tier bypass reads; --klsb-cache-mb / STRATA_KLSB_CACHE_MB overrides)");
+                say!("KLSB: packed tier active; exact CPU expert cache defaults to 0 here (no profile / low RAM; --klsb-cache-mb / STRATA_KLSB_CACHE_MB overrides)");
             }
             rusting_strata::model::klsb_prof_set_klsb_context(side_bytes, cache_bytes as u64);
             let preload_off = std::env::var("STRATA_KLSB_PRELOAD").is_ok_and(|v| v.trim() == "0");
