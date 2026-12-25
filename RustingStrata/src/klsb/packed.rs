@@ -1101,7 +1101,7 @@ impl PackedTier {
     /// burst capped cold-matrix streaming far below the UD85's ~3.6 GB/s and
     /// made pread serving lose to mmap-slice faulting (Wave-2 parity 1.67 vs
     /// 3.45 tok/s) — pacing, not pread, was the loss. Default is now NVMe-class
-    /// 3072 MiB/s with a 1 GiB burst (`STRATA_LOADER_PACE_MIBPS` /
+    /// 3072 MiB/s with a 256 MiB burst (`STRATA_LOADER_PACE_MIBPS` /
     /// `STRATA_LOADER_BURST_MIB` override; 0 disables). Cache-hit preads are
     /// RAM-speed copies that do not consume available RAM — the bucket bounds
     /// disk-miss bursts only (charged after TL/shared-cache miss, before the
@@ -1112,9 +1112,12 @@ impl PackedTier {
         let &(RATE, BURST) = PACE_CFG.get_or_init(|| {
             let mib = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(d);
             let rate = mib("STRATA_LOADER_PACE_MIBPS", 3072.0) * 1024.0 * 1024.0;
-            let burst = mib("STRATA_LOADER_BURST_MIB", 1024.0) * 1024.0 * 1024.0;
+            let burst = mib("STRATA_LOADER_BURST_MIB", 256.0) * 1024.0 * 1024.0;
             (if rate > 0.0 { rate } else { f64::INFINITY }, if burst > 0.0 { burst } else { f64::INFINITY })
         });
+        if !RATE.is_finite() {
+            return;
+        }
         let debt = {
             let mut p = lock(&self.pace);
             let now = std::time::Instant::now();

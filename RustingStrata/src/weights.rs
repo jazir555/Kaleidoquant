@@ -1614,7 +1614,10 @@ pub fn preloaded() -> bool {
 /// Drops the whole pages of `b` (MADV_DONTNEED): bytes now on the GPU, whose host copy competes with the experts that
 /// missed VRAM for page cache. Expert files exceed the page cache, so pages read once at load would otherwise outlive
 /// the experts a prompt reads from it. `STRATA_COLD_KEEP` only marks them reclaimable (MADV_COLD) instead. Nothing is
-/// dropped when the model fits in RAM (`fits_ram`).
+/// dropped when the model fits in RAM (`fits_ram`). On Windows `madvise` below is a
+/// no-op (there is no per-range WS-eviction API), so this is inert there and the
+/// WS governor's (gradual) quota owns trimming — per-expert `cold()` during load
+/// fill cannot smooth WS growth on Windows.
 pub fn cold(b: &[u8]) {
     if fits_ram() { return; }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);

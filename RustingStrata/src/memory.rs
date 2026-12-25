@@ -438,6 +438,9 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
             // (tier/model), so firing it repeatedly would thrash (evict -> re-fault -> more pressure). At most one
             // hard trim per 30 s, and only after a sustained storm (5 ineffective soft trims).
             let mut last_hard: Option<std::time::Instant> = None;
+            // Current applied WS quota (gradual lowering state, disk-spike fix
+            // 2026-12-25): 0 = not yet set by a trim.
+            let mut quota_cur: usize = 0;
             loop {
                 unsafe {
                     let proc = GetCurrentProcess();
@@ -475,14 +478,15 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // available RAM falls below floor+2 GiB, tighten the target by
                         // the shortfall (floored at arena+extra+2 GiB) so the trim
                         // below engages and returns file pages to standby.
+                        let floor_mb: u64 = std::env::var("STRATA_RAM_FLOOR_MB")
+                            .ok()
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(2048)
+                            .clamp(512, 16384);
+                        let avail_now = available_ram();
                         let target = {
-                            let floor_mb: u64 = std::env::var("STRATA_RAM_FLOOR_MB")
-                                .ok()
-                                .and_then(|v| v.trim().parse().ok())
-                                .unwrap_or(2048)
-                                .clamp(512, 16384);
                             let want = (floor_mb << 20) + (2u64 << 30);
-                            match available_ram() {
+                            match avail_now {
                                 Some(avail) if avail < want => {
                                     let short = want - avail;
                                     target.saturating_sub(short).max(arena + extra_bytes + (2u64 << 30))
@@ -495,7 +499,34 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // for the [ts] report. Large + many trims == the trim cannot reclaim the WS (locked pages or
                         // a re-fault hot set), which is the trim-storm diagnosis, not a quota mistake.
                         WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
-                        if c.ws > target + target / 4 {
+                        // Avail-emergency hard trim (root-cause fix 2026-12-25): soft
+                        // quota lowering sheds WS pages lazily and cannot recover
+                        // ullAvailPhys inside the watchdog's ~2 s grace when load fill
+                        // converts standby->WS faster than trims run. When system avail
+                        // approaches the watchdog floor, EmptyWorkingSet immediately
+                        // (5 s cooldown): the WS is overwhelmingly clean file pages
+                        // (GGUF/sidecar/tier), which return to standby at once; the
+                        // small dirty-anon share refaults once, bounded. The watchdog
+                        // floor itself is never overridden — sustained exhaustion
+                        // still aborts.
+                        if let Some(av) = avail_now
+                            && av < (floor_mb << 20) + (128u64 << 20)
+                            && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                            && EmptyWorkingSet(proc) != 0
+                        {
+                            hard_trims += 1;
+                            last_hard = Some(std::time::Instant::now());
+                            HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            eprintln!("working-set governor: avail-emergency hard trim #{} (EmptyWorkingSet); avail {} MiB, ws {} MiB, target {} MiB", hard_trims, av >> 20, c.ws >> 20, target >> 20);
+                        }
+                        // Soft-trim gate (disk-spike fix 2026-12-25): only lower the quota
+                        // when system avail is actually below floor+2 GiB. Trimming on
+                        // WS excess alone (avail healthy) just writes dirty anon to the
+                        // pagefile and evicts clean pages decode is about to refault —
+                        // the intermittent spike-settle sawtooth seen in Task Manager.
+                        if c.ws > target + target / 4
+                            && avail_now.is_some_and(|a| a < (floor_mb << 20) + (2u64 << 30))
+                        {
                             // R2 (Pass 66): per-trim ws-delta + hard-trim escalation. If the last soft trim did not
                             // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
                             // (5 consecutive) AND a 30 s cooldown, escalate to EmptyWorkingSet (a hard trim) and
@@ -508,7 +539,9 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 ineffective = 0;
                             }
                             let hard_due = last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
-                            if ineffective >= 5 && hard_due {
+                            if ineffective >= 5 && hard_due
+                                && avail_now.is_some_and(|a| a < (floor_mb << 20) + (1u64 << 30))
+                            {
                                 ineffective = 0;
                                 if EmptyWorkingSet(proc) != 0 {
                                     hard_trims += 1;
@@ -525,8 +558,21 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             // A literal 0 minimum is rejected (err 87) where a
                             // quota floor exists; 204800 is the observed
                             // default minimum quota.
-                            let qmin = if cur_min == usize::MAX || cur_min > target || cur_min == 0 {
-                                204800usize.min(target)
+                            // Gradual quota lowering (disk-spike fix 2026-12-25): step the
+                            // quota down by at most 256 MiB per tick toward target instead of
+                            // jumping straight to it — a one-shot cut makes the OS write
+                            // dirty anon to the pagefile and evict clean pages in a single
+                            // burst (write spike), which then refaults (read spike).
+                            // Raises apply immediately.
+                            const QUOTA_STEP: usize = 256 << 20;
+                            if quota_cur == 0 || quota_cur > target + QUOTA_STEP {
+                                quota_cur = (if quota_cur == 0 { c.ws } else { quota_cur }).saturating_sub(QUOTA_STEP).max(target);
+                            } else if quota_cur < target {
+                                quota_cur = target;
+                            }
+                            let quota = quota_cur;
+                            let qmin = if cur_min == usize::MAX || cur_min > quota || cur_min == 0 {
+                                204800usize.min(quota)
                             } else {
                                 cur_min
                             };
@@ -535,13 +581,13 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             let mut ok = false;
                             let mut used = variant;
                             if variant == 0 || variant == 1 {
-                                if SetProcessWorkingSetSizeEx(proc, qmin, target, 0) != 0 { ok = true; used = 1; }
+                                if SetProcessWorkingSetSizeEx(proc, qmin, quota, 0) != 0 { ok = true; used = 1; }
                             }
                             if !ok && (variant == 0 || variant == 2) {
-                                if SetProcessWorkingSetSizeEx(proc, 0, target, 0) != 0 { ok = true; used = 2; }
+                                if SetProcessWorkingSetSizeEx(proc, 0, quota, 0) != 0 { ok = true; used = 2; }
                             }
                             if !ok && (variant == 0 || variant == 3) {
-                                if SetProcessWorkingSetSize(proc, qmin, target) != 0 { ok = true; used = 3; }
+                                if SetProcessWorkingSetSize(proc, qmin, quota) != 0 { ok = true; used = 3; }
                             }
                             if ok {
                                 if variant == 0 {
