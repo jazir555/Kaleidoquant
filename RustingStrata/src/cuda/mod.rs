@@ -2434,6 +2434,47 @@ impl Backend for Gpu {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
 
+    /// Grouped exact GEMV (`Backend::gemv_grouped`): one launch per projection. KLSB decoded/sidecar
+    /// tensors reuse the very kernels `gemv` launches with nt = 1 (`klsb_bf16`: grid.y is the token, the
+    /// per-token dot loop is untouched; `klsb_matvec`: one warp per (row, 8-token chunk), each token's
+    /// accumulator walks groups/super-blocks in the same order as the nt = 1 fast path — the generic
+    /// path's prefix reset at every record boundary gives the fast path's per-block prefix, bit for
+    /// bit). Plain tensors use the `gemvn_*` kernels with grid.y as the token chunk (t0 = blockIdx.y * 4):
+    /// each token's accumulator is updated in super-block order exactly as in `gemv_row_q`/`gemv_row`
+    /// (the nt = 1 templates), so grouping changes only which token a block serves, never a row's sum.
+    /// Falls back (Ok(false), nothing run) for nt < 4, a split-K BF16 shape under STRATA_SK (whose step
+    /// order gemvn does not follow), and when 4 quantized x rows would exceed the shared-memory budget.
+    fn gemv_grouped(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<bool> {
+        if nt == 0 { return Ok(true); }
+        if w.klsb_decoded {
+            self.klsb_decoded_dot(w, 0, w.rows, nt, x, x_stride, y, y_stride, 0)?;
+            return Ok(true);
+        }
+        if let Some(side) = &w.klsb {
+            self.klsb_matvec_side(w, side, nt, x, x_stride, y, y_stride, 0)?;
+            return Ok(true);
+        }
+        if nt < 4 || Self::gemv_cfg_sk(w.ty, w.rows, w.cols).is_some() { return Ok(false); }
+        let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let kn = k1.replacen("gemv", "gemvn", 1);
+        let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        c.shared_mem_bytes *= 4;
+        if c.shared_mem_bytes > self.max_smem { return Ok(false); }
+        let full = nt / 4 * 4;
+        let mut t0 = 0usize;
+        while t0 < full {
+            let chunks = ((full - t0) / 4).min(65535);
+            c.grid_dim.1 = chunks as u32;
+            launch!(self, &kn, c, w.ptr, x + (4 * t0 * x_stride) as u64, x_stride as i32,
+                    y + (4 * t0 * y_stride) as u64, y_stride as i32, w.rows as i32, ncols, rpw, 4i32, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32, 0i64);
+            t0 += 4 * chunks;
+        }
+        for t in full..nt {
+            self.gemv(w, x + (4 * t * x_stride) as u64, y + (4 * t * y_stride) as u64)?;
+        }
+        Ok(true)
+    }
+
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         if w.klsb_decoded { return self.klsb_decoded_dot(w, 0, w.rows, nt, x, x_stride, y, y_stride, 0); }
         if let Some(side) = &w.klsb {

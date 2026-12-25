@@ -377,7 +377,12 @@ impl Gguf {
         let t = s.tensors.remove(PLE_TENSOR).with_context(|| format!("{}: no tensor {PLE_TENSOR}", file.display()))?;
         crate::say!("n-gram table: {PLE_TENSOR} from {}", file.display());
         // The file supplies only sparsely read n-gram rows, so it must not count toward mapped RAM even when it was
-        // cut from a multi-tensor GGUF.
+        // cut from a multi-tensor GGUF. It still joins the resident footprint estimate
+        // (separate PLE register) so fits_ram/bounded accounting sees the shard.
+        let ple_bytes: u64 = s.files.iter().filter(|(m, _)| m.2).map(|(m, _)| m.0.len() as u64).sum();
+        if ple_bytes > 0 {
+            crate::weights::register_ple_footprint(ple_bytes);
+        }
         for (m, _) in &mut s.files {
             if m.2 {
                 crate::weights::unmapped(m.0.len());

@@ -7,7 +7,7 @@
 use crate::model::Model;
 use crate::backend::{Backend, Buf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,85 @@ static TAIL_PICKS: AtomicU64 = AtomicU64::new(0);
 static TAIL_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_tail_skip(rank: usize) { TAIL_SKIP.store(rank, Ordering::Relaxed); }
+
+/// Predicted-expert pre-stage counters (decode audit item 3): experts predicted from the previous
+/// token's routing, how many of them the next token actually missed on (usefulness), and the bytes
+/// enqueued/experts covered. Read with `prestage_stats`; residency/timing only.
+static PRESTAGE_PREDICTED: AtomicU64 = AtomicU64::new(0);
+static PRESTAGE_USEFUL: AtomicU64 = AtomicU64::new(0);
+static PRESTAGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PRESTAGE_EXPERTS: AtomicU64 = AtomicU64::new(0);
+
+/// (useful, predicted, enqueued bytes, enqueued experts) for prev-token predictions.
+pub fn prestage_stats() -> (u64, u64, u64, u64) {
+    (
+        PRESTAGE_USEFUL.load(Ordering::Relaxed),
+        PRESTAGE_PREDICTED.load(Ordering::Relaxed),
+        PRESTAGE_BYTES.load(Ordering::Relaxed),
+        PRESTAGE_EXPERTS.load(Ordering::Relaxed),
+    )
+}
+
+/// Byte budget per token for prediction read-ahead batches (`STRATA_PRESTAGE_MAX_MB`, default 64 MiB):
+/// a prediction batch is truncated to the budget (hint semantics -- the demand path faults inline
+/// exactly as before), so a mispredicting token can never flood the read-ahead queue. Demand batches
+/// (REQ-peek confirmed) are never budgeted.
+fn prestage_budget_bytes() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let mb: usize = std::env::var("STRATA_PRESTAGE_MAX_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+/// Routing-words double buffer (decode audit item 5): the worker thread already reads each layer's
+/// routing words out of the host-mapped mailbox to compute its experts; it drops a clone of those
+/// words (ids|weights|slots + token count) into this seq-parity double buffer keyed by worker seq.
+/// `after_experts` then records routing from ordinary RAM instead of re-reading the PCIe-mapped
+/// mailbox per layer before the next launch. A slot miss (skipped layer, parity rotated, or
+/// `STRATA_ROUTE_ASYNC=0`) falls back to the synchronous mailbox read, unchanged.
+pub(crate) struct RoutingSnapShared {
+    slots: Mutex<[SnapSlot; 2]>,
+}
+
+struct SnapSlot {
+    seq: u32,
+    layers: Vec<(usize, Vec<u32>, usize)>,
+}
+
+impl RoutingSnapShared {
+    fn new() -> Self {
+        RoutingSnapShared {
+            slots: Mutex::new([
+                SnapSlot { seq: 0, layers: Vec::new() },
+                SnapSlot { seq: 0, layers: Vec::new() },
+            ]),
+        }
+    }
+
+    fn put(&self, seq: u32, il: usize, words: Vec<u32>, nt: usize) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut slots[(seq as usize) % 2];
+        if slot.seq != seq {
+            slot.seq = seq;
+            slot.layers.clear();
+        }
+        match slot.layers.iter_mut().find(|(l, _, _)| *l == il) {
+            Some(e) => {
+                e.1 = words;
+                e.2 = nt;
+            }
+            None => slot.layers.push((il, words, nt)),
+        }
+    }
+
+    fn get(&self, seq: u32, il: usize) -> Option<(Vec<u32>, usize)> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &slots[(seq as usize) % 2];
+        if slot.seq != seq { return None; }
+        slot.layers.iter().find(|(l, _, _)| *l == il).map(|(_, w, nt)| (w.clone(), *nt))
+    }
+}
 
 /// Which picks of a request run. `v` is a mailbox's ids, weight bits and slots, `kt` words each, for tokens of `k`
 /// picks (token t at t * k); slot -1 is an expert on the CPU (-2: the GPU reads it from host memory). A CPU pick is
@@ -103,6 +182,54 @@ impl Mailbox {
     }
 }
 
+/// Sorted, deduped CPU-missed experts of a mailbox request (slot -1, optionally tail-kept).
+/// `v` is ids/weights/slots for `kt` picks (`kt = k * ntok`).
+fn missed_experts(v: &[u32], kt: usize, keep: Option<&[bool]>) -> Vec<usize> {
+    let mut missed: Vec<_> = (0..kt)
+        .filter(|&j| v[2 * kt + j] as i32 == -1 && keep.is_none_or(|keep| keep[j]))
+        .map(|j| v[j] as usize)
+        .collect();
+    missed.sort_unstable();
+    missed.dedup();
+    missed
+}
+
+/// Read-ahead ranges for `experts` of layer `il`, expert-outer (gate, up, down per expert)
+/// so the issued reads lead with what demand claims first. Cached BF16 matrices are skipped;
+/// tier-served experts enqueue an async tier warm instead of Q4+sidecar ranges (prefetching
+/// those spans too would double-fault every miss and evict tier pages, Pass 63). Pure
+/// residency hint: identical bytes with or without it.
+fn expert_ranges(m: &Model, il: usize, experts: &[usize]) -> Vec<(usize, usize)> {
+    experts
+        .iter()
+        .flat_map(|&e| {
+            ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().filter_map(move |s| {
+                let t = m.w.layer(il, s).ok()?;
+                let mat = t.expert(e, m.cfg.n_expert);
+                let n_elems = mat.rows * mat.cols;
+                let ks = m.klsb_slice(&mat);
+                if ks.as_ref().is_some_and(|ks| ks.expert_cached(n_elems)) {
+                    return None;
+                }
+                if ks.as_ref().is_some_and(|ks| crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base)) {
+                    let ks = ks.as_ref().unwrap();
+                    crate::klsb::packed::tier_warm_enqueue(ks.entry.entry_index, ks.elem_base);
+                    return None;
+                }
+                let mut ranges = vec![(mat.data.as_ptr() as usize, mat.data.len())];
+                if let Some(ks) = &ks
+                    && let Some((rec, idx)) = ks.expert_sidecar_ranges(n_elems)
+                {
+                    if rec.1 > 0 { ranges.push(rec); }
+                    if idx.1 > 0 { ranges.push(idx); }
+                }
+                Some(ranges)
+            })
+        })
+        .flatten()
+        .collect()
+}
+
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
@@ -112,6 +239,8 @@ pub struct CpuWorker {
     seq: u32,
     layers: Vec<usize>,
     tx: Option<mpsc::Sender<u32>>,
+    /// Routing-words double buffer filled by the worker thread (see `RoutingSnapShared`).
+    snap: Arc<RoutingSnapShared>,
     stop: Arc<AtomicBool>,
     busy_ns: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
@@ -137,6 +266,8 @@ impl CpuWorker {
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn) = (stop.clone(), busy_ns.clone());
         let mp = m as *const Model as usize;
+        let snap = Arc::new(RoutingSnapShared::new());
+        let snap_th = snap.clone();
         let lay = Mailbox::with_capacity(c.n_expert_used, c.n_embd, ntok_max);
         let layers = moe_layers.clone();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
@@ -165,6 +296,18 @@ impl CpuWorker {
             // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
             let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
+            // Completion-tracked prefetch (decode audit #3): when the layer-ahead kill-switch
+            // is on (`STRATA_PREFETCH_AHEAD` retained, default on), demand ranges go to the
+            // tracked queue and predicted ranges for the next layer are enqueued while this
+            // layer computes, so the demand path waits briefly on a ready flag instead of
+            // faulting the same pages inline. `STRATA_PREFETCH_AHEAD=0` restores the legacy
+            // fire-and-forget `pre.send` path exactly.
+            let tracked = pre.is_some() && crate::klsb::packed::prefetch_ahead();
+            // Previous token's CPU-missed expert ids per MoE layer position (the prediction
+            // source when the next REQ is not up yet) and the pending prediction for the next
+            // layer: (layer, was-peek-actual, token).
+            let mut prev_pids: Vec<Vec<usize>> = vec![Vec::new(); moe_layers.len()];
+            let mut pred_next: Option<(usize, bool, crate::klsb::experts::TrackedPrefetch, Vec<usize>)> = None;
 
             let mut route_words = Vec::new();
             let mut hidden_words = vec![0; m.cfg.n_embd];
@@ -174,7 +317,7 @@ impl CpuWorker {
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
             while let Ok(seq) = rx.recv() {
-                for &il in &moe_layers {
+                for (pos, &il) in moe_layers.iter().enumerate() {
                     let b = il * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
                     // Skip the layer on its skip flag, or on a newer seq on it or on the first MoE layer (the GPU
@@ -198,60 +341,50 @@ impl CpuWorker {
                     // uncached read (~130 us for one activation).
                     route_words.resize((3 * kt).next_multiple_of(4), 0);
                     unsafe { read_wc(at(IDS), &mut route_words) };
+                    // Routing-words snapshot for the decode thread's `after_experts` (item 5):
+                    // served from this RAM double buffer instead of a PCIe-mapped mailbox re-read.
+                    snap_th.put(seq, il, route_words[..3 * kt].to_vec(), nt);
                     let v = &route_words;
                     let keep = tail_select(v, kt, k);
+                    // completion-tracked predictive prefetch (decode audit #3): consume the
+                    // prediction enqueued during the previous layer's compute (peek-actual
+                    // ranges cover this layer fully; prev-token ranges only partially).
+                    let mut peek_covered = false;
+                    if let Some((pil, actual, tok, pred_experts)) = pred_next.take() {
+                        if pil == il {
+                            if actual {
+                                tok.wait_tracked(Duration::from_millis(10));
+                                peek_covered = true;
+                            } else {
+                                // A prediction never blocks (item 3): no wait at all -- the demand path
+                                // below faults inline exactly as before. Measure its precision against
+                                // this layer's actual misses for the prestage hit-rate counters.
+                                let actual_missed = missed_experts(v, kt, Some(&keep));
+                                PRESTAGE_PREDICTED.fetch_add(pred_experts.len() as u64, Ordering::Relaxed);
+                                PRESTAGE_USEFUL.fetch_add(pred_experts.iter().filter(|e| actual_missed.contains(e)).count() as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let mut demand_token: Option<crate::klsb::experts::TrackedPrefetch> = None;
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
                     if let Some(pre) = &pre {
-                        let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
-                        missed.sort_unstable();
-                        missed.dedup();
-                        // Gate and up first: they are read first.
-                        // Wave 2: expert-outer order (gate,up,down per expert) so the
-                        // warm queue / prefetch ranges lead with what demand claims
-                        // first (down(e0) third, not ~11th behind all gates/ups).
-                        let rs: Vec<_> = missed.iter().flat_map(|&e| {
-                            ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
-                                .filter_map(|s| m.w.layer(il, s).ok())
-                                .flat_map(move |t| {
-                                let mat = t.expert(e, m.cfg.n_expert);
-                                let n_elems = mat.rows * mat.cols;
-                                let ks = m.klsb_slice(&mat);
-                                // Reading the Q4 mapping again for cached BF16 matrices
-                                // competes with genuine misses for the OS page cache.
-                                if ks.as_ref().is_some_and(|ks| ks.expert_cached(n_elems)) {
-                                    return Vec::new();
-                                }
-                                // Tier-served experts are computed from the packed tier;
-                                // prefetching their Q4+sidecar spans too double-faults
-                                // every miss and evicts tier pages (Pass 63). Instead,
-                                // warm the tier matrix cache asynchronously (Pass 64):
-                                // the warming thread stages it while the GPU computes
-                                // the current layer, hiding pread latency.
-                                if ks.as_ref().is_some_and(|ks| {
-                                    crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base)
-                                }) {
-                                    let ks = ks.as_ref().unwrap();
-                                    crate::klsb::packed::tier_warm_enqueue(ks.entry.entry_index, ks.elem_base);
-                                    return Vec::new();
-                                }
-                                let mut ranges = vec![(mat.data.as_ptr() as usize, mat.data.len())];
-                                // The sidecar record and index slices are read on every cold matrix too.
-                                if let Some(ks) = &ks
-                                    && let Some((rec, idx)) = ks.expert_sidecar_ranges(n_elems)
-                                {
-                                    if rec.1 > 0 { ranges.push(rec); }
-                                    if idx.1 > 0 { ranges.push(idx); }
-                                }
-                                ranges
-                                })
-                        })
-                        .collect();
-                        // A verify of more than two tokens reads many experts: queueing all their reads before the
-                        // compute threads fault on them reads a cold drive about twice as fast as racing them (the
-                        // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).
-                        // Not on Windows: there each PrefetchVirtualMemory call stalls the worker even when the pages
-                        // are in RAM, and MTP 2/3 decode lost 25-30% with it.
-                        if nt > 2 && !cfg!(windows) { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
+                        let missed = missed_experts(v, kt, Some(&keep));
+                        if tracked {
+                            prev_pids[pos] = missed.clone();
+                        }
+                        if !peek_covered {
+                            let rs = expert_ranges(m, il, &missed);
+                            // A verify of more than two tokens reads many experts: queueing all their reads before the
+                            // compute threads fault on them reads a cold drive about twice as fast as racing them (the
+                            // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).
+                            // Not on Windows: there each PrefetchVirtualMemory call stalls the worker even when the pages
+                            // are in RAM, and MTP 2/3 decode lost 25-30% with it. Tracked mode replaces the
+                            // fire-and-forget send on every platform: demand batches are never dropped and the
+                            // compute path below waits (bounded) on the ready flag instead of racing the reads.
+                            if tracked {
+                                demand_token = Some(crate::klsb::experts::tracked_prefetch_enqueue(rs, true));
+                            } else if nt > 2 && !cfg!(windows) { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
+                        }
                     }
                     // O-CPUCACHE-002a (Pass 66): layer-ahead peek. The GPU raises each forward's MoE requests in
                     // order, so by the time this layer's experts compute, the next layer's request is usually already
@@ -260,19 +393,23 @@ impl CpuWorker {
                     // matrices stage behind this layer's compute instead of stalling the loop when it reaches them.
                     // Warming only: no expert's bytes, order, or kernel changes (F-LAM-A4-4 residency rule — a hint
                     // never selects math). `STRATA_PREFETCH_AHEAD=0` disables it.
+                    // Decode audit #3: in tracked mode the peek ALSO enqueues the next layer's
+                    // non-tier ranges (confirmed demand from the peeked REQ, or a prev-token
+                    // prediction when REQ is not up yet / at the wrap to the next token's first
+                    // layer), so it completes behind this layer's compute instead of racing it.
                     if crate::klsb::packed::prefetch_ahead() {
-                        if let Some(&nxt) = moe_layers.iter().skip_while(|&&x| x != il).nth(1) {
+                        let wrap = pos + 1 >= moe_layers.len();
+                        let (nxt, npos) = if wrap { (moe_layers[0], 0) } else { (moe_layers[pos + 1], pos + 1) };
+                        {
                             let nb = nxt * lay.stride;
                             let rd = |o: usize| unsafe { ((w(nb + o)) as *const u32).read_volatile() };
-                            if rd(REQ) == seq {
+                            if !wrap && rd(REQ) == seq {
                                 fence(Ordering::SeqCst);
                                 let nnt = (rd(NTOK) as usize).clamp(1, lay.ntok);
                                 let nkt = k * nnt;
                                 let mut nw = vec![0u32; (3 * nkt).next_multiple_of(4)];
                                 unsafe { read_wc((w(nb + IDS)) as *const u32, &mut nw) };
-                                let mut nmissed: Vec<_> = (0..nkt).filter(|&j| nw[2 * nkt + j] as i32 == -1).map(|j| nw[j] as usize).collect();
-                                nmissed.sort_unstable();
-                                nmissed.dedup();
+                                let nmissed = missed_experts(&nw, nkt, None);
                                 for &e in &nmissed {
                                     for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
                                         let Ok(t) = m.w.layer(nxt, name) else { continue };
@@ -287,8 +424,46 @@ impl CpuWorker {
                                         }
                                     }
                                 }
+                                if tracked {
+                                    let rs = expert_ranges(m, nxt, &nmissed);
+                                    if !rs.is_empty() {
+                                        pred_next = Some((nxt, true, crate::klsb::experts::tracked_prefetch_enqueue(rs, true), nmissed));
+                                    }
+                                }
+                            } else if tracked && pre.is_some() {
+                                // REQ not up yet (or the wrap to the next token's first layer):
+                                // predict from the previous token's missed experts for `nxt`.
+                                let pred_experts = prev_pids[npos].clone();
+                                if !pred_experts.is_empty() {
+                                    let mut rs = expert_ranges(m, nxt, &pred_experts);
+                                    // Byte-budgeted pre-stage (item 3): truncate the prediction batch
+                                    // to the per-token budget; a truncated expert's demand path is
+                                    // unchanged (it faults inline on the worker compute threads).
+                                    let mut budget_left = prestage_budget_bytes();
+                                    let mut kept = 0usize;
+                                    let mut kept_bytes = 0u64;
+                                    for &(_, len) in &rs {
+                                        if len > budget_left { break; }
+                                        budget_left -= len;
+                                        kept += 1;
+                                        kept_bytes += len as u64;
+                                    }
+                                    rs.truncate(kept);
+                                    if !rs.is_empty() {
+                                        PRESTAGE_BYTES.fetch_add(kept_bytes, Ordering::Relaxed);
+                                        PRESTAGE_EXPERTS.fetch_add(pred_experts.len() as u64, Ordering::Relaxed);
+                                        pred_next = Some((nxt, false, crate::klsb::experts::tracked_prefetch_enqueue(rs, false), pred_experts));
+                                    }
+                                }
                             }
                         }
+                    }
+                    // Demand path (decode audit #3): wait briefly on the tracked ready flag
+                    // instead of faulting the same pages inline while the background thread is
+                    // still issuing them. Bounded: on timeout (or a dropped prediction) the
+                    // compute below faults inline exactly as before.
+                    if let Some(tok) = &demand_token {
+                        tok.wait_tracked(Duration::from_millis(20));
                     }
                     if nt > 1 {
                         // Verify batch: per-token miss rows in routed order (see the nt == 1 path below).
@@ -383,7 +558,7 @@ impl CpuWorker {
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), snap, stop, busy_ns, thread: Some(thread) })
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
@@ -412,6 +587,17 @@ impl CpuWorker {
         let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
         unsafe { read_wc((self.host as *const u32).add(b + IDS), &mut v) };
         (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
+    }
+
+    /// Routing of layer `il` for `seq` from the worker thread's RAM double buffer (item 5), or `None`
+    /// when no snapshot matches (skipped layer, rotated parity, `STRATA_ROUTE_ASYNC=0`): the caller
+    /// falls back to the synchronous mailbox `routing` read, unchanged.
+    pub fn routing_snap(&self, il: usize, seq: u32) -> Option<Vec<(i32, f32, i32)>> {
+        if std::env::var_os("STRATA_ROUTE_ASYNC").is_some_and(|v| v == "0") { return None; }
+        let (words, nt) = self.snap.get(seq, il)?;
+        let kt = self.layout.k * nt;
+        if words.len() < 3 * kt { return None; }
+        Some((0..kt).map(|j| (words[j] as i32, f32::from_bits(words[kt + j]), words[2 * kt + j] as i32)).collect())
     }
 
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.

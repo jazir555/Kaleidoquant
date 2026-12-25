@@ -164,6 +164,10 @@ pub struct Weights<'a> {
     /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
     /// after the tensors that point into it, and `clear_baked` does not touch it.
     repacked: Vec<Box<[u8]>>,
+    /// Bytes leaked into process-lifetime heap slices (the ssm beta/alpha
+    /// re-splits in `new_with_aux`): never freed, so they stay charged in
+    /// `heap_owned_bytes` for the process lifetime.
+    leaked_bytes: usize,
 }
 
 impl<'a> Weights<'a> {
@@ -182,6 +186,7 @@ impl<'a> Weights<'a> {
             baked: HashMap::new(),
             lora_baked: std::collections::HashSet::new(),
             repacked: Vec::new(),
+            leaked_bytes: 0,
         };
         // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
         for il in 0..c.n_layer {
@@ -216,6 +221,11 @@ impl<'a> Weights<'a> {
                 a.extend_from_slice(&grp[r * rb..]);
             }
             // ponytail: leaked, a few KB per layer per load; own the bytes in Weights if one process loads many models.
+            // The leaked bytes are heap-owned anon RAM for the process lifetime:
+            // charge them in heap_owned_bytes (wave 3) instead of the split-view
+            // lengths ram_estimate used to sum over `built`.
+            let leaked = b.len() + a.len();
+            w.leaked_bytes += leaked;
             let half = Tensor { rows: ba.rows / 2, ..ba };
             w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
             w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
@@ -393,6 +403,20 @@ impl<'a> Weights<'a> {
             }
         }
         self.baked.clear();
+    }
+
+    /// Heap-owned anon bytes this `Weights` keeps resident (wave 3): the LoRA
+    /// F32 storage (`baked`), the PTQ1_0 repacked copies (`repacked`), and the
+    /// leaked ssm re-splits. `built` entries are NOT summed: most are split
+    /// VIEWS into the mmapped GGUF/aux (attn_qkv/attn_gate, ssm beta/alpha from
+    /// `ssm_ba` slices, hc splits, DFlash/EAGLE re-splits) — page-cache bytes
+    /// the OS owns, not anon RAM. Counting view lengths (the old
+    /// `Model::ram_estimate`) charged mapped bytes as owned anon and starved
+    /// the cache budgets that key off it.
+    pub fn heap_owned_bytes(&self) -> usize {
+        self.baked.values().map(|v| v.len()).sum::<usize>()
+            .saturating_add(self.repacked.iter().map(|v| v.len()).sum::<usize>())
+            .saturating_add(self.leaked_bytes)
     }
 
     /// Re-slice a fused `blk.{il}.attn_qkv_gate.weight` view into `attn_qkv` and `attn_gate` (preserving their row split).
@@ -584,10 +608,174 @@ static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// Bytes of read-only KLSB sidecar mappings currently held by the process.
 static SIDECAR_MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Explicit footprint registration (wave 3): publishers that know the full
+/// attached footprint after sidecar attach + packed-tier init (GGUF + sidecar
+/// + tier file) store it here; `mapped_footprint_bytes` takes the max of the live
+/// counters and this register, so a decision made after attach/init can never
+/// under-count the tier the way map-time-only decisions did.
+static FOOTPRINT_REGISTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Resident-estimate register (split mapped-vs-resident): a publisher that
+/// knows the touched resident set (GGUF dense+embd touched estimate + sidecar
+/// fitted/rec estimate + tier + anon caps) stores the TOTAL here via
+/// `register_resident_footprint`; when nonzero it replaces the fallback
+/// formula in `resident_footprint_bytes` (still floored at GGUF+tier, below).
+static RESIDENT_REGISTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sidecar resident-component register: fitted/rec resident estimate for the
+/// clean sidecar mmap (publisher at sidecar attach), replacing the VA/16
+/// fallback in `sidecar_resident_estimate` when nonzero.
+static SIDECAR_RESIDENT_REGISTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// PLE-shard resident/mapped component (`--ple` file present): bytes of a PLE
+/// file NOT already counted in `MAPPED` (the `take_ple` path unmaps it).
+/// Counted in both mapped and resident footprints when a publisher registers
+/// it via `register_ple_footprint`; 0 when no PLE shard is present.
+static PLE_REGISTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `STRATA_BOUNDED_FOOTPRINT=va` restores raw mapped-VA counting for bounded
+/// mode / `fits_ram` (kill-switch for the resident estimate below; default ON
+/// is the resident estimate). Read once per process.
+pub fn bounded_footprint_va() -> bool {
+    static VA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("STRATA_BOUNDED_FOOTPRINT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("va"))
+    });
+    *VA
+}
+
+/// Register the full attached MAPPED footprint (GGUF + sidecar VA + packed tier
+/// bytes) for VA-mode `fits_ram`/preload decisions. Call after attach + packed init.
+pub fn register_footprint(bytes: u64) {
+    FOOTPRINT_REGISTERED.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Register the resident-estimate TOTAL (touched dense+embd + sidecar
+/// fitted/rec + tier file if open + anon caps). Floored at GGUF+tier by
+/// `resident_footprint_bytes`, so it can never under-count below that floor.
+pub fn register_resident_footprint(bytes: u64) {
+    RESIDENT_REGISTERED.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Register the sidecar fitted/rec resident estimate (clean-mmap VA excluded).
+pub fn register_sidecar_resident(bytes: u64) {
+    SIDECAR_RESIDENT_REGISTERED.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Register a present `--ple` shard's bytes not already in `MAPPED` (store;
+/// 0/absent publisher = not counted).
+pub fn register_ple_footprint(bytes: u64) {
+    PLE_REGISTERED.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// PLE-shard bytes registered via `register_ple_footprint` (0 when absent).
+pub fn ple_footprint_bytes() -> u64 {
+    PLE_REGISTERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Raw mapped-VA footprint (legacy): live GGUF + sidecar VA plus the packed-tier
+/// file when open (`packed_tier_bytes`: the small 9.5 GiB tier when that file is
+/// the open one, 0 when the tier is off), plus any registered PLE shard, floored
+/// at any explicit `register_footprint` value.
+pub fn mapped_footprint_bytes() -> u64 {
+    let live = total_mapped_bytes()
+        .saturating_add(crate::klsb::packed_tier_bytes())
+        .saturating_add(ple_footprint_bytes());
+    live.max(FOOTPRINT_REGISTERED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sidecar resident estimate: the sidecar is a CLEAN file mmap (51 GiB VA in
+/// production) whose untouched pages are OS-evictable page cache, not resident
+/// RAM. Only idx+rec spans of dense tensors and fitted/routed experts are
+/// touched. Publisher value (`register_sidecar_resident`) when set; fallback
+/// calibration is VA/16 (16-of-256 experts' rec+idx equivalent per layer),
+/// deliberately conservative against the ~3.5 GiB measured touched set.
+pub fn sidecar_resident_estimate() -> u64 {
+    let reg = SIDECAR_RESIDENT_REGISTERED.load(std::sync::atomic::Ordering::Relaxed);
+    if reg > 0 { return reg; }
+    sidecar_mapped_bytes() / 16
+}
+
+/// Anonymous-RAM caps charged to the resident estimate: tier/pin/matrix-cache/
+/// ring arenas (`klsb::arena_ram_bytes`, minus the tier RAM arena itself — the
+/// tier file term already counts those bytes, so counting both would double
+/// it) plus the exact KLSB CPU expert-cache capacity.
+pub fn anon_caps_bytes() -> u64 {
+    let arena = crate::klsb::arena_ram_bytes()
+        .saturating_sub(crate::klsb::packed::arena_bytes());
+    arena.saturating_add(crate::model::klsb_cache_stats().capacity_bytes)
+}
+
+/// Resident footprint estimate (the ONE footprint `fits_ram`, bounded mode and
+/// admissions weigh; `STRATA_BOUNDED_FOOTPRINT=va` restores VA instead):
+///   resident = GGUF mapped (full file — conservative touched upper bound;
+///              publishers with a dense+embd-only estimate register the total
+///              via `register_resident_footprint`)
+///            + sidecar resident estimate (`sidecar_resident_estimate`)
+///            + packed-tier file bytes when open (0 when off)
+///            + anon caps (`anon_caps_bytes`)
+///            + registered PLE shard bytes
+/// Floored at GGUF + tier (+PLE): never below GGUF+tier by construction.
+pub fn resident_footprint_bytes() -> u64 {
+    let gguf = mapped_bytes();
+    let tier = crate::klsb::packed_tier_bytes();
+    let ple = ple_footprint_bytes();
+    let floor = gguf.saturating_add(tier).saturating_add(ple);
+    let reg = RESIDENT_REGISTERED.load(std::sync::atomic::Ordering::Relaxed);
+    if reg > 0 { return reg.max(floor); }
+    gguf.saturating_add(sidecar_resident_estimate())
+        .saturating_add(tier)
+        .saturating_add(anon_caps_bytes())
+        .saturating_add(ple)
+        .max(floor)
+}
+
+/// Snapshot of the mapped-vs-resident footprint split, for the harness/logs.
+pub struct FootprintCounters {
+    pub mapped_va: u64,
+    pub resident_est: u64,
+    pub gguf_mapped: u64,
+    pub sidecar_va: u64,
+    pub sidecar_resident: u64,
+    pub tier_bytes: u64,
+    pub ple_registered: u64,
+    pub anon_caps: u64,
+    pub va_mode: bool,
+}
+
+pub fn footprint_counters() -> FootprintCounters {
+    FootprintCounters {
+        mapped_va: mapped_footprint_bytes(),
+        resident_est: resident_footprint_bytes(),
+        gguf_mapped: mapped_bytes(),
+        sidecar_va: sidecar_mapped_bytes(),
+        sidecar_resident: sidecar_resident_estimate(),
+        tier_bytes: crate::klsb::packed_tier_bytes(),
+        ple_registered: ple_footprint_bytes(),
+        anon_caps: anon_caps_bytes(),
+        va_mode: bounded_footprint_va(),
+    }
+}
+
+/// Single footprint register for fits/preload/bounded decisions: the resident
+/// estimate by default (clean sidecar VA excluded — see
+/// `resident_footprint_bytes`), raw mapped VA under `STRATA_BOUNDED_FOOTPRINT=va`.
+pub fn footprint_bytes() -> u64 {
+    if bounded_footprint_va() { mapped_footprint_bytes() } else { resident_footprint_bytes() }
+}
+
+fn preload_override() -> Option<bool> {
+    match std::env::var("STRATA_PRELOAD").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some(_) => Some(true),
+        None => None,
+    }
+}
+
 /// Advice for a read-only KLSB sidecar mapping: large-page preference where supported and
 /// random-access readahead (records are addressed by block index). Best-effort and a no-op on
 /// non-Linux platforms.
 pub fn advise_sidecar_mapping(b: &[u8]) {
+    register_mapping(b.as_ptr() as usize, b.len());
     #[cfg(target_os = "linux")]
     {
         let a = (b.as_ptr() as usize + 4095) & !4095;
@@ -644,12 +832,33 @@ pub fn total_mapped_bytes() -> u64 {
 /// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
 /// a no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read
 /// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
-/// `STRATA_PRELOAD=0`/`1` overrides.
+/// The footprint is the single register (`footprint_bytes`): the resident estimate (GGUF + sidecar
+/// fitted/rec + packed tier if open + anon caps; raw VA under `STRATA_BOUNDED_FOOTPRINT=va`), so
+/// decisions made after attach + packed init include the tier. `STRATA_PRELOAD=0`/`1` overrides.
 pub fn fits_ram() -> bool {
-    match std::env::var("STRATA_PRELOAD").ok().as_deref() {
-        Some("0") => false,
-        Some(_) => true,
-        None => ram_budget().is_some_and(|t| total_mapped_bytes().saturating_add(4 << 30) <= t),
+    match preload_override() {
+        Some(v) => v,
+        None => ram_budget().is_some_and(|t| footprint_bytes().saturating_add(4 << 30) <= t),
+    }
+}
+
+/// Fresh preload decision (wave 3): like `fits_ram` but against LIVE available
+/// RAM instead of the once-latched budget, so the deferred decisions made
+/// after attach + packed init (`spawn_file_preload` via `start_deferred_preload`)
+/// see the tier-inclusive footprint and the avail the machine has NOW, not the
+/// avail latched at first map-time check. Runtime policy (`cold`, `random_access`)
+/// keeps the latched-budget `fits_ram` for stability.
+pub fn fits_ram_fresh() -> bool {
+    match preload_override() {
+        Some(v) => v,
+        None => {
+            let budget = match (crate::memory::total_ram(), crate::memory::available_ram()) {
+                (Some(t), Some(a)) => Some(t.min(a)),
+                (Some(t), None) => Some(t),
+                _ => ram_budget(),
+            };
+            budget.is_some_and(|t| footprint_bytes().saturating_add(4 << 30) <= t)
+        }
     }
 }
 
@@ -1405,7 +1614,10 @@ fn restore_preload_affinity(mask: Option<[u64; 16]>) {
 
 #[cfg(target_os = "linux")]
 pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<PreloadPermit>) -> Option<PreloadHandle> {
-    if len == 0 || !fits_ram() {
+    // Deferred decision point (wave 3): re-decide FRESH against live avail and
+    // the tier-inclusive footprint. The deferred path reaches here after
+    // attach + packed init, where the map-time latched answer is stale.
+    if len == 0 || !fits_ram_fresh() {
         return None;
     }
     let permit = permit.unwrap_or_else(PreloadPermit::acquire);
@@ -1475,7 +1687,11 @@ pub fn preload_file(b: &[u8], path: &std::path::Path, read: bool) -> Option<Prel
             c.set((total + 1, reads + usize::from(read), starts));
         });
         MAPPED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        if read && fits_ram() {
+        register_mapping(b.as_ptr() as usize, b.len());
+        // spawn_file_preload re-decides fresh (tier-inclusive footprint, live
+        // avail); gating here on the latched answer would only lose the
+        // deferred recovery when avail improves after map time.
+        if read {
             return spawn_file_preload(path.to_path_buf(), b.len(), None);
         }
         None
@@ -1499,8 +1715,9 @@ pub fn preload(b: &[u8], read: bool) {
     });
     MAPPED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let (p, n) = (b.as_ptr() as usize, b.len());
+    register_mapping(p, n);
     // The thread holds no borrow: MADV_WILLNEED on a range unmapped in the meantime fails without a fault.
-    if read && fits_ram() {
+    if read && fits_ram_fresh() {
         #[cfg(test)]
         THREAD_PRELOAD.with(|c| {
             let (total, reads, starts) = c.get();
@@ -1513,7 +1730,11 @@ pub fn preload(b: &[u8], read: bool) {
             // thread that reads it, so on a two-socket host the model spreads over both nodes instead of filling the
             // first. Not measured on two nodes; `numactl --interleave=all` is the sure way (docs/DEEPSEEK_L40S.md).
             let next = std::sync::atomic::AtomicUsize::new(0);
+            // Wave 3: cap WINDOWS preload readers at 4 — a full-core storm of
+            // will_need threads competes with decode for the drive and standby
+            // list (the Linux file path already caps at 4 via preload_threads_for).
             let k = std::thread::available_parallelism().map_or(1, |k| k.get());
+            let k = if cfg!(windows) { k.min(4) } else { k };
             std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {
                 let a = next.fetch_add(2 << 20, std::sync::atomic::Ordering::Relaxed);
                 if a >= n { break; }
@@ -1526,6 +1747,17 @@ pub fn preload(b: &[u8], read: bool) {
 #[cfg(test)]
 mod preload_tests {
     use super::*;
+
+    #[test]
+    fn coalesce_ranges_rounds_tail_page_up() {
+        // Unaligned start+len: start down AND end up (old code dropped the tail page).
+        let base = 0x1_0000usize;
+        let out = coalesce_ranges(&[(base + 100, 12000)]);
+        assert_eq!(out, vec![(base, 12288)]);
+        // Adjacent ranges across drained batches merge into one page run.
+        let out = coalesce_ranges(&[(base + 4096, 4096), (base, 4096)]);
+        assert_eq!(out, vec![(base, 8192)]);
+    }
 
     #[test]
     fn preload_threads_clamps_default_and_override() {
@@ -1605,10 +1837,11 @@ static PRELOADING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// Whether every read `preload` asked for is queued: from then on a readahead request for a part of the model adds
 /// nothing. False until then, and always when the model does not fit in RAM.
 pub fn preloaded() -> bool {
-    static FITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0
-        && *FITS.get_or_init(fits_ram)
-        && (sidecar_mapped_bytes() == 0 || fits_ram())
+    // Wave 3: no OnceLock latch — the fits answer is recomputed live against
+    // the tier-inclusive footprint each call (cheap atomic reads), so a model
+    // whose tier/sidecar attached after the first check is judged on the full
+    // footprint instead of the map-time partial one.
+    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0 && fits_ram()
 }
 
 /// Drops the whole pages of `b` (MADV_DONTNEED): bytes now on the GPU, whose host copy competes with the experts that
@@ -1642,25 +1875,74 @@ pub fn drop_cached(b: &[u8]) {
     if e > a { madvise(a, e - a, 21); }
 }
 
-/// O-CPUCACHE-004: coalesce a layer's read-ahead ranges (page-aligned, sorted, adjacent/overlapping merged) so the
-/// prefetch thread issues fewer, larger `PrefetchVirtualMemory` calls instead of one per source range.
+/// Registered mapped-weight spans (base, end) for split-by-mapping coalescing
+/// (wave 3): GGUF files (`preload`/`preload_file`) and the sidecar
+/// (`advise_sidecar_mapping`). Append-only; a reused VA resolves to the most
+/// recently registered containing span. Ranges in no registered span (tier
+/// mmap, anon arena slices) carry mapping id 0 and coalesce among themselves.
+static MAPPING_REGISTRY: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn register_mapping(base: usize, len: usize) {
+    if len == 0 { return; }
+    let end = base.saturating_add(len);
+    let mut reg = MAPPING_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.iter().any(|&r| r == (base, end)) { return; }
+    reg.push((base, end));
+    if reg.len() > 64 { reg.remove(0); }
+}
+
+fn mapping_snapshot() -> Vec<(usize, usize)> {
+    MAPPING_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Prefetch counters (wave 3): batches dropped on a full queue (hint loss),
+/// and PVM calls/ranges issued by `will_need_batch` (ranges/call is the
+/// fragmentation signal: ~3.55 before cross-batch draining).
+static PREFETCH_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PVM_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PVM_RANGES_ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(dropped_batches, pvm_calls, pvm_ranges)` for the prefetch/PVM reports.
+pub fn prefetch_counters() -> (u64, u64, u64) {
+    (
+        PREFETCH_DROPPED.load(std::sync::atomic::Ordering::Relaxed),
+        PVM_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        PVM_RANGES_ISSUED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// O-CPUCACHE-004: coalesce read-ahead ranges (page-aligned, sorted,
+/// adjacent/overlapping merged) so the prefetch thread issues fewer, larger
+/// `PrefetchVirtualMemory` calls instead of one per source range.
+/// Wave 3 correctness: BOTH ends page-round — start aligns DOWN and length
+/// extends UP to the page containing the last byte (the old start-only align
+/// dropped the tail page of every unaligned range). Merging never crosses a
+/// registered mapping boundary: adjacent ranges from different mappings stay
+/// separate (overlapping ranges still merge within one mapping class).
 fn coalesce_ranges(rs: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut v: Vec<(usize, usize)> = rs.iter().filter(|&&(_, n)| n > 0).map(|&(p, n)| (p & !4095, n)).collect();
-    if v.is_empty() { return v; }
+    let snap = mapping_snapshot();
+    let id_of = |p: usize| snap.iter().rev().find(|&&(b, e)| b <= p && p < e).map(|&(b, _)| b).unwrap_or(0);
+    let mut v: Vec<(usize, usize, usize)> = rs.iter().filter(|&&(_, n)| n > 0).map(|&(p, n)| {
+        let start = p & !4095;
+        let end = (p.saturating_add(n).saturating_add(4095)) & !4095;
+        (start, end, id_of(p))
+    }).collect();
+    if v.is_empty() { return Vec::new(); }
     v.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(v.len());
-    for &(p, n) in &v {
-        let end = p.saturating_add(n);
+    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(v.len());
+    for &(p, end, id) in &v {
         if let Some(last) = out.last_mut() {
-            let last_end = last.0.saturating_add(last.1);
-            if p <= last_end {
-                last.1 = last.1.max(end.saturating_sub(last.0));
+            let le = last.1;
+            let lid = last.2;
+            let same_mapping = id == lid || (p < le && (id == 0 || lid == 0));
+            if p <= le && same_mapping {
+                last.1 = last.1.max(end);
                 continue;
             }
         }
-        out.push((p, n));
+        out.push((p, end, id));
     }
-    out
+    out.into_iter().map(|(p, e, _)| (p, e - p)).collect()
 }
 
 /// O-CPUCACHE-004: issue a coalesced batch of ranges as batched `PrefetchVirtualMemory` calls (chunked so one call
@@ -1675,18 +1957,26 @@ fn will_need_batch(ranges: &[(usize, usize)]) {
         fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Range, flags: u32) -> i32;
     }
     let proc = unsafe { GetCurrentProcess() };
-    for chunk in ranges.chunks(64) {
+    // Wave 3: chunk 128 ranges/call (was 64) — within the 64-256/call band the
+    // audit targets; cross-batch draining keeps chunks full.
+    for chunk in ranges.chunks(128) {
         let rs: Vec<Range> = chunk.iter()
             .map(|&(p, n)| Range { va: p & !4095, n: p.saturating_add(n) - (p & !4095) })
             .filter(|r| r.n > 0)
             .collect();
         if rs.is_empty() { continue; }
+        PVM_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PVM_RANGES_ISSUED.fetch_add(rs.len() as u64, std::sync::atomic::Ordering::Relaxed);
         unsafe { PrefetchVirtualMemory(proc, rs.len(), rs.as_ptr(), 0) };
     }
 }
 #[cfg(not(windows))]
 fn will_need_batch(ranges: &[(usize, usize)]) {
-    for &(p, n) in ranges { will_need(p, n); }
+    for &(p, n) in ranges {
+        PVM_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PVM_RANGES_ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        will_need(p, n);
+    }
 }
 
 /// Reads ranges of mapped weights into the page cache from a background thread (`will_need`), in the order sent, so
@@ -1720,10 +2010,21 @@ impl Prefetch {
             // O-CPUCACHE-004: per-layer coalesced PVM batching on this dedicated BELOW_NORMAL thread. `STRATA_PVM=0`
             // disables the warming (demand faults then serve the reads, exactly as with no prefetch). Batches/ranges
             // are counted for the report; the work stays off the decode hot path.
+            // Wave 3: drain up to 8 queued batches (bounded total ranges) and
+            // coalesce ACROSS them — per-batch coalescing alone left ~3.55
+            // ranges/batch fragmented across consecutive layer batches.
             let pvm_on = crate::klsb::packed::pvm_enabled();
-            for rs in rx {
+            while let Ok(first) = rx.recv() {
                 if !pvm_on { continue; }
-                let coalesced = coalesce_ranges(&rs);
+                let mut all = first;
+                let mut drained = 1usize;
+                while drained < 8 && all.len() < 8192 {
+                    match rx.try_recv() {
+                        Ok(rs) => { all.extend(rs); drained += 1; }
+                        Err(_) => break,
+                    }
+                }
+                let coalesced = coalesce_ranges(&all);
                 if coalesced.is_empty() { continue; }
                 will_need_batch(&coalesced);
                 crate::klsb::packed::note_pvm_batch(coalesced.len());
@@ -1731,8 +2032,14 @@ impl Prefetch {
         });
         Prefetch { tx: Some(tx), th: Some(th) }
     }
-    /// (address, bytes) ranges of mapped weights. Drops the batch when the queue is full (hint only).
-    pub fn send(&self, rs: Vec<(usize, usize)>) { let _ = self.tx.as_ref().unwrap().try_send(rs); }
+    /// (address, bytes) ranges of mapped weights. Drops the batch when the queue is full (hint only);
+    /// drops are counted (`prefetch_counters`) — with cross-batch draining the queue drains 8x
+    /// faster per wakeup, so a rising drop count means producers outrun the drive, not the thread.
+    pub fn send(&self, rs: Vec<(usize, usize)>) {
+        if self.tx.as_ref().unwrap().try_send(rs).is_err() {
+            PREFETCH_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for Prefetch {

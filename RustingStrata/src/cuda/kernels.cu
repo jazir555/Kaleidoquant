@@ -1354,6 +1354,7 @@ QTYPES(DEF_DEQUANT)
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
+        { int t0 = (int)blockIdx.y * nt; x += (size_t)t0 * xs; y += (size_t)t0 * ys; }                          \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
             int r0 = blockIdx.x * blockDim.x / 32 * max(rpw, 1);                                                \
@@ -1435,6 +1436,9 @@ FTYPES(DEF_FGEMV)
 ITYPES(DEF_IGEMV)
 
 // gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
+// grid.y is the token chunk (t0 = blockIdx.y * nt): the grouped exact-prefill launcher (`gemv_grouped`)
+// covers nt=4 chunks of a prefill chunk in one launch; every other caller launches grid.y = 1 (t0 = 0), so
+// their code path and bits are unchanged. A chunk's per-token dots sum in the same order as one-token gemvn.
 // A given xq has its scales xdo bytes after it (a 4-row part of a larger quantized batch keeps that batch's layout).
 // grid.z = 2 also runs a second matrix of rows2 <= rows rows at byte offset w2 into output at byte offset y2, whose
 // token stride is rows2 (gemv and float types too).
@@ -1477,8 +1481,9 @@ ITYPES(DEF_IGEMV)
         extern __shared__ __align__(16) signed char sx[];                                                       \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
+        int t0 = (int)blockIdx.y * nt; y += (size_t)t0 * ys;                                                    \
         if (!xq) for (int t = 0; t < nt; t++)                                                                   \
-            quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
+            quant_x<P>(x + (size_t)(t0 + t) * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
@@ -7900,9 +7905,13 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
         int m = 0;
         if (mb) for (int j = 0; j < k; j++) m |= slots[j] == -1;
         if (m) {
+            // Exponential backoff to 20us, as in klsb_moe_down_combine: polling the PCIe DONE word every
+            // ~100ns from every combine block saturates the link's request rate and delays the worker's own
+            // mailbox writes/fences. Timing only: same DONE condition, same routed-order combine after it.
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                unsigned int ns = spins < 8 ? 100u : (spins < 16 ? 1000u : 20000u);
+                __nanosleep(ns);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();

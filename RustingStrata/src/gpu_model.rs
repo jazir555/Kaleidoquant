@@ -1065,6 +1065,14 @@ pub struct GpuModel<'a> {
     /// Routed picks the zero-copy bus path served (mailbox slot -2: the GPU computed them from pinned host memory,
     /// bitwise-identical to the CPU worker). Pass 66 items 3/5 observability for `STRATA_BUS_SHARE`.
     pub bus_picks: usize,
+    /// Greedy tokens taken by device argmax (`verify_greedy`/`step_greedy`, no full-vocab dtoh) vs by host
+    /// argmax over a full logits readback (decode audit item 5; `STRATA_GREEDY_HOST=1` forces the host path).
+    pub argmax_device: usize,
+    pub argmax_host: usize,
+    /// `after_experts` routing reads served from the worker-thread RAM double buffer vs the synchronous
+    /// mailbox read (decode audit item 5; `STRATA_ROUTE_ASYNC=0` forces all misses).
+    pub route_snap_hits: usize,
+    pub route_snap_misses: usize,
     /// Per-layer miss counts of the previous token (indexed `il - first`), for `begin_seq`'s worker-slack check.
     last_misses: Vec<usize>,
     /// `moe_route` calls that wrote the mailbox (a GPU mailbox write) and `routing()` calls that read it back.
@@ -2295,13 +2303,19 @@ impl<'a> GpuModel<'a> {
             crate::weights::trim_working_set();
         }
         let nlay = layers.len();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, hit_ready: 0, hit_late: 0, bus_picks: 0, last_misses: vec![0; nlay], mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, hit_ready: 0, hit_late: 0, bus_picks: 0, argmax_device: 0, argmax_host: 0, route_snap_hits: 0, route_snap_misses: 0, last_misses: vec![0; nlay], mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0,
+                      // KLSB prefill CPU share defaults to 0: the GPU grouped KLSB kernel is exact, so missed
+                      // experts stage on the GPU beside the resident tiles instead of reconstructing on the CPU
+                      // (the old 0.5 default sent half of all misses to the CPU worker). Opt in with
+                      // STRATA_KLSB_PREFILL_CPU_FRAC=<0..1> (a positive seed also re-enables the adaptive balance in
+                      // prefill.rs, which never lifts a 0 seed); STRATA_KLSB_PREFILL_CPU=0 disables CPU prefill
+                      // entirely. Non-KLSB models keep their 0.5 adaptive seed.
                       cpu_frac: if m.w.g.klsb().is_some() {
                           std::env::var("STRATA_KLSB_PREFILL_CPU_FRAC").ok().and_then(|v| v.trim().parse::<f64>().ok())
-                              .filter(|v| v.is_finite()).map_or(0.5, |v| v.clamp(0.0, 1.0))
+                              .filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 1.0))
                       } else { 0.5 },
                       cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
@@ -2831,12 +2845,21 @@ impl<'a> GpuModel<'a> {
         // Exact modes (Pass 58): batched forwards do not bit-match per-slot steps; decode
         // each row through the step tree on its own slot instead.
         if self.exact_batched_sequential() {
+            // Greedy rows that do not return logits take the device argmax (`step_greedy`:
+            // no full-vocab dtoh sync), exactly as the main greedy decode does; rows that
+            // want logits keep the full readback. `STRATA_GREEDY_HOST=1` forces the host path.
+            let host_argmax = std::env::var_os("STRATA_GREEDY_HOST").is_some_and(|v| v != "0");
             let mut out = Vec::with_capacity(rows.len());
             for &(s, tok, want) in rows {
                 self.use_slot(s);
-                let logits = self.step(tok)?;
-                let next = crate::ops::argmax(&logits) as u32;
-                out.push((next, if want { logits } else { Vec::new() }));
+                if want || host_argmax {
+                    let logits = self.step(tok)?;
+                    let next = crate::ops::argmax(&logits) as u32;
+                    if !want { self.argmax_host += 1; }
+                    out.push((next, if want { logits } else { Vec::new() }));
+                } else {
+                    out.push((self.step_greedy(tok)?, Vec::new()));
+                }
             }
             return Ok(out);
         }
@@ -2867,6 +2890,7 @@ impl<'a> GpuModel<'a> {
             }).collect();
             self.upload_decode_ple_host(&pe)?;
         }
+        self.decode_entry_hook();
         let res = self.rows_pass(rows, &pos).and_then(|_| {
             let t = self.tail();
             let g = &t.gpu;
@@ -3470,6 +3494,7 @@ impl<'a> GpuModel<'a> {
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        self.decode_entry_hook();
         self.kv_room(1)?;
         self.dflash_commit_ctx()?;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
@@ -4306,6 +4331,7 @@ impl<'a> GpuModel<'a> {
         // A growing K/V grows here too (a long greedy decode passes the cap the prompt reserved).
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        self.decode_entry_hook();
         self.kv_room(nt)?;
         self.dflash_commit_ctx()?;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
@@ -4326,6 +4352,8 @@ impl<'a> GpuModel<'a> {
             g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
             am = g.get::<i32>(&t.amax, 0, nt)?.into_iter().map(|x| x as u32).collect();
         }
+        // Device-argmax path taken (item 5): only the `nt` argmax words were read back, no full-vocab dtoh.
+        self.argmax_device += 1;
         let n = keep(&am);
         let t3 = prof.then(std::time::Instant::now);
         self.after_forward(nt)?;
@@ -4342,6 +4370,7 @@ impl<'a> GpuModel<'a> {
         let nt = tokens.len();
         if !(1..=self.tmax()).contains(&nt) { bail!("verify: {nt} tokens (1 to {})", self.tmax()); }
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        self.decode_entry_hook();
         self.kv_room(nt)?;
         self.dflash_commit_ctx()?;
         let seq = self.begin_seq();
@@ -7597,6 +7626,26 @@ impl<'a> GpuModel<'a> {
         g.dense_prefetch(mb, slots, kt, step, d.table.addr() + (16 * DENSE_PF_MAX * nx) as u64, n)
     }
 
+    /// First-decode-step settle hook (wave-1 regression fix): a prefill's deferred settle is consumed at
+    /// the first sequential decode step after the prompt -- dispatched to the expert cache's staging
+    /// thread here (`settle_at_decode`/`publish_staged` in `expert_cache.rs`), so the placement lands
+    /// before token ~2 with no TTFT cost, instead of waiting for the next prefill entry (hit 60.6% ->
+    /// 55.1% before this hook). No-op when nothing is pending (one `prompt[]` scan per part), during a
+    /// step prefill itself (`prompt_recording`), and at prefill-entry consumption, which is unchanged.
+    fn decode_entry_hook(&mut self) {
+        if self.prompt_recording.get() { return; }
+        let mut p = Some(&mut *self);
+        while let Some(q) = p {
+            if let Some(cache) = q.cache.as_mut() {
+                let pos = q.pos as u64;
+                if let Err(e) = cache.settle_at_decode(q.m, &*q.gpu, q.keep_decode_set, pos) {
+                    crate::say!("deferred settle at first decode step: {e:#}; the experts stay where they are");
+                }
+            }
+            p = q.next.as_deref_mut();
+        }
+    }
+
     /// Advance the position and update expert statistics and placement after a token.
     fn apply_lora_gpu_down(&self, il: usize, nt: usize, k: usize, ff: usize, ne: usize, hc: bool, use_ge: bool) -> anyhow::Result<()> {
         if !self.lora_applied.borrow_mut().insert(il) { return Ok(()); }
@@ -7712,7 +7761,12 @@ impl<'a> GpuModel<'a> {
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
                 // hits and the mailbox is not touched. Reading it back to learn that would cost what R2 removes.
                 if fast { self.hits += k * nt; continue; }
-                let r = w.routing(il);
+                // Routing words from the worker thread's RAM double buffer when available (item 5:
+                // no PCIe-mapped mailbox re-read on the decode thread); synchronous fallback otherwise.
+                let r = match w.routing_snap(il, w.seq()) {
+                    Some(r) => { self.route_snap_hits += 1; r }
+                    None => { self.route_snap_misses += 1; w.routing(il) }
+                };
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
                 // Specter-lite prefetch accumulator (`STRATA_PREFETCH=1`): the external draft's routing counts
                 // here are harvested by `ext_draft_spec_step` into the target cache's heat before the verify, so
@@ -7780,8 +7834,14 @@ impl<'a> GpuModel<'a> {
             if !fast && every_after > 0 && !self.prompt_recording.get()
                 && (before / every_before < count / every_after || every_before != every_after)
             {
-                cache.adapt(self.m, &*self.gpu, self.adapt_swaps, count as u64)?;
+                // Background-staged adapt (item 1): snapshot + dispatch only; faults/copies/sleeps
+                // run on the staging thread. `STRATA_ADAPT_ASYNC=0` restores the synchronous adapt.
+                cache.adapt_async(self.m, &*self.gpu, self.adapt_swaps, count as u64)?;
             }
+            // Publish any staged adapt/settle once at this token boundary (the existing table-sync
+            // point): a flag check when nothing is in flight, the table-sync wait only when a plan
+            // is staged and generation-current. Also lands a first-decode-step settle before token ~2.
+            cache.publish_staged(&*self.gpu, count as u64)?;
         }
         Ok(())
     }

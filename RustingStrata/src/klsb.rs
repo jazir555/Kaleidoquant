@@ -1688,6 +1688,18 @@ impl Drop for Klsb {
     }
 }
 
+/// Validated-range fast-path hits (bitmap-covered ranges uploaded with bounds+rebasing only,
+/// no per-block framing walk and no Q4 re-touch) and slow-path validations (first-use full
+/// walks that populated the bitmap). Fill/load logging reports the deltas over a run phase.
+pub(crate) static VALIDATED_RANGE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static VALIDATED_RANGE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(fast-path hits, slow validations)` process-lifetime counters for the validated bitmap.
+pub(crate) fn validated_range_counters() -> (u64, u64) {
+    (VALIDATED_RANGE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+     VALIDATED_RANGE_MISSES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Klsb {
     /// The sidecar file's own path (the packed tier derives `<klsb>.packedtier` from it).
     pub(crate) fn file_path(&self) -> &Path {
@@ -2691,8 +2703,44 @@ impl Klsb {
                 None
             };
             validate_entry_deep(&self.path, e, idx_s, rec_s, q4)?;
+            VALIDATED_RANGE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.mark_validated_range(e, 0, e.nblocks);
         }
         Ok(())
+    }
+
+    /// Load-time once-per-entry validation in file order: metadata checks, then a sequential
+    /// deep scan of every entry (`validate_entry_deep`) that sets the per-entry validated
+    /// bitmap. Afterwards GPU uploads of those ranges ([`Self::validated_block_range_with`])
+    /// reuse the bitmap and do bounds + rebasing arithmetic only — no per-expert re-walk of
+    /// record framing and no second touch of rec+Q4 pages. Entries left unvalidated (this
+    /// call skipped via `STRATA_KLSB_VALIDATE_AT_LOAD=0`, or a partially validated range)
+    /// still validate fully on first use. Returns blocks newly validated by this call.
+    pub fn validate_entries_sequential(&self, g: &Gguf) -> anyhow::Result<u64> {
+        self.validate_metadata_against(g)?;
+        let mut blocks = 0u64;
+        for e in &self.entries {
+            if self.entry_range_validated(e, 0, e.nblocks) {
+                VALIDATED_RANGE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            let idx_s = self.idx_slice(e)
+                .with_context(|| format!("{}: KLSB tensor {}: missing index slice", self.path.display(), e.name))?;
+            let rec_s = self.rec_slice(e)
+                .with_context(|| format!("{}: KLSB tensor {}: missing record slice", self.path.display(), e.name))?;
+            let q4 = if (e.version == VERSION_V4 || e.version == VERSION_V6) && !e.v4_bitmap_mode {
+                let t = g.tensors.get(&e.name)
+                    .with_context(|| format!("{}: KLSB tensor {} is not in the GGUF", self.path.display(), e.name))?;
+                Some(g.bytes(t))
+            } else {
+                None
+            };
+            validate_entry_deep(&self.path, e, idx_s, rec_s, q4)?;
+            VALIDATED_RANGE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.mark_validated_range(e, 0, e.nblocks);
+            blocks = blocks.saturating_add(e.nblocks);
+        }
+        Ok(blocks)
     }
 
     pub fn match_slice(&self, data: &[u8]) -> Option<(&KlsbEntry, u64)> {
@@ -2760,6 +2808,30 @@ impl Klsb {
         let idx = match usize::try_from(blk) { Ok(v) => v, Err(_) => return };
         if let Some(w) = bits.get(idx >> 6) {
             w.fetch_or(1u64 << (idx & 63), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether every block of `start..start+count` in entry `e` has already passed full
+    /// framing validation (load-time sequential scan, a prior validated range, or the AVX2
+    /// block resolver). The validated bitmap is per-`Klsb`-instance: it is only set after the
+    /// entry's records were checked against the GGUF paired at validation time, and the
+    /// sidecar/GGUF mmaps are read-only for the instance's lifetime, so a set bit never goes
+    /// stale. Callers on the fast path must still do bounds + rebasing arithmetic themselves.
+    pub(crate) fn entry_range_validated(&self, e: &KlsbEntry, start: u64, count: u64) -> bool {
+        if count == 0 { return false; }
+        let mut b = start;
+        while b < start.saturating_add(count) {
+            if !self.block_is_validated(e, b) { return false; }
+            b += 1;
+        }
+        true
+    }
+
+    fn mark_validated_range(&self, e: &KlsbEntry, start: u64, count: u64) {
+        let mut b = start;
+        while b < start.saturating_add(count) {
+            self.mark_block_validated(e, b);
+            b += 1;
         }
     }
 
@@ -2918,6 +2990,65 @@ impl Klsb {
                 _ => u64::from_le_bytes(raw.try_into().unwrap()),
             })
         };
+        // Validated fast path: every block in range already passed full framing validation
+        // (load-time sequential scan or a prior slow walk), so reuse bounds + rebasing
+        // arithmetic only — identical rec slice and rebased index bytes (incl. the caller's
+        // sentinel, which is appended outside this fn), with no per-block framing re-walk
+        // and no re-touch of rec/Q4 payload pages. The q4-presence ensure above still
+        // applies, preserving the v4 q0-mode error contract for unvalidated callers.
+        if self.entry_range_validated(e, block_start, block_count) {
+            VALIDATED_RANGE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let rec_start = read_idx(block_start)?;
+            if block_start == 0 {
+                ensure!(
+                    rec_start == 0,
+                    "{}: KLSB tensor {}: malformed record index at block 0 (idx {rec_start}, expected 0, rec_bytes {})",
+                    self.path.display(), e.name, e.rec_bytes
+                );
+            }
+            let rec_end = if end_block < e.nblocks { read_idx(end_block)? } else { e.rec_bytes };
+            let cap = usize::try_from(block_count).ok().and_then(|n| n.checked_mul(out_width as usize))
+                .context("KLSB index size overflow")?;
+            let mut idx = Vec::with_capacity(cap);
+            for b in block_start..end_block {
+                let cur = read_idx(b)?;
+                let rebased = cur.checked_sub(rec_start).with_context(|| format!(
+                    "{}: KLSB tensor {}: index at block {b} below range base {rec_start}",
+                    self.path.display(), e.name
+                ))?;
+                if out_width == 4 {
+                    let v = u32::try_from(rebased).with_context(|| format!(
+                        "{}: KLSB tensor {}: rebased index offset {rebased} at block {b} exceeds u32",
+                        self.path.display(), e.name
+                    ))?;
+                    idx.extend_from_slice(&v.to_le_bytes());
+                } else {
+                    idx.extend_from_slice(&rebased.to_le_bytes());
+                }
+            }
+            let rs = usize::try_from(rec_start).context("KLSB record offset overflow")?;
+            let re = usize::try_from(rec_end).context("KLSB record end overflow")?;
+            ensure!(
+                rs <= re && re <= rec_s.len(),
+                "{}: KLSB tensor {}: record range {rec_start}..{rec_end} out of bounds (record slice {} bytes)",
+                self.path.display(), e.name, rec_s.len()
+            );
+            let rec = &rec_s[rs..re];
+            return Ok(KlsbBlockRange {
+                block_start,
+                block_count,
+                rec_start,
+                rec_end,
+                rec,
+                idx,
+                version: e.version,
+                idx_width: e.idx_width,
+                out_idx_width: out_width,
+                v4_bitmap_mode: e.v4_bitmap_mode,
+                v4_compact_pool: e.v4_compact_pool,
+            });
+        }
+        VALIDATED_RANGE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
         let mut check = |block: u64, cur: u64, next: u64| -> anyhow::Result<(usize, usize)> {
             if e.version == VERSION_V4 || e.version == VERSION_V6 {
@@ -2995,6 +3126,13 @@ impl Klsb {
             self.path.display(), e.name, rec_s.len()
         );
         let rec = &rec_s[rs..re];
+        // Full range (plus the prev block checked above) passed framing validation: publish
+        // it in the bitmap so later uploads of overlapping ranges take the fast path.
+        if block_start > 0 {
+            self.mark_validated_range(e, block_start - 1, block_count + 1);
+        } else {
+            self.mark_validated_range(e, block_start, block_count);
+        }
         Ok(KlsbBlockRange {
             block_start,
             block_count,
@@ -5496,11 +5634,19 @@ impl<'a> KlsbSlice<'a> {
 
 // ---------------------------------------------------------------------------
 // Content binding (Pass 62, Bucket 3; fail-closed default Pass 63): `<klsb>.sha256.json`
-// manifest pinning the sidecar (and optionally its GGUF) by SHA-256, verified at engine
-// start by default when a manifest exists (`STRATA_KLSB_REQUIRE_HASH=1` forces it,
-// `=0` opts out), amortized by the (size, mtime) cache below; `Klsb::verify_all_crc`
-// deep-verifies every entry's CRC-32 over reconstructed BF16 words
-// (`STRATA_KLSB_DEEP_VERIFY=1`, opt-in: it reconstructs every entry).
+// manifest pinning the sidecar (and optionally its GGUF) by SHA-256. At load,
+// `verify_binding` checks structure synchronously (manifest present/parses, entries
+// present, sha256 fields well-formed, file sizes match) — the sidecar header+index+
+// per-entry framing itself is already validated by `Klsb::open`/`validate_against` —
+// and defers the ~86 GiB full-file hash to a background thread (fail-closed only on
+// structural mismatch at load; a full-hash mismatch is surfaced loudly and exits the
+// process when the background check completes). `STRATA_KLSB_REQUIRE_HASH=1` forces
+// the check (hard error when the manifest is missing), `=0` opts out in the caller,
+// unset verifies when a manifest exists beside the sidecar. `STRATA_KLSB_HASH_SYNC=1`
+// restores the synchronous full hash at load (kill-switch). A `(size, mtime)` cache
+// keyed to the last successful full verify still amortizes repeat runs to zero.
+// `Klsb::verify_all_crc` deep-verifies every entry's CRC-32 over reconstructed BF16
+// words (`STRATA_KLSB_DEEP_VERIFY=1`, opt-in: it reconstructs every entry).
 // ---------------------------------------------------------------------------
 
 struct Sha256 {
@@ -5728,28 +5874,108 @@ fn check_manifest_entry(doc: &serde_json::Value, key: &str, path: &Path) -> anyh
     Ok(())
 }
 
-/// Verify `klsb_path` (and `gguf_path` when given) against `<klsb>.sha256.json`.
-/// Hard error on missing manifest, missing entry, size or hash mismatch. A
-/// `(size, mtime)`-keyed cache (`<klsb>.sha256.json.ok`, written by
-/// `write_hash_manifest` and by every successful full verify) skips the re-hash
-/// only when both files are exactly as they stood at the last successful verify.
-pub fn verify_binding(klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow::Result<()> {
+/// Structural (cheap, synchronous) manifest check: format gate, required entries
+/// present, sha256 fields well-formed (64 hex chars), and file sizes equal the
+/// manifest's. Any failure is a hard error at load (fail-closed). The sidecar's own
+/// header/index/framing structure is validated separately by `Klsb::open` +
+/// `validate_against`/`validate_deep_against` before any weight is consumed.
+fn structural_manifest_check(doc: &serde_json::Value, klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow::Result<()> {
+    anyhow::ensure!(doc.get("format").and_then(|v| v.as_u64()) == Some(1),
+        "binding manifest has unsupported format {:?} (expected 1)", doc.get("format"));
+    for (key, path) in [("klsb", Some(klsb_path)), ("gguf", gguf_path)] {
+        let Some(path) = path else { continue };
+        let e = doc.get(key)
+            .ok_or_else(|| anyhow::anyhow!("binding manifest has no '{key}' entry"))?;
+        let sha = e.get("sha256").and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("binding manifest '{key}' entry lacks sha256"))?;
+        anyhow::ensure!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "binding manifest '{key}' entry has malformed sha256 {sha:?} (expected 64 hex chars)");
+        let want_bytes = e.get("bytes").and_then(|v| v.as_u64());
+        let got_bytes = std::fs::metadata(path)
+            .with_context(|| format!("stat {} for binding check", path.display()))?
+            .len();
+        anyhow::ensure!(want_bytes.is_none_or(|w| w == got_bytes),
+            "binding mismatch for {}: manifest bytes {want_bytes:?} != file {got_bytes} (file corrupted or replaced?)", path.display());
+    }
+    Ok(())
+}
+
+/// Full streaming SHA-256 check of both files against the manifest (the ~86 GiB walk).
+/// On success the `(size, mtime)` cache is (re)written so repeat runs are free.
+fn binding_full_check(doc: &serde_json::Value, klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow::Result<()> {
+    structural_manifest_check(doc, klsb_path, gguf_path)?;
+    check_manifest_entry(doc, "klsb", klsb_path)?;
+    if let Some(g) = gguf_path {
+        check_manifest_entry(doc, "gguf", g)?;
+    }
+    write_binding_cache(klsb_path, gguf_path, doc);
+    Ok(())
+}
+
+fn read_binding_manifest(klsb_path: &Path) -> anyhow::Result<serde_json::Value> {
     let mpath = binding_manifest_path(klsb_path);
     let text = std::fs::read_to_string(&mpath)
         .with_context(|| format!("STRATA_KLSB_REQUIRE_HASH: cannot read binding manifest {} (generate it with klsb_tool hash-manifest)", mpath.display()))?;
-    let doc: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("parse binding manifest {}", mpath.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("parse binding manifest {}", mpath.display()))
+}
+
+/// Verify `klsb_path` (and `gguf_path` when given) against `<klsb>.sha256.json` with the
+/// full hash synchronously at load. Hard error on missing manifest, missing entry, size
+/// or hash mismatch; the `(size, mtime)` cache skips the re-hash only when both files are
+/// exactly as they stood at the last successful verify. Retained for `klsb_tool`, tests,
+/// and the `STRATA_KLSB_HASH_SYNC=1` kill-switch path in [`verify_binding`].
+pub fn verify_binding_full(klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow::Result<()> {
+    let doc = read_binding_manifest(klsb_path)?;
     if binding_cache_hit(klsb_path, gguf_path, &doc) {
         eprintln!("KLSB binding: cached (size, mtime) verification hit for {}", klsb_path.display());
         return Ok(());
     }
-    check_manifest_entry(&doc, "klsb", klsb_path)?;
-    if let Some(g) = gguf_path {
-        anyhow::ensure!(doc.get("gguf").is_some(),
-            "binding manifest {} has no 'gguf' entry but a GGUF path was given for verification", mpath.display());
-        check_manifest_entry(&doc, "gguf", g)?;
+    binding_full_check(&doc, klsb_path, gguf_path)
+}
+
+/// Verify `klsb_path` (and `gguf_path` when given) against `<klsb>.sha256.json` without
+/// blocking load on the full-file hash. `STRATA_KLSB_REQUIRE_HASH` semantics (enforced by
+/// the caller in `main`): `1` forces this check (hard error when the manifest is missing),
+/// unset verifies when a manifest exists beside the sidecar, `0` opts out entirely.
+/// Fail-closed at load on any structural mismatch (missing/unparseable manifest, missing
+/// entry, malformed sha256, size mismatch); those return `Err` synchronously. On a
+/// `(size, mtime)` cache hit the last successful full verify stands and nothing spawns.
+/// Otherwise the full SHA-256 runs on a background thread: success writes the cache;
+/// mismatch is surfaced loudly (`KLSB BINDING FAILURE`) and exits the process with code
+/// 74 when it completes — load is not blocked, but a tampered artifact cannot silently
+/// serve. `STRATA_KLSB_HASH_SYNC=1` restores the synchronous full hash.
+pub fn verify_binding(klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow::Result<()> {
+    let doc = read_binding_manifest(klsb_path)?;
+    structural_manifest_check(&doc, klsb_path, gguf_path)?;
+    if binding_cache_hit(klsb_path, gguf_path, &doc) {
+        eprintln!("KLSB binding: cached (size, mtime) verification hit for {}", klsb_path.display());
+        return Ok(());
     }
-    write_binding_cache(klsb_path, gguf_path, &doc);
+    if std::env::var_os("STRATA_KLSB_HASH_SYNC").is_some_and(|v| v != "0") {
+        return binding_full_check(&doc, klsb_path, gguf_path);
+    }
+    let klsb_owned = klsb_path.to_path_buf();
+    let gguf_owned = gguf_path.map(|p| p.to_path_buf());
+    let display = klsb_path.display().to_string();
+    std::thread::Builder::new().name("strata-klsb-binding".into()).spawn(move || {
+        let t0 = std::time::Instant::now();
+        match binding_full_check(&doc, &klsb_owned, gguf_owned.as_deref()) {
+            Ok(()) => eprintln!("KLSB binding: background sha256 verified for {display} in {:.1}s", t0.elapsed().as_secs_f64()),
+            Err(e) => {
+                eprintln!("KLSB BINDING FAILURE: sha256 manifest mismatch for {display}: {e:#} — sidecar/GGUF corrupted or replaced; exiting (fail-closed). Regenerate the manifest with `klsb_tool hash-manifest` only for a known-good artifact pair.");
+                crate::say!("KLSB BINDING FAILURE: sha256 manifest mismatch for {display}: {e:#}");
+                // Fail closed in production; in unit-test builds just be loud (tests assert
+                // `binding_full_check` errors directly and must not lose the test process
+                // to a detached background thread).
+                #[cfg(not(test))]
+                std::process::exit(74);
+                #[cfg(test)]
+                let _ = &e;
+            }
+        }
+    }).with_context(|| format!("spawn background binding verification for {}", klsb_path.display()))?;
+    eprintln!("KLSB binding: structural manifest check passed for {}; full sha256 deferred to background thread (STRATA_KLSB_HASH_SYNC=1 verifies synchronously)", klsb_path.display());
     Ok(())
 }
 
@@ -5867,23 +6093,33 @@ mod tests {
         let gpath = dir.join("model.gguf");
         std::fs::write(&kpath, b"sidecar-bytes").unwrap();
         std::fs::write(&gpath, b"gguf-bytes").unwrap();
-        // Missing manifest is a hard error under the binding contract.
+        // Missing manifest is a hard error under the binding contract (structural, sync).
         assert!(verify_binding(&kpath, Some(&gpath)).is_err());
+        assert!(verify_binding_full(&kpath, Some(&gpath)).is_err());
         write_hash_manifest(&kpath, Some(&gpath)).unwrap();
         // The manifest write seeds the (size, mtime) verification cache.
         assert!(binding_cache_path(&kpath).exists(), "hash-manifest must seed the binding cache");
         verify_binding(&kpath, Some(&gpath)).unwrap();
+        verify_binding_full(&kpath, Some(&gpath)).unwrap();
         verify_binding(&kpath, None).unwrap();
-        // Tamper with the GGUF (same size, fresh mtime): the cache must miss and
-        // the full re-hash must fail closed.
+        // Tamper with the GGUF (same size, fresh mtime): the cache must miss. The deferred
+        // load path passes structurally (size/format unchanged) and defers the full hash;
+        // the full/background check must fail closed on the tampered bytes.
         let orig = std::fs::read(&gpath).unwrap();
         let mut v = orig.clone();
         v[0] ^= 1;
         std::fs::write(&gpath, &v).unwrap();
-        assert!(verify_binding(&kpath, Some(&gpath)).is_err(), "tampered gguf must fail binding");
+        verify_binding(&kpath, Some(&gpath)).unwrap();
+        assert!(verify_binding_full(&kpath, Some(&gpath)).is_err(), "tampered gguf must fail full binding");
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(binding_manifest_path(&kpath)).unwrap()).unwrap();
+        assert!(binding_full_check(&doc, &kpath, Some(&gpath)).is_err(), "background full check must fail on tampered gguf");
         verify_binding(&kpath, None).unwrap();
+        // A size-changing tamper fails closed synchronously (structural mismatch).
+        std::fs::write(&gpath, b"short").unwrap();
+        assert!(verify_binding(&kpath, Some(&gpath)).is_err(), "size mismatch must fail structural binding");
         // Restoring the bytes re-verifies fully (mtime changed again) and passes.
         std::fs::write(&gpath, &orig).unwrap();
+        verify_binding_full(&kpath, Some(&gpath)).unwrap();
         verify_binding(&kpath, Some(&gpath)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

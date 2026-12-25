@@ -5051,19 +5051,18 @@ fn klsb_expert_batch_impl(
                 let toks = &toks_flat[at..at + gl];
                 let cols = t.cols;
                 if let Some(ks) = kl {
-                    for r in task.r0 as usize..task.r1 as usize {
-                        let tr = prof.then(std::time::Instant::now);
-                        let dst = base + r * gl;
-                        let out = unsafe { std::slice::from_raw_parts_mut(gu_ptr.0.add(dst), gl) };
-                        ks.dot(
-                            r, cols, xb_in, ne, toks, out, t.scale,
-                        );
-                        if let Some(tr) = tr {
-                            let d = tr.elapsed();
-                            crate::model::klsb_prof::add_reconstruct_moe(1, cols, d);
-                            crate::model::klsb_prof::add_moe_dot(d);
-                            crate::model::klsb_prof::add_moe_rows(1);
-                        }
+                    // Tier audit #3/#5: one chunk resolve for the whole task (handle taken
+                    // inside `dot_chunk` before its row loop); rows are consecutive in `gu`
+                    // (`base + r * gl`), so the chunk writes one contiguous slice.
+                    let tr = prof.then(std::time::Instant::now);
+                    let (r0, r1) = (task.r0 as usize, task.r1 as usize);
+                    let out = unsafe { std::slice::from_raw_parts_mut(gu_ptr.0.add(base + r0 * gl), (r1 - r0) * gl) };
+                    ks.dot_chunk(r0, r1, cols, xb_in, ne, toks, out, t.scale);
+                    if let Some(tr) = tr {
+                        let d = tr.elapsed();
+                        crate::model::klsb_prof::add_reconstruct_moe(r1 - r0, cols * (r1 - r0), d);
+                        crate::model::klsb_prof::add_moe_dot(d);
+                        crate::model::klsb_prof::add_moe_rows(r1 - r0);
                     }
                 } else {
                     let dot = int_dot(t.ty);
@@ -5146,17 +5145,16 @@ fn klsb_expert_batch_impl(
                 let down_src_ptr = if rot.is_some() { rot_ptr.0 } else { act_ptr.0 };
                 if let Some(ks) = klsb_d[gi].as_ref() {
                     let xs = unsafe { std::slice::from_raw_parts(xb_down_ptr.0.add(at * ff), gl * ff) };
-                    for r in r_start..r_end {
-                        let tr = prof.then(std::time::Instant::now);
-                        let dst = base + r * gl;
-                        let out = unsafe { std::slice::from_raw_parts_mut(down_buf_ptr.0.add(dst), gl) };
-                        ks.dot_flat(r, cls, xs, out, t.scale);
-                        if let Some(tr) = tr {
-                            let d = tr.elapsed();
-                            crate::model::klsb_prof::add_reconstruct_moe(1, cls, d);
-                            crate::model::klsb_prof::add_moe_dot(d);
-                            crate::model::klsb_prof::add_moe_rows(1);
-                        }
+                    // Tier audit #3/#5: one chunk resolve for the whole claimed down chunk
+                    // (see the gate/up site above); rows are consecutive in `down_buf`.
+                    let tr = prof.then(std::time::Instant::now);
+                    let out = unsafe { std::slice::from_raw_parts_mut(down_buf_ptr.0.add(base + r_start * gl), (r_end - r_start) * gl) };
+                    ks.dot_flat_chunk(r_start, r_end, cls, xs, out, t.scale);
+                    if let Some(tr) = tr {
+                        let d = tr.elapsed();
+                        crate::model::klsb_prof::add_reconstruct_moe(r_end - r_start, cls * (r_end - r_start), d);
+                        crate::model::klsb_prof::add_moe_dot(d);
+                        crate::model::klsb_prof::add_moe_rows(r_end - r_start);
                     }
                 } else {
                     let dot = int_dot(t.ty);
@@ -5297,10 +5295,36 @@ pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
         && int_dot(g.ty).is_some() && int_dot(d.ty).is_some()
 }
 
+/// `claim_down` park counters (tier audit #5): waits entered and wakeups returned. Spinners
+/// previously burned whole cores `yield_now`-looping while the thread that publishes the
+/// pending down chunks competed for a core — and starved the BELOW_NORMAL tier stager
+/// (`set_thread_below_normal`) outright. Parked waits free the core entirely.
+static CLAIM_PARK_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLAIM_PARK_WAKEUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (parked waits entered, park wakeups returned) since process start.
+pub(crate) fn claim_down_park_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (CLAIM_PARK_WAITS.load(Relaxed), CLAIM_PARK_WAKEUPS.load(Relaxed))
+}
+
+/// Process-wide park used by `claim_down` (futex-style Condvar with a timeout fallback: the
+/// publisher stores into `down_chunks` with a plain atomic store and does not notify, so the
+/// bounded timeout is the wake path; a notify, if one ever lands, wakes immediately).
+fn claim_park() -> &'static (std::sync::Mutex<()>, std::sync::Condvar) {
+    static PARK: std::sync::OnceLock<(std::sync::Mutex<()>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    PARK.get_or_init(|| (std::sync::Mutex::new(()), std::sync::Condvar::new()))
+}
+
 /// Claim a chunk from any ready expert, favoring the last expert this worker visited for locality.
+///
+/// Waiting (tier audit #5): the thread finishing that expert's gate/up may have lost its core
+/// (more pool threads than free cores). Spin only briefly (bounded 50 us), then PARK on a
+/// Condvar for a bounded 100 us slice and rescan — never `yield_now`-loop, which keeps the
+/// waiter runnable and starves both the publisher and the BELOW_NORMAL tier stager.
 fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per_expert: usize) -> Option<(usize, usize)> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
-    let mut spins = 0u32;
+    let mut spin_deadline: Option<std::time::Instant> = None;
     loop {
         let mut pending = false;
         for expert in (*cursor..chunks.len()).chain(0..*cursor) {
@@ -5318,10 +5342,19 @@ fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per
             pending |= left == usize::MAX;
         }
         if !pending { return None; }
-        // The thread finishing that expert's gate/up may have lost its core (more pool threads than free cores):
-        // after a short spin, give the core back instead of holding it for a whole time slice.
-        spins += 1;
-        if spins < 256 { std::hint::spin_loop() } else { std::thread::yield_now() }
+        match spin_deadline {
+            None => spin_deadline = Some(std::time::Instant::now() + std::time::Duration::from_micros(50)),
+            Some(d) if std::time::Instant::now() < d => std::hint::spin_loop(),
+            Some(_) => {
+                // Bounded spin exhausted: park (Condvar wait with 100 us timeout fallback).
+                let (lock, cv) = claim_park();
+                CLAIM_PARK_WAITS.fetch_add(1, Relaxed);
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = cv.wait_timeout(guard, std::time::Duration::from_micros(100)).unwrap_or_else(|e| e.into_inner());
+                CLAIM_PARK_WAKEUPS.fetch_add(1, Relaxed);
+                spin_deadline = None;
+            }
+        }
     }
 }
 

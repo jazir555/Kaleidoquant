@@ -4,7 +4,7 @@
 
 use super::{Ffn, GpuModel, HcAt, Mixer};
 use anyhow::Context;
-use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
+use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, GpuTensor, MOE_GATE_X, SAME_X};
 use crate::expert_cache::{ExpertCache, MATS, Mat};
 use crate::model::Model;
 use crate::weights::Prefetch;
@@ -20,7 +20,7 @@ pub(super) struct HandOut {
     n: usize,
 }
 
-/// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
+/// Experts staged per group when a layer routes to experts outside the cache. Staging holds `stage_groups()` groups.
 const STAGE: usize = 16;
 
 /// `STRATA_ZERO_COPY_EXPERTS=1`: the GEMMs of a missed expert read its weights in place, from the file pages
@@ -36,8 +36,134 @@ static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| st
 #[cfg(test)]
 static TEST_KLSB_PREFILL_GPU_LAYERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Number of staging sections rotated by the copy and compute pipeline.
-const STAGE_GROUPS: usize = 3;
+/// Prefill fix kill-switches (all fixes default ON; these only restore the pre-fix behaviour for bisection):
+/// `STRATA_PF_ASYNC_READS=0` router-id/h-row fetches go back to synchronous `get`s; `STRATA_PF_EARLY=0` disables
+/// early (ahead-of-router) staging including the bounded-mode allowance; `STRATA_PF_EARLY_BUDGET_MB` caps the
+/// bytes one layer may stage early (furthermore capped by the physical staging buffer);
+/// `STRATA_PF_STAGE_GROUPS` sets the staging-section count (the copy/compute lag is groups-1 steps). The
+/// default keeps the established lag of 2: a deeper lag reorders the per-step accumulation into `ye` and can
+/// move low-order FP bits, so groups > 3 is an explicit opt-in, not the default.
+static PF_ASYNC_READS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_ASYNC_READS").is_none_or(|v| v != "0"));
+static PF_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_EARLY").is_none_or(|v| v != "0"));
+static PF_EARLY_BUDGET_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    let mb: u64 = std::env::var("STRATA_PF_EARLY_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(192);
+    mb.saturating_mul(1 << 20)
+});
+
+/// Verification counters for the prefill fixes (read with `pf_fix_counters`; also mirrored for KLSB layers by
+/// `crate::backend::klsb_gpu_prof`). Residency/timing only: none of these move a single logit bit.
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+static PF_CPU_EXPERTS_SPLIT: AtomicU64 = AtomicU64::new(0);
+static PF_CPU_EXPERTS_CACHED: AtomicU64 = AtomicU64::new(0);
+static PF_CPU_EXPERTS_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static PF_CPU_FRAC_ZERO_LAYERS: AtomicU64 = AtomicU64::new(0);
+static PF_ADJUST_SKIPPED_ZERO: AtomicU64 = AtomicU64::new(0);
+static PF_SETTLE_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static PF_SETTLE_RUN_PARTS: AtomicU64 = AtomicU64::new(0);
+static PF_SETTLE_AT_ENTRY: AtomicU64 = AtomicU64::new(0);
+static PF_EARLY_STAGED_EXPERTS: AtomicU64 = AtomicU64::new(0);
+static PF_EARLY_STAGED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_EARLY_USED_EXPERTS: AtomicU64 = AtomicU64::new(0);
+static PF_IDS_ASYNC_ISSUED: AtomicU64 = AtomicU64::new(0);
+static PF_IDS_ASYNC_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static PF_HROWS_ASYNC_ISSUED: AtomicU64 = AtomicU64::new(0);
+static PF_HROWS_ASYNC_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static PF_SIDE_NEED_HITS: AtomicU64 = AtomicU64::new(0);
+static PF_SIDE_NEED_MISSES: AtomicU64 = AtomicU64::new(0);
+static PF_GROUPED_DENSE_LAUNCHES: AtomicU64 = AtomicU64::new(0);
+static PF_GROUPED_DENSE_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// Grouped exact dense-projection kill-switch (default ON): `STRATA_GROUPED_DENSE_PREFILL=0` restores the
+/// per-row `gemv` loops in every `exact_chunk` dense projection below. The grouped launch (`Backend::
+/// gemv_grouped`) batches tokens across rows of x only; each row's dot keeps the step GEMV's accumulation
+/// order/tree, so no logit bit moves (residency/batch only, like the counters above).
+static GROUPED_DENSE_PREFILL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_GROUPED_DENSE_PREFILL").is_none_or(|v| v != "0"));
+
+/// One `exact_chunk` dense projection over `nt` rows: a single grouped launch when the backend (and the
+/// kill-switch) allow it, else the per-row `gemv` loop it replaces. Fallback is counted once per projection
+/// call (kill-switch off, backend `Ok(false)`, or nt < 4 on the plain CUDA path); a grouped call is one
+/// grouped launch (the plain path adds at most `nt % 4` one-row `gemv`s for its remainder).
+fn gemv_grouped_exact(g: &dyn Backend, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+    if nt == 0 { return Ok(()); }
+    if *GROUPED_DENSE_PREFILL && g.gemv_grouped(w, x, x_stride, y, y_stride, nt)? {
+        PF_GROUPED_DENSE_LAUNCHES.fetch_add(1, Relaxed);
+        return Ok(());
+    }
+    PF_GROUPED_DENSE_FALLBACK.fetch_add(1, Relaxed);
+    for r in 0..nt {
+        g.gemv(w, x + (4 * r * x_stride) as u64, y + (4 * r * y_stride) as u64)?;
+    }
+    Ok(())
+}
+
+/// Snapshot of the prefill-fix counters, for the harness/tests that verify the fixes centrally.
+#[allow(dead_code)]
+pub(crate) struct PfFixCounters {
+    pub cpu_experts_split: u64,
+    pub cpu_experts_cached: u64,
+    pub cpu_experts_fallback: u64,
+    pub cpu_frac_zero_layers: u64,
+    pub adjust_skipped_zero: u64,
+    pub settle_deferred: u64,
+    pub settle_run_parts: u64,
+    pub settle_at_entry: u64,
+    pub early_staged_experts: u64,
+    pub early_staged_bytes: u64,
+    pub early_used_experts: u64,
+    pub ids_async_issued: u64,
+    pub ids_async_fallback: u64,
+    pub hrows_async_issued: u64,
+    pub hrows_async_fallback: u64,
+    pub grouped_dense_launches: u64,
+    pub grouped_dense_fallback: u64,
+    pub side_need_hits: u64,
+    pub side_need_misses: u64,
+    pub settle_dtod_hits: u64,
+    pub settle_dtod_misses: u64,
+    pub settle_dtod_bytes: u64,
+}
+
+#[allow(dead_code)]
+pub(crate) fn pf_fix_counters() -> PfFixCounters {
+    PfFixCounters {
+        cpu_experts_split: PF_CPU_EXPERTS_SPLIT.load(Relaxed),
+        cpu_experts_cached: PF_CPU_EXPERTS_CACHED.load(Relaxed),
+        cpu_experts_fallback: PF_CPU_EXPERTS_FALLBACK.load(Relaxed),
+        cpu_frac_zero_layers: PF_CPU_FRAC_ZERO_LAYERS.load(Relaxed),
+        adjust_skipped_zero: PF_ADJUST_SKIPPED_ZERO.load(Relaxed),
+        settle_deferred: PF_SETTLE_DEFERRED.load(Relaxed),
+        settle_run_parts: PF_SETTLE_RUN_PARTS.load(Relaxed),
+        settle_at_entry: PF_SETTLE_AT_ENTRY.load(Relaxed),
+        early_staged_experts: PF_EARLY_STAGED_EXPERTS.load(Relaxed),
+        early_staged_bytes: PF_EARLY_STAGED_BYTES.load(Relaxed),
+        early_used_experts: PF_EARLY_USED_EXPERTS.load(Relaxed),
+        ids_async_issued: PF_IDS_ASYNC_ISSUED.load(Relaxed),
+        ids_async_fallback: PF_IDS_ASYNC_FALLBACK.load(Relaxed),
+        hrows_async_issued: PF_HROWS_ASYNC_ISSUED.load(Relaxed),
+        hrows_async_fallback: PF_HROWS_ASYNC_FALLBACK.load(Relaxed),
+        grouped_dense_launches: PF_GROUPED_DENSE_LAUNCHES.load(Relaxed),
+        grouped_dense_fallback: PF_GROUPED_DENSE_FALLBACK.load(Relaxed),
+        side_need_hits: PF_SIDE_NEED_HITS.load(Relaxed),
+        side_need_misses: PF_SIDE_NEED_MISSES.load(Relaxed),
+        settle_dtod_hits: crate::expert_cache::dtod_counters().0,
+        settle_dtod_misses: crate::expert_cache::dtod_counters().1,
+        settle_dtod_bytes: crate::expert_cache::dtod_counters().2,
+    }
+}
+
+/// Number of staging sections rotated by the copy and compute pipeline. The step loop runs grouped GEMMs `lag`
+/// steps behind the copies (`lag = groups - 1`): a group is copied into the section its predecessor-but-one
+/// vacated. Defaults to 3 (lag 2, the established pipeline and accumulation order). `STRATA_PF_STAGE_GROUPS=4`
+/// deepens the lag to 3 steps of compute to hide copies behind (one more staging section of VRAM), but it also
+/// reorders the resident-chunk/staged-group interleave into `ye`, so it is opt-in only; the default-on lag
+/// deepening is the ahead path (next-layer experts staged a full layer early, now also in bounded mode).
+/// Clamped to [2, 8].
+fn stage_groups() -> usize {
+    static GROUPS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("STRATA_PF_STAGE_GROUPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(3).clamp(2, 8)
+    });
+    *GROUPS
+}
 
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
 /// weight transfer, and its CPU cost grows with the number of routed rows.
@@ -84,6 +210,14 @@ fn pack_expert_rows(off: &[usize], cpu: &[usize]) -> Vec<std::ops::Range<usize>>
 }
 
 fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration) -> f64 {
+    // A zero seed sticks at zero (KLSB default): the clamp below would otherwise lift the first timing sample
+    // straight to the 0.02 floor and spend ~2% of every miss on the CPU worker for the rest of the run. Any
+    // positive seed (env `STRATA_KLSB_PREFILL_CPU_FRAC`, GGUF `moe.cpu_frac`, the non-KLSB 0.5) keeps the
+    // adaptive balance exactly as before.
+    if frac <= 0.0 {
+        PF_ADJUST_SKIPPED_ZERO.fetch_add(1, Relaxed);
+        return 0.0;
+    }
     const STEP: f64 = 0.02;
     (frac + if cpu > gpu { -STEP } else { STEP }).clamp(STEP, 1.0)
 }
@@ -128,10 +262,73 @@ fn stage_side_layout(mats: &[Mat; 3], sides: [Option<(usize, usize)>; 3]) -> ([u
     (idx_off, rec_off)
 }
 
+/// Per-(layer, mat) side-geometry cache key: entry identity + idx span + tensor
+/// geometry for all three matrices. The cached value (`idx_bytes`, max
+/// `rec_cap`, blocks per expert) is a pure function of the idx contents, which
+/// this fingerprint pins (entry crc + idx ptr/len + rec_bytes/nblocks); a serve
+/// reload with a different sidecar fingerprints differently and recomputes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SideNeedKey {
+    il: u64,
+    n_expert: u64,
+    // Per mat: [entry_index, rec_bytes, nblocks, crc32, version, idx_ptr, idx_len, rows, cols, data_len]
+    fp: [[u64; 10]; 3],
+}
+
+static SIDE_NEED_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<SideNeedKey, [Option<(usize, usize, usize)>; 3]>>>
+    = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// `STRATA_PF_SIDE_CACHE=0` restores the per-call idx rescan (kill-switch).
+static SIDE_CACHE_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var("STRATA_PF_SIDE_CACHE").map_or(true, |v| v.trim() != "0")
+});
+
+fn side_need_key(m: &Model, il: usize) -> Option<SideNeedKey> {
+    let n = m.cfg.n_expert;
+    let mut fp = [[0u64; 10]; 3];
+    for (mi, name) in MATS.iter().enumerate() {
+        let whole = m.w.layer(il, name).ok()?;
+        let ks = m.klsb_slice(&whole)?;
+        let idx = ks.klsb.idx_slice(ks.entry)?;
+        let t = whole.expert(0, n);
+        let e = ks.entry;
+        fp[mi] = [
+            e.entry_index as u64, e.rec_bytes, e.nblocks, e.crc32 as u64, e.version as u64,
+            idx.as_ptr() as u64, idx.len() as u64,
+            t.rows as u64, t.cols as u64, t.data.len() as u64,
+        ];
+    }
+    Some(SideNeedKey { il: il as u64, n_expert: n as u64, fp })
+}
+
 /// Per-layer source sidecar geometry used by prefill staging: decoded BF16 slots carry no sidecar sections, so the
-/// staging layout always comes from the model tensors' sidecar entries.
+/// staging layout always comes from the model tensors' sidecar entries. Cached per (layer, mat) fingerprint
+/// after the first computation (the idx scan over all experts is done once per
+/// layer, not per chunk/group); geometry only, no uploaded byte changes.
 fn source_sides(m: &Model, il: usize) -> ([Option<(usize, usize, usize)>; 3], [Option<(usize, usize)>; 3]) {
-    let needs = if m.w.g.klsb().is_some() { crate::expert_cache::klsb_layer_side_needs(m, il) } else { [None; 3] };
+    if m.w.g.klsb().is_none() {
+        return ([None; 3], [None; 3]);
+    }
+    if *SIDE_CACHE_ON {
+        if let Some(key) = side_need_key(m, il) {
+            if let Ok(cache) = SIDE_NEED_CACHE.lock() {
+                if let Some(needs) = cache.get(&key) {
+                    PF_SIDE_NEED_HITS.fetch_add(1, Relaxed);
+                    let needs = *needs;
+                    return (needs, needs.map(|o| o.map(|(idx, cap, _)| (idx, cap))));
+                }
+            }
+            let needs = crate::expert_cache::klsb_layer_side_needs(m, il);
+            PF_SIDE_NEED_MISSES.fetch_add(1, Relaxed);
+            if let Ok(mut cache) = SIDE_NEED_CACHE.lock() {
+                if cache.len() > 512 { cache.clear(); }
+                cache.insert(key, needs);
+            }
+            return (needs, needs.map(|o| o.map(|(idx, cap, _)| (idx, cap))));
+        }
+    }
+    PF_SIDE_NEED_MISSES.fetch_add(1, Relaxed);
+    let needs = crate::expert_cache::klsb_layer_side_needs(m, il);
     (needs, needs.map(|o| o.map(|(idx, cap, _)| (idx, cap))))
 }
 
@@ -256,12 +453,41 @@ fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], gr
             }
         }
     }
+    // Settle dtod hook: record this group's staged experts while their bytes
+    // are live in staging, so a settle placement can copy them staging->pool
+    // device-to-device instead of re-placing from host (identical bytes;
+    // `ExpertCache::try_place_dtod` verifies geometry and falls back on any
+    // miss). Decoded-BF16 pool slots cannot be dtod'd from Q4+sidecar staging
+    // (the host place decodes), so they are not recorded. Slot keys evict
+    // entries a later group overwrites in the same staging slot.
+    if *crate::expert_cache::SETTLE_DTOD_ON && !mats.iter().any(|m| m.decoded_bf16()) {
+        let mut entries = Vec::with_capacity(grp.len());
+        for &(e, pos) in grp {
+            let (mut w, mut idx, mut rec) = ([0usize; 3], [0usize; 3], [0usize; 3]);
+            let (mut len_w, mut len_idx, mut len_rec) = ([0usize; 3], [0usize; 3], [0usize; 3]);
+            for mi in 0..3 {
+                w[mi] = section + STAGE * mats[mi].off + pos * mats[mi].bytes;
+                len_w[mi] = mats[mi].bytes;
+                if let Some((idx_bytes, rec_cap, _)) = needs[mi] {
+                    idx[mi] = section + idx_off[mi] + pos * idx_bytes;
+                    rec[mi] = section + rec_off[mi] + pos * rec_cap;
+                    len_idx[mi] = idx_bytes;
+                    len_rec[mi] = rec_cap;
+                }
+            }
+            entries.push(crate::expert_cache::StagedExpert {
+                il, e, src: staging.clone(), slot_key: (staging.addr(), section, pos),
+                w, idx, rec, len_w, len_idx, len_rec, mats: *mats,
+            });
+        }
+        crate::expert_cache::note_staged_experts(entries);
+    }
     Ok(())
 }
 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
-struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
+struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, up: usize, hr: usize,
              xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
 
 pub(super) struct Scratch {
@@ -323,6 +549,10 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
     let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
     let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+    // Slab buffer for the exact-mode dense/shared `up` projection (was a per-layer `g.alloc`): sized for
+    // whichever FFN the layer runs. Only exact_chunk-covered shapes (sidecar, no HC/mHC/QSA) allocate it;
+    // that gate is implied by `exact_chunk_covered`, so every exact FFN below finds it non-trivial there.
+    let up = if klsb && c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0 { take(c.n_ff.max(c.n_ff_shexp)) } else { 0 };
     let mut total = at.max(mix_end);
     // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
     let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
@@ -348,14 +578,14 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
     Plan {
-        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, up, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
         total,
         feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
         ints: 4 * chunk * k,
         tiles: 2 * n_tiles,
         ktiles: if c.is_moe() && klsb { 4 * n_tiles } else { 0 },
-        staging: if c.is_moe() { STAGE_GROUPS * stage_section } else { 0 },
+        staging: if c.is_moe() { stage_groups() * stage_section } else { 0 },
     }
 }
 
@@ -455,6 +685,10 @@ impl GpuModel<'_> {
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
+        // Settle the previous prompt's deferred routing now, at this prompt's entry, instead of inside the
+        // previous prompt's TTFT (see `settle_deferred`): a no-op on the first prompt and whenever the
+        // previous prompt already settled between chunks.
+        self.settle_at_entry();
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
             let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
             if reused > 0 {
@@ -467,12 +701,13 @@ impl GpuModel<'_> {
             return Ok(logits);
         }
         let r = self.prefill_with(tokens, &mut |_| Ok(()));
-        // Wave 3: settle after pf_end whenever prompt routing is pending
-        // (step-path prefills record to prompt[] and never settle inside
-        // prefill_with — the old bounded dedupe left them unplaced forever;
-        // chunked prefills settled already and cleared prompt[], and
-        // adapt_experts gates on pending, so this is a no-op there).
-        let done = self.pf_end().and_then(|_| self.adapt_experts());
+        // The post-prefill settle is deferred out of TTFT: `r` already holds the first-token logits, and the
+        // paced swaps of a settle cost seconds. The prompt routing stays in `prompt[]` and settles at the
+        // next prefill entry / first batched decode chunk (`settle_at_entry`), placement only either way.
+        // (Wave 3 settled here after pf_end because step-path prefills recorded to prompt[] and never settled
+        // inside prefill_with — the deferral preserves that pending routing, it only moves when it runs.)
+        let done = self.pf_end();
+        self.settle_deferred();
         let r = r?;
         if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
         if fresh {
@@ -488,6 +723,10 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        // A fresh-start call first settles the previous prompt's deferred routing (mid-prompt segments of a
+        // cached prefill start at pos > 0 and skip this, so no segment settles the routing its own earlier
+        // segments just recorded).
+        if self.pos == 0 { self.settle_at_entry(); }
         // Exact sidecar and canonical-BF16 modes: chunked prefill runs the step kernels per
         // row for covered archs (`exact_chunk_covered`: per-row GEMV projections/o-proj/FFN,
         // per-row decode attention, separate residual adds) and bit-matches step prefill
@@ -547,8 +786,11 @@ impl GpuModel<'_> {
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
             }
         }
-        // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
-        self.adapt_experts()?;
+        // The prompt's routing predicts the reply's, but placing its hot experts here cost seconds of paced
+        // swaps before the logits below were even read (the TTFT path). The settle is deferred: `prompt[]`
+        // keeps the routing and it runs at the next prefill entry / first batched decode chunk instead
+        // (placement only; the intermediate between-chunk settles above are unchanged).
+        self.settle_deferred();
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();
@@ -739,11 +981,44 @@ impl GpuModel<'_> {
         while let Some(q) = p {
             let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !big && !cache.fully_resident() && cache.prompt_pending() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() && cache.prompt_pending() {
+                    PF_SETTLE_RUN_PARTS.fetch_add(1, Relaxed);
+                    cache.settle(q.m, &*q.gpu, keep)?;
+                }
             }
             p = q.next.as_deref_mut();
         }
         Ok(())
+    }
+
+    /// Whether any part of a split model still holds un-settled prompt routing (`prompt[]`).
+    fn prompt_pending_any(&self) -> bool {
+        let mut p = Some(&*self);
+        while let Some(q) = p {
+            if q.cache.as_ref().is_some_and(|c| c.prompt_pending()) { return true; }
+            p = q.next.as_deref();
+        }
+        false
+    }
+
+    /// Record that a post-prefill settle is being deferred out of the TTFT path: the prompt routing stays in
+    /// `prompt[]` (placement only, never a logit bit) and the settle runs at the next entry point below instead
+    /// of before the first-token logits reach the caller. Counts the deferral only when routing is pending.
+    fn settle_deferred(&self) {
+        if self.prompt_pending_any() {
+            PF_SETTLE_DEFERRED.fetch_add(1, Relaxed);
+            crate::detail!("prefill settle deferred out of TTFT (prompt routing stays pending for the next prefill/decode step)");
+        }
+    }
+
+    /// Run a deferred settle at an entry point that is not on the critical path of the logits it precedes: the
+    /// start of a fresh `prefill`/`prefill_cached` (settling the previous prompt), the start of a fresh-start
+    /// `prefill_with`, and the first batched decode chunk (`prefill_chunk_to` with rows). Non-fatal: a failed
+    /// deferred settle leaves the experts where they are, exactly like the old post-prefill call.
+    fn settle_at_entry(&mut self) {
+        if !self.prompt_pending_any() { return; }
+        PF_SETTLE_AT_ENTRY.fetch_add(1, Relaxed);
+        if let Err(e) = self.adapt_experts() { crate::say!("deferred prefill settle: {e:#}; the experts stay where they are"); }
     }
 
     /// A fresh sequence: `prefill(tokens)` from position 0, reusing earlier work. The state after `tokens[..keep]` is
@@ -771,6 +1046,9 @@ impl GpuModel<'_> {
         self.drafts_back()?;
         self.reset_shortlist();
         self.note_short_tokens(tokens);
+        // Settle the previous prompt's deferred routing at this call's entry (covers direct prefill_cached
+        // callers that bypass prefill()'s entry settle; a second settle here is a pending-gated no-op).
+        self.settle_at_entry();
         let reused = self.cache_begin(tokens, keep)?;
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
@@ -787,7 +1065,8 @@ impl GpuModel<'_> {
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
         let _resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
-        if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); }
+        // Post-prefill settle deferred out of TTFT (see prefill_with): the routing stays pending in prompt[].
+        self.settle_deferred();
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
@@ -994,6 +1273,11 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     pub(super) fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        // Rows mode is a batched decode step: the first such chunk after a prompt runs the prompt's deferred
+        // settle before its own compute (the "first decode step" scheduling point reachable in this file;
+        // sequential decode settles at the next prefill entry instead). Pending-gated, so steady-state decode
+        // steps pay one prompt[] scan and nothing else.
+        if rows.is_some() { self.settle_at_entry(); }
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
@@ -1090,36 +1374,56 @@ impl GpuModel<'_> {
         let file_dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
         let klsb_grouped = g.supports_klsb() && g.supports_klsb_grouped();
         // Exact KLSB misses can be split to the CPU exact worker (the existing `cpu_frac` adaptive balance, or
-        // `moe.cpu_frac`) instead of staging every missed expert's Q4/record/index stream over PCIe. Enabled by
-        // default for sidecar models with the exact grouped GPU path; `STRATA_KLSB_PREFILL_CPU=0` disables.
+        // `moe.cpu_frac`) instead of staging every missed expert's Q4/record/index stream over PCIe. The path
+        // stays available by default for sidecar models with the exact grouped GPU path, but its fraction now
+        // defaults to 0 (`cpu_frac` in gpu_model.rs: the GPU grouped KLSB kernel is exact, so misses stage on
+        // the GPU; a positive `STRATA_KLSB_PREFILL_CPU_FRAC`/`moe.cpu_frac` seed re-enables the split and its
+        // adaptive balance); `STRATA_KLSB_PREFILL_CPU=0` disables the path entirely.
         let klsb_prefill_cpu = self.m.w.g.klsb().is_some() && klsb_grouped
             && std::env::var("STRATA_KLSB_PREFILL_CPU").map_or(true, |v| v != "0");
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu || klsb_prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-        // Bounded mode (Pass 63): no speculative early staging — mispredicted experts
-        // are pure fault waste (up to 48 experts/layer/chunk).
-        let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps()
-            && !crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
+        // Early staging is allowed in bounded mode too (Pass 63 banned it as pure fault waste): the window
+        // below plus a hard per-layer byte budget cap it, the utilization feedback shrinks the window when
+        // predictions miss, and in bounded mode only ranked predictions (hottest cold experts first) may
+        // spend the budget. Kill-switch: STRATA_PF_EARLY=0.
+        let bounded = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
+        let early_enabled = *PF_EARLY && rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
         let model = self.m;
-        let plan_early = |cache: &ExpertCache, il: usize, t: usize, frac: f64, utilization: f64, predicted: bool| {
-            if !early_enabled || il >= c.n_layer || t * c.n_expert_used < 4 * c.n_expert {
+        let plan_early = |cache: &ExpertCache, il: usize, _t: usize, frac: f64, utilization: f64, predicted: bool| {
+            // No minimum-chunk gate: a short chunk predicts from the same ranked cold set, the byte budget
+            // and the utilization window bound the waste, and both paths stay inside this chunk (the current
+            // layer, or the next layer of the same chunk via the ahead path) — nothing specs a future chunk.
+            if !early_enabled || il >= c.n_layer {
                 return Vec::new();
             }
             // A mixed sidecar layer (or one without the exact grouped kernel) stays on the CPU exact path: never stage it.
+            let mut per_expert: u64 = 0;
             if let Some(lx) = cache.layer(il) {
                 let any = lx.mats.iter().any(|m| m.klsb_source());
                 let all = lx.mats.iter().all(|m| m.klsb_source());
                 if any && !(all && klsb_grouped) { return Vec::new(); }
+                per_expert = lx.mats.iter().map(|m| m.bytes as u64).sum::<u64>()
+                    + source_sides(model, il).1.iter().flatten().map(|&(idx, cap)| (idx + cap) as u64).sum::<u64>();
             }
-            let mut cold: Vec<_> = if predicted { cache.cold_experts(il) }
+            // Bounded mode spends its budget only on ranked predictions (hottest cold first); elsewhere the
+            // caller's selection stands (all cold at layer start, ranked on the ahead path).
+            let mut cold: Vec<_> = if predicted || bounded { cache.cold_experts(il) }
                 else { (0..c.n_expert).filter(|&e| cache.slot(il, e) < 0).collect() };
-            let window = (STAGE_GROUPS * STAGE) as f64 * utilization;
+            let window = (stage_groups() * STAGE) as f64 * utilization;
             let gpu_share = cold.len() - (cold.len() as f64 * frac).round() as usize;
-            cold.truncate(gpu_share.min(window.round() as usize));
+            // Hard byte budget (reuses the STAGE window accounting: at most stage_groups() sections exist):
+            // never stage more bytes per layer than the smaller of the env budget and the physical staging
+            // buffer, priced at this layer's per-expert bytes (matrices + sidecar streams).
+            let budget = (*PF_EARLY_BUDGET_BYTES).min(pf.staging.len() as u64);
+            let by_bytes = (budget / per_expert.max(1)) as usize;
+            cold.truncate(gpu_share.min(window.round() as usize).min(by_bytes));
+            PF_EARLY_STAGED_EXPERTS.fetch_add(cold.len() as u64, Relaxed);
+            PF_EARLY_STAGED_BYTES.fetch_add(cold.len() as u64 * per_expert, Relaxed);
             cold.sort_unstable();
             cold
         };
@@ -1127,7 +1431,7 @@ impl GpuModel<'_> {
             let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
             let (_, sides) = source_sides(model, il);
             let (idx_off, rec_off) = stage_side_layout(&lx.mats, sides);
-            let section_len = pf.staging.len() / STAGE_GROUPS;
+            let section_len = pf.staging.len() / stage_groups();
             g.copy_beside(&mut || {
                 for (j, grp) in experts.chunks(STAGE).enumerate() {
                     let grp: Vec<(usize, usize)> = grp.iter().enumerate().map(|(i, &e)| (e, i)).collect();
@@ -1378,13 +1682,12 @@ impl GpuModel<'_> {
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     // Exact sidecar mode: projections bit-match the decode-step GEMV
                     // accumulation (gemm_dense over t rows diverges in last bits; Pass 55).
+                    // Grouped: one launch per projection, each row's dot unchanged (see gemv_grouped_exact).
                     let exact_proj = exact_chunk;
                     if exact_proj {
-                        for r in 0..t {
-                            g.gemv(q, hm + (4 * r * ne) as u64, at(l.a) + (4 * r * nh * qs) as u64)?;
-                            g.gemv(k, hm + (4 * r * ne) as u64, kraw + (4 * r * kv) as u64)?;
-                            g.gemv(v, hm + (4 * r * ne) as u64, vv + (4 * r * kv) as u64)?;
-                        }
+                        gemv_grouped_exact(&**g, q, hm, ne, at(l.a), nh * qs, t)?;
+                        gemv_grouped_exact(&**g, k, hm, ne, kraw, kv, t)?;
+                        gemv_grouped_exact(&**g, v, hm, ne, vv, kv, t)?;
                     } else {
                         g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     }
@@ -1476,9 +1779,7 @@ impl GpuModel<'_> {
                         // Step tree: per-row GEMV into `ye`, then a separate residual add
                         // (gemm_dense's t-row tiling + fused add diverge in the last bits).
                         let osrc = rot(at(l.d), nh * hd, 0, t)?;
-                        for r in 0..t {
-                            g.gemv(o, osrc + (4 * r * nh * hd) as u64, at(l.ye) + (4 * r * ne) as u64)?;
-                        }
+                        gemv_grouped_exact(&**g, o, osrc, nh * hd, at(l.ye), ne, t)?;
                         g.add(x, at(l.ye), t * ne)?;
                     } else {
                         g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
@@ -1515,17 +1816,13 @@ impl GpuModel<'_> {
             match &ly.ffn {
                 Ffn::Dense { gate, up, down } => {
                     if exact_chunk && ly.mhc.is_none() {
-                        // Step tree: per-row GEMV gate/up, swiglu, per-row GEMV down, separate add.
-                        let upb = g.alloc(4 * t * c.n_ff)?;
-                        for r in 0..t {
-                            g.gemv(gate, hm + (4 * r * ne) as u64, at(l.ge) + (4 * r * c.n_ff) as u64)?;
-                            g.gemv(up, hm + (4 * r * ne) as u64, upb.addr() + (4 * r * c.n_ff) as u64)?;
-                        }
-                        g.swiglu(at(l.ge), upb.addr(), t * c.n_ff)?;
+                        // Step tree: grouped GEMV gate/up into slab buffers, swiglu, grouped GEMV down, separate add.
+                        let upb = at(l.up);
+                        gemv_grouped_exact(&**g, gate, hm, ne, at(l.ge), c.n_ff, t)?;
+                        gemv_grouped_exact(&**g, up, hm, ne, upb, c.n_ff, t)?;
+                        g.swiglu(at(l.ge), upb, t * c.n_ff)?;
                         if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
-                        for r in 0..t {
-                            g.gemv(down, at(l.ge) + (4 * r * c.n_ff) as u64, at(l.ye) + (4 * r * ne) as u64)?;
-                        }
+                        gemv_grouped_exact(&**g, down, at(l.ge), c.n_ff, at(l.ye), ne, t)?;
                         g.add(x, at(l.ye), t * ne)?;
                     } else {
                         g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
@@ -1549,18 +1846,20 @@ impl GpuModel<'_> {
                     let k = c.n_expert_used;
                     let layer_cpu = cpu_enabled;
                     let ids_d = pf.ints.addr();
-                    let read = if (layer_cpu && fixed_cpu_frac != Some(0.0)) || klsb_fallback {
-                        g.begin_prefill_read(&pf.slab, 4 * l.h, t * ne)?
-                    } else { None };
+                    // No speculative h-row read here any more: it was begun before the router on every layer
+                    // that might run CPU experts, and joined (or dropped, syncing on CUDA) even when the split
+                    // sent nothing to the CPU. The h rows are now read async only when CPU experts exist
+                    // (below), and the router ids go through the same pinned async read issued right after
+                    // the topk launch — both replace full-device-sync `get`s with an event join on one copy.
+                    // (The CUDA pinned slot holds one read at a time, so the ids read is dropped before the
+                    // h read begins.) Kill-switch: STRATA_PF_ASYNC_READS=0 restores the synchronous gets.
                     // The 1-row shared gate_inp GEMM runs beside the router GEMM (both float: one launch each).
                     // Exact sidecar mode: router scores must bit-match the decode-step GEMV
                     // accumulation — a gemm_dense score flip changes topk expert choice
                     // (Pass 55: fixture step-0 logits already diverge through the router).
                     if exact_chunk {
-                        for r in 0..t {
-                            g.gemv(router, h + (4 * r * ne) as u64, at(l.rl) + (4 * r * c.n_expert) as u64)?;
-                            if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemv(gi, h + (4 * r * ne) as u64, at(l.sg) + (4 * r) as u64)?; } }
-                        }
+                        gemv_grouped_exact(&**g, router, h, ne, at(l.rl), c.n_expert, t)?;
+                        if let Some(s) = shared { if let Some(gi) = &s.gate_inp { gemv_grouped_exact(&**g, gi, h, ne, at(l.sg), 1, t)?; } }
                     } else {
                         g.batch(&mut || {
                             g.gemm_dense(router, t, h, ne, at(l.rl), c.n_expert, 0)?;
@@ -1573,17 +1872,21 @@ impl GpuModel<'_> {
                     } else {
                         g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
                     }
+                    // Queue the async pinned read of the router ids now (on CUDA it streams on a forked queue
+                    // joined from the main one, so it waits for the topk above and runs beside the shared-expert
+                    // compute queued next): the ids are joined at their old `get` point below, with no
+                    // full-device sync. Backends without a pinned prefill read return None and keep the `get`.
+                    let ids_read = if *PF_ASYNC_READS { g.begin_prefill_read(&pf.ints, 0, t * k)? } else { None };
+                    if ids_read.is_some() { PF_IDS_ASYNC_ISSUED.fetch_add(1, Relaxed); } else { PF_IDS_ASYNC_FALLBACK.fetch_add(1, Relaxed); }
                     let (sh, sg) = match shared {
                         Some(s) => {
                             if exact_chunk {
-                                // Step tree: per-row GEMV gate/up, then swiglu (the fused
+                                // Step tree: grouped GEMV gate/up into slab buffers, then swiglu (the fused
                                 // gemm_dense silu epilogue diverges at t > 1 rows).
-                                let upb = g.alloc(4 * t * c.n_ff_shexp)?;
-                                for r in 0..t {
-                                    g.gemv(&s.gate, h + (4 * r * ne) as u64, at(l.shg) + (4 * r * c.n_ff_shexp) as u64)?;
-                                    g.gemv(&s.up, h + (4 * r * ne) as u64, upb.addr() + (4 * r * c.n_ff_shexp) as u64)?;
-                                }
-                                g.swiglu(at(l.shg), upb.addr(), t * c.n_ff_shexp)?;
+                                let upb = at(l.up);
+                                gemv_grouped_exact(&**g, &s.gate, h, ne, at(l.shg), c.n_ff_shexp, t)?;
+                                gemv_grouped_exact(&**g, &s.up, h, ne, upb, c.n_ff_shexp, t)?;
+                                g.swiglu(at(l.shg), upb, t * c.n_ff_shexp)?;
                             } else {
                                 g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
                                 g.gemm_dense(&s.up, t, h, ne, at(l.shg), c.n_ff_shexp, 1 | SAME_X | bf)?;
@@ -1594,7 +1897,14 @@ impl GpuModel<'_> {
                     };
                     probe(&mut tr, "router", &pf.slab, at(l.rl), c.n_expert, t)?;
                     probe(&mut tr, "weights", &pf.slab, at(l.wts), k, t)?;
-                    let ids = g.get::<i32>(&pf.ints, 0, t * k)?;
+                    // Join the async ids read (event sync on its copy queue only), or fall back to the sync get.
+                    // The pinned buffer holds f32 words; the ids are i32 bit patterns (same 4-byte size), read
+                    // back through `to_bits` — no unsafe reinterpretation, same values, same order.
+                    let ids: Vec<i32> = match &ids_read {
+                        Some(rd) => rd.rows()?.iter().map(|&f| f.to_bits() as i32).collect(),
+                        None => g.get::<i32>(&pf.ints, 0, t * k)?,
+                    };
+                    drop(ids_read);
                     // Ids outside 0..n_expert mean the router ran on corrupt logits (issue #25: one prefill past ~128k
                     // tokens). Fail here with the place, not in the index math below. ponytail: the root cause is still open.
                     if let Some(&bad) = ids.iter().find(|&&e| e < 0 || e as usize >= c.n_expert) {
@@ -1617,7 +1927,9 @@ impl GpuModel<'_> {
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let (mut missed, cpu_experts): (Vec<usize>, Vec<usize>) = if klsb_layer && !klsb_gpu {
                         // Mixed sidecar layer or a backend without the exact grouped kernel: CPU exact fallback.
-                        (Vec::new(), (0..c.n_expert).filter(used).collect())
+                        let all: Vec<usize> = (0..c.n_expert).filter(used).collect();
+                        PF_CPU_EXPERTS_FALLBACK.fetch_add(all.len() as u64, Relaxed);
+                        (Vec::new(), all)
                     } else {
                         // Resident slots stay in place; missed experts split between exact GPU staging and the exact
                         // CPU worker (for KLSB too, so a fraction avoids staging every missed expert's sidecar).
@@ -1633,9 +1945,15 @@ impl GpuModel<'_> {
                                 } else { true }
                             });
                         }
-                        let probe_cpu = layer_cpu && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
+                        // The probe exists to sample the adaptive balance, so it only runs off a positive seed:
+                        // at the KLSB default of 0 it would steal one expert per 7 layers and lift the fraction
+                        // to the 0.02 floor at the first timing sample (see `adjust_cpu_frac`).
+                        let probe_cpu = layer_cpu && fixed_cpu_frac.is_none() && cpu_frac > 0.0 && self.cpu_unsampled >= 7;
+                        if cpu_frac == 0.0 && !missed.is_empty() { PF_CPU_FRAC_ZERO_LAYERS.fetch_add(1, Relaxed); }
                         let mut cpu_experts = split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_cpu_frac.is_some(), probe_cpu);
+                        PF_CPU_EXPERTS_SPLIT.fetch_add(cpu_experts.len() as u64, Relaxed);
                         if !cached_cpu.is_empty() {
+                            PF_CPU_EXPERTS_CACHED.fetch_add(cached_cpu.len() as u64, Relaxed);
                             cpu_experts.extend(cached_cpu);
                             cpu_experts.sort_unstable();
                         }
@@ -1677,7 +1995,15 @@ impl GpuModel<'_> {
                         for &(row, _, _) in &pairs { remap[row] = 0; }
                         let needed: Vec<_> = (0..t).filter(|&row| remap[row] == 0).collect();
                         let runs = needed.chunk_by(|a, b| *b == a + 1);
-                        let hs: Vec<Vec<f32>> = if let Some(read) = &read {
+                        // CPU experts exist, so the h rows are worth an async pinned read: issued here (the
+                        // forked copy stream joins the main queue as of this point, so it waits for the
+                        // mixer/router/shared work queued so far and runs beside the host-side tile building
+                        // below) and joined when the rows are consumed, instead of the old always-on
+                        // pre-router read or a full-sync `get`. Backends without it keep the gather/get path.
+                        // The ids read was already dropped above, freeing the single pinned slot on CUDA.
+                        let h_read = if *PF_ASYNC_READS { g.begin_prefill_read(&pf.slab, 4 * l.h, t * ne)? } else { None };
+                        if h_read.is_some() { PF_HROWS_ASYNC_ISSUED.fetch_add(1, Relaxed); } else { PF_HROWS_ASYNC_FALLBACK.fetch_add(1, Relaxed); }
+                        let hs: Vec<Vec<f32>> = if let Some(read) = &h_read {
                             let all = read.rows()?;
                             for (i, &row) in needed.iter().enumerate() { remap[row] = i; }
                             for (row, _, _) in &mut pairs { *row = remap[*row]; }
@@ -1698,15 +2024,16 @@ impl GpuModel<'_> {
                             };
                             hv.chunks_exact(ne).map(<[f32]>::to_vec).collect()
                         };
+                        drop(h_read);
                         Some((pairs, hs))
                     };
-                    drop(read);
                     let mut early_runs = Vec::new();
                     if !early.is_empty() {
                         early_runs = early.chunks(STAGE).map(|grp| grp.iter().enumerate()
                             .filter(|&(_, e)| missed.binary_search(e).is_ok())
                             .map(|(i, &e)| (e, i)).collect::<Vec<_>>()).collect();
                         let used = early_runs.iter().map(Vec::len).sum::<usize>();
+                        PF_EARLY_USED_EXPERTS.fetch_add(used as u64, Relaxed);
                         early_utilization = (0.5 * early_utilization + 0.5 * used as f64 / early.len() as f64).max(0.25);
                         missed.retain(|e| early.binary_search(e).is_err());
                         early_runs.truncate(early_runs.iter().rposition(|grp| !grp.is_empty()).map_or(0, |j| j + 1));
@@ -1725,11 +2052,11 @@ impl GpuModel<'_> {
                         rs.retain(|&(p, n)| !anon.iter().any(|&(a, len)| p >= a && p + n <= a + len));
                         if !rs.is_empty() { pre.send(rs); }
                     }
-                    // Staged groups of at most STAGE missed experts, group j in staging section j % STAGE_GROUPS. Staging holds
+                    // Staged groups of at most STAGE missed experts, group j in staging section j % stage_groups(). Staging holds
                     // each matrix in its own section (all gates, then ups, then downs), so experts with consecutive
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
-                    let half = |j: usize| j % STAGE_GROUPS * pf.staging.len() / STAGE_GROUPS;  // section j's offset
+                    let half = |j: usize| j % stage_groups() * pf.staging.len() / stage_groups();  // section j's offset
                     let (src_needs, src_sides) = if klsb_layer { source_sides(model, il) } else { ([None; 3], [None; 3]) };
                     let (stage_idx_off, stage_rec_off) = stage_side_layout(&lx.mats, src_sides);
                     let ne0 = early_runs.len();
@@ -1771,9 +2098,11 @@ impl GpuModel<'_> {
                             .map(|(jj, grp)| run_at(ne0 + jj, &grp.iter().enumerate().map(|(i, &e)| (e, i)).collect::<Vec<_>>())))
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
-                    // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
-                    // (into the section group s - STAGE_GROUPS used, done by step s - 1). A step waits only for the copies of the
-                    // step two before it (`beside`), so each copy has two steps of GEMMs to hide behind.
+                    // copies run beside them too: step s runs group s - lag and chunk s beside the copy of group s
+                    // (into the section group s - stage_groups() used, done by step s - 1), where lag = groups - 1
+                    // (2 at the default 3 sections; see `stage_groups` for why deeper is opt-in). A step waits only
+                    // for the copies of the step `lag` before it (`beside`), so each copy has `lag` steps of GEMMs
+                    // to hide behind.
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
                     let res: Vec<ExpertSlot> = (0..c.n_expert).filter(used)
@@ -1806,9 +2135,10 @@ impl GpuModel<'_> {
                     let mut groups = vec![];
                     // Per step: its groups and the staged group it copies.
                     let mut steps = vec![];
-                    for s in 0..staged.len() + 2 {
+                    let lag = stage_groups().saturating_sub(1).max(1);
+                    for s in 0..staged.len() + lag {
                         let g0 = groups.len();
-                        groups.extend(s.checked_sub(2).and_then(|j| staged.get(j)).cloned());
+                        groups.extend(s.checked_sub(lag).and_then(|j| staged.get(j)).cloned());
                         groups.extend(chunks.next());
                         steps.push((g0..groups.len(), (s < staged.len()).then_some(s)));
                     }
@@ -1939,9 +2269,7 @@ impl GpuModel<'_> {
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
                     if let Some(s) = shared {
                         if exact_chunk {
-                            for r in 0..t {
-                                g.gemv(&s.down, at(l.shg) + (4 * r * c.n_ff_shexp) as u64, at(l.shy) + (4 * r * ne) as u64)?;
-                            }
+                            gemv_grouped_exact(&**g, &s.down, at(l.shg), c.n_ff_shexp, at(l.shy), ne, t)?;
                         } else {
                             g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?;
                         }

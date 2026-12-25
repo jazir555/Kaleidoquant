@@ -821,12 +821,16 @@ fn select_experts(p: &[f32], bias: Option<&[f32]>, k: usize, extra_scale: f32) -
 }
 
 impl Model<'_> {
-    /// Host memory this process owns outright: baked/synthesized tensors and LoRA factors. The mmapped GGUF is
-    /// evictable page cache and is not counted, so models larger than RAM still load.
+    /// Host memory this process owns outright: heap-owned baked tensors
+    /// (`Weights::heap_owned_bytes`: LoRA F32 storage, PTQ repacks, leaked
+    /// ssm re-splits) and LoRA factors. Split VIEWS into the mmapped GGUF/aux
+    /// in `built` are evictable page cache and are NOT counted (wave 3: the
+    /// old built-length sum charged mapped views as owned anon), so models
+    /// larger than RAM still load.
     pub fn ram_estimate(&self) -> usize {
         let lora: usize = self.loras.iter().flat_map(|l| l.entries.values()).map(|e| (e.a.len() * e.in_dim + e.b.len() * e.out_dim) * 4).sum();
         let dm = self.draft_model.as_ref().map_or(0, |d| d.ram_estimate());
-        self.w.built.values().map(|t| t.data.len()).sum::<usize>() + lora + dm
+        self.w.heap_owned_bytes() + lora + dm
     }
 }
 
@@ -2474,13 +2478,12 @@ impl<'a> Model<'a> {
             crate::say!("note: the MTP (nextn) layer has a quant type this engine does not support; loading without MTP");
             cfg.n_nextn = 0;
         }
-        let emb_t = w.get("token_embd.weight")?;
-        // Pre-touch mmap pages of token_embd.weight so decode step put_embed() never stalls on SSD page faults.
-        let mut _touch = 0u8;
-        for off in (0..emb_t.data.len()).step_by(4096) {
-            _touch ^= unsafe { std::ptr::read_volatile(&emb_t.data[off]) };
-        }
-        std::hint::black_box(_touch);
+        // Validate the embedding table exists. Wave 3: NO whole-tensor
+        // pre-touch (~1 GiB faulted at load to save one row's first fault) —
+        // the first embed faults its single row (PVM single-row warming on
+        // the demand path), and the background preload warms the table when
+        // the model fits in RAM.
+        let _emb_t = w.get("token_embd.weight")?;
         let ple = if cfg.n_embd_ple > 0 {
             let p = |k: &str| format!("{}.ple.{k}", cfg.arch);
             let arr = |k: &str| -> anyhow::Result<Vec<u64>> {

@@ -137,39 +137,60 @@ fn apply_working_set_cap(max_bytes: u64) -> bool {
     false
 }
 
-/// Bounded-memory mode predicate (Pass 63, permanent): the mapped file footprint
-/// (GGUF + sidecar + tier) exceeds twice the available RAM, so decode fault
-/// traffic must be paced (token-thread cap in `main::bounded_threads`) instead of
-/// saturating the disk with concurrent random expert-span reads. Pure over its
-/// inputs for testing; `None` availability (undetectable RAM) never engages it.
-pub fn bounded_mode_for(mapped_bytes: u64, available: Option<u64>) -> bool {
-    available.is_some_and(|a| mapped_bytes > a.saturating_mul(2))
+/// Bounded-memory mode predicate (Pass 63, permanent): the effective footprint
+/// exceeds twice the available RAM, so decode fault traffic must be paced
+/// (token-thread cap in `main::bounded_threads`) instead of saturating the disk
+/// with concurrent random expert-span reads. Pure over its inputs for testing;
+/// `None` availability (undetectable RAM) never engages it. The footprint fed
+/// here is the RESIDENT estimate by default (`weights::resident_footprint_bytes`:
+/// GGUF + sidecar fitted/rec + tier if open + anon caps — the clean 51 GiB
+/// sidecar mmap VA is evictable page cache, not resident RAM, and counting it
+/// forced bounded mode at a ~3.5 GiB true resident set); `mapped_bytes` args at
+/// call sites still carry the legacy VA expression and are translated by
+/// `effective_footprint` (raw VA restored under `STRATA_BOUNDED_FOOTPRINT=va`).
+pub fn bounded_mode_for(footprint_bytes: u64, available: Option<u64>) -> bool {
+    available.is_some_and(|a| footprint_bytes > a.saturating_mul(2))
 }
 
-/// Keyed latch (wave 2): `runner` snapshots (mapped, available) once per load
-/// via `latch_bounded_mode`; every later site with the same mapped expression
-/// then agrees (creation-time ring_only vs per-adapt budget vs prefill gates),
-/// instead of re-reading live RAM at dozens of moments and flipping in the
-/// borderline band. Keyed by mapped footprint so serve reloads with a
-/// different model re-latch; mismatched keys fall back to live values
-/// (pre-latch sites: tier open, early pools).
-static BOUNDED_LATCH: std::sync::Mutex<Option<(u64, Option<u64>)>> = std::sync::Mutex::new(None);
+/// The one footprint bounded mode weighs for a call site's legacy mapped-VA
+/// argument: the resident estimate (`weights::footprint_bytes`), or the VA
+/// argument itself under `STRATA_BOUNDED_FOOTPRINT=va`.
+pub fn effective_footprint(mapped_bytes: u64) -> u64 {
+    if crate::weights::bounded_footprint_va() { mapped_bytes } else { crate::weights::footprint_bytes() }
+}
+
+/// Keyed latch (wave 2): `runner` snapshots (mapped-VA key, available, effective
+/// footprint) once per load via `latch_bounded_mode`; every later site with the
+/// same mapped expression then agrees (creation-time ring_only vs per-adapt
+/// budget vs prefill gates), instead of re-reading live RAM at dozens of moments
+/// and flipping in the borderline band. Keyed by the mapped-VA argument so serve
+/// reloads with a different model re-latch; mismatched keys fall back to live
+/// values (pre-latch sites: tier open, early pools).
+static BOUNDED_LATCH: std::sync::Mutex<Option<(u64, Option<u64>, u64)>> = std::sync::Mutex::new(None);
 
 pub fn latch_bounded_mode(mapped_bytes: u64) {
     if let Ok(mut l) = BOUNDED_LATCH.lock() {
-        *l = Some((mapped_bytes, available_ram()));
+        *l = Some((mapped_bytes, available_ram(), effective_footprint(mapped_bytes)));
     }
 }
 
-fn latched_avail(mapped_bytes: u64) -> Option<Option<u64>> {
-    BOUNDED_LATCH.lock().ok().and_then(|l| l.as_ref().filter(|(k, _)| *k == mapped_bytes).map(|(_, a)| *a))
+fn latched(mapped_bytes: u64) -> Option<(u64, Option<u64>)> {
+    BOUNDED_LATCH.lock().ok().and_then(|l| l.as_ref().filter(|(k, _, _)| *k == mapped_bytes).map(|(_, a, e)| (*e, *a)))
 }
 
-/// `bounded_mode_for` against the latched (or live) available RAM.
+/// Effective (latched or live) footprint for a legacy mapped-VA argument.
+pub fn bounded_effective_footprint(mapped_bytes: u64) -> u64 {
+    match latched(mapped_bytes) {
+        Some((e, _)) => e,
+        None => effective_footprint(mapped_bytes),
+    }
+}
+
+/// `bounded_mode_for` against the latched (or live) effective footprint and RAM.
 pub fn bounded_mode(mapped_bytes: u64) -> bool {
-    match latched_avail(mapped_bytes) {
-        Some(a) => bounded_mode_for(mapped_bytes, a),
-        None => bounded_mode_for(mapped_bytes, available_ram()),
+    match latched(mapped_bytes) {
+        Some((e, a)) => bounded_mode_for(e, a),
+        None => bounded_mode_for(effective_footprint(mapped_bytes), available_ram()),
     }
 }
 
@@ -190,11 +211,11 @@ pub fn bounded_cap_for(mapped_bytes: u64, available: Option<u64>) -> usize {
     }
 }
 
-/// Latched (or live) available-RAM thread cap: `bounded_cap_for(mapped, avail)`.
+/// Latched (or live) available-RAM thread cap: `bounded_cap_for(effective, avail)`.
 pub fn bounded_cap(mapped_bytes: u64) -> usize {
-    match latched_avail(mapped_bytes) {
-        Some(a) => bounded_cap_for(mapped_bytes, a),
-        None => bounded_cap_for(mapped_bytes, available_ram()),
+    match latched(mapped_bytes) {
+        Some((e, a)) => bounded_cap_for(e, a),
+        None => bounded_cap_for(effective_footprint(mapped_bytes), available_ram()),
     }
 }
 
@@ -278,6 +299,104 @@ pub fn ws_over_target() -> u64 {
     WS_OVER_TARGET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Working-set bytes the governor's trims have measurably shed (pre/post trim WS
+/// deltas; soft trims are credited at the next tick's measurement, hard trims on
+/// the immediate re-measure). The trim-shed-rate signal for the [ts] report: a
+/// near-zero rate with many trims means fault-in is outrunning the quota step.
+static WS_SHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total working-set bytes measurably shed by governor trims so far.
+pub fn ws_shed_bytes() -> u64 {
+    WS_SHED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Live bytes of caches the governor previously omitted (wave 3 accounting):
+/// the packed tier's thread-local stage cache (`TL_STAGE`, packed.rs) and the
+/// expert-cache KLSB upload cache (expert_cache.rs). Their owners publish the
+/// current total here (`set_tl_cache_bytes` / `set_upload_cache_bytes`); the
+/// governor charges both into its private (un-trimmable) floor. TL entries are
+/// `Arc` clones also held by the shared matrix cache, so the sum is a
+/// conservative upper bound (over-flooring only trims less, never spills anon).
+static TL_CACHE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UPLOAD_CACHE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_tl_cache_bytes(bytes: u64) {
+    TL_CACHE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn set_upload_cache_bytes(bytes: u64) {
+    UPLOAD_CACHE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn tl_cache_bytes() -> u64 {
+    TL_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn upload_cache_bytes() -> u64 {
+    UPLOAD_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// RAM-watchdog floor in MiB (`STRATA_RAM_FLOOR_MB`, default 2048, clamped
+/// 512-16384): the single source for the watchdog, the governor's avail
+/// tightening and the matrix-cache admission gate. Read-only everywhere —
+/// nothing may lower or override the floor the watchdog enforces.
+pub fn watchdog_floor_mb() -> u64 {
+    std::env::var("STRATA_RAM_FLOOR_MB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2048)
+        .clamp(512, 16384)
+}
+
+/// Matrix-cache admission gate (wave 3): admit/stage tier matrices only while
+/// available RAM sits above watchdog floor + 512 MiB. Hint/policy only — a
+/// refused admission falls back to demand reads; the watchdog floor itself is
+/// never lowered by this gate.
+pub fn matrix_cache_admission_ok() -> bool {
+    available_ram().is_some_and(|a| a > (watchdog_floor_mb() << 20).saturating_add(512u64 << 20))
+}
+
+/// Minimum sheddable clean excess (WS minus the private/locked estimate) for a
+/// hard `EmptyWorkingSet` trim to be worth its refault cost: below this the WS
+/// is mostly un-trimmable anon/locked pages and a full dump only thrashes.
+const HARD_CLEAN_EXCESS_MIN: usize = 512 << 20;
+
+/// Governor quota step for one tick (wave 3): under avail pressure step by
+/// `clamp(excess/2, 256 MiB, 1 GiB)` so the quota sheds at least half the
+/// excess (capped) instead of a flat 256 MiB that fault-in (>=768 MiB/s)
+/// outruns, forcing periodic full dumps. Without pressure keep the gentle
+/// 256 MiB step.
+fn quota_step(excess: usize, under_pressure: bool) -> usize {
+    if !under_pressure { return 256 << 20; }
+    (excess / 2).clamp(256 << 20, 1usize << 30)
+}
+
+/// Governor target accounting (wave 3), pure over its inputs. Returns
+/// `(target, untrimmable, private_anon)` in bytes:
+/// - `extra` is the `GOV_EXTRA` capacity sum; `klsb_idle_capacity` (capacity
+///   minus resident of the exact expert cache, read live) converts its cached
+///   portion from capacity to resident live bytes.
+/// - the evict-cache reservation (`evict`) is counted ONCE: when its buffer is
+///   page-locked via `pin_host_rw` those bytes are already in `locked`, so the
+///   overlap `min(evict, locked)` is subtracted from the locked term instead
+///   of charging the same anon buffer twice.
+/// - locked *file* pages live inside the 8 GiB file room: the target is
+///   `max(private + 8 GiB, untrimmable)`, so locked file pages consume file
+///   room instead of being granted room on top of it (double-count).
+/// - `tl_upload` charges the TL stage + upload caches (see above).
+fn governor_accounting(arena: u64, extra: u64, evict: u64, host: u64, locked: u64, klsb_idle_capacity: u64, tl_upload: u64) -> (u64, u64, u64) {
+    let extra_eff = extra.saturating_sub(klsb_idle_capacity);
+    let locked_only = locked.saturating_sub(evict.min(locked));
+    let private_anon = arena
+        .saturating_add(extra_eff)
+        .saturating_add(host)
+        .saturating_add(evict)
+        .saturating_add(tl_upload);
+    let untrimmable = private_anon.saturating_add(locked_only);
+    let target = private_anon.saturating_add(8u64 << 30).max(untrimmable);
+    (target, untrimmable, private_anon)
+}
+
 /// RAM-pressure watchdog (wave 2): a hard automated kill BEFORE pagefile
 /// spill. The governor trims the working set, but total committed anon
 /// (matrix cache, arenas, staging buffers) plus OS/app pressure can still
@@ -296,11 +415,7 @@ pub fn spawn_ram_watchdog() {
     if SPAWNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let floor_mb: u64 = std::env::var("STRATA_RAM_FLOOR_MB")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(2048)
-        .clamp(512, 16384);
+    let floor_mb: u64 = watchdog_floor_mb();
     let _ = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || {
         // Sustained-below-floor grace (root-cause fix 2026-12-25): abort only after
         // 4 consecutive below-floor polls (~2 s, spanning at least one 1 s governor
@@ -439,8 +554,13 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
             // hard trim per 30 s, and only after a sustained storm (5 ineffective soft trims).
             let mut last_hard: Option<std::time::Instant> = None;
             // Current applied WS quota (gradual lowering state, disk-spike fix
-            // 2026-12-25): 0 = not yet set by a trim.
+            // 2026-12-25): 0 = not yet set by a trim. Reset to 0 on ANY hard
+            // trim (wave 3): a quota carried across EmptyWorkingSet is stale
+            // against the re-measured WS and re-trims from a fiction.
             let mut quota_cur: usize = 0;
+            // Last tick-start WS measurement, for shed accounting (credited
+            // once per tick here, plus immediately on a hard-trim re-measure).
+            let mut shed_baseline: usize = 0;
             loop {
                 unsafe {
                     let proc = GetCurrentProcess();
@@ -457,18 +577,34 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // `locked` (Pass 66 R2) folds in the cuMemHostRegister/cudaHostAlloc bytes a trim cannot
                         // evict, so the target reflects the true un-trimmable floor instead of inviting futile trims.
                         let locked = LOCKED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
-                        let extra_bytes = GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed)
-                            + GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed)
-                            + HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed)
-                            + locked;
-                        let mut target = arena + extra_bytes + (5u64 << 30);
+                        // Wave-3 accounting (governor_accounting): GOV_EXTRA publishes
+                        // the exact-cache CAPACITY; convert that portion to resident
+                        // live bytes here (idle = capacity-resident, cheap atomics in
+                        // klsb_cache_stats), count the evict reservation once against
+                        // its pin_host_rw locked bytes, and keep locked file pages
+                        // inside the 5 GiB file room. TL/upload caches charge here.
+                        let klsb_idle = {
+                            let s = crate::model::klsb_cache_stats();
+                            s.capacity_bytes.saturating_sub(s.resident_bytes)
+                        };
+                        let tl_upload = TL_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+                            .saturating_add(UPLOAD_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed));
+                        let (mut target, untrimmable, _private_anon) = governor_accounting(
+                            arena,
+                            GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed),
+                            GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed),
+                            HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed),
+                            locked,
+                            klsb_idle,
+                            tl_upload,
+                        );
                         // Env cap folds in as a tightening-only ceiling (floored at
-                        // arena + extra + 2 GiB so it can never spill counted anon).
+                        // untrimmable + 2 GiB so it can never spill counted anon).
                         if let Ok(v) = std::env::var("STRATA_WS_CAP_MB")
                             && let Ok(mb) = v.trim().parse::<u64>()
                             && mb > 0
                         {
-                            target = target.min((mb << 20).max(arena + extra_bytes + (2u64 << 30)));
+                            target = target.min((mb << 20).max(untrimmable.saturating_add(2u64 << 30)));
                         }
                         // System-avail-aware tightening (root-cause fix 2026-12-25):
                         // converting standby pages to WS during load fill drains
@@ -478,18 +614,14 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // available RAM falls below floor+2 GiB, tighten the target by
                         // the shortfall (floored at arena+extra+2 GiB) so the trim
                         // below engages and returns file pages to standby.
-                        let floor_mb: u64 = std::env::var("STRATA_RAM_FLOOR_MB")
-                            .ok()
-                            .and_then(|v| v.trim().parse().ok())
-                            .unwrap_or(2048)
-                            .clamp(512, 16384);
-                        let avail_now = available_ram();
+                        let floor_mb: u64 = watchdog_floor_mb();
+                        let mut avail_now = available_ram();
                         let target = {
                             let want = (floor_mb << 20) + (2u64 << 30);
                             match avail_now {
                                 Some(avail) if avail < want => {
                                     let short = want - avail;
-                                    target.saturating_sub(short).max(arena + extra_bytes + (2u64 << 30))
+                                    target.saturating_sub(short).max(untrimmable.saturating_add(2u64 << 30))
                                 }
                                 _ => target,
                             }
@@ -499,6 +631,15 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // for the [ts] report. Large + many trims == the trim cannot reclaim the WS (locked pages or
                         // a re-fault hot set), which is the trim-storm diagnosis, not a quota mistake.
                         WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
+                        // Shed accounting: credit last tick's soft-trim drop once.
+                        if shed_baseline > 0 && c.ws < shed_baseline {
+                            WS_SHED_BYTES.fetch_add((shed_baseline - c.ws) as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        shed_baseline = c.ws;
+                        // Sheddable clean excess: WS minus the private/locked estimate.
+                        // Hard trims gate on this (wave 3) so a dump is never spent
+                        // when the WS is mostly un-trimmable anon/locked pages.
+                        let mut clean_excess = c.ws.saturating_sub(untrimmable as usize);
                         // Avail-emergency hard trim (root-cause fix 2026-12-25): soft
                         // quota lowering sheds WS pages lazily and cannot recover
                         // ullAvailPhys inside the watchdog's ~2 s grace when load fill
@@ -511,6 +652,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // still aborts.
                         if let Some(av) = avail_now
                             && av < (floor_mb << 20) + (128u64 << 20)
+                            && clean_excess >= HARD_CLEAN_EXCESS_MIN
                             && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
                             && EmptyWorkingSet(proc) != 0
                         {
@@ -518,14 +660,37 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             last_hard = Some(std::time::Instant::now());
                             HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             eprintln!("working-set governor: avail-emergency hard trim #{} (EmptyWorkingSet); avail {} MiB, ws {} MiB, target {} MiB", hard_trims, av >> 20, c.ws >> 20, target >> 20);
+                            // Wave 3: quota state is stale across a hard trim — reset
+                            // it and re-measure NOW before any soft trim this tick
+                            // (the soft gate below reads the fresh c.ws/avail).
+                            quota_cur = 0;
+                            last_trim_ws = 0;
+                            ineffective = 0;
+                            let pre_ws = c.ws;
+                            let mut c2 = CountersEx {
+                                cb: std::mem::size_of::<CountersEx>() as u32,
+                                page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
+                                quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
+                                pagefile_usage: 0, peak_pagefile: 0,
+                            };
+                            if K32GetProcessMemoryInfo(proc, &mut c2, c2.cb) != 0 {
+                                WS_SHED_BYTES.fetch_add(pre_ws.saturating_sub(c2.ws) as u64, std::sync::atomic::Ordering::Relaxed);
+                                c = c2;
+                                shed_baseline = c.ws;
+                                WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
+                                avail_now = available_ram();
+                                clean_excess = c.ws.saturating_sub(untrimmable as usize);
+                            }
                         }
                         // Soft-trim gate (disk-spike fix 2026-12-25): only lower the quota
-                        // when system avail is actually below floor+2 GiB. Trimming on
+                        // when system avail is actually below floor+256 MiB. Trimming on
                         // WS excess alone (avail healthy) just writes dirty anon to the
                         // pagefile and evicts clean pages decode is about to refault —
                         // the intermittent spike-settle sawtooth seen in Task Manager.
+                        // Bounded-mode avail legitimately hovers ~2.4 GiB in decode, so
+                        // the gate must sit near the floor, not at floor+2 GiB.
                         if c.ws > target + target / 4
-                            && avail_now.is_some_and(|a| a < (floor_mb << 20) + (2u64 << 30))
+                            && avail_now.is_some_and(|a| a < (floor_mb << 20) + (256u64 << 20))
                         {
                             // R2 (Pass 66): per-trim ws-delta + hard-trim escalation. If the last soft trim did not
                             // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
@@ -539,7 +704,11 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 ineffective = 0;
                             }
                             let hard_due = last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
+                            // Wave 3: escalate only on LARGE clean excess (WS minus
+                            // the private/locked estimate) — a dump cannot reclaim
+                            // un-trimmable pages and only forces their refault.
                             if ineffective >= 5 && hard_due
+                                && clean_excess >= HARD_CLEAN_EXCESS_MIN
                                 && avail_now.is_some_and(|a| a < (floor_mb << 20) + (1u64 << 30))
                             {
                                 ineffective = 0;
@@ -548,6 +717,25 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                     last_hard = Some(std::time::Instant::now());
                                     HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     eprintln!("working-set governor: hard trim #{} (EmptyWorkingSet) after ineffective soft trims; ws {} MiB, target {} MiB", hard_trims, c.ws >> 20, target >> 20);
+                                    // Wave 3: reset quota state and re-measure before
+                                    // the soft trim below, so it steps from the fresh
+                                    // WS instead of the pre-dump measurement.
+                                    quota_cur = 0;
+                                    last_trim_ws = 0;
+                                    let pre_ws = c.ws;
+                                    let mut c2 = CountersEx {
+                                        cb: std::mem::size_of::<CountersEx>() as u32,
+                                        page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
+                                        quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
+                                        pagefile_usage: 0, peak_pagefile: 0,
+                                    };
+                                    if K32GetProcessMemoryInfo(proc, &mut c2, c2.cb) != 0 {
+                                        WS_SHED_BYTES.fetch_add(pre_ws.saturating_sub(c2.ws) as u64, std::sync::atomic::Ordering::Relaxed);
+                                        c = c2;
+                                        shed_baseline = c.ws;
+                                        WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
+                                        avail_now = available_ram();
+                                    }
                                 }
                             }
                             last_trim_ws = c.ws;
@@ -558,15 +746,21 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             // A literal 0 minimum is rejected (err 87) where a
                             // quota floor exists; 204800 is the observed
                             // default minimum quota.
-                            // Gradual quota lowering (disk-spike fix 2026-12-25): step the
-                            // quota down by at most 256 MiB per tick toward target instead of
-                            // jumping straight to it — a one-shot cut makes the OS write
-                            // dirty anon to the pagefile and evict clean pages in a single
-                            // burst (write spike), which then refaults (read spike).
-                            // Raises apply immediately.
-                            const QUOTA_STEP: usize = 256 << 20;
-                            if quota_cur == 0 || quota_cur > target + QUOTA_STEP {
-                                quota_cur = (if quota_cur == 0 { c.ws } else { quota_cur }).saturating_sub(QUOTA_STEP).max(target);
+                            // Gradual quota lowering (disk-spike fix 2026-12-25; wave-3
+                            // step): step the quota down toward target by
+                            // clamp(excess/2, 256 MiB, 1 GiB) under avail pressure
+                            // instead of a flat 256 MiB — fault-in runs >=768 MiB/s,
+                            // so a flat step can never catch up and periodically
+                            // forces a full EmptyWorkingSet dump. Half-the-excess
+                            // (capped at 1 GiB) sheds faster than faults arrive
+                            // while still avoiding a one-shot cut's write/read
+                            // spike pair. Raises apply immediately.
+                            let step = quota_step(
+                                c.ws.saturating_sub(target),
+                                avail_now.is_some_and(|a| a < (floor_mb << 20) + (2u64 << 30)),
+                            );
+                            if quota_cur == 0 || quota_cur > target + step {
+                                quota_cur = (if quota_cur == 0 { c.ws } else { quota_cur }).saturating_sub(step).max(target);
                             } else if quota_cur < target {
                                 quota_cur = target;
                             }
@@ -663,6 +857,34 @@ mod tests {
     #[test]
     fn cgroup_limit_caps_total() {
         if let (Some(t), Some(c)) = (total_ram(), cgroup_limit()) { assert!(t <= c); }
+    }
+
+    #[test]
+    fn quota_step_scales_with_excess_under_pressure() {
+        let mib = 1usize << 20;
+        assert_eq!(quota_step(100 * mib, true), 256 * mib);
+        assert_eq!(quota_step(2 * 1024 * mib, true), 1024 * mib);
+        assert_eq!(quota_step(8 * 1024 * mib, true), 1024 * mib);
+        assert_eq!(quota_step(8 * 1024 * mib, false), 256 * mib);
+    }
+
+    #[test]
+    fn governor_accounting_counts_evict_once_and_locked_inside_file_room() {
+        let gib: u64 = 1 << 30;
+        // Evict buffer page-locked (in locked): charged once, not twice.
+        let (target, untrimmable, private) = governor_accounting(0, 0, gib, 0, gib, 0, 0);
+        assert_eq!((private, untrimmable), (gib, gib));
+        assert_eq!(target, gib + 8 * gib);
+        // Locked file pages consume file room instead of stacking on it.
+        let (target, untrimmable, private) = governor_accounting(0, 0, 0, 0, 3 * gib, 0, 0);
+        assert_eq!((private, untrimmable), (0, 3 * gib));
+        assert_eq!(target, 8 * gib);
+        // Locked beyond the room floors the target at untrimmable.
+        let (target, untrimmable, _) = governor_accounting(0, 0, 0, 0, 9 * gib, 0, 0);
+        assert_eq!((target, untrimmable), (9 * gib, 9 * gib));
+        // Capacity converts to resident live bytes (idle capacity dropped).
+        let (_, _, private) = governor_accounting(gib, 10 * gib, 0, 0, 0, 4 * gib, 2 * gib);
+        assert_eq!(private, gib + 6 * gib + 2 * gib);
     }
 
     #[test]

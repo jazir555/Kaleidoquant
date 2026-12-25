@@ -647,6 +647,13 @@ pub trait Backend: Send {
         self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
         self.gemvq(b, x, x_stride, xq, yb, b.rows, nt)
     }
+    /// Grouped exact GEMV for exact-mode (`exact_chunk`) prefill: `y[t * y_stride + row] = (W x[t])[row]`
+    /// for `t < nt`, in one grouped launch (plus, on the plain CUDA path, a per-row `gemv` for a remainder
+    /// of `< 4` rows), where every row's dot keeps the identical accumulation order/tree as a repeated
+    /// `gemv` call on that row alone — tokens are batched across rows of x only; no row's reduction changes.
+    /// `Ok(true)`: all `nt` rows were computed; `Ok(false)`: unsupported here, nothing was run and the caller
+    /// loops `gemv` per row. Default: unsupported (HIP and the test doubles keep the per-row path).
+    fn gemv_grouped(&self, _w: &GpuTensor, _x: u64, _x_stride: usize, _y: u64, _y_stride: usize, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     /// Whether this backend supports indexed-row GEMV (`gemv_rows`).
     fn supports_gemv_rows(&self) -> bool { false }
     /// `y[i] = W[ids[i]] x` for `i < n_rows` (indexed subset of rows of `w`).

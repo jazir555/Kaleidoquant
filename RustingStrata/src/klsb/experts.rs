@@ -582,74 +582,106 @@ impl<'a> Matrix<'a> {
 
     pub(crate) fn dot(&self, r: usize, cols: usize, xs: &[f32], stride: usize,
                       tokens: &[usize], out: &mut [f32], scale: f32) {
+        self.dot_chunk(r, r + 1, cols, xs, stride, tokens, out, scale);
+    }
+
+    /// Rows r0..r1 of this matrix against the indexed tokens, resolving the tier matrix
+    /// once for the whole chunk (tier audit #3/#5): the (Arc<Vec<u16>>, off) handle from
+    /// tier_resolve is taken before the row loop and every row slices the identical
+    /// resolved bytes; the bypass counters and the tier add_rows charge are bumped once
+    /// per chunk, not per row. Row order, token order and per-dot bits are unchanged.
+    /// out is [row][token], (r1 - r0) * tokens.len() long.
+    pub(crate) fn dot_chunk(&self, r0: usize, r1: usize, cols: usize, xs: &[f32], stride: usize,
+                            tokens: &[usize], out: &mut [f32], scale: f32) {
+        let nrows = r1 - r0;
+        assert_eq!(out.len(), nrows * tokens.len());
         let prof_t0 = crate::model::klsb_prof::enabled().then(std::time::Instant::now);
-        let prof_elems = cols * tokens.len();
-        let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
-            bump(&G_BYPASS_ROWS, 1);
-            bump(&G_BYPASS_CALLS, 1);
-            if super::packed::tier_row_with(&self.slice, r, cols, |row| {
-                // Indexed access keeps the per-token bounds check; chunks_exact over the flat
-                // range is the same slice when token indices are consecutive (the common case).
-                let first = tokens.first().copied().unwrap_or(0);
-                let last = tokens.last().copied().unwrap_or(0);
-                if last == first + tokens.len().saturating_sub(1) {
-                    for (v, x) in out.iter_mut().zip(xs[first * stride..].chunks_exact(stride).take(tokens.len())) {
-                        *v = packed_dot(row, &x[..cols]) * scale;
-                    }
-                } else {
-                    for (v, &t) in out.iter_mut().zip(tokens) {
-                        *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
-                    }
+        let prof_elems = cols * tokens.len() * nrows;
+        // Indexed access keeps the per-token bounds check; chunks_exact over the flat
+        // range is the same slice when token indices are consecutive (the common case).
+        let apply = |row: &[u16], out: &mut [f32]| {
+            let first = tokens.first().copied().unwrap_or(0);
+            let last = tokens.last().copied().unwrap_or(0);
+            if last == first + tokens.len().saturating_sub(1) {
+                for (v, x) in out.iter_mut().zip(xs[first * stride..].chunks_exact(stride).take(tokens.len())) {
+                    *v = packed_dot(row, &x[..cols]) * scale;
                 }
-            }).is_some() {
-                super::packed::add_rows(tokens.len());
-                if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
-                return;
+            } else {
+                for (v, &t) in out.iter_mut().zip(tokens) {
+                    *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
+                }
             }
-            self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, out, scale);
-            if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_v4(prof_elems, t0.elapsed()); }
-            return;
         };
-        let row = &bits[r * cols..(r + 1) * cols];
-        let first = tokens.first().copied().unwrap_or(0);
-        let last = tokens.last().copied().unwrap_or(0);
-        if last == first + tokens.len().saturating_sub(1) {
-            for (v, x) in out.iter_mut().zip(xs[first * stride..].chunks_exact(stride).take(tokens.len())) {
-                *v = packed_dot(row, &x[..cols]) * scale;
+        if let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) {
+            for (i, r) in (r0..r1).enumerate() {
+                apply(&bits[r * cols..(r + 1) * cols], &mut out[i * tokens.len()..(i + 1) * tokens.len()]);
             }
-        } else {
-            for (v, &t) in out.iter_mut().zip(tokens) {
-                *v = packed_dot(row, &xs[t * stride..t * stride + cols]) * scale;
-            }
+            if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
+            return;
         }
-        if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
+        bump(&G_BYPASS_ROWS, nrows as u64);
+        bump(&G_BYPASS_CALLS, 1);
+        if let Some(handle) = super::packed::tier_resolve(&self.slice, cols) {
+            super::packed::add_rows(nrows * tokens.len());
+            let gl = tokens.len();
+            for (i, r) in (r0..r1).enumerate() {
+                let out_i = &mut out[i * gl..(i + 1) * gl];
+                if handle.with_row(r, cols, |row| apply(row, out_i)).is_none() {
+                    self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, out_i, scale);
+                }
+            }
+            if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
+            return;
+        }
+        let gl = tokens.len();
+        for (i, r) in (r0..r1).enumerate() {
+            self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, &mut out[i * gl..(i + 1) * gl], scale);
+        }
+        if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_v4(prof_elems, t0.elapsed()); }
     }
 
     pub(crate) fn dot_flat(&self, r: usize, cols: usize, xs: &[f32], out: &mut [f32], scale: f32) {
         assert_eq!(xs.len(), out.len() * cols);
+        self.dot_flat_chunk(r, r + 1, cols, xs, out, scale);
+    }
+
+    /// Rows r0..r1 against the flat [token][cols] activations, resolving the tier
+    /// matrix once for the chunk (see dot_chunk). out is [row][token].
+    pub(crate) fn dot_flat_chunk(&self, r0: usize, r1: usize, cols: usize, xs: &[f32], out: &mut [f32], scale: f32) {
+        let nrows = r1 - r0;
+        let ntok = xs.len() / cols;
+        assert_eq!(out.len(), nrows * ntok);
         let prof_t0 = crate::model::klsb_prof::enabled().then(std::time::Instant::now);
-        let prof_elems = cols * out.len();
-        let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) else {
-            bump(&G_BYPASS_ROWS, 1);
-            bump(&G_BYPASS_CALLS, 1);
-            if super::packed::tier_row_with(&self.slice, r, cols, |row| {
-                for (v, x) in out.iter_mut().zip(xs.chunks_exact(cols)) {
-                    *v = packed_dot(row, x) * scale;
-                }
-            }).is_some() {
-                super::packed::add_rows(out.len());
-                if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
-                return;
+        let prof_elems = cols * ntok * nrows;
+        let apply = |row: &[u16], out: &mut [f32]| {
+            for (v, x) in out.iter_mut().zip(xs.chunks_exact(cols)) {
+                *v = packed_dot(row, x) * scale;
             }
-            self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, out.len(), out, scale);
-            if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_v4(prof_elems, t0.elapsed()); }
-            return;
         };
-        let row = &bits[r * cols..(r + 1) * cols];
-        for (v, x) in out.iter_mut().zip(xs.chunks_exact(cols)) {
-            *v = packed_dot(row, x) * scale;
+        if let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) {
+            for (i, r) in (r0..r1).enumerate() {
+                apply(&bits[r * cols..(r + 1) * cols], &mut out[i * ntok..(i + 1) * ntok]);
+            }
+            if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
+            return;
         }
-        if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
+        bump(&G_BYPASS_ROWS, nrows as u64);
+        bump(&G_BYPASS_CALLS, 1);
+        if let Some(handle) = super::packed::tier_resolve(&self.slice, cols) {
+            super::packed::add_rows(nrows * ntok);
+            for (i, r) in (r0..r1).enumerate() {
+                let out_i = &mut out[i * ntok..(i + 1) * ntok];
+                if handle.with_row(r, cols, |row| apply(row, out_i)).is_none() {
+                    self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, ntok, out_i, scale);
+                }
+            }
+            if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
+            return;
+        }
+        for (i, r) in (r0..r1).enumerate() {
+            self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, ntok, &mut out[i * ntok..(i + 1) * ntok], scale);
+        }
+        if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_v4(prof_elems, t0.elapsed()); }
     }
 
     /// Deterministic probe of the reconstructed BF16 slot (the reconstruct / validated-cache path): hashes the
@@ -686,6 +718,156 @@ pub(crate) fn prefetch_ranges(ranges: Vec<(usize, usize)>) {
             }
         }
     }
+}
+
+/// Completion-tracked background prefetch (decode audit #3): the CPU worker previously issued
+/// `pre.send` with no completion signal and then faulted the same pages inline on the demand
+/// path, racing its own prefetch. Tracked batches carry a ready flag the demand path waits on
+/// (bounded, short) instead of faulting: the background thread issues the `will_need` reads and
+/// flips the flag only after every range of the batch was issued. Demand batches are never
+/// dropped; prediction batches share a bounded queue (32) that drops the OLDEST prediction
+/// only (its flag flips to `dropped`, and a demand wait on it falls through immediately).
+/// Read-ahead is a pure residency hint: identical bytes either way, timing only.
+pub(crate) struct TrackedPrefetch {
+    flag: std::sync::Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>, // 0 pending, 1 ready, 2 dropped
+}
+
+static TRACKED_WAITS: AtomicU64 = AtomicU64::new(0);
+static TRACKED_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static TRACKED_DROPPED_PRED: AtomicU64 = AtomicU64::new(0);
+static TRACKED_ENQ_DEMAND: AtomicU64 = AtomicU64::new(0);
+static TRACKED_ENQ_PRED: AtomicU64 = AtomicU64::new(0);
+
+/// (waits that actually blocked, average blocked wait in us, predictions dropped-oldest,
+/// demand batches enqueued, prediction batches enqueued).
+pub(crate) fn tracked_prefetch_stats() -> (u64, u64, u64, u64, u64) {
+    let waits = TRACKED_WAITS.load(Relaxed);
+    (waits, TRACKED_WAIT_US.load(Relaxed) / waits.max(1), TRACKED_DROPPED_PRED.load(Relaxed),
+     TRACKED_ENQ_DEMAND.load(Relaxed), TRACKED_ENQ_PRED.load(Relaxed))
+}
+
+impl TrackedPrefetch {
+    /// Wait (bounded by `max`) for the background thread to issue this batch's reads.
+    /// Returns true when ready; false on timeout or when the prediction was dropped,
+    /// in which case the caller simply faults inline as before. Time actually blocked
+    /// is charged to the ready-wait counters (only waits that observed `pending`).
+    pub(crate) fn wait_tracked(&self, max: std::time::Duration) -> bool {
+        let t0 = Instant::now();
+        let mut waited = false;
+        let mut st = self.flag.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = loop {
+            match *st {
+                1 => break true,
+                2 => break false,
+                _ => {}
+            }
+            let elapsed = t0.elapsed();
+            if elapsed >= max { break false; }
+            waited = true;
+            let (g, _) = self.flag.1.wait_timeout(st, max - elapsed).unwrap_or_else(|e| e.into_inner());
+            st = g;
+        };
+        if waited {
+            TRACKED_WAITS.fetch_add(1, Relaxed);
+            TRACKED_WAIT_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+        }
+        ready
+    }
+
+    fn mark(&self, v: u8) {
+        *self.flag.0.lock().unwrap_or_else(|e| e.into_inner()) = v;
+        self.flag.1.notify_all();
+    }
+}
+
+struct TrackedBatch {
+    ranges: Vec<(usize, usize)>,
+    token: TrackedPrefetch,
+}
+
+struct TrackedQueue {
+    demand: VecDeque<TrackedBatch>,
+    pred: VecDeque<TrackedBatch>,
+}
+
+static TRACKED_QUEUE: OnceLock<(Mutex<TrackedQueue>, std::sync::Condvar)> = OnceLock::new();
+
+fn tracked_queue() -> &'static (Mutex<TrackedQueue>, std::sync::Condvar) {
+    TRACKED_QUEUE.get_or_init(|| {
+        // Dedicated read-ahead thread at BELOW_NORMAL priority: its `will_need` calls
+        // (PrefetchVirtualMemory on Windows stalls the caller even for resident pages)
+        // must never steal a core from the expert pool.
+        let _ = std::thread::Builder::new().name("strata-tracked-prefetch".into()).spawn(|| {
+            #[cfg(windows)]
+            unsafe {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetCurrentThread() -> *mut core::ffi::c_void;
+                    fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+                }
+                let _ = SetThreadPriority(GetCurrentThread(), -1);
+            }
+            let (lock, cv) = tracked_queue();
+            loop {
+                let batch = {
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(b) = q.demand.pop_front() { break b; }
+                        if let Some(b) = q.pred.pop_front() { break b; }
+                        q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                if crate::klsb::packed::pvm_enabled() {
+                    for (p, n) in &batch.ranges {
+                        if *n > 0 {
+                            crate::weights::will_need(*p, *n);
+                        }
+                    }
+                }
+                batch.token.mark(1);
+                crate::klsb::packed::note_pvm_batch(batch.ranges.len());
+            }
+        });
+        (Mutex::new(TrackedQueue { demand: VecDeque::new(), pred: VecDeque::new() }), std::sync::Condvar::new())
+    })
+}
+
+/// Enqueue a read-ahead batch with completion tracking. `demand` batches are never dropped
+/// (they head the queue); prediction batches are bounded at 32 pending with drop-oldest.
+pub(crate) fn tracked_prefetch_enqueue(ranges: Vec<(usize, usize)>, demand: bool) -> TrackedPrefetch {
+    let token = TrackedPrefetch {
+        flag: std::sync::Arc::new((std::sync::Mutex::new(if ranges.is_empty() { 1 } else { 0 }), std::sync::Condvar::new())),
+    };
+    if ranges.is_empty() {
+        return token;
+    }
+    if demand {
+        TRACKED_ENQ_DEMAND.fetch_add(1, Relaxed);
+    } else {
+        TRACKED_ENQ_PRED.fetch_add(1, Relaxed);
+    }
+    let (lock, cv) = tracked_queue();
+    let mut dropped: Vec<TrackedPrefetch> = Vec::new();
+    {
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if demand {
+            q.demand.push_back(TrackedBatch { ranges, token: TrackedPrefetch { flag: token.flag.clone() } });
+        } else {
+            while q.pred.len() >= 32 {
+                match q.pred.pop_front() {
+                    Some(old) => dropped.push(old.token),
+                    None => break,
+                }
+            }
+            q.pred.push_back(TrackedBatch { ranges, token: TrackedPrefetch { flag: token.flag.clone() } });
+        }
+    }
+    for d in dropped {
+        TRACKED_DROPPED_PRED.fetch_add(1, Relaxed);
+        d.mark(2);
+    }
+    cv.notify_one();
+    token
 }
 
 /// Warm idx+rec+Q4 for one expert matrix about to be reconstructed by `fill` (was rec-only: the idx and Q4
