@@ -253,6 +253,43 @@ impl CpuWorker {
                         // are in RAM, and MTP 2/3 decode lost 25-30% with it.
                         if nt > 2 && !cfg!(windows) { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
                     }
+                    // O-CPUCACHE-002a (Pass 66): layer-ahead peek. The GPU raises each forward's MoE requests in
+                    // order, so by the time this layer's experts compute, the next layer's request is usually already
+                    // up. Peek it with read-only mailbox loads (the same REQ-then-fence-then-IDS order `wait_req_hot`
+                    // uses) and pre-issue its tier-served misses to the async warming queue, so the next layer's
+                    // matrices stage behind this layer's compute instead of stalling the loop when it reaches them.
+                    // Warming only: no expert's bytes, order, or kernel changes (F-LAM-A4-4 residency rule — a hint
+                    // never selects math). `STRATA_PREFETCH_AHEAD=0` disables it.
+                    if crate::klsb::packed::prefetch_ahead() {
+                        if let Some(&nxt) = moe_layers.iter().skip_while(|&&x| x != il).nth(1) {
+                            let nb = nxt * lay.stride;
+                            let rd = |o: usize| unsafe { ((w(nb + o)) as *const u32).read_volatile() };
+                            if rd(REQ) == seq {
+                                fence(Ordering::SeqCst);
+                                let nnt = (rd(NTOK) as usize).clamp(1, lay.ntok);
+                                let nkt = k * nnt;
+                                let mut nw = vec![0u32; (3 * nkt).next_multiple_of(4)];
+                                unsafe { read_wc((w(nb + IDS)) as *const u32, &mut nw) };
+                                let mut nmissed: Vec<_> = (0..nkt).filter(|&j| nw[2 * nkt + j] as i32 == -1).map(|j| nw[j] as usize).collect();
+                                nmissed.sort_unstable();
+                                nmissed.dedup();
+                                for &e in &nmissed {
+                                    for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                                        let Ok(t) = m.w.layer(nxt, name) else { continue };
+                                        let mat = t.expert(e, m.cfg.n_expert);
+                                        let n_elems = mat.rows * mat.cols;
+                                        let ks = m.klsb_slice(&mat);
+                                        if ks.as_ref().is_some_and(|ks| ks.expert_cached(n_elems)) { continue; }
+                                        if ks.as_ref().is_some_and(|ks| crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base)) {
+                                            let ks = ks.as_ref().unwrap();
+                                            crate::klsb::packed::tier_warm_enqueue(ks.entry.entry_index, ks.elem_base);
+                                            crate::klsb::packed::note_ahead_enqueue();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if nt > 1 {
                         // Verify batch: per-token miss rows in routed order (see the nt == 1 path below).
                         let mut pairs: Vec<(usize, usize, f32)> = Vec::new();

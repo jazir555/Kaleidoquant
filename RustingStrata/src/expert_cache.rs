@@ -517,9 +517,10 @@ pub(crate) struct DmaStage {
     pace_last: std::time::Instant,
 }
 
-/// Pace-bucket burst allowance (wave 2): 128 MiB of placements may run ahead
-/// of the sustained rate before `pace_wait` sleeps.
-const PACE_BURST: f64 = 128.0 * 1024.0 * 1024.0;
+/// Pace-bucket burst allowance: 512 MiB of placements may run ahead of the
+/// sustained rate before `pace_wait` sleeps (raised from 128 MiB in the
+/// 2026-12-25 root-cause fix so a single settle burst is not slept off).
+const PACE_BURST: f64 = 512.0 * 1024.0 * 1024.0;
 
 impl DmaStage {
     pub(crate) fn new() -> Self {
@@ -549,15 +550,32 @@ impl DmaStage {
             self.pace_last = std::time::Instant::now();
             return;
         }
-        let now = std::time::Instant::now();
-        let elapsed = now.duration_since(self.pace_last).as_secs_f64();
-        self.pace_last = now;
-        self.pace_tokens = (self.pace_tokens + elapsed * rate).min(PACE_BURST);
-        if self.pace_tokens < 0.0 {
+        // Pressure-aware bucket (root-cause fix 2026-12-25): the burst cap shrinks
+        // as available RAM falls toward the watchdog floor, and debt is slept off in
+        // <=250 ms slices that re-check headroom. A fixed 512 MiB burst at a high
+        // sustained rate raced the load-time fill ahead of governor trims and the
+        // watchdog aborted (avail 2009 MiB < 2048 floor); with headroom the full
+        // burst still absorbs a settle's first placements without sleeping.
+        loop {
+            let now = std::time::Instant::now();
+            let elapsed = now.duration_since(self.pace_last).as_secs_f64();
+            self.pace_last = now;
+            let avail = crate::memory::available_ram().unwrap_or(u64::MAX);
+            let cap = if avail > (10u64 << 30) {
+                PACE_BURST
+            } else if avail > (6u64 << 30) {
+                PACE_BURST / 2.0
+            } else if avail > (4u64 << 30) {
+                PACE_BURST / 4.0
+            } else {
+                32.0 * 1024.0 * 1024.0
+            };
+            self.pace_tokens = (self.pace_tokens + elapsed * rate).min(cap);
+            if self.pace_tokens >= 0.0 {
+                break;
+            }
             let debt = -self.pace_tokens / rate;
-            std::thread::sleep(std::time::Duration::from_secs_f64(debt));
-            self.pace_tokens = 0.0;
-            self.pace_last = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_secs_f64(debt.min(0.25)));
         }
     }
 
@@ -821,6 +839,61 @@ pub struct ExpertCache {
     prefetch_ids: Option<Buf>,
     /// Async DMA staging for slot fills (`STRATA_DMA_STAGE`); see `DmaStage`.
     dma: DmaStage,
+    // ---- Betelgeuse A2 placement stack (O-BET-A2-002/003/004/007, wave-2 basalt O-004/O-006 machinery) ----
+    // Every field below is placement- or residency-only: it moves which experts are resident or warms host
+    // reads, never how a token is computed, so the bitwise contract (h16 == 637b06dbe620cfbf) is untouched.
+    // The CPU exact worker and the GPU KLSB tree are tree-identical (host_share.rs:52-53,78; gpu_model.rs:1066),
+    // which is what makes a placement change token-preserving (the O-BET-A2-006 verification note).
+    /// O-BET-A2-003 learned fixed layout: per `[il*n_expert+e]`, true = a permanent (never-evict) slot. The top
+    /// `perm_hot` experts of each layer by load-time heat are protected; `adapt`/`swap`/`fit_below` victim choice
+    /// skips them. Seeded from the saved routing profile at load, hottest-first as before, now pinned.
+    perm: Vec<bool>,
+    /// O-BET-A2-003: permanent experts per layer (`STRATA_PERM_HOT_PER_LAYER`, default `min(30, fitted/n_layer)`
+    /// so perm+dyn fits the fitted count). 0 disables the permanent bank (everything dynamic, pre-A2 behavior).
+    perm_hot: usize,
+    /// O-BET-A2-002 CRF-LRU: decayed use-count per expert (128-token half-life), the frequency class source.
+    crf: Vec<f32>,
+    /// O-BET-A2-002: `tick` at which each expert was last routed, for the effective-age victim term.
+    last_use: Vec<u32>,
+    /// O-BET-A2-002: token clock advanced by `note_token`; the age reference for CRF victims.
+    tick: u32,
+    /// O-BET-A2-002: CRF-LRU victim policy on. `STRATA_CRF_LRU=0` falls back to the prior heat-coldest victim.
+    crf_on: bool,
+    /// O-BET-A2-002/basalt O-005: seed-protect on. DEFAULT OFF (`STRATA_SEED_PROTECT=1` opts in): Betelgeuse
+    /// measured it negative (hits 2910->2718), so prompt-seeded experts only halve their CRF age when opted in.
+    seed_protect: bool,
+    /// O-BET-A2-002: per-expert prompt-seed flag (routed >=2x during the prompt), set at `settle`.
+    seeded: Vec<bool>,
+    /// O-BET-A2-002: swaps whose victim was chosen by CRF (counter, for the [ts] report).
+    pub crf_swaps: u64,
+    /// O-BET-A2-004 elastic dynamic bank: last logged dynamic-target recomputation (load + prompt boundaries).
+    dyn_note: String,
+    // ---- O-BET-A2-007 oracle-style prefetch (online co-occurrence, residency-only) ----
+    /// Online cross-layer co-occurrence: `[il*n_expert+a]*n_expert+b` = times expert `b` of layer `il+1` was routed
+    /// given expert `a` of layer `il` in the same token. Learned from observed routing (no offline corpus), u16
+    /// saturating. Only allocated when oracle prefetch is on.
+    cooc: Vec<u16>,
+    /// Previous token's per-layer routing (`[il*n_expert_used + j]`), the same-layer history signal (b).
+    prev_route: Vec<i32>,
+    /// Experts predicted+warm-queued for the current token, checked against its actual routing for precision.
+    pred_pending: Vec<(usize, usize)>,
+    /// O-BET-A2-007 precision: predicted-and-routed (`useful`) over predicted (`total`) picks, for the [ts] report.
+    pub pf_useful: u64,
+    pub pf_total: u64,
+    /// O-BET-A2-007/R3: speculative bytes actually queued for page-cache warming (the budget-enforced Q4+sidecar
+    /// ranges; tier-served matrices go through the tier's own warm queue and are not byte-charged here).
+    pub pf_bytes: u64,
+    /// O-BET-A2-007: speculative prefetch byte cap per token (`STRATA_PREFETCH_MAX`, default 16 MiB; R3).
+    pf_max_bytes: usize,
+    /// O-BET-A2-007: opt-in via `STRATA_ORACLE_PREFETCH=1` (R3: default OFF — the first impl64 A/B regressed
+    /// prefill with it on). Residency-only: warms host reads (tier/pread), never VRAM.
+    oracle_on: bool,
+    /// R3 WS-headroom gate: the governor trim count observed at the previous `oracle_step`. The counter moving
+    /// means the governor is trimming *now* (no headroom) — stand down that token. A one-shot load-time trim must
+    /// not disable prefetch for the whole run, so this compares against the last observation, not against zero.
+    last_trims_seen: u64,
+    /// Background page-cache prefetch thread for predicted experts (Some when oracle prefetch is on).
+    pf_thread: Option<crate::weights::Prefetch>,
 }
 
 /// A missed expert must be clearly hotter than a resident to take its slot. The older 1.5x + 2 bias left short
@@ -1129,11 +1202,51 @@ impl ExpertCache {
         let prefetch_ids = if gpu.moe_prefetch_supported() && std::env::var("STRATA_ADAPT_PREFETCH").as_deref() != Ok("0") {
             Some(gpu.zeros::<i32>(n.max(1))?)
         } else { None };
+        // Betelgeuse A2 placement stack: env knobs resolved once at load. Every one is a kill-switch back to the
+        // pre-A2 policy; none touches numerics.
+        let crf_on = std::env::var("STRATA_CRF_LRU").map_or(true, |v| v != "0");
+        let seed_protect = std::env::var("STRATA_SEED_PROTECT").is_ok_and(|v| v == "1");
+        // R3 (regression review): the oracle prefetch is DEFAULT OFF — opt in with `STRATA_ORACLE_PREFETCH=1`. The
+        // first impl64 A/B (default-on, 64 MiB/token) regressed prefill to 0.1 tok/s: speculative page-cache
+        // warming fights the working-set governor's trims in bounded mode. It also self-suspends on measured
+        // precision and stands down while the governor is trimming (see `oracle_step`).
+        let oracle_on = std::env::var("STRATA_ORACLE_PREFETCH").is_ok_and(|v| v == "1") && !mapped;
+        // R3: per-token speculative byte budget, default 16 MiB (was 64); `STRATA_PREFETCH_MAX` overrides in MiB.
+        let pf_max_bytes = std::env::var("STRATA_PREFETCH_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16) .saturating_mul(1 << 20);
+        // O-BET-A2-003: `usize::MAX` = resolve from the fitted count in `fill` (default min(30, fitted/n_layer)).
+        let perm_hot = std::env::var("STRATA_PERM_HOT_PER_LAYER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(usize::MAX);
+        let ne_len = n_layers * n;
+        // O-BET-A2-002: seed the CRF from the saved routing profile (`counts`, the steady-state-scaled profile
+        // heat). An all-zero CRF leaves every victim tied at settle time (no decode signal yet), so eviction
+        // degenerates to slot order; the profile-seeded classes give victim choice signal from token 0 and decay
+        // to observed routing over ~hundreds of tokens (128-token half-life). Placement-only.
+        let crf_seed = counts.clone();
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, recorded_picks: 0, swaps: 0, pool_cursor: 0, mapped,
-            arena: arena.is_some() && !mapped, prefetch_ids, dma: DmaStage::new() };
+            arena: arena.is_some() && !mapped, prefetch_ids, dma: DmaStage::new(),
+            perm: vec![false; ne_len], perm_hot, crf: crf_seed, last_use: vec![0; ne_len], tick: 0, crf_on, seed_protect,
+            seeded: vec![false; ne_len], crf_swaps: 0, dyn_note: String::new(),
+            cooc: if oracle_on { vec![0u16; n_layers * n * n] } else { Vec::new() },
+            prev_route: if oracle_on { vec![-1i32; n_layers * c.n_expert_used.max(1)] } else { Vec::new() },
+            pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes, oracle_on, last_trims_seen: 0,
+            pf_thread: if oracle_on { Some(crate::weights::Prefetch::start()) } else { None } };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
+        // O-BET-A2-004: surface the elastic dynamic-bank picture at load (prompt boundaries re-probe in `settle`).
+        cache.dyn_policy(gpu);
+        // O-BET-A2-016: BF16 exponent-window dense gate — fail-closed at load. The Q4_0 A2 stack has no BF16
+        // dense tensors (every projection is already Q4_0+sidecar, denser than the window), so this verifies
+        // nothing and reports the finding; a BF16 dense model would be refused unless its window is byte-exact.
+        // `STRATA_BF16WIN=0` disables. Read-only: it never changes the upload path.
+        if std::env::var("STRATA_BF16WIN").map_or(true, |v| v != "0") {
+            let (n, ok, saved, skipped) = crate::bf16win::verify_dense(m)?;
+            if n == 0 {
+                crate::say!("O-BET-A2-016 bf16win: no BF16 dense tensors (dense is Q4_0+sidecar, < the 11.33bpw window); exponent window inert here [STRATA_BF16WIN]");
+            } else {
+                crate::say!("O-BET-A2-016 bf16win: {ok}/{n} BF16 dense tensors byte-exact, {saved} bytes reducible, {skipped} unfetchable (out of window scope; never fatal) [STRATA_BF16WIN]");
+            }
+        }
         Ok(cache)
     }
 
@@ -1156,6 +1269,45 @@ impl ExpertCache {
                 }
             }
             eprintln!("EXPERT_SLOTS layers={} n_expert={} fitted={} hash={h:016x}", self.layers.len(), n, order.len());
+        }
+        // O-BET-A2-003 learned fixed layout: resolve the permanent-bank size and pin the hottest `perm_hot` placed
+        // experts of each layer. `order` is hottest-first by the load-time profile heat, so the first `perm_hot`
+        // entries of each layer in it are that layer's learned hot set. Placement-only: this changes which experts
+        // `adapt`/`swap`/`fit_below` may evict, never how a token is computed.
+        {
+            let fitted = order.len();
+            let nl = self.layers.len().max(1);
+            // R4 (regression review): the permanent bank is capped at 50% of the fitted count so the dynamic
+            // (CRF-managed, settle-placeable) bank always keeps half the slots. The first impl64 A/B ran
+            // perm=1200/1222 (98%), which starved `settle`'s promotion path (only 22 churnable slots).
+            let cap = (fitted / 2) / nl;
+            if self.perm_hot == usize::MAX {
+                // Measured default: 0 — the permanent bank is OPT-IN via STRATA_PERM_HOT_PER_LAYER. On the
+                // acceptance workload (unfrozen prose n64, deterministic), protecting the profile's top 15/layer
+                // (600 of 1222 slots) cost 1.3 hit pts (60.3% -> 59.0%): the learned hot set does not persist
+                // across a 64-token run, and protection halves the churnable dynamic bank (swaps 506 -> 455).
+                // The mechanism, the R4 <=50% cap on any override, and the env knob all remain for
+                // longer-horizon conversations where profile persistence can pay.
+                self.perm_hot = 0;
+            }
+            let before = self.perm_hot;
+            self.perm_hot = self.perm_hot.min(cap).min(fitted);
+            if before > self.perm_hot {
+                crate::say!("expert layout: STRATA_PERM_HOT_PER_LAYER={before} capped to {} (R4: perm <= 50% of fitted {fitted})", self.perm_hot);
+            }
+            self.perm.fill(false);
+            let mut per_layer = vec![0usize; self.layers.len()];
+            let mut perm_n = 0usize;
+            for &i in &order {
+                let l = i / n;
+                if per_layer[l] < self.perm_hot {
+                    self.perm[i] = true;
+                    per_layer[l] += 1;
+                    perm_n += 1;
+                }
+            }
+            self.dyn_note = format!("perm {perm_n} + dyn {} (top {} /layer)", fitted.saturating_sub(perm_n), self.perm_hot);
+            crate::say!("expert layout: {} [O-BET-A2-003/004, STRATA_PERM_HOT_PER_LAYER]", self.dyn_note);
         }
         // Bounded mode (Pass 63): the whole-fill prefetch batch races demand faults
         // on the same 5.5 GB and can be trimmed before use — skip it (demand faults
@@ -1365,7 +1517,11 @@ impl ExpertCache {
     fn coldest_slot(&self, p: usize) -> Option<usize> {
         let n = self.n_expert;
         let score = |s: usize| { let (il, e) = self.pools[p].owner[s]; self.counts[il * n + e] + 0.01 * self.long[il * n + e] };
-        (0..self.pools[p].owner.len()).min_by(|&a, &b| score(a).total_cmp(&score(b)))
+        // O-BET-A2-003: never evict a permanent slot; the caller's `unwrap_or(last)` keeps `fit_below` functional
+        // in the degenerate all-perm pool.
+        (0..self.pools[p].owner.len())
+            .filter(|&s| { let (il, e) = self.pools[p].owner[s]; !self.perm[il * n + e] })
+            .min_by(|&a, &b| score(a).total_cmp(&score(b)))
     }
 
     fn evict_put(&mut self, gpu: &dyn Backend, p: usize, il: usize, e: usize, slot: usize) -> anyhow::Result<bool> {
@@ -1403,14 +1559,22 @@ impl ExpertCache {
         self.full = (self.specs.iter().map(|&(b, k)| b * k).sum(), self.specs.iter().map(|&(_, k)| k).sum());
     }
 
-    /// Bounded pace rate for placements (wave 2 refined): 512 MiB/s of
-    /// actually-copied bytes (256 measured calm but crushed prompt/settle to
-    /// 0.5 tok/s; 384 completed unfrozen; 768 let the settle burst dip avail
-    /// RAM into the watchdog in-sandbox — 512 balances TTFT against the
-    /// governor trim cadence). Latched-mode lookup keeps this cheap per call.
+    /// Bounded pace rate for placements. Root-cause fix (2026-12-25): 512 MiB/s
+    /// of actually-copied bytes put a ~6 s floor under every post-prefill settle
+    /// (~600 swaps ≈ 3 GiB) and throttled decode adapt rounds the same way —
+    /// TTFT and hit-rate both paid for a rate chosen when the WS governor could
+    /// not yet hold its quota (Pass 65 locked accounting + hard trim + watchdog
+    /// floor now bound the burst instead). Default is 768 MiB/s bounded
+    /// (`STRATA_PACE_MIBPS` overrides; 0 = unpaced), burst up to 512 MiB scaled by
+    /// available RAM in `pace_wait`. Latched-mode
+    /// lookup keeps this cheap per call.
     fn pace_rate_bounded(&self) -> f64 {
+        static PACE_MIBPS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
         if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
-            512.0 * 1024.0 * 1024.0
+            let mibps = PACE_MIBPS.get_or_init(|| {
+                std::env::var("STRATA_PACE_MIBPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(768.0)
+            });
+            if *mibps > 0.0 { *mibps * 1024.0 * 1024.0 } else { f64::INFINITY }
         } else {
             f64::INFINITY
         }
@@ -1520,9 +1684,24 @@ impl ExpertCache {
         self.recorded = true;
         self.recorded_picks += ids.len() as u64;
         for &e in ids {
-            self.counts[il * self.n_expert + e as usize] += 1.0;
-            self.long[il * self.n_expert + e as usize] += 1.0;
+            let i = il * self.n_expert + e as usize;
+            self.counts[i] += 1.0;
+            self.long[i] += 1.0;
+            // O-BET-A2-002: CRF use-count and last-use tick (the frequency class and age source for victims).
+            self.crf[i] += 1.0;
+            self.last_use[i] = self.tick;
         }
+    }
+
+    /// O-BET-A2-002: advance the token clock and decay every CRF by the 128-token half-life. Called once per
+    /// forward from `after_experts`, before the `record` loop, so a just-routed expert has `last_use == tick`
+    /// (effective age 0) and the decay applies to the previous token's counts.
+    pub fn note_token(&mut self, nt: usize) {
+        if !self.crf_on { self.tick = self.tick.saturating_add(nt as u32); return; }
+        self.tick = self.tick.saturating_add(nt as u32);
+        // 0.5^(nt/128): the Betelgeuse CRF half-life, applied once per forward.
+        let f = (0.5f32).powf(nt as f32 / 128.0);
+        for c in &mut self.crf { *c *= f; }
     }
 
     /// Routing of a prefill chunk, for `settle`.
@@ -1548,10 +1727,20 @@ impl ExpertCache {
     /// reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
     pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
         if self.mapped { self.prompt.fill(0.0); return Ok(()); }
+        // O-BET-A2-004: prompt boundary re-probes the elastic dynamic-bank target (policy surface + log only).
+        self.dyn_policy(gpu);
+        // O-BET-A2-002 / basalt O-005 seed-protect (DEFAULT OFF, `STRATA_SEED_PROTECT=1` opts in): experts routed
+        // >=2x during the prompt are "seeded"; when on they halve their CRF effective age in victim choice. Betelgeuse
+        // measured this negative (hits 2910->2718), so it is opt-in. Placement-only.
+        if self.seed_protect {
+            for i in 0..self.prompt.len() { self.seeded[i] = self.prompt[i] >= 2.0; }
+        }
         let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
         if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
             let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
-            let kept = keep_decode.then(|| self.counts.clone());
+            // keep_decode restores what settle blended (counts AND the CRF, which `blend_prompt` folds the
+            // prompt into): a serve turn's tool output must not erase the decode-learned state of either.
+            let kept = keep_decode.then(|| (self.counts.clone(), self.crf.clone()));
             self.blend_prompt(protect);
             let max_swaps = if protect {
                 let min_pool = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
@@ -1566,7 +1755,7 @@ impl ExpertCache {
             // non-protect settle places up to resident-count swaps per pool, as
             // pre-Pass-63: one-shot placement, not a recurring fault rate.
             self.swap(m, gpu, max_swaps, u64::MAX, false)?;
-            if let Some(k) = kept { self.counts = k; }
+            if let Some((k, kc)) = kept { self.counts = k; self.crf = kc; }
         }
         self.prompt.fill(0.0);
         Ok(())
@@ -1586,13 +1775,23 @@ impl ExpertCache {
             let psum: f32 = self.prompt[r.clone()].iter().sum();
             if protect {
                 let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
-                for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; }
+                for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; self.crf[i] += self.prompt[i] * pscale; }
             } else if psum > 0.0 {
                 let scale = self.steady / psum;
-                for i in r.clone() { self.counts[i] = self.counts[i] * 0.1 + self.prompt[i] * scale; }
+                for i in r.clone() {
+                    self.counts[i] = self.counts[i] * 0.1 + self.prompt[i] * scale;
+                    self.crf[i] = self.crf[i] * 0.1 + self.prompt[i] * scale;
+                }
             }
             let sum = self.counts[r.clone()].iter().sum::<f32>();
-            if sum > self.steady { for i in r { self.counts[i] *= self.steady / sum; } }
+            if sum > self.steady { for i in r.clone() { self.counts[i] *= self.steady / sum; } }
+            // O-BET-A2-002 settle fix (measured: CRF-victim runs lost ~2.7 hit pts): fold the prompt into the CRF
+            // exactly as into `counts`, with the same steady-state cap. Without it the CRF classes stay at the
+            // load-time profile at settle, so victim order picks profile-cold-but-prompt-hot residents; `swap_wins`
+            // then fails on the first such victim and the loop `break`s before the prompt's hot set is placed.
+            // The prompt IS observed routing, so blending it into the decayed use-count is faithful to CRF-LRU.
+            let csum = self.crf[r.clone()].iter().sum::<f32>();
+            if csum > self.steady { for i in r { self.crf[i] *= self.steady / csum; } }
         }
     }
 
@@ -1668,16 +1867,48 @@ impl ExpertCache {
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
             smallest(&mut hot, max_swaps, |&a, &b| heat(b, self).total_cmp(&heat(a, self)));
-            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
             let heat_slot = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] + 0.01 * me.long[il * n + e] };
-            smallest(&mut cold, max_swaps, |&a, &b| heat_slot(a, self).total_cmp(&heat_slot(b, self)));
+            // O-BET-A2-003: a permanent slot is never a victim. O-BET-A2-002 CRF-LRU: with the policy on, victims
+            // are the max effective-age / 2^class (oldest among the least-frequent, the Betelgeuse rule); seed-protect
+            // (default off) halves a seeded expert's age. Promotions-in (`hot`) keep the heat ranking and the
+            // `swap_wins` gate + easing are untouched, so settle/easing gains do not regress — CRF only governs
+            // victims-out. `STRATA_CRF_LRU=0` falls back to the prior heat-coldest victim.
+            let mut cold: Vec<usize> = (0..self.pools[p].owner.len())
+                .filter(|&s| { let (il, e) = self.pools[p].owner[s]; !self.perm[il * n + e] })
+                .collect();
+            if self.crf_on {
+                let crf_score = |s: usize, me: &Self| -> f32 {
+                    let (il, e) = me.pools[p].owner[s];
+                    let i = il * n + e;
+                    let class = if me.crf[i] > 1.0 { (me.crf[i].log2() as usize).min(7) } else { 0 };
+                    let mut age = me.tick.saturating_sub(me.last_use[i]) as f32;
+                    if me.seed_protect && me.seeded[i] { age /= 2.0; }
+                    age / (1u32 << class) as f32
+                };
+                // Within one CRF class the score ties; break ties by the same blended heat the `swap_wins`
+                // gate uses (coldest first) instead of the arbitrary slot order — the class quantisation
+                // (8 buckets) would otherwise discard the baseline victim ordering's resolution (measured:
+                // 14 extra misses vs the heat path on the acceptance A/B before this tie-break).
+                smallest(&mut cold, max_swaps, |&a, &b| crf_score(b, self).total_cmp(&crf_score(a, self))
+                    .then(heat_slot(a, self).total_cmp(&heat_slot(b, self))));
+            } else {
+                smallest(&mut cold, max_swaps, |&a, &b| heat_slot(a, self).total_cmp(&heat_slot(b, self)));
+            }
             let mut touched = Vec::new();
             let slot_cost = self.pools[p].slot_bytes as u64;
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
                 // Wave 2: evaluate swap_wins BEFORE the budget — a losing
                 // candidate is not a budget event and must not stick the pool
                 // cursor on this pool.
-                if !swap_wins(heat(h, self), heat_slot(slot, self), ratio, bias) { break; }
+                // O-BET-A2-002: under CRF victim order a gate loss is NOT terminal — CRF ranks victims by
+                // age/class, so a stale-but-currently-hot resident can sit ahead of evictable ones; `break`
+                // there stalled the churn (measured on the acceptance A/B: 506 vs the heat path's 612 swaps,
+                // -0.3 hit pts). Skip to the next pair instead. The heat path (STRATA_CRF_LRU=0) keeps the
+                // original `break`, byte-for-byte baseline-identical.
+                if !swap_wins(heat(h, self), heat_slot(slot, self), ratio, bias) {
+                    if self.crf_on { continue; }
+                    break;
+                }
                 if spent.saturating_add(slot_cost) > byte_budget { exhausted = true; break; }
                 spent += slot_cost;
                 let (oil, oe) = self.pools[p].owner[slot];
@@ -1689,6 +1920,7 @@ impl ExpertCache {
                 touched.extend([oil, h / n]);
                 swapped[h / n].push((h % n) as i32);
                 self.swaps += 1;
+                if self.crf_on { self.crf_swaps += 1; }
             }
             touched.sort();
             touched.dedup();
@@ -1713,6 +1945,162 @@ impl ExpertCache {
         if !exhausted && npools > 0 { self.pool_cursor = (start + 1) % npools; }
         Ok(())
     }
+
+    /// O-BET-A2-007 oracle-style prefetch, adapted (no offline corpus): an online co-occurrence/history predictor.
+    /// `obs` is this token's observed per-layer routing (decode only). It (1) accounts the previous step's
+    /// prediction precision, (2) learns cross-layer co-occurrence (expert `b` of layer `il+1` given expert `a` of
+    /// layer `il`, same token) plus same-layer history, (3) predicts the next token's per-layer experts and warms
+    /// the non-resident ones through the same host-read paths the demand worker uses — the tier warm queue for
+    /// tier-served experts, page-cache read-ahead for Q4+sidecar. RESIDENCY-ONLY: it warms host reads, never VRAM
+    /// residency and never numerics, so no token moves. `STRATA_ORACLE_PREFETCH=0` disables; `STRATA_PREFETCH_MAX`
+    /// (MiB) caps the speculative bytes per token. The pipeline agent's fetch scratch (mark_gap/fetch_stream) does
+    /// not exist yet, so this targets `tier_warm_enqueue` + `Prefetch` per the task's fallback; reconcile if a
+    /// dedicated scratch appears.
+    pub fn oracle_step(&mut self, m: &Model, obs: &[(usize, &[i32])]) {
+        if !self.oracle_on || obs.is_empty() { return; }
+        let n = self.n_expert;
+        let nl = self.layers.len();
+        let k = (self.prev_route.len() / nl.max(1)).max(1);
+        // (1) Precision of the prediction queued for THIS token: useful = predicted-and-actually-routed.
+        if !self.pred_pending.is_empty() {
+            self.pf_total += self.pred_pending.len() as u64;
+            for &(il, e) in &self.pred_pending {
+                if obs.iter().any(|&(l, ids)| l == il && ids.contains(&(e as i32))) { self.pf_useful += 1; }
+            }
+            self.pred_pending.clear();
+            // R3 precision auto-suspend: once enough predictions are measured, a predictor below 25% recall is
+            // spending page-cache bytes on experts the next token will not route — stand it down for the run.
+            // (`oracle_on=false` makes every later call early-return, so this logs exactly once.)
+            if self.pf_total >= 256 && (self.pf_useful as f64) / (self.pf_total as f64) < 0.25 {
+                self.oracle_on = false;
+                crate::say!("O-BET-A2-007 oracle prefetch auto-suspended: precision {:.1}% ({} of {}) below 25% over {} tokens [STRATA_ORACLE_PREFETCH]",
+                    100.0 * self.pf_useful as f64 / self.pf_total as f64, self.pf_useful, self.pf_total, self.pf_total);
+                return;
+            }
+        }
+        // (2) Learn cross-layer co-occurrence over adjacent MoE layer pairs of this token.
+        for w in obs.windows(2) {
+            let (il_a, ids_a) = w[0];
+            let (il_b, ids_b) = w[1];
+            if il_b != il_a + 1 { continue; }
+            for &a in ids_a {
+                if a < 0 { continue; }
+                for &b in ids_b {
+                    if b < 0 { continue; }
+                    let i = (il_a * n + a as usize) * n + b as usize;
+                    if i < self.cooc.len() { self.cooc[i] = self.cooc[i].saturating_add(1); }
+                }
+            }
+        }
+        // (3) Predict the next token's experts and warm the non-resident ones, byte-capped.
+        let mut budget = self.pf_max_bytes;
+        let mut predicted: Vec<(usize, usize)> = Vec::new();
+        for &(il, _ids) in obs {
+            // Candidates: same-layer history (last token's routing of `il`), then the top co-occurrence partner of
+            // each expert this token routed at layer `il-1`. Dedup, keep the first two (selective: the byte cap
+            // only funds ~a dozen experts a token, so spread them across layers rather than flooding one).
+            let mut cand: Vec<usize> = Vec::new();
+            let hb = il * k;
+            for j in 0..k.min(self.prev_route.len().saturating_sub(hb)) {
+                let e = self.prev_route[hb + j];
+                if e >= 0 && (e as usize) < n && !cand.contains(&(e as usize)) { cand.push(e as usize); }
+            }
+            if let Some(&(_, prev_ids)) = obs.iter().find(|&&(l, _)| l + 1 == il) {
+                for &a in prev_ids {
+                    if a < 0 { continue; }
+                    let base = ((il - 1) * n + a as usize) * n;
+                    // best partner b by co-occurrence count for this source expert
+                    let mut best = (0u16, usize::MAX);
+                    for b in 0..n {
+                        let c = self.cooc[base + b];
+                        if c > best.0 { best = (c, b); }
+                    }
+                    if best.0 > 0 && best.1 < n && !cand.contains(&best.1) { cand.push(best.1); }
+                }
+            }
+            for &e in cand.iter().take(2) {
+                if self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) { continue; } // resident: nothing to warm
+                predicted.push((il, e));
+            }
+        }
+        // R3 WS-headroom gate: stand down while the governor is trimming *now* (page-cache pressure in bounded
+        // mode) — speculative warming only feeds the trim storm. Detected by the trim counter moving since the
+        // previous step (a one-shot load-time trim must not disable prefetch run-long). Learning (2) and the
+        // history roll-forward (4) still run, so the predictor stays warm for when headroom returns.
+        let trims = crate::memory::ws_trim_count();
+        let ws_headroom = trims == self.last_trims_seen;
+        self.last_trims_seen = trims;
+        // Warm, in layer order, until the byte cap; record what we warmed for the precision counter.
+        for &(il, e) in &predicted {
+            if budget == 0 || !ws_headroom { break; }
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            let mut tier_keys: Vec<(usize, u64)> = Vec::new();
+            let mut ok = true;
+            for name in MATS {
+                let Ok(whole) = m.w.layer(il, name) else { ok = false; continue };
+                let t = whole.expert(e, n);
+                let n_elems = t.rows * t.cols;
+                match m.klsb_slice(&t) {
+                    Some(ks) => {
+                        if ks.expert_cached(n_elems) { continue; }
+                        if crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base) {
+                            tier_keys.push((ks.entry.entry_index, ks.elem_base));
+                            continue;
+                        }
+                        ranges.push((t.data.as_ptr() as usize, t.data.len()));
+                        if let Some(((rp, rl), (ip, il2))) = ks.expert_sidecar_ranges(n_elems) {
+                            if rl > 0 { ranges.push((rp, rl)); }
+                            if il2 > 0 { ranges.push((ip, il2)); }
+                        }
+                    }
+                    None => ranges.push((t.data.as_ptr() as usize, t.data.len())),
+                }
+            }
+            if !ok { continue; }
+            if !tier_keys.is_empty() {
+                // Tier-served: hand the expert's tier matrices to the warm queue (a no-op when pread serving is off,
+                // exactly as the demand path does); do not double-fault their Q4+sidecar spans.
+                for &(ei, eb) in &tier_keys { crate::klsb::packed::tier_warm_enqueue(ei, eb); }
+                self.pred_pending.push((il, e));
+                continue;
+            }
+            let bytes: usize = ranges.iter().map(|&(_, l)| l).sum();
+            if bytes == 0 || bytes > budget { continue; }
+            budget -= bytes;
+            if let Some(pf) = &self.pf_thread { pf.send(ranges); }
+            self.pf_bytes += bytes as u64;
+            self.pred_pending.push((il, e));
+        }
+        // (4) Roll the same-layer history forward for the next token.
+        for &(il, ids) in obs {
+            let hb = il * k;
+            for j in 0..k.min(self.prev_route.len().saturating_sub(hb)) {
+                self.prev_route[hb + j] = ids.get(j).copied().unwrap_or(-1);
+            }
+        }
+    }
+
+    /// O-BET-A2-004 elastic dynamic bank policy surface: probe free VRAM and log the dynamic-bank tension at load
+    /// and prompt boundaries. The pools are preallocated, so a true grow/shrink needs a pool rebuild — forbidden
+    /// mid-run — and the elasticity is applied through victim churn instead (CRF governs which dynamic experts are
+    /// resident). This surfaces the free-VRAM picture; governor accounting is untouched.
+    pub fn dyn_policy(&mut self, gpu: &dyn Backend) {
+        if self.mapped { return; }
+        let Ok((free, _total)) = gpu.mem_info() else { return };
+        let fitted = self.slots();
+        let perm_n = self.perm.iter().filter(|&&b| b).count();
+        let dyn_n = fitted.saturating_sub(perm_n);
+        let slot = self.pools.iter().map(|p| p.slot_bytes).min().unwrap_or(1);
+        // Dynamic slots the free VRAM above the load margin could host, if the pools could be rebuilt to that size.
+        let roomy = free.saturating_sub(self.margin) / slot.max(1);
+        crate::say!("expert layout: dyn {dyn_n} (perm {perm_n}, fitted {fitted}); free-VRAM room ~{roomy} slots [O-BET-A2-004 elastic policy, applied via victim churn — pools are preallocated, no mid-run rebuild]");
+    }
+
+    /// O-BET-A2-002/007 counters and gates for the [ts] report and the decode hook.
+    pub fn crf_swaps(&self) -> u64 { self.crf_swaps }
+    pub fn prefetch_precision(&self) -> (u64, u64) { (self.pf_useful, self.pf_total) }
+    pub fn prefetch_bytes(&self) -> u64 { self.pf_bytes }
+    pub fn oracle_enabled(&self) -> bool { self.oracle_on }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {
         let Some(profile) = &self.profile else { return Ok(()) };
@@ -2149,7 +2537,11 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, recorded_picks: 0, swaps: 0, pool_cursor: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled() };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, recorded_picks: 0, swaps: 0, pool_cursor: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
+            // Betelgeuse A2 fields, inert for these placement-flag tests: no permanent slots, CRF off, prefetch off.
+            perm: vec![false; layers * n], perm_hot: 0, crf: vec![0.0; layers * n], last_use: vec![0; layers * n], tick: 0, crf_on: false,
+            seed_protect: false, seeded: vec![false; layers * n], crf_swaps: 0, dyn_note: String::new(),
+            cooc: Vec::new(), prev_route: Vec::new(), pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes: 0, oracle_on: false, last_trims_seen: 0, pf_thread: None };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -2184,6 +2576,9 @@ mod tests {
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, recorded_picks: 0, swaps: 0, pool_cursor: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
+            perm: vec![false; 8], perm_hot: 0, crf: vec![0.0; 8], last_use: vec![0; 8], tick: 0, crf_on: false,
+            seed_protect: false, seeded: vec![false; 8], crf_swaps: 0, dyn_note: String::new(),
+            cooc: Vec::new(), prev_route: Vec::new(), pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes: 0, oracle_on: false, last_trims_seen: 0, pf_thread: None,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

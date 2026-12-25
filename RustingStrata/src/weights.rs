@@ -1639,6 +1639,53 @@ pub fn drop_cached(b: &[u8]) {
     if e > a { madvise(a, e - a, 21); }
 }
 
+/// O-CPUCACHE-004: coalesce a layer's read-ahead ranges (page-aligned, sorted, adjacent/overlapping merged) so the
+/// prefetch thread issues fewer, larger `PrefetchVirtualMemory` calls instead of one per source range.
+fn coalesce_ranges(rs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = rs.iter().filter(|&&(_, n)| n > 0).map(|&(p, n)| (p & !4095, n)).collect();
+    if v.is_empty() { return v; }
+    v.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(v.len());
+    for &(p, n) in &v {
+        let end = p.saturating_add(n);
+        if let Some(last) = out.last_mut() {
+            let last_end = last.0.saturating_add(last.1);
+            if p <= last_end {
+                last.1 = last.1.max(end.saturating_sub(last.0));
+                continue;
+            }
+        }
+        out.push((p, n));
+    }
+    out
+}
+
+/// O-CPUCACHE-004: issue a coalesced batch of ranges as batched `PrefetchVirtualMemory` calls (chunked so one call
+/// never exceeds the API's range limit). Off the decode hot path: called only from the dedicated BELOW_NORMAL
+/// prefetch thread. Non-Windows falls back to per-range `will_need` (madvise).
+#[cfg(windows)]
+fn will_need_batch(ranges: &[(usize, usize)]) {
+    #[repr(C)]
+    struct Range { va: usize, n: usize }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Range, flags: u32) -> i32;
+    }
+    let proc = unsafe { GetCurrentProcess() };
+    for chunk in ranges.chunks(64) {
+        let rs: Vec<Range> = chunk.iter()
+            .map(|&(p, n)| Range { va: p & !4095, n: p.saturating_add(n) - (p & !4095) })
+            .filter(|r| r.n > 0)
+            .collect();
+        if rs.is_empty() { continue; }
+        unsafe { PrefetchVirtualMemory(proc, rs.len(), rs.as_ptr(), 0) };
+    }
+}
+#[cfg(not(windows))]
+fn will_need_batch(ranges: &[(usize, usize)]) {
+    for &(p, n) in ranges { will_need(p, n); }
+}
+
 /// Reads ranges of mapped weights into the page cache from a background thread (`will_need`), in the order sent, so
 /// a cold read keeps many drive reads in flight instead of one page fault at a time. Dropping it joins the thread.
 ///
@@ -1646,6 +1693,10 @@ pub fn drop_cached(b: &[u8]) {
 /// producers enqueue speculative reads the thread issues long after demand has moved on, competing with demand
 /// faults for the drive and standby list (thrash amplifier, Pass 29). A dropped batch degrades to plain demand
 /// faults, exactly as if no prefetch had been sent.
+///
+/// O-CPUCACHE-004: each received batch (the CPU worker sends one per MoE layer) is coalesced and issued as batched
+/// `PrefetchVirtualMemory` calls on this thread, which runs at BELOW_NORMAL priority so read-ahead never steals a
+/// core from the expert pool. `STRATA_PVM=0` disables it; batches/ranges are counted for the report.
 pub struct Prefetch { tx: Option<std::sync::mpsc::SyncSender<Vec<(usize, usize)>>>, th: Option<std::thread::JoinHandle<()>> }
 
 impl Prefetch {
@@ -1663,7 +1714,17 @@ impl Prefetch {
                 // THREAD_PRIORITY_BELOW_NORMAL
                 let _ = SetThreadPriority(GetCurrentThread(), -1);
             }
-            for rs in rx { for (p, n) in rs { will_need(p, n); } }
+            // O-CPUCACHE-004: per-layer coalesced PVM batching on this dedicated BELOW_NORMAL thread. `STRATA_PVM=0`
+            // disables the warming (demand faults then serve the reads, exactly as with no prefetch). Batches/ranges
+            // are counted for the report; the work stays off the decode hot path.
+            let pvm_on = crate::klsb::packed::pvm_enabled();
+            for rs in rx {
+                if !pvm_on { continue; }
+                let coalesced = coalesce_ranges(&rs);
+                if coalesced.is_empty() { continue; }
+                will_need_batch(&coalesced);
+                crate::klsb::packed::note_pvm_batch(coalesced.len());
+            }
         });
         Prefetch { tx: Some(tx), th: Some(th) }
     }

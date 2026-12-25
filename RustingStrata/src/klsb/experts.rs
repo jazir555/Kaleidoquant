@@ -746,7 +746,15 @@ unsafe fn packed_dot_avx2(row: &[u16], x: &[f32]) -> f32 {
     use std::arch::x86_64::*;
     unsafe {
         let mut acc = [_mm256_setzero_ps(); 4];
+        // O-CPUCACHE-002c (Pass 66): tile-ahead software prefetch of the weight stream a few 64 B lines ahead hides
+        // the sequential-read latency of the row. A prefetch (`prefetcht1`) is a pure hint — it loads no register,
+        // writes no memory, and branches nothing — so the accumulation tree, the lane order and the result bits are
+        // byte-identical with or without it (F-LAM-A4-4: residency/state never selects math). The distance is a
+        // compile-time constant (a per-call env read here would cost more than it saves on a per-row kernel);
+        // out-of-range addresses are harmless (prefetch never faults).
+        const AHEAD: usize = 512;
         for (w, a) in row.chunks_exact(32).zip(x.chunks_exact(32)) {
+            _mm_prefetch(w.as_ptr().cast::<i8>().add(AHEAD), _MM_HINT_T1);
             let (w0, w1) = super::widen_bits16(_mm256_loadu_si256(w.as_ptr().cast()));
             let (w2, w3) = super::widen_bits16(_mm256_loadu_si256(w.as_ptr().add(16).cast()));
             for (i, v) in [w0, w1, w2, w3].into_iter().enumerate() {

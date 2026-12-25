@@ -7702,6 +7702,11 @@ impl<'a> GpuModel<'a> {
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+            // O-BET-A2-002: advance the CRF token clock and apply the 128-token half-life decay before recording.
+            cache.note_token(nt);
+            // O-BET-A2-007: collect this token's decode routing for the online co-occurrence prefetch predictor.
+            let want_obs = cache.oracle_enabled();
+            let mut obs: Vec<(usize, Vec<i32>)> = Vec::new();
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
@@ -7756,8 +7761,16 @@ impl<'a> GpuModel<'a> {
                 if self.prompt_recording.get() {
                     cache.record_prompt(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
                 } else {
-                    cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+                    let ids: Vec<i32> = r.iter().map(|x| x.0).collect();
+                    cache.record(il, &ids);
+                    if want_obs { obs.push((il, ids)); }
                 }
+            }
+            // O-BET-A2-007: learn co-occurrence from this token and warm the predicted next-token experts
+            // (residency-only; precision accounted on the following token). Decode only, never during prefill.
+            if want_obs && !self.prompt_recording.get() && !obs.is_empty() {
+                let obs_refs: Vec<(usize, &[i32])> = obs.iter().map(|(il, ids)| (*il, ids.as_slice())).collect();
+                cache.oracle_step(self.m, &obs_refs);
             }
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).

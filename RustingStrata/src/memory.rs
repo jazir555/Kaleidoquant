@@ -228,13 +228,63 @@ pub fn host_share_pinned() -> u64 {
     HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Working-set trims the governor has applied ( Betelgeuse A2 R3: the oracle prefetch's headroom gate reads this —
+/// a trimming working set means page-cache pressure, so speculative warming must stand down). Published for the
+/// [ts] report's trim count.
+static WS_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of working-set trims the governor has applied so far.
+pub fn ws_trim_count() -> u64 {
+    WS_TRIMS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Hard (EmptyWorkingSet) trims the governor escalated to after soft quota trims stopped shrinking the WS
+/// (R2, Pass 66). A nonzero count with the WS still over target means the excess is un-trimmable (locked pages
+/// or a re-fault hot set), not a quota mistake.
+static HARD_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of hard (EmptyWorkingSet) trims escalated to so far.
+pub fn ws_hard_trim_count() -> u64 {
+    HARD_TRIMS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Host bytes LOCKED with the device (`cuMemHostRegister` / `cudaHostAlloc`) that a working-set trim cannot evict,
+/// beyond the arena/extra/bus figures already counted (Pass 66 R2 trim-storm audit). Published by the CUDA backend
+/// as model-file expert pages and pinned staging are registered/unregistered. The governor folds this into its
+/// target so it never futilely trims below the locked floor (each futile trim is a "trim storm" tick that shrinks
+/// nothing), and reports it in the trim log so locked-page bloat is distinguishable from re-faulted file pages.
+static LOCKED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The last tick's working-set excess over target (`ws - target`, 0 when at/below): the trim-effectiveness signal
+/// the [ts] report prints. A persistently large value with many trims means the trim cannot reclaim the WS (locked
+/// pages or a re-fault hot set), not that the quota is wrong.
+static WS_OVER_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Charge or release locked host bytes against the governor's trim floor (signed; negative releases).
+pub fn add_locked_bytes(delta: i64) {
+    if delta >= 0 {
+        LOCKED_BYTES.fetch_add(delta as u64, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        LOCKED_BYTES.fetch_sub((-delta) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The total locked (un-trimmable) host bytes currently charged.
+pub fn locked_bytes() -> u64 {
+    LOCKED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The last governor tick's working-set excess over target (0 when at/below target).
+pub fn ws_over_target() -> u64 {
+    WS_OVER_TARGET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// RAM-pressure watchdog (wave 2): a hard automated kill BEFORE pagefile
 /// spill. The governor trims the working set, but total committed anon
 /// (matrix cache, arenas, staging buffers) plus OS/app pressure can still
 /// exhaust available RAM — at that point the memory manager writes dirty
 /// anon pages to the pagefile (the saturation/spill loop bounded mode exists
 /// to prevent). This thread samples available RAM every 500 ms in bounded
-/// mode and exits the process (code 3) the moment it crosses the floor
+/// mode and exits the process (code 3) after ~2 s sustained below the floor
 /// (default 2048 MiB, `STRATA_RAM_FLOOR_MB` overrides, clamped 512-16384;
 /// 3072 measured false-tripping legit settle bursts in-sandbox where other
 /// apps fluctuate available RAM by ±2 GiB — 2048 still leaves >= 1.5 GiB
@@ -251,13 +301,26 @@ pub fn spawn_ram_watchdog() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(2048)
         .clamp(512, 16384);
-    let _ = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Some(a) = available_ram()
-            && a < floor_mb << 20
-        {
-            eprintln!("*** RAM WATCHDOG: available RAM {} MiB below floor {} MiB — aborting before pagefile spill (raise STRATA_RAM_FLOOR_MB to tolerate more pressure)", a >> 20, floor_mb);
-            std::process::exit(3);
+    let _ = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || {
+        // Sustained-below-floor grace (root-cause fix 2026-12-25): abort only after
+        // 4 consecutive below-floor polls (~2 s, spanning at least one 1 s governor
+        // trim tick). Load-time fill bursts dip avail transiently while the governor
+        // trims file pages back to standby; a single-sample abort killed healthy
+        // runs 39 MiB below the floor before the first recovery tick.
+        let mut below = 0u32;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Some(a) = available_ram()
+                && a < floor_mb << 20
+            {
+                below += 1;
+                if below >= 4 {
+                    eprintln!("*** RAM WATCHDOG: available RAM {} MiB below floor {} MiB for {} polls — aborting before pagefile spill (raise STRATA_RAM_FLOOR_MB to tolerate more pressure)", a >> 20, floor_mb, below);
+                    std::process::exit(3);
+                }
+            } else {
+                below = 0;
+            }
         }
     });
 }
@@ -326,6 +389,13 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                 fn K32GetProcessMemoryInfo(proc: *mut core::ffi::c_void, counters: *mut CountersEx, cb: u32) -> i32;
                 fn GetLastError() -> u32;
             }
+            // R2 (Pass 66): hard-trim escalation fallback. EmptyWorkingSet forcibly empties the working set; used
+            // only after the soft quota trims stop shrinking it (locked pages / re-fault hot set). It lives in
+            // psapi.lib (Psapi.dll), not kernel32, so it gets its own link block.
+            #[link(name = "psapi")]
+            unsafe extern "system" {
+                fn EmptyWorkingSet(proc: *mut core::ffi::c_void) -> i32;
+            }
             #[link(name = "advapi32")]
             unsafe extern "system" {
                 fn OpenProcessToken(proc: *mut core::ffi::c_void, access: u32, tok: *mut *mut core::ffi::c_void) -> i32;
@@ -358,6 +428,16 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
             let mut trims: u64 = 0;
             let mut variant: u8 = 0;
             let mut last_log: Option<std::time::Instant> = None;
+            // R2 (Pass 66): per-trim ws-delta + hard-trim escalation state. `last_trim_ws` is the WS measured at the
+            // last soft trim; `ineffective` counts consecutive trims that failed to shrink it; after 3, escalate to
+            // EmptyWorkingSet (a hard trim) and measure whether it reclaims anything.
+            let mut last_trim_ws: usize = 0;
+            let mut ineffective: u32 = 0;
+            let mut hard_trims: u64 = 0;
+            // Cooldown between hard trims: EmptyWorkingSet evicts the file-backed pages decode is actively reading
+            // (tier/model), so firing it repeatedly would thrash (evict -> re-fault -> more pressure). At most one
+            // hard trim per 30 s, and only after a sustained storm (5 ineffective soft trims).
+            let mut last_hard: Option<std::time::Instant> = None;
             loop {
                 unsafe {
                     let proc = GetCurrentProcess();
@@ -371,9 +451,13 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         let arena = crate::klsb::arena_ram_bytes();
                         // Live extras (wave 2): runner publishes per load. The bus path's pinned host arena
                         // (Pass 66 item 5) is charged here too, so the governor never trims it into the pagefile.
+                        // `locked` (Pass 66 R2) folds in the cuMemHostRegister/cudaHostAlloc bytes a trim cannot
+                        // evict, so the target reflects the true un-trimmable floor instead of inviting futile trims.
+                        let locked = LOCKED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
                         let extra_bytes = GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed)
                             + GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed)
-                            + HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed);
+                            + HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed)
+                            + locked;
                         let mut target = arena + extra_bytes + (5u64 << 30);
                         // Env cap folds in as a tightening-only ceiling (floored at
                         // arena + extra + 2 GiB so it can never spill counted anon).
@@ -383,8 +467,57 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         {
                             target = target.min((mb << 20).max(arena + extra_bytes + (2u64 << 30)));
                         }
+                        // System-avail-aware tightening (root-cause fix 2026-12-25):
+                        // converting standby pages to WS during load fill drains
+                        // ullAvailPhys even while WS sits below target+25%, so the
+                        // watchdog could trip with this governor idle (observed:
+                        // avail 1200 MiB, zero trims, WS under target). When system
+                        // available RAM falls below floor+2 GiB, tighten the target by
+                        // the shortfall (floored at arena+extra+2 GiB) so the trim
+                        // below engages and returns file pages to standby.
+                        let target = {
+                            let floor_mb: u64 = std::env::var("STRATA_RAM_FLOOR_MB")
+                                .ok()
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(2048)
+                                .clamp(512, 16384);
+                            let want = (floor_mb << 20) + (2u64 << 30);
+                            match available_ram() {
+                                Some(avail) if avail < want => {
+                                    let short = want - avail;
+                                    target.saturating_sub(short).max(arena + extra_bytes + (2u64 << 30))
+                                }
+                                _ => target,
+                            }
+                        };
                         let target = target as usize;
+                        // Trim-effectiveness signal (Pass 66 R2): the live working-set excess over target, published
+                        // for the [ts] report. Large + many trims == the trim cannot reclaim the WS (locked pages or
+                        // a re-fault hot set), which is the trim-storm diagnosis, not a quota mistake.
+                        WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
                         if c.ws > target + target / 4 {
+                            // R2 (Pass 66): per-trim ws-delta + hard-trim escalation. If the last soft trim did not
+                            // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
+                            // (5 consecutive) AND a 30 s cooldown, escalate to EmptyWorkingSet (a hard trim) and
+                            // measure whether it reclaims anything. A hard trim that still leaves the WS over target
+                            // proves the excess is un-trimmable (locked pages or a re-fault hot set), not a quota
+                            // mistake. The cooldown keeps EmptyWorkingSet from thrashing the file pages decode reads.
+                            if last_trim_ws > 0 && c.ws + target / 8 >= last_trim_ws {
+                                ineffective += 1;
+                            } else {
+                                ineffective = 0;
+                            }
+                            let hard_due = last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
+                            if ineffective >= 5 && hard_due {
+                                ineffective = 0;
+                                if EmptyWorkingSet(proc) != 0 {
+                                    hard_trims += 1;
+                                    last_hard = Some(std::time::Instant::now());
+                                    HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    eprintln!("working-set governor: hard trim #{} (EmptyWorkingSet) after ineffective soft trims; ws {} MiB, target {} MiB", hard_trims, c.ws >> 20, target >> 20);
+                                }
+                            }
+                            last_trim_ws = c.ws;
                             let (mut cur_min, mut _cur_max) = (0usize, 0usize);
                             if GetProcessWorkingSetSize(proc, &mut cur_min, &mut _cur_max) == 0 {
                                 cur_min = 0;
@@ -416,9 +549,10 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                     eprintln!("working-set governor: trim variant {variant} active (target {} MiB)", target >> 20);
                                 }
                                 trims += 1;
+                                WS_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
                                     last_log = Some(std::time::Instant::now());
-                                    eprintln!("working-set governor: trim #{trims}: ws {} MiB above target {} MiB (arena {} MiB), quota lowered", c.ws >> 20, target >> 20, arena >> 20);
+                                    eprintln!("working-set governor: trim #{trims}: ws {} MiB above target {} MiB (arena {} MiB, locked {} MiB), quota lowered", c.ws >> 20, target >> 20, arena >> 20, locked >> 20);
                                 }
                             } else if !logged_fail {
                                 logged_fail = true;

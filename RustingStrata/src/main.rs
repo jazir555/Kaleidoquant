@@ -57,10 +57,15 @@ fn auto_max_chunk() -> usize {
 /// 64 tokens, while the prefill scratch stays tens of MiB against the multi-GiB expert pool (Pass 30; was 64).
 const KLSB_DEFAULT_CHUNK: usize = 256;
 /// Without a saved routing profile the exact BF16 CPU expert cache is off. With one, the default budget is
-/// conservative (at most 1 GiB, an eighth of available RAM, and only when at least 4 GiB is available), so the
-/// anonymous cache cannot starve the OS page cache that serves a Q4+KLSB pair larger than RAM.
+/// conservative (at most 384 MiB — R1, an eighth of available RAM, and only when at least 4 GiB is available), so
+/// the anonymous cache cannot starve the OS page cache that serves a Q4+KLSB pair larger than RAM.
 const KLSB_CACHE_DEFAULT_MB: u64 = 0;
-const KLSB_AUTO_CACHE_MAX_MB: u64 = 1024;
+// R1 (regression review): every AUTO exact-cache default is capped at 384 MiB — the same ceiling the packed-tier
+// auto path already used (main.rs `((available>>20)/32).min(384)`), which 1536/768 MiB measured tripping the RAM
+// watchdog during the settle burst. This also caps the no-tier `default_klsb_cache_mb` path (was 1024) so no auto
+// default can exceed 384 MiB. Capacity is set once at load and bounded by `free` — there is no runtime ratchet.
+// An explicit `--klsb-cache-mb` / `STRATA_KLSB_CACHE_MB` still wins (override path, not a default).
+const KLSB_AUTO_CACHE_MAX_MB: u64 = 384;
 const KLSB_AUTO_CACHE_DIVISOR: u64 = 8;
 const KLSB_AUTO_CACHE_MIN_AVAIL_MB: u64 = 4096;
 
@@ -1525,8 +1530,13 @@ impl Runner<'_> {
     fn expert_stats(&self) -> Option<ExpertStats> {
         let Runner::Gpu(g) = self else { return None };
         let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
+        let sum64 = |f: &dyn Fn(&GpuModel) -> u64| g.parts().map(f).sum::<u64>();
         let parts: Vec<_> = g.parts().collect();
         let cached: Vec<_> = parts.iter().filter(|p| p.cache.is_some()).collect();
+        let (pf_useful, pf_total) = (
+            sum64(&|p| p.cache.as_ref().map_or(0, |c| c.prefetch_precision().0)),
+            sum64(&|p| p.cache.as_ref().map_or(0, |c| c.prefetch_precision().1)),
+        );
         Some(ExpertStats {
             hits: sum(&|p| p.hits),
             misses: sum(&|p| p.misses),
@@ -1537,6 +1547,12 @@ impl Runner<'_> {
             hit_ready: sum(&|p| p.hit_ready),
             hit_late: sum(&|p| p.hit_late),
             bus_picks: sum(&|p| p.bus_picks),
+            crf_swaps: sum64(&|p| p.cache.as_ref().map_or(0, |c| c.crf_swaps())),
+            prefetch_useful: pf_useful,
+            prefetch_total: pf_total,
+            prefetch_bytes: sum64(&|p| p.cache.as_ref().map_or(0, |c| c.prefetch_bytes())),
+            tokens: sum(&|p| p.tokens),
+            ws_trims: crate::memory::ws_trim_count(),
             cached: !cached.is_empty(),
             all_fast: cached.iter().all(|p| p.expert_fast_path()),
         })
@@ -1565,6 +1581,23 @@ impl Runner<'_> {
             if st.cached {
                 say!("expert hit rate {:.1}% ({} misses), cache swaps {}, worker ready/late {}/{}, bus picks {}",
                     100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps, st.hit_ready, st.hit_late, st.bus_picks);
+                // Betelgeuse A2 placement-stack counters: CRF-governed swaps, oracle-prefetch precision, and the
+                // working-set trims the prefetch headroom gate watches (R3).
+                if st.crf_swaps > 0 || st.prefetch_total > 0 || st.ws_trims > 0 {
+                    say!("A2 placement: crf swaps {}, oracle prefetch {}/{} useful ({}%), warming {} B ({} B/token over {} tokens), ws trims {}",
+                        st.crf_swaps, st.prefetch_useful, st.prefetch_total,
+                        if st.prefetch_total > 0 { 100.0 * st.prefetch_useful as f64 / st.prefetch_total as f64 } else { 0.0 },
+                        st.prefetch_bytes, st.prefetch_bytes / st.tokens.max(1) as u64, st.tokens,
+                        st.ws_trims);
+                }
+                // Pass 66 R2: trim-effectiveness + locked-MiB inventory (the trim-storm diagnosis). The A2 line above
+                // counts trims; this says whether they reclaim anything: a large ws-over-target with many trims means
+                // the trim cannot evict the WS (locked cuMemHostRegister/cudaHostAlloc bytes vs a re-faulted hot set).
+                if rusting_strata::memory::ws_trim_count() > 0 || term::verbose() {
+                    say!("ws governor: ws-over-target {} MiB, locked {} MiB (un-trimmable), trims {} (hard {}), target floor = arena + extra + 5 GiB file room",
+                        rusting_strata::memory::ws_over_target() >> 20, rusting_strata::memory::locked_bytes() >> 20,
+                        rusting_strata::memory::ws_trim_count(), rusting_strata::memory::ws_hard_trim_count());
+                }
             }
             // With STRATA_VERBOSE a fully resident run prints a measured 0, not an absent line. `tokens` counts the
             // token forwards the worker could have been asked about.
@@ -3544,6 +3577,21 @@ struct ExpertStats {
     hit_late: usize,
     /// Picks the zero-copy bus path served (Pass 66 items 3/5). See `GpuModel::bus_picks`.
     bus_picks: usize,
+    /// O-BET-A2-002: swaps whose victim was chosen by CRF-LRU (0 when `STRATA_CRF_LRU=0`).
+    crf_swaps: u64,
+    /// O-BET-A2-007: oracle-prefetch precision — `prefetch_useful` (predicted-and-routed) of `prefetch_total`
+    /// (predicted) picks. Residency-only; 0/0 when `STRATA_ORACLE_PREFETCH=0` (the R3 default) or auto-suspended.
+    prefetch_useful: u64,
+    prefetch_total: u64,
+    /// O-BET-A2-007/R3: speculative bytes queued for page-cache warming (budget-enforced; 0 when the oracle is
+    /// off, the R3 default). Divided by `tokens` for the warming bytes/token figure.
+    prefetch_bytes: u64,
+    /// Token forwards counted by the parts (the denominator for bytes/token).
+    tokens: usize,
+    /// R3: working-set trims the governor applied (process-global). A rising count during a run means page-cache
+    /// pressure — the oracle prefetch stands down while it is non-zero, and the A/B reports it to correlate with
+    /// prefill/decode speed.
+    ws_trims: u64,
     /// At least one part has an expert cache.
     cached: bool,
     /// Every part with a cache takes the fully-resident fast path.
@@ -3655,6 +3703,12 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
             "hit_ready": e.hit_ready,
             "hit_late": e.hit_late,
             "bus_picks": e.bus_picks,
+            "crf_swaps": e.crf_swaps,
+            "prefetch_useful": e.prefetch_useful,
+            "prefetch_total": e.prefetch_total,
+            "prefetch_bytes": e.prefetch_bytes,
+            "tokens": e.tokens,
+            "ws_trims": e.ws_trims,
         });
     }
     v
@@ -4092,6 +4146,11 @@ enum CalibrateSub {
 }
 
 fn main() {
+    // Startup self-ID (Pass 66): the build profile and the exact executable path, so every log says which binary
+    // produced it. The release-only A/B protocol runs `target/release` and checks this line reads `profile=release`.
+    say!("build: profile={} exe={}",
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "<unknown>".into()));
     no_power_throttling();
     pin_pcores_from_env();
     let r = start();
@@ -5760,6 +5819,12 @@ fn big_expert_stats(layers: usize, n_expert: usize) -> Option<ExpertStats> {
         hit_ready: 0,
         hit_late: 0,
         bus_picks: 0,
+        crf_swaps: 0,
+        prefetch_useful: 0,
+        prefetch_total: 0,
+        prefetch_bytes: 0,
+        tokens: 0,
+        ws_trims: 0,
         cached: true,
         all_fast: false,
     })
@@ -9797,7 +9862,8 @@ mod bench_tests {
     fn bench_record_expert_object_uses_the_printed_numbers() {
         let stats = ExpertStats {
             hits: 1024, misses: 0, swaps: 3, resident: 10240, total: 10240,
-            bytes_per_token: 329_006_694, hit_ready: 0, hit_late: 0, bus_picks: 0, cached: true, all_fast: true,
+            bytes_per_token: 329_006_694, hit_ready: 0, hit_late: 0, bus_picks: 0,
+            crf_swaps: 0, prefetch_useful: 0, prefetch_total: 0, prefetch_bytes: 0, tokens: 0, ws_trims: 0, cached: true, all_fast: true,
         };
         let mut r = result(512, Stat { mean: 2135.7, min: 2129.6, max: 2144.9 }, Stat { mean: 129.5, min: 128.9, max: 129.8 });
         r.bytes_per_token = 329_006_694;

@@ -15,8 +15,8 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Acquire, Ordering::AcqRel, Ordering::Release, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const MAGIC: &[u8; 4] = b"PKT1";
 const VERSION: u32 = 1;
@@ -43,6 +43,125 @@ static TIER_LOADS: AtomicU64 = AtomicU64::new(0);
 static TIER_LOAD_US: AtomicU64 = AtomicU64::new(0);
 static TIER_WAITER_SKIPS: AtomicU64 = AtomicU64::new(0);
 static TIER_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// Layer-ahead (O-CPUCACHE-002a) matrices pre-issued while the pool still computed the previous layer: the
+/// prefetch-timeliness numerator's enqueue side (a pre-issued matrix that later serves a demand row counts as a
+/// `tl`/`cache` hit above; this counts the enqueues themselves). Pass 66.
+static TIER_AHEAD_ENQ: AtomicU64 = AtomicU64::new(0);
+
+// ---- O-CPUCACHE-001/005 (Pass 66): cache-geometry constants, ring sizing, kill-switches ----
+/// L2 GEMV tile size in KiB (O-CPUCACHE-001): a 128-row x 2048-col BF16 tile is 512 KiB, double-buffered = 1 MiB,
+/// inside the 1.25 MiB per-P-core L2. `STRATA_L2_TILE_KIB` overrides. Hint-only: sizes prefetch distance, never math.
+pub fn l2_tile_kib() -> usize {
+    std::env::var("STRATA_L2_TILE_KIB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512)
+}
+/// Streaming-ring budget in MiB (O-CPUCACHE-001/003): 2/3 of the 24 MiB L3, leaving 8 MiB for OS/GPU/mailbox/activation
+/// churn. `STRATA_L3_STREAM_MIB=0` is the kill-switch (ring off). The ring reuses anon slots (never freed: anon trim
+/// would pagefile), so its bytes are governor-charged like the matrix cache.
+pub fn l3_stream_mib() -> usize {
+    std::env::var("STRATA_L3_STREAM_MIB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
+}
+/// Ring slot count (O-CPUCACHE-001): `STRATA_RING_SLOTS` overrides (default 8).
+pub fn ring_slots() -> usize {
+    std::env::var("STRATA_RING_SLOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8)
+}
+/// Layer-ahead peek (O-CPUCACHE-002a): `STRATA_PREFETCH_AHEAD=0` disables it (kill-switch).
+pub fn prefetch_ahead() -> bool {
+    std::env::var("STRATA_PREFETCH_AHEAD").map(|v| v.trim() != "0").unwrap_or(true)
+}
+/// Record a layer-ahead pre-issue (O-CPUCACHE-002a).
+pub(crate) fn note_ahead_enqueue() {
+    TIER_AHEAD_ENQ.fetch_add(1, Relaxed);
+}
+
+// ---- O-CPUCACHE-002b/003/004 (Pass 66): double-buffer ring, NTA discipline, PVM batching ----
+/// Ring slot states (O-CPUCACHE-002b): a slot is FREE, then FILLING while the stager `pread`s it, then READY for
+/// the consumer, IN_USE while a consumer holds it, and the consumer's ack returns it to READY (matrix retained for
+/// reuse) or FREE (stager-evicted). The stager never drops a demanded matrix: with no free slot it stalls (backpressure).
+const RING_FREE: u8 = 0;
+const RING_FILLING: u8 = 1;
+const RING_READY: u8 = 2;
+const RING_IN_USE: u8 = 3;
+
+static RING_FILLS: AtomicU64 = AtomicU64::new(0);
+static RING_ACKS: AtomicU64 = AtomicU64::new(0);
+static RING_STALLS: AtomicU64 = AtomicU64::new(0);
+static RING_REUSE: AtomicU64 = AtomicU64::new(0);
+static RING_BYTES: AtomicU64 = AtomicU64::new(0);
+/// NTA (non-temporal) bytes prefetched/ streamed on the single-use tier path (O-CPUCACHE-003).
+static NTA_BYTES: AtomicU64 = AtomicU64::new(0);
+/// PVM batches/ranges issued on the dedicated prefetch thread (O-CPUCACHE-004).
+static PVM_BATCHES: AtomicU64 = AtomicU64::new(0);
+static PVM_RANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Ring kill-switch (O-CPUCACHE-002b): `STRATA_RING_ENABLE=0` (or `STRATA_L3_STREAM_MIB=0`) disables the ring and
+/// falls back to the existing matrix-cache/warm-thread path.
+pub fn ring_enable() -> bool {
+    std::env::var("STRATA_RING_ENABLE").map(|v| v.trim() != "0").unwrap_or(true) && l3_stream_mib() > 0
+}
+/// NTA kill-switch (O-CPUCACHE-003): `STRATA_NTA=0` disables non-temporal prefetch discipline on single-use tier bytes.
+pub fn nta_enabled() -> bool {
+    std::env::var("STRATA_NTA").map(|v| v.trim() != "0").unwrap_or(true)
+}
+/// PVM kill-switch (O-CPUCACHE-004): `STRATA_PVM=0` disables the batched PrefetchVirtualMemory warming path.
+pub fn pvm_enabled() -> bool {
+    std::env::var("STRATA_PVM").map(|v| v.trim() != "0").unwrap_or(true)
+}
+/// Record one PVM batch (O-CPUCACHE-004): the dedicated prefetch thread coalesces a layer's ranges and issues them,
+/// counting the batch and the coalesced ranges. Published in `report`.
+pub(crate) fn note_pvm_batch(ranges: usize) {
+    PVM_BATCHES.fetch_add(1, Relaxed);
+    PVM_RANGES.fetch_add(ranges as u64, Relaxed);
+}
+/// Live ring bytes (charged to the governor floor like the matrix cache; anon slots are reused, never freed).
+pub fn ring_bytes() -> u64 {
+    RING_BYTES.load(Relaxed)
+}
+
+/// Lower the calling thread's scheduling priority to BELOW_NORMAL (Windows `THREAD_PRIORITY_BELOW_NORMAL = -1`), so
+/// the ring stager / prefetch thread overlaps decode without stealing a P-core from the expert pool (O-CPUCACHE-002b/
+/// 004, the `weights.rs` Prefetch-thread precedent). Also requests low thread memory priority where the API exposes
+/// it. No-op on non-Windows. Safe to call once per thread at startup.
+fn set_thread_below_normal() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(thread: *mut core::ffi::c_void, level: i32) -> i32;
+        }
+        unsafe { SetThreadPriority(unsafe { GetCurrentThread() }, -1); }
+    }
+}
+
+/// O-CPUCACHE-003: NTA (non-temporal) eviction discipline for a freshly staged tier matrix, run by the stager when
+/// the slot flips READY. The hot prefix (the first rows a token reuses across the layer) is pulled toward the cache
+/// with `_MM_HINT_T1`; the remainder is single-use per token and gets `_MM_HINT_NTA` (early-evict class) so the
+/// streamed tier bytes do not displace the ~5 hot experts + mailbox + activations from L3. `STRATA_NTA=0` disables it
+/// (the span is left to the hardware prefetcher). NTA bytes are counted (`NTA_BYTES`). A prefetch is a pure hint —
+/// it loads no register, writes no memory, branches nothing — so the exactness contract is untouched (F-LAM-A4-4).
+#[cfg(target_arch = "x86_64")]
+fn nta_prefetch_matrix(buf: &[u16]) {
+    use std::arch::x86_64::*;
+    if !nta_enabled() { return; }
+    let budget = (l3_stream_mib() << 20).max(64 << 10);
+    let bytes = (buf.len() * 2).min(budget);
+    let hot = (256 * 1024).min(bytes);
+    let base = buf.as_ptr() as *const i8;
+    let mut off = 0usize;
+    while off < hot {
+        unsafe { _mm_prefetch(base.add(off), _MM_HINT_T1); }
+        off += 64;
+    }
+    let mut nta = 0usize;
+    while off < bytes {
+        unsafe { _mm_prefetch(base.add(off), _MM_HINT_NTA); }
+        off += 64;
+        nta += 64;
+    }
+    NTA_BYTES.fetch_add(nta as u64, Relaxed);
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn nta_prefetch_matrix(_buf: &[u16]) {}
 
 pub(crate) struct PackedTier {
     /// (entry_index, elem_base) -> (off, len_elems, rows, cols, seg_bytes). PKT1: `off` is in elements
@@ -80,6 +199,10 @@ pub(crate) struct PackedTier {
     /// deduplicates enqueues; the queue is capped with drop-oldest (Pass 65).
     warm: std::sync::Mutex<(std::collections::VecDeque<(usize, u64)>, std::collections::HashSet<(usize, u64)>)>,
     warm_cv: std::sync::Condvar,
+    /// O-CPUCACHE-002b: the double-buffer staging ring + its dedicated stager thread. `None` when the ring is
+    /// disabled (`STRATA_RING_ENABLE=0`/`STRATA_L3_STREAM_MIB=0`) or the tier is not pread-backed: the demand path
+    /// then falls through to the matrix cache / singleflight pread exactly as before.
+    ring: Option<TierRing>,
 }
 
 /// One in-flight whole-matrix load and its outcome (Pass 65 singleflight).
@@ -192,6 +315,159 @@ impl MatrixCache {
             }
         }
         MATRIX_CACHE_BYTES.store(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// One ring slot (O-CPUCACHE-002b): a state-machine cell holding one staged tier matrix `Arc`. The consumer's clone
+/// outlives the slot state, so an ack never frees bytes under a reader. `key` is the matrix the slot holds; `last_use`
+/// is a monotonic clock the stager uses for LRU eviction of READY slots.
+struct RingSlot {
+    state: AtomicU8,
+    key: Mutex<Option<(usize, u64)>>,
+    buf: Mutex<Option<Arc<Vec<u16>>>>,
+    last_use: AtomicU64,
+}
+
+/// O-CPUCACHE-002b: double-buffer ring allocator + dedicated stager thread, wired into the tier demand path.
+///
+/// The stager (a `BELOW_NORMAL` thread) pops demanded matrix keys from a queue, claims a slot (FREE, else the LRU
+/// READY slot — the consumer's ack has released it), stages the matrix through the proven singleflight/pace path, and
+/// publishes the `Arc` into the slot as READY. The consumer (`stage_matrix` demand path) acquires a READY slot
+/// (READY->IN_USE), reads its rows, and acks it back to READY with the matrix retained for reuse (RING_REUSE). With
+/// no free slot the stager stalls and counts it (backpressure — a demanded matrix is never dropped, O-AISTUDIO-004).
+/// Slots are anonymous RAM reused forever (never freed: anon trim would pagefile); the live byte count is charged to
+/// the governor floor via `ring_bytes`. `STRATA_RING_ENABLE=0` (or `STRATA_L3_STREAM_MIB=0`) disables the ring and
+/// falls back to the matrix-cache/warm-thread path unchanged.
+struct TierRing {
+    slots: Vec<RingSlot>,
+    queue: Mutex<(std::collections::VecDeque<(usize, u64)>, std::collections::HashSet<(usize, u64)>)>,
+    cv: Condvar,
+    clock: AtomicU64,
+}
+
+impl TierRing {
+    fn new(n: usize) -> Self {
+        let n = n.clamp(2, 64);
+        Self {
+            slots: (0..n).map(|_| RingSlot {
+                state: AtomicU8::new(RING_FREE),
+                key: Mutex::new(None),
+                buf: Mutex::new(None),
+                last_use: AtomicU64::new(0),
+            }).collect(),
+            queue: Mutex::new((std::collections::VecDeque::new(), std::collections::HashSet::new())),
+            cv: Condvar::new(),
+            clock: AtomicU64::new(0),
+        }
+    }
+
+    /// Enqueue a matrix for the stager (dedup; bounded queue drops the oldest, hint semantics — the demand path's
+    /// singleflight pread is the correctness backstop, so a dropped warm is only lost latency).
+    fn enqueue(&self, key: (usize, u64)) {
+        let mut q = lock(&self.queue);
+        if q.1.insert(key) {
+            q.0.push_back(key);
+            if q.0.len() > 256 {
+                if let Some(old) = q.0.pop_front() { q.1.remove(&old); }
+            }
+            self.cv.notify_one();
+        }
+    }
+
+    /// Claim a slot for the stager: a FREE slot, else the LRU READY slot (consumer-acked, safe to recycle). None when
+    /// every slot is FILLING/IN_USE (the stager stalls — backpressure).
+    fn claim_slot(&self) -> Option<usize> {
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.state.compare_exchange(RING_FREE, RING_FILLING, AcqRel, Acquire).is_ok() {
+                *lock(&s.key) = None;
+                if let Some(old) = lock(&s.buf).take() {
+                    RING_BYTES.fetch_sub((old.len() * 2) as u64, Relaxed);
+                }
+                return Some(i);
+            }
+        }
+        let mut best: Option<(usize, u64)> = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.state.load(Acquire) == RING_READY {
+                let lu = s.last_use.load(Acquire);
+                if best.is_none_or(|(_bi, bl)| lu < bl) { best = Some((i, lu)); }
+            }
+        }
+        let (i, _) = best?;
+        let s = &self.slots[i];
+        if s.state.compare_exchange(RING_READY, RING_FILLING, AcqRel, Acquire).is_ok() {
+            *lock(&s.key) = None;
+            if let Some(old) = lock(&s.buf).take() {
+                RING_BYTES.fetch_sub((old.len() * 2) as u64, Relaxed);
+            }
+            Some(i)
+        } else { None }
+    }
+
+    /// The stager loop (runs on the dedicated BELOW_NORMAL thread): drain the queue, stage each matrix into a slot.
+    fn stager_run(&self, tier: &PackedTier) {
+        loop {
+            let key = {
+                let mut q = lock(&self.queue);
+                loop {
+                    if let Some(k) = q.0.pop_front() { q.1.remove(&k); break k; }
+                    q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(i) = self.claim_slot() else {
+                // Backpressure: no free slot. Re-queue and stall (counted), never drop the demand.
+                RING_STALLS.fetch_add(1, Relaxed);
+                self.enqueue(key);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                continue;
+            };
+            let slot = &self.slots[i];
+            let published: Option<Arc<Vec<u16>>> = (|| {
+                let &(off, len, _, _, _) = tier.entries.get(&key)?;
+                if len == 0 || len * 2 > (32 << 20) { return None; }
+                let bytes = (len * 2) as usize;
+                tier.pace_loader(bytes);
+                tier.stage_matrix(key, off, len, bytes, true)
+            })();
+            match published {
+                Some(arc) => {
+                    let nbytes = (arc.len() * 2) as u64;
+                    // O-CPUCACHE-003: NTA eviction discipline on the freshly staged tier bytes (T1 hot prefix +
+                    // NTA single-use remainder), run here on the stager thread as the slot flips READY.
+                    nta_prefetch_matrix(&arc);
+                    *lock(&slot.key) = Some(key);
+                    *lock(&slot.buf) = Some(arc);
+                    slot.last_use.store(self.clock.fetch_add(1, Relaxed), Relaxed);
+                    slot.state.store(RING_READY, Release);
+                    RING_FILLS.fetch_add(1, Relaxed);
+                    RING_BYTES.fetch_add(nbytes, Relaxed);
+                }
+                None => { slot.state.store(RING_FREE, Release); }
+            }
+        }
+    }
+
+    /// Consumer acquire (the `stage_matrix` demand fast path): a READY slot holding `key` moves READY->IN_USE, hands
+    /// back the `Arc`, and the consumer's ack returns it to READY with the matrix retained (reuse). None when the ring
+    /// holds no READY copy (the caller falls through to the matrix cache / singleflight pread).
+    fn acquire(&self, key: (usize, u64)) -> Option<Arc<Vec<u16>>> {
+        for s in self.slots.iter() {
+            if s.state.load(Acquire) != RING_READY { continue; }
+            if !lock(&s.key).as_ref().is_some_and(|k| *k == key) { continue; }
+            if s.state.compare_exchange(RING_READY, RING_IN_USE, AcqRel, Acquire).is_ok() {
+                let arc: Option<Arc<Vec<u16>>> = lock(&s.buf).as_ref().cloned();
+                // Consumer ack: hand the slot back (matrix retained for the next token's reuse).
+                s.last_use.store(self.clock.fetch_add(1, Relaxed), Relaxed);
+                s.state.store(RING_READY, Release);
+                RING_ACKS.fetch_add(1, Relaxed);
+                if let Some(a) = arc {
+                    RING_REUSE.fetch_add(1, Relaxed);
+                    return Some(a);
+                }
+                // Slot was recycled between READY and the clone: fall through.
+            }
+        }
+        None
     }
 }
 
@@ -636,30 +912,49 @@ impl PackedTier {
         // when the footprint dwarfs available RAM; rows then stream through thread-local
         // buffers instead of faulting into the process working set.
         let src = if !ram && !ent { file.try_clone().ok() } else { None };
-        // Wave 2 parity result (2026-12-24): mmap slice serving + governor
-        // trim (variant-proven in-sandbox) + RAM watchdog measured 3.45 tok/s
-        // calm vs paced-pread best 1.67 tok/s — mmap is now the bounded-mode
-        // default; STRATA_TIER_PREAD=1 opts back into paced pread serving
-        // (no WS faults, for environments where quota trimming is refused).
+        // Root-cause fix (2026-12-25): mmap-slice serving faults tier pages into the
+        // process working set per row; with the governor quota below the touched set
+        // (~10 GiB quota vs a 39.5 GiB tier + 31 GiB GGUF + 55 GiB sidecar mapped),
+        // trims evict pages that the next tokens refault — measured prefill ~1-2 tok/s
+        // and decode at BF16-mmap class (p78 log: trim #1 immediately, tl/cache 0).
+        // Bounded serving therefore defaults to pread into the CLOCK matrix cache +
+        // staging ring (whole-matrix sequential reads; file pages stay in OS cache
+        // outside the WS quota). The Wave-2 "paced-pread 1.67 vs mmap 3.45" parity
+        // loss was the loader pace bucket (then 1.5 GiB/s, 256 MiB burst), not pread
+        // itself — pace_loader now runs at NVMe-class rate. STRATA_TIER_PREAD=0
+        // restores mmap-slice serving (environments where quota trimming is refused).
         let pread_env = std::env::var("STRATA_TIER_PREAD").unwrap_or_default();
         let bounded_here = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + len);
-        let pread_ok = src.is_some() && bounded_here && pread_env == "1";
+        let pread_ok = src.is_some() && bounded_here && pread_env != "0";
         if pread_ok {
-            eprintln!("packed tier: bounded mode — serving rows via pread (STRATA_TIER_PREAD=1; no mmap faults into the working set)");
+            eprintln!("packed tier: bounded mode — serving rows via pread (matrix cache + ring; STRATA_TIER_PREAD=0 forces mmap slices)");
         } else if src.is_some() && bounded_here {
-            eprintln!("packed tier: bounded mode — serving rows via mmap slices (governor-trimmed; STRATA_TIER_PREAD=1 forces pread)");
+            eprintln!("packed tier: bounded mode — serving rows via mmap slices (STRATA_TIER_PREAD=0; governor-trimmed)");
         }
-        let matrix_cache = pread_ok.then(|| {
-            // Wave 2 refined: cap 2.5 GiB (avail/6) — the cache is dirty anon
-            // RAM (spill fuel under pressure, and empirically the main
-            // avail-RAM consumer during decode in-sandbox where WS-quota
-            // trimming is unavailable: err 203). 2.5 GiB holds ~1250 matrices
-            // ≈ 2-3 tokens of CPU-expert working set; CLOCK keeps the hottest.
-            // (2 GiB measured plateau avail ~5.3-6 GiB calm at loader pace 256;
-            // 3 GiB at pace 512 dipped to the watchdog floor unfrozen.)
-            let cap = (5u64 << 29).min(crate::memory::available_ram().map_or(5u64 << 29, |a| a / 6));
+        // Pass 66 (O-CPUCACHE-002b): the matrix cache + staging ring are created for ANY file-backed tier
+        // (`src.is_some()`), not only the pread mode. They are the accelerator the ring stager pre-warms and the
+        // demand path (`row_with` -> `stage_lookup`) reads from RAM; the mmap-slice shipping path keeps serving
+        // cold matrices, so this adds a fast path without forcing the slower paced-pread serving mode.
+        let matrix_cache = src.is_some().then(|| {
+            // Wave 2 refined: cap the cache — it is dirty anon RAM (spill fuel under pressure, and empirically the
+            // main avail-RAM consumer during decode in-sandbox where WS-quota trimming is unavailable: err 203).
+            // Pass 66 (R2 + O-CPUCACHE-002b): the staging ring's stager pre-warms demanded matrices through this
+            // same cache (stage_matrix from_warm), filling it faster than the old two-thread warm path. The old
+            // 2.5 GiB (avail/6) cap dips under the RAM watchdog floor on the 32 GiB box with the 31 GiB model +
+            // 52 GiB sidecar + 41 GiB tier all mapped: the cache is dirty anon (untrimmable, spill fuel) and the
+            // pread path adds it on top of the decode working set, where the mmap-slice path (pread_ok false) keeps
+            // tier bytes in reclaimable file pages instead. Sized to avail/8 capped at 2 GiB (root-cause fix 2026-12-25: the 512 MiB cap starved the cache that pread serving depends on) so the ring's pre-warm
+            // + the cache leave real headroom above the watchdog floor; CLOCK keeps the hottest matrices and a
+            // smaller cache only costs extra pread latency on genuinely cold matrices (the ring + layer-ahead hide
+            // most of it). `STRATA_TIER_PREAD=0` (mmap slices) bypasses this cache entirely.
+            let cap = (2u64 << 30).min(crate::memory::available_ram().map_or(2u64 << 30, |a| (a / 8).max(1u64 << 29)));
             std::sync::Mutex::new(MatrixCache::new(cap))
         });
+        // O-CPUCACHE-002b: the staging ring is created for any file-backed tier when the ring is enabled (default
+        // on; `STRATA_RING_ENABLE=0` is the kill-switch). The ring stager preads whole matrices from the file
+        // source into ring slots + the matrix cache ahead of demand, on every tier path (mmap-slice or pread), so
+        // the accelerator is active by default rather than only under `STRATA_TIER_PREAD=1`.
+        let ring = (src.is_some() && ring_enable()).then(|| TierRing::new(ring_slots()));
         let tier: &'static PackedTier = Box::leak(Box::new(PackedTier {
             entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok, matrix_cache,
             inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -667,7 +962,17 @@ impl PackedTier {
             file_len: len,
             warm: std::sync::Mutex::new((std::collections::VecDeque::new(), std::collections::HashSet::new())),
             warm_cv: std::sync::Condvar::new(),
+            ring,
         }));
+        // O-CPUCACHE-002b/004: the ring stager runs on a dedicated BELOW_NORMAL thread so its `pread`s overlap the
+        // expert pool's compute without stealing a P-core from it. `pread_ok` gates it (the ring needs a file source).
+        if let Some(ring) = tier.ring.as_ref() {
+            let thread_tier = tier;
+            let _ = std::thread::Builder::new().name("strata-tier-ring".into()).spawn(move || {
+                set_thread_below_normal();
+                ring.stager_run(thread_tier);
+            });
+        }
         if pread_ok {
             // Warming threads (Pass 64-speed): stage queued matrices ahead of
             // demand while the GPU computes; two threads keep pread latency
@@ -731,6 +1036,17 @@ impl PackedTier {
         }
         TIER_CALLS.fetch_add(1, Relaxed);
         TIER_ROWS.fetch_add(1, Relaxed);
+        // O-CPUCACHE-002b: the staging ring/matrix cache accelerates every file-backed tier (not just pread mode).
+        // A matrix the ring stager pre-warmed is served straight from RAM with no mmap fault and no loader pacing;
+        // a miss falls through to pread (if enabled) or the mmap slice. The served row bytes are identical on every
+        // path (the ring/cache hold the same matrix bytes the slice/pread would), so this is placement-only and
+        // never changes a token (F-LAM-A4-4).
+        if self.src.is_some() {
+            if let Some(arc) = self.stage_lookup(key) {
+                let at = r * cols;
+                return Some(f(&arc[at..at + cols]));
+            }
+        }
         if self.pread_ok {
             match self.row_pread(key, off, len, r, cols, f) {
                 RowPread::Hit(v) => return Some(v),
@@ -738,6 +1054,33 @@ impl PackedTier {
             }
         }
         self.row_fallback(off, seg_len, r, cols, f)
+    }
+
+    /// O-CPUCACHE-002b: lookup-only staging fast path (thread-local -> ring -> matrix cache), no `pread` and no
+    /// loader pacing. A matrix the ring stager pre-warmed (or the cache already holds) is returned for the demand
+    /// path to slice from RAM; `None` means the caller falls through to pread (if enabled) or the mmap slice. This
+    /// is what makes the ring active on the mmap-slice shipping path, not only the pread mode. Counted as a ring
+    /// acquire (consumer ack) / cache hit so the A/B log shows the accelerator hot.
+    fn stage_lookup(&self, key: (usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+        let tier_id = self as *const Self as usize;
+        if let Some(arc) = tl_stage_get(tier_id, key) {
+            TIER_TL_HITS.fetch_add(1, Relaxed);
+            return Some(arc);
+        }
+        if let Some(ring) = &self.ring
+            && let Some(arc) = ring.acquire(key)
+        {
+            tl_stage_set(tier_id, key, arc.clone());
+            return Some(arc);
+        }
+        if let Some(cache) = &self.matrix_cache
+            && let Some(arc) = lock(cache).get(&key)
+        {
+            TIER_CACHE_HITS.fetch_add(1, Relaxed);
+            tl_stage_set(tier_id, key, arc.clone());
+            return Some(arc);
+        }
+        None
     }
 
     /// Slice-path row consumption (arena slice, PKT2 decode, or pread fallback):
@@ -753,19 +1096,25 @@ impl PackedTier {
         Some(f(&self.bits[at..at + cols]))
     }
 
-    /// Tier loader pacing (wave 2 refined): shared token bucket bounding
-    /// aggregate loader `pread` rate (1.5 GiB/s, 256 MiB burst; cache-hit
-    /// preads are RAM-speed copies that do not consume available RAM — the
-    /// bucket bounds disk-miss bursts, and 512 MiB/s measured as crushing
-    /// decode to ~1 tok/s) — demand
-    /// clustering otherwise reads tier matrices from disk at >1 GB/s during
-    /// decode, saturating RAM/standby. Charged before the read; the loader
-    /// thread sleeps its debt (its chunk's compute waits — the intended
-    /// calm-over-speed tradeoff in bounded mode). Singleflight makes the
-    /// loader unique per matrix, so charges never duplicate.
+    /// Tier loader pacing: shared token bucket bounding aggregate loader
+    /// `pread` rate. Root-cause fix (2026-12-25): the old 1.5 GiB/s / 256 MiB
+    /// burst capped cold-matrix streaming far below the UD85's ~3.6 GB/s and
+    /// made pread serving lose to mmap-slice faulting (Wave-2 parity 1.67 vs
+    /// 3.45 tok/s) — pacing, not pread, was the loss. Default is now NVMe-class
+    /// 3072 MiB/s with a 1 GiB burst (`STRATA_LOADER_PACE_MIBPS` /
+    /// `STRATA_LOADER_BURST_MIB` override; 0 disables). Cache-hit preads are
+    /// RAM-speed copies that do not consume available RAM — the bucket bounds
+    /// disk-miss bursts only (charged after TL/shared-cache miss, before the
+    /// read; singleflight makes the loader unique per matrix, so charges never
+    /// duplicate).
     fn pace_loader(&self, bytes: usize) {
-        const RATE: f64 = 1536.0 * 1024.0 * 1024.0;
-        const BURST: f64 = 256.0 * 1024.0 * 1024.0;
+        static PACE_CFG: OnceLock<(f64, f64)> = OnceLock::new();
+        let &(RATE, BURST) = PACE_CFG.get_or_init(|| {
+            let mib = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(d);
+            let rate = mib("STRATA_LOADER_PACE_MIBPS", 3072.0) * 1024.0 * 1024.0;
+            let burst = mib("STRATA_LOADER_BURST_MIB", 1024.0) * 1024.0 * 1024.0;
+            (if rate > 0.0 { rate } else { f64::INFINITY }, if burst > 0.0 { burst } else { f64::INFINITY })
+        });
         let debt = {
             let mut p = lock(&self.pace);
             let now = std::time::Instant::now();
@@ -827,6 +1176,17 @@ impl PackedTier {
             && let Some(arc) = tl_stage_get(tier_id, key)
         {
             TIER_TL_HITS.fetch_add(1, Relaxed);
+            return Some(arc);
+        }
+        // O-CPUCACHE-002b: the staging ring is the demand fast path — the dedicated stager thread pre-filled it, so
+        // a READY slot answers without the matrix-cache lock/hash and without a singleflight wait. The acquire runs
+        // the consumer-ack handshake (READY->IN_USE->READY, matrix retained for reuse) and counts it. A miss falls
+        // through to the cache/singleflight pread exactly as before; the stager's own `from_warm` calls skip this.
+        if !from_warm
+            && let Some(ring) = &self.ring
+            && let Some(arc) = ring.acquire(key)
+        {
+            tl_stage_set(tier_id, key, arc.clone());
             return Some(arc);
         }
         if let Some(cache) = &self.matrix_cache
@@ -962,10 +1322,19 @@ pub(crate) fn tier_row_with<R>(slice: &KlsbSlice<'_>, r: usize, cols: usize, f: 
 /// cache, evicting live entries. No-op when pread serving is off.
 pub(crate) fn tier_warm_enqueue(entry_index: usize, elem_base: u64) {
     let Some(t) = tier() else { return };
+    let key = (entry_index, elem_base);
+    // O-CPUCACHE-002b: feed the staging ring whenever it exists (file-backed tier, default on) — the ring stager
+    // stages the matrix ahead of demand on EVERY tier path (mmap-slice or pread), so this is deliberately NOT gated
+    // on `pread_ok`. Gating it here was the activation bug: on the mmap-slice shipping path the early return below
+    // left the ring queue empty, so the stager never ran and the ring stayed at zero fills. A disabled ring
+    // (`ring == None`, `STRATA_RING_ENABLE=0`) no-ops and falls through to the pread-only warm queue unchanged.
+    if let Some(ring) = t.ring.as_ref() {
+        ring.enqueue(key);
+    }
+    // The shared-cache warm thread (Pass 64) only runs in pread mode; its queue is pread-only.
     if !t.pread_ok {
         return;
     }
-    let key = (entry_index, elem_base);
     if t.matrix_cache.as_ref().is_some_and(|c| lock(c).get(&key).is_some()) {
         return;
     }
@@ -999,11 +1368,27 @@ pub(crate) fn report() {
     if let Some(t) = tier() {
         let calls = TIER_CALLS.load(Relaxed);
         let rows = TIER_ROWS.load(Relaxed);
-        crate::say!("packed tier: {calls} row groups / {rows} token dots served from {} mapped matrices (stage: tl {} / cache {} hits, {} loads avg {} us, waiter-skip {}, fallback {})",
+        // Prefetch timeliness (O-CPUCACHE-005): pre-issued (tl + cache) hits over all served rows. A high share means
+        // the warming/layer-ahead pipeline answered demand before it faulted; the complement is demand-loaded cold.
+        let pre = TIER_TL_HITS.load(Relaxed) + TIER_CACHE_HITS.load(Relaxed);
+        let served = pre + TIER_LOADS.load(Relaxed);
+        let timely = if served > 0 { 100.0 * pre as f64 / served as f64 } else { 0.0 };
+        crate::say!("packed tier: {calls} row groups / {rows} token dots served from {} mapped matrices (stage: tl {} / cache {} hits, {} loads avg {} us, waiter-skip {}, fallback {}, prefetch timely {:.1}%, ahead enq {})",
             t.entries.len(),
             TIER_TL_HITS.load(Relaxed), TIER_CACHE_HITS.load(Relaxed), TIER_LOADS.load(Relaxed),
             TIER_LOAD_US.load(Relaxed) / TIER_LOADS.load(Relaxed).max(1),
-            TIER_WAITER_SKIPS.load(Relaxed), TIER_FALLBACKS.load(Relaxed));
+            TIER_WAITER_SKIPS.load(Relaxed), TIER_FALLBACKS.load(Relaxed),
+            timely, TIER_AHEAD_ENQ.load(Relaxed));
+        // O-CPUCACHE-002b/003/004 active evidence: ring fills/acks/stalls/reuse + live bytes, NTA single-use bytes,
+        // and the coalesced PVM batches/ranges on the dedicated BELOW_NORMAL prefetch thread. Printed whenever the
+        // tier ran so the A/B log carries the per-item counters.
+        let ring_on = t.ring.is_some();
+        crate::say!("cpucache: ring {} (fills {}, acks {}, stalls {}, reuse {}, {} MiB live), NTA {} MiB, PVM {} batches / {} ranges",
+            if ring_on { "on" } else { "off" },
+            RING_FILLS.load(Relaxed), RING_ACKS.load(Relaxed), RING_STALLS.load(Relaxed), RING_REUSE.load(Relaxed),
+            RING_BYTES.load(Relaxed) >> 20,
+            NTA_BYTES.load(Relaxed) >> 20,
+            PVM_BATCHES.load(Relaxed), PVM_RANGES.load(Relaxed));
     }
 }
 

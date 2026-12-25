@@ -238,7 +238,10 @@ fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], gr
             let len = end - k;
             let slice = &w.data[e0 * mat.bytes..(e0 + len) * mat.bytes];
             g.htod(slice, staging, section + STAGE * mat.off + pos0 * mat.bytes)?;
-            crate::weights::cold(slice);
+            // No weights::cold() here (root-cause fix 2026-12-25): explicitly dropping
+            // the just-staged pages forced a refault whenever a later chunk/token
+            // re-staged or CPU-served the same expert; the WS governor owns the quota
+            // and reclaims clean file pages LRU-style without the explicit drop.
             k = end;
         }
         if let Some((idx_bytes, rec_cap, blocks)) = needs[mi] {
@@ -499,7 +502,12 @@ impl GpuModel<'_> {
             }
         }
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
-        if tokens.len() < self.short { return short(self); }
+        // Covered archs bit-match the step tree in chunked form (Pass 62 gate), so the
+        // short-prompt step fallback must not bypass chunking there: a calibrated
+        // `short` (32/129/513 from the calibrate search) otherwise forces per-token
+        // decode-step prefill (~1 tok/s) on ordinary short prompts (root-cause fix
+        // 2026-12-25). Non-covered archs keep the step fallback unchanged.
+        if tokens.len() < self.short && !self.exact_chunk_covered() { return short(self); }
         if let Err(e) = self.pf_grow(tokens.len()) {
             let now = self.pf.as_ref().map_or(0, |p| p.chunk);
             crate::say!("prefill buffer: {e:#}; the prompt takes {now} tokens a pass");

@@ -2009,6 +2009,8 @@ impl Backend for Gpu {
             last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, pb - pa, flags) };
             if last == sys::CUresult::CUDA_SUCCESS {
                 reg.push((pa, pb));
+                // Pass 66 R2: charge the locked (un-trimmable) pages into the governor's trim floor.
+                crate::memory::add_locked_bytes((pb - pa) as i64);
                 return Ok(true);
             }
         }
@@ -2022,6 +2024,7 @@ impl Backend for Gpu {
             last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, len, sys::CU_MEMHOSTREGISTER_PORTABLE) };
             if last == sys::CUresult::CUDA_SUCCESS {
                 reg.push((pa, pb));
+                crate::memory::add_locked_bytes((pb - pa) as i64);
                 return Ok(true);
             }
         }
@@ -2042,6 +2045,7 @@ impl Backend for Gpu {
         let r = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, len, sys::CU_MEMHOSTREGISTER_PORTABLE) };
         if r == sys::CUresult::CUDA_SUCCESS {
             reg.push((pa, len, false));
+            crate::memory::add_locked_bytes(len as i64);
             return Ok(true);
         }
         crate::say!("warning: registering {} MB of host memory for the prefill host cache failed ({r:?}); its copies go through pageable memory", len >> 20);
@@ -2059,6 +2063,7 @@ impl Backend for Gpu {
                 unsafe { sys::cuMemHostUnregister(pa as *mut _) };
             }
             reg.swap_remove(i);
+            crate::memory::add_locked_bytes(-(len as i64));
         }
     }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
@@ -6009,7 +6014,7 @@ impl Drop for Gpu {
         crate::backend::klsb_gpu_prof::print();
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
-            for (p, _, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+            for (p, n, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; crate::memory::add_locked_bytes(-(n as i64)); }
         }
         // The last `Gpu` unregisters the file pages (portable, so any context can). If its context cannot be bound
         // the ranges stay listed: they are still registered.
@@ -6018,7 +6023,7 @@ impl Drop for Gpu {
         let mut g = PINNED_FILE.lock().unwrap();
         if LIVE_GPUS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
             if !g.is_empty() && self.ctx.bind_to_thread().is_ok() {
-                for (p, _) in g.drain(..) { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+                for (p, e) in g.drain(..) { unsafe { sys::cuMemHostUnregister(p as *mut _) }; crate::memory::add_locked_bytes(-((e - p) as i64)); }
             }
         }
     }
