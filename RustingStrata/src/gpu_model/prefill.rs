@@ -72,6 +72,44 @@ static PF_SIDE_NEED_HITS: AtomicU64 = AtomicU64::new(0);
 static PF_SIDE_NEED_MISSES: AtomicU64 = AtomicU64::new(0);
 static PF_GROUPED_DENSE_LAUNCHES: AtomicU64 = AtomicU64::new(0);
 static PF_GROUPED_DENSE_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static PF_GROUPED_ATTN_LAUNCHES: AtomicU64 = AtomicU64::new(0);
+static PF_GROUPED_ATTN_FALLBACK_ROWS: AtomicU64 = AtomicU64::new(0);
+static PF_GROUPED_ATTN_STEP_PUTS: AtomicU64 = AtomicU64::new(0);
+static PF_GROUPED_ATTN_ROWS: AtomicU64 = AtomicU64::new(0);
+/// Wave 5 prefill phase counters: expert-uses (token,expert pairs) by serve class, the
+/// exact-cache-warm experts the staged-GPU-first order now stages instead of diverting to
+/// the CPU worker, staging htod wall, the CPU exact serve wall, and the two host joins
+/// (router ids, h rows) inside the MOE window. Timing/residency only — no logit moves.
+static PF_SERVE_POOL_EXPERTS: AtomicU64 = AtomicU64::new(0);
+static PF_SERVE_POOL_PAIRS: AtomicU64 = AtomicU64::new(0);
+static PF_SERVE_STAGED_EXPERTS: AtomicU64 = AtomicU64::new(0);
+static PF_SERVE_STAGED_PAIRS: AtomicU64 = AtomicU64::new(0);
+static PF_SERVE_CPU_EXPERTS: AtomicU64 = AtomicU64::new(0);
+static PF_SERVE_CPU_PAIRS: AtomicU64 = AtomicU64::new(0);
+static PF_SERVE_CPU_CACHED_PAIRS: AtomicU64 = AtomicU64::new(0);
+static PF_CACHED_TO_GPU_EXPERTS: AtomicU64 = AtomicU64::new(0);
+static PF_CACHED_TO_GPU_PAIRS: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_HTOD_US: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_CALLS: AtomicU64 = AtomicU64::new(0);
+static PF_CPU_EXACT_US: AtomicU64 = AtomicU64::new(0);
+static PF_CPU_EXACT_CALLS: AtomicU64 = AtomicU64::new(0);
+static PF_IDS_JOIN_US: AtomicU64 = AtomicU64::new(0);
+static PF_HROWS_JOIN_US: AtomicU64 = AtomicU64::new(0);
+/// Wave 6 staging overlap: host time in the parallel page-touch that faults a group's
+/// Q4/rec/idx pages before its `htod`s (subset of `PF_STAGE_HTOD_US`), the bounded
+/// tracked-prefetch wait before a group's upload, and tracked batches enqueued at
+/// plan time. Timing/residency only — no logit moves.
+static PF_STAGE_TOUCH_US: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_ENQ: AtomicU64 = AtomicU64::new(0);
+/// One-line `exact_chunk_covered` clause diagnostic (wave 6): prints cfg feature
+/// flags, per-layer mixer/FFN counts and which covered clauses fail, once per process.
+static CHUNK_COVERED_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Kill-switches for the wave-6 staging overlap (default ON): `STRATA_PF_STAGE_TOUCH=0`
+/// restores the serial fault-in-`htod` reads; `STRATA_PF_STAGE_PREFETCH=0` disables the
+/// plan-time tracked prefetch and its bounded wait.
+static PF_STAGE_TOUCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_STAGE_TOUCH").is_none_or(|v| v != "0"));
+static PF_STAGE_PREFETCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_STAGE_PREFETCH").is_none_or(|v| v != "0"));
 
 /// Grouped exact dense-projection kill-switch (default ON): `STRATA_GROUPED_DENSE_PREFILL=0` restores the
 /// per-row `gemv` loops in every `exact_chunk` dense projection below. The grouped launch (`Backend::
@@ -96,9 +134,80 @@ fn gemv_grouped_exact(g: &dyn Backend, w: &GpuTensor, x: u64, x_stride: usize, y
     Ok(())
 }
 
+/// Counters for the grouped exact attention in `layer`'s `step_rows` branch (same statics as the prefill
+/// helper below; the decode branch has no step puts of its own — `rows_pass` puts the step table once).
+pub(crate) fn note_attn_grouped(rows: u64, launches: u64) {
+    PF_GROUPED_ATTN_ROWS.fetch_add(rows, Relaxed);
+    PF_GROUPED_ATTN_LAUNCHES.fetch_add(launches, Relaxed);
+}
+
+/// See `note_attn_grouped`.
+pub(crate) fn note_attn_fallback(rows: u64, puts: u64) {
+    PF_GROUPED_ATTN_FALLBACK_ROWS.fetch_add(rows, Relaxed);
+    PF_GROUPED_ATTN_STEP_PUTS.fetch_add(puts, Relaxed);
+}
+
+/// One `exact_chunk` attention over a chunk of `nt` tokens sharing one K/V cache (`kc`/`vc`): one
+/// step-table put and one grouped launch (two when the chunk straddles `ATT_GQA_MIN`), else the per-row
+/// loop it replaces. The table holds `[kv_row(pos + r), 0]` per token — the values the old loop put into
+/// `step_buf` one row at a time — and `part` holds `nt` rows of partials. The regime split at
+/// `b` puts every token on the kernel `gq_min(pos + r, 1)` chose for it (`attn_decode` at ATT_SPLITS_1
+/// splits below the threshold, `attn_decode_gqa` at ATT_SPLITS from it on); inside a launch the kernels
+/// index the token and run the identical per-token body (same split ranges, same online-softmax chunk
+/// order, same merge), so no token's result moves a bit. `step_buf[0]` stays at `kv_row(pos)` on
+/// return — every later consumer this chunk (next layer's `kv_store`, `ple_conv`, the fused
+/// norm+rope, `qsa_pool`) reads the first-row convention `step[0] + tok`; the fallback loop
+/// restores it after its per-row puts (wave 8: a last-row residue shifted every later layer's
+/// KV rows by `nt - 1`, invisible only on one-layer fixtures and one-token chunks).
+/// `sel`/`sst` (QSA, wave 8): the step form's per-token cell lists (`sel == 0` = dense). Grouped
+/// launches offset the base by the segment's first token (`sel + 4*r0*sst` bytes; the kernels add
+/// the local token's `t*sst`, kernels.cu `ATT_TOK`), the fallback loop offsets per row — the same
+/// rows the step's grouped/fallback attention reads, so a chunk keeps the step's per-token result
+/// at every position, dense rows included (identity sel rows, written by `qsa_select`).
+#[allow(clippy::too_many_arguments)]
+fn attn_grouped_exact(g: &dyn Backend, step_buf: &Buf, q: u64, kc: u64, vc: u64, qg: u64, qg_stride: usize, out: u64, part: u64, pos: usize, kv_base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, scale: f32, sink: u64, win: usize, sel: u64, sst: usize) -> anyhow::Result<()> {
+    if nt == 0 { return Ok(()); }
+    if *super::GROUPED_ATTN {
+        let steps = g.alloc(8 * nt)?;
+        let table: Vec<i32> = (0..nt).flat_map(|r| [(kv_base + r) as i32, 0]).collect();
+        g.put(&table, &steps, 0)?;
+        PF_GROUPED_ATTN_STEP_PUTS.fetch_add(1, Relaxed);
+        let pz = nh * crate::backend::ATT_SPLITS * (hd + 2);
+        let m = crate::backend::att_gqa_min() as i64;
+        let b = (m - 1 - pos as i64).clamp(0, nt as i64) as usize;
+        let mut ok = true;
+        for (r0, r1, gq) in [(0usize, b, i32::MAX), (b, nt, 0i32)] {
+            if r0 == r1 { continue; }
+            ok = g.attn_grouped(q + (4 * r0 * nh * hd) as u64, kc, vc, if qg == 0 { 0 } else { qg + (4 * r0 * qg_stride) as u64 },
+                out + (4 * r0 * nh * hd) as u64, part + (4 * r0 * pz) as u64, steps.addr() + (8 * r0) as u64,
+                nh, nkv, hd, scale, gq, r1 - r0, 0, if sel == 0 { 0 } else { sel + (4 * r0 * sst) as u64 }, if sel == 0 { 0 } else { sst }, sink, win, 0)?;
+            if !ok { break; }
+        }
+        if ok {
+            PF_GROUPED_ATTN_LAUNCHES.fetch_add((b > 0) as u64 + (b < nt) as u64, Relaxed);
+            PF_GROUPED_ATTN_ROWS.fetch_add(nt as u64, Relaxed);
+            // The grouped launches read the local `steps` table; `step_buf[0]` still holds
+            // `kv_base` for the next layer's consumers (see the doc above) — no closing put.
+            return Ok(());
+        }
+    }
+    PF_GROUPED_ATTN_FALLBACK_ROWS.fetch_add(nt as u64, Relaxed);
+    PF_GROUPED_ATTN_STEP_PUTS.fetch_add(nt as u64, Relaxed);
+    for r in 0..nt {
+        g.put(&[(kv_base + r) as i32, 0], step_buf, 0)?;
+        g.attn_decode_q(q + (4 * r * nh * hd) as u64, kc, vc, if qg == 0 { 0 } else { qg + (4 * r * qg_stride) as u64 },
+            out + (4 * r * nh * hd) as u64, part, step_buf.addr(), nh, nkv, hd, scale, super::gq_min(pos + r, 1), 1, 0,
+            if sel == 0 { 0 } else { sel + (4 * r * sst) as u64 }, if sel == 0 { 0 } else { sst }, sink, win)?;
+    }
+    // Restore the first-row convention for the next layer's consumers (see the doc above).
+    g.put(&[kv_base as i32, 0], step_buf, 0)?;
+    PF_GROUPED_ATTN_STEP_PUTS.fetch_add(1, Relaxed);
+    Ok(())
+}
+
 /// Snapshot of the prefill-fix counters, for the harness/tests that verify the fixes centrally.
 #[allow(dead_code)]
-pub(crate) struct PfFixCounters {
+pub struct PfFixCounters {
     pub cpu_experts_split: u64,
     pub cpu_experts_cached: u64,
     pub cpu_experts_fallback: u64,
@@ -116,15 +225,71 @@ pub(crate) struct PfFixCounters {
     pub hrows_async_fallback: u64,
     pub grouped_dense_launches: u64,
     pub grouped_dense_fallback: u64,
+    pub grouped_attn_launches: u64,
+    pub grouped_attn_fallback_rows: u64,
+    pub grouped_attn_step_puts: u64,
+    pub grouped_attn_rows: u64,
     pub side_need_hits: u64,
     pub side_need_misses: u64,
     pub settle_dtod_hits: u64,
     pub settle_dtod_misses: u64,
     pub settle_dtod_bytes: u64,
+    /// Wave 5 prefill phase attribution (expert-uses = token,expert pairs).
+    pub serve_pool_experts: u64,
+    pub serve_pool_pairs: u64,
+    pub serve_staged_experts: u64,
+    pub serve_staged_pairs: u64,
+    pub serve_cpu_experts: u64,
+    pub serve_cpu_pairs: u64,
+    pub serve_cpu_cached_pairs: u64,
+    pub cached_to_gpu_experts: u64,
+    pub cached_to_gpu_pairs: u64,
+    pub stage_htod_us: u64,
+    pub stage_calls: u64,
+    pub stage_touch_us: u64,
+    pub stage_wait_us: u64,
+    pub stage_prefetch_enq: u64,
+    pub cpu_exact_us: u64,
+    pub cpu_exact_calls: u64,
+    pub ids_join_us: u64,
+    pub hrows_join_us: u64,
+    /// Wave 5 decode-once counters mirrored from `klsb::experts::decode_stats`.
+    pub decode_fills: u64,
+    pub pf_redecode: u64,
+    pub decode_us: u64,
+    pub fill_missing_us: u64,
+    pub tier_resolve_us: u64,
+    pub tier_resolve_calls: u64,
+    pub bypass_tier_us: u64,
+    pub bypass_tier_chunks: u64,
+    pub bypass_v4_us: u64,
+    pub bypass_v4_chunks: u64,
+    pub cached_chunks: u64,
+    pub grown_bytes: u64,
+    pub window_admissions: u64,
+    /// Wave 6 bypass attribution mirrored from `klsb::experts::decode_stats`.
+    pub bypass_tier_rows_us: u64,
+    pub bypass_v4_rows_us: u64,
+    pub bypass_v4_first_chunks: u64,
+    pub bypass_v4_first_us: u64,
+    pub bypass_v4_repeat_chunks: u64,
+    pub bypass_v4_repeat_us: u64,
+    pub bypass_v4_postadmit_chunks: u64,
+    pub bypass_v4_postadmit_us: u64,
+    pub bypass_v4_admitted_cold_chunks: u64,
+    pub tier_resolve_hits: u64,
+    pub tier_resolve_misses: u64,
+    pub tier_row_v4_rows: u64,
+    pub cached_us: u64,
+    pub fill_first_events: u64,
+    pub v4_distinct_mats: u64,
+    pub tier_hit_distinct_mats: u64,
+    pub served_distinct_mats: u64,
 }
 
 #[allow(dead_code)]
-pub(crate) fn pf_fix_counters() -> PfFixCounters {
+pub fn pf_fix_counters() -> PfFixCounters {
+    let ds = crate::klsb::experts::decode_stats();
     PfFixCounters {
         cpu_experts_split: PF_CPU_EXPERTS_SPLIT.load(Relaxed),
         cpu_experts_cached: PF_CPU_EXPERTS_CACHED.load(Relaxed),
@@ -143,11 +308,63 @@ pub(crate) fn pf_fix_counters() -> PfFixCounters {
         hrows_async_fallback: PF_HROWS_ASYNC_FALLBACK.load(Relaxed),
         grouped_dense_launches: PF_GROUPED_DENSE_LAUNCHES.load(Relaxed),
         grouped_dense_fallback: PF_GROUPED_DENSE_FALLBACK.load(Relaxed),
+        grouped_attn_launches: PF_GROUPED_ATTN_LAUNCHES.load(Relaxed),
+        grouped_attn_fallback_rows: PF_GROUPED_ATTN_FALLBACK_ROWS.load(Relaxed),
+        grouped_attn_step_puts: PF_GROUPED_ATTN_STEP_PUTS.load(Relaxed),
+        grouped_attn_rows: PF_GROUPED_ATTN_ROWS.load(Relaxed),
         side_need_hits: PF_SIDE_NEED_HITS.load(Relaxed),
         side_need_misses: PF_SIDE_NEED_MISSES.load(Relaxed),
         settle_dtod_hits: crate::expert_cache::dtod_counters().0,
         settle_dtod_misses: crate::expert_cache::dtod_counters().1,
         settle_dtod_bytes: crate::expert_cache::dtod_counters().2,
+        serve_pool_experts: PF_SERVE_POOL_EXPERTS.load(Relaxed),
+        serve_pool_pairs: PF_SERVE_POOL_PAIRS.load(Relaxed),
+        serve_staged_experts: PF_SERVE_STAGED_EXPERTS.load(Relaxed),
+        serve_staged_pairs: PF_SERVE_STAGED_PAIRS.load(Relaxed),
+        serve_cpu_experts: PF_SERVE_CPU_EXPERTS.load(Relaxed),
+        serve_cpu_pairs: PF_SERVE_CPU_PAIRS.load(Relaxed),
+        serve_cpu_cached_pairs: PF_SERVE_CPU_CACHED_PAIRS.load(Relaxed),
+        cached_to_gpu_experts: PF_CACHED_TO_GPU_EXPERTS.load(Relaxed),
+        cached_to_gpu_pairs: PF_CACHED_TO_GPU_PAIRS.load(Relaxed),
+        stage_htod_us: PF_STAGE_HTOD_US.load(Relaxed),
+        stage_calls: PF_STAGE_CALLS.load(Relaxed),
+        stage_touch_us: PF_STAGE_TOUCH_US.load(Relaxed),
+        stage_wait_us: PF_STAGE_WAIT_US.load(Relaxed),
+        stage_prefetch_enq: PF_STAGE_ENQ.load(Relaxed),
+        cpu_exact_us: PF_CPU_EXACT_US.load(Relaxed),
+        cpu_exact_calls: PF_CPU_EXACT_CALLS.load(Relaxed),
+        ids_join_us: PF_IDS_JOIN_US.load(Relaxed),
+        hrows_join_us: PF_HROWS_JOIN_US.load(Relaxed),
+        decode_fills: ds.decode_fills,
+        pf_redecode: ds.redecode,
+        decode_us: ds.decode_us,
+        fill_missing_us: ds.fill_missing_us,
+        tier_resolve_us: ds.tier_resolve_us,
+        tier_resolve_calls: ds.tier_resolve_calls,
+        bypass_tier_us: ds.bypass_tier_us,
+        bypass_tier_chunks: ds.bypass_tier_chunks,
+        bypass_v4_us: ds.bypass_v4_us,
+        bypass_v4_chunks: ds.bypass_v4_chunks,
+        cached_chunks: ds.cached_chunks,
+        grown_bytes: ds.grown_bytes,
+        window_admissions: ds.window_admissions,
+        bypass_tier_rows_us: ds.bypass_tier_rows_us,
+        bypass_v4_rows_us: ds.bypass_v4_rows_us,
+        bypass_v4_first_chunks: ds.bypass_v4_first_chunks,
+        bypass_v4_first_us: ds.bypass_v4_first_us,
+        bypass_v4_repeat_chunks: ds.bypass_v4_repeat_chunks,
+        bypass_v4_repeat_us: ds.bypass_v4_repeat_us,
+        bypass_v4_postadmit_chunks: ds.bypass_v4_postadmit_chunks,
+        bypass_v4_postadmit_us: ds.bypass_v4_postadmit_us,
+        bypass_v4_admitted_cold_chunks: ds.bypass_v4_admitted_cold_chunks,
+        tier_resolve_hits: ds.tier_resolve_hits,
+        tier_resolve_misses: ds.tier_resolve_misses,
+        tier_row_v4_rows: ds.tier_row_v4_rows,
+        cached_us: ds.cached_us,
+        fill_first_events: ds.fill_first_events,
+        v4_distinct_mats: ds.v4_distinct_mats,
+        tier_hit_distinct_mats: ds.tier_hit_distinct_mats,
+        served_distinct_mats: ds.served_distinct_mats,
     }
 }
 
@@ -338,8 +555,20 @@ fn source_sides(m: &Model, il: usize) -> ([Option<(usize, usize, usize)>; 3], [O
 /// thread's `htod`s; no bytes are read that the upload would not read anyway.
 fn prefetch_group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
                          needs: &[Option<(usize, usize, usize)>; 3]) {
+    let ranges = group_ranges(m, il, mats, grp, needs);
+    if !ranges.is_empty() {
+        crate::klsb::experts::prefetch_ranges(ranges);
+    }
+}
+
+/// The exact byte ranges `stage_group_upload` reads for one group (Q4 runs + sidecar
+/// idx/rec spans, consecutive experts only): the single source for the untracked
+/// prefetch above, the wave-6 plan-time tracked prefetch, and the parallel page-touch
+/// in `stage_group_upload_inner` (which faults the same pages the upload reads).
+fn group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
+                needs: &[Option<(usize, usize, usize)>; 3]) -> Vec<(usize, usize)> {
     if grp.is_empty() {
-        return;
+        return Vec::new();
     }
     // Consecutive-expert runs only: warming the whole [first, last] span would also read gap experts
     // the upload never touches (Pass 31).
@@ -404,16 +633,55 @@ fn prefetch_group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, u
             }
         }
     }
-    crate::klsb::experts::prefetch_ranges(ranges);
+    ranges
+}
+
+/// Fault every page of `ranges` in parallel (one volatile byte per 4 KiB page plus the
+/// last byte), so the serial `htod` ring/pageable memcpys that follow read resident
+/// pages instead of faulting them one syscall at a time on the GEMM-issue thread.
+/// Bytes read are exactly the upload's (same ranges); values are discarded (`black_box`),
+/// so no logit moves — residency only. Charged to `PF_STAGE_TOUCH_US`.
+fn touch_ranges_parallel(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || !*PF_STAGE_TOUCH { return; }
+    use rayon::prelude::*;
+    let t0 = std::time::Instant::now();
+    ranges.par_iter().for_each(|&(p, n)| {
+        let mut off = 0usize;
+        while off < n {
+            // SAFETY: `ranges` name live mmap spans the upload is about to read.
+            unsafe { std::hint::black_box(std::ptr::read_volatile((p + off) as *const u8)); }
+            off += 4096;
+        }
+        if n > 0 {
+            unsafe { std::hint::black_box(std::ptr::read_volatile((p + n - 1) as *const u8)); }
+        }
+    });
+    PF_STAGE_TOUCH_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
 }
 
 /// Copy one staged group `(expert, slot position)` into a staging section: Q4 runs stay one `htod` each, and each
 /// sidecar-backed matrix uploads the expert's record slice and rebased index at its slot position.
+/// Wave 5: this wrapper charges the whole upload (page-faulting reads + htod queue time on the
+/// copy stream) to `PF_STAGE_HTOD_US`; the copy/launch order inside is unchanged.
 #[allow(clippy::too_many_arguments)]
 fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)], section: usize,
                       staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3]) -> anyhow::Result<()> {
+    let t0 = std::time::Instant::now();
+    let r = stage_group_upload_inner(g, m, il, mats, grp, section, staging, idx_off, rec_off);
+    PF_STAGE_HTOD_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+    PF_STAGE_CALLS.fetch_add(1, Relaxed);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_group_upload_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)], section: usize,
+                      staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3]) -> anyhow::Result<()> {
     let (needs, _) = source_sides(m, il);
     prefetch_group_ranges(m, il, mats, grp, &needs);
+    // Wave 6: fault this group's pages in parallel before the serial htod loop below
+    // (the 274 ms/call stage wall was cold-page faults serialized on the issue thread
+    // inside `beside`, draining the GEMM lag). Same ranges the upload reads.
+    touch_ranges_parallel(&group_ranges(m, il, mats, grp, &needs));
     for (mi, (name, mat)) in MATS.iter().zip(mats).enumerate() {
         let w = m.w.layer(il, name)?;
         let pin_entry = m.klsb_slice(&w).map(|s| s.entry.entry_index);
@@ -550,9 +818,10 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
     let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
     // Slab buffer for the exact-mode dense/shared `up` projection (was a per-layer `g.alloc`): sized for
-    // whichever FFN the layer runs. Only exact_chunk-covered shapes (sidecar, no HC/mHC/QSA) allocate it;
-    // that gate is implied by `exact_chunk_covered`, so every exact FFN below finds it non-trivial there.
-    let up = if klsb && c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0 { take(c.n_ff.max(c.n_ff_shexp)) } else { 0 };
+    // whichever FFN the layer runs. Wave 6: allocated for every sidecar model (not only covered shapes):
+    // the stage-local exact conversions in `prefill_chunk_to` reuse it on HC/mHC/QSA archs too, and
+    // `plan` folds it into `total`, so slab sizing (`slab_bytes`/`bytes_for`) stays consistent.
+    let up = if klsb { take(c.n_ff.max(c.n_ff_shexp)) } else { 0 };
     let mut total = at.max(mix_end);
     // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
     let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
@@ -671,11 +940,57 @@ impl GpuModel<'_> {
     /// the step path: its decoded-BF16 expert slots report `klsb_source() == false`, so the
     /// chunked body would route them through the plain int8-activation grouped kernels
     /// (lossy) — canonical chunked routing is separate future work (§2.6 step path stands).
+    ///
+    /// Wave 8 converted the qwen4exp chunked stages to step forms (QSA sel
+    /// plumbing, fused rope, conv_silu at t==1, separate store+add, HC
+    /// write+norm equivalence) and admitted the combo by name — REVERTED by
+    /// central after integration: the chunked path's prefill staging burn
+    /// (~5.9 GiB avail: staging faults + materialization on top of fill WS)
+    /// breaches the RAM floor during decode at realistic avail (~20 GiB),
+    /// watchdog-aborting the run. Token identity was never reached (no
+    /// completed chunked shipping run). The conversions remain in the chunk
+    /// body (forced path) harmlessly; the flip returns when chunk-path
+    /// footprint is budgeted (wave 9). Until then qwen4exp defaults to step.
     pub(crate) fn exact_chunk_covered(&self) -> bool {
-        if self.m.w.g.klsb().is_none() { return false; }
         let c = &self.m.cfg;
-        c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0
-            && self.layers.iter().all(|l| matches!(l.mixer, super::Mixer::Attn { .. }) && l.mhc.is_none())
+        let attn_only = c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0
+            && self.layers.iter().all(|l| matches!(l.mixer, super::Mixer::Attn { .. }) && l.mhc.is_none());
+        let qwen4_combo = c.arch == "qwen4exp" && c.hc_n > 0 && c.idx_top_k > 0 && c.mhc_streams == 0
+            && self.layers.iter().all(|l| l.mhc.is_none()
+                && matches!(l.mixer, super::Mixer::Attn { qn: Some(_), kn: Some(_), .. } | super::Mixer::Delta { .. })
+                && (matches!(l.ffn, super::Ffn::Moe { .. }) || l.hc.is_some()));
+        let _ = qwen4_combo; // computed for the diagnostic; admission reverted (see above)
+        let covered = self.m.w.g.klsb().is_some() && attn_only;
+        // Wave 6 diagnostic (once per process): name every failing covered clause for
+        // the loaded model, with cfg flags and per-layer feature counts. Purely
+        // observational — it never changes the result above.
+        if !CHUNK_COVERED_DIAG.swap(true, Relaxed) {
+            let c = &self.m.cfg;
+            let (mut n_attn, mut n_delta, mut n_mhc, mut n_ple, mut n_hc, mut n_dense_ffn, mut n_moe_ffn) =
+                (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            for l in &self.layers {
+                match &l.mixer {
+                    super::Mixer::Attn { .. } => n_attn += 1,
+                    super::Mixer::Delta { .. } => n_delta += 1,
+                }
+                if l.mhc.is_some() { n_mhc += 1; }
+                if l.ple.is_some() { n_ple += 1; }
+                if l.hc.is_some() { n_hc += 1; }
+                match &l.ffn {
+                    super::Ffn::Dense { .. } => n_dense_ffn += 1,
+                    super::Ffn::Moe { .. } => n_moe_ffn += 1,
+                }
+            }
+            let all_attn = self.layers.iter().all(|l| matches!(l.mixer, super::Mixer::Attn { .. }));
+            let any_mhc_layer = self.layers.iter().any(|l| l.mhc.is_some());
+            crate::say!("chunk_covered diag: arch={} klsb={} canonical_bf16={} hc_n={} hc_rank={} mhc_streams={} idx_top_k={} idx_n_head={} n_embd_ple={} layers={} attn={} delta={} mhc_layers={} ple_layers={} hc_layers={} dense_ffn={} moe_ffn={}; clauses: klsb_present={} hc_n==0:{} mhc_streams==0:{} idx_top_k==0:{} all_attn:{} mhc_none:{} qwen4_combo:{} exact_chunk_covered:{}",
+                c.arch, self.m.w.g.klsb().is_some(), crate::model::canonical_bf16_asked(),
+                c.hc_n, c.hc_rank, c.mhc_streams, c.idx_top_k, c.idx_n_head, c.n_embd_ple,
+                self.layers.len(), n_attn, n_delta, n_mhc, n_ple, n_hc, n_dense_ffn, n_moe_ffn,
+                self.m.w.g.klsb().is_some(), c.hc_n == 0, c.mhc_streams == 0, c.idx_top_k == 0,
+                all_attn, !any_mhc_layer, qwen4_combo, covered);
+        }
+        covered
     }
 
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
@@ -722,6 +1037,7 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        let _mat_window = crate::memory::MaterializeGuard::new(); // wave 4: prefill materialization epoch (covers every exit path)
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
         // A fresh-start call first settles the previous prompt's deferred routing (mid-prompt segments of a
         // cached prefill start at pos > 0 and skip this, so no segment settles the routing its own earlier
@@ -1004,6 +1320,15 @@ impl GpuModel<'_> {
     /// Record that a post-prefill settle is being deferred out of the TTFT path: the prompt routing stays in
     /// `prompt[]` (placement only, never a logit bit) and the settle runs at the next entry point below instead
     /// of before the first-token logits reach the caller. Counts the deferral only when routing is pending.
+    /// Wave 4 (A): settle placements already consumed per-layer during prefill (dtod hits
+    /// counted at consumption, see `queue_consume_dtod`) are resident by now; this deferred
+    /// settle places only the remainder and counts its own misses. It is deliberately NOT
+    /// dispatched here for token-0 overlap: dispatches snapshot `prompt[]`, and multi-segment
+    /// `prefill_cached` calls still appends routing after the mid-prefill site, so an early
+    /// publish would clear routing it never saw; the first-decode-step hook already dispatches
+    /// before token 0's forward, leaving only the caller sampling gap unoverlapped.
+    /// Wave 5 (B): consumption attribution lives in `dtod_stats()` (`consume_plan_*` gates /
+    /// candidates / victims / planned, `consume_hook_*` structure, `consume_queue_calls`).
     fn settle_deferred(&self) {
         if self.prompt_pending_any() {
             PF_SETTLE_DEFERRED.fetch_add(1, Relaxed);
@@ -1035,6 +1360,7 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        let _mat_window = crate::memory::MaterializeGuard::new(); // wave 4: outer epoch so cached-prefill segments nest into one window
         let r = self.prefill_cached_body(tokens, sys, keep, between);
         if r.is_err() { let _ = self.pf_end(); }
         r
@@ -1338,8 +1664,12 @@ impl GpuModel<'_> {
         let l = &pf.lay;
         let (x, h) = (at(0), at(l.h));
         let ple_emb = ple_upload.as_ref().map_or(at(l.emb), |(slot, ..)| slot.addr());
+        // Wave 6: exact modes run the HC/PLE reads in their step form (`gemm: false` —
+        // `hc_read`/`ple` then take the same `gemvq`/`gemvn` branches as the decode
+        // step tree, per-row identical kernels, only the token batching differs).
+        // Non-exact models keep the dense-GEMM chunk path unchanged.
         let ha = HcAt { xn: at(l.xn), xnq: 0, lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: ple_emb, pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
-                        pn: at(l.pn), pv: at(l.pv), gemm: true };
+                        pn: at(l.pn), pv: at(l.pv), gemm: self.m.w.g.klsb().is_none() && !crate::model::canonical_bf16_asked() };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
@@ -1441,6 +1771,16 @@ impl GpuModel<'_> {
             })
         };
         let exact_chunk = self.exact_chunk_covered();
+        // Wave 6 stage-local exactness: on a sidecar model whose arch is not
+        // `exact_chunk`-covered (e.g. qwen4exp: Delta mixers + hyper-connections +
+        // PLE), each stage below still converts independently to its step-kernel
+        // form where that form is per-row token-independent (grouped GEMV, decode
+        // attention, separate swiglu, step-form HC/PLE reads via `ha.gemm == false`
+        // above). `stage_exact` only selects those per-stage conversions inside the
+        // chunked body: it never admits the arch as covered (the gate above stays
+        // closed until central's forced-chunk differential proves bit-identity),
+        // and the step path that every exact default runs is untouched.
+        let stage_exact = exact_chunk || self.m.w.g.klsb().is_some();
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
@@ -1556,7 +1896,11 @@ impl GpuModel<'_> {
                     g.hc_write(at(l.hg), x, 0, ne, 0x100 | 0x400 | s, t, false)?;
                 }
                 g.rms_norm(at(l.hg), md, ones, at(l.xn), md, md, t, 1e-6)?;
-                if mhc_a.weight.cols % 64 == 0 {
+                if stage_exact && rows.is_none() {
+                    // Wave 6: step runs this projection as a GEMV (`mv`); grouped GEMV is
+                    // the same per-row dot over the chunk.
+                    gemv_grouped_exact(&**g, &mhc_a.weight, at(l.xn), md, mhc_a.buf.addr() + 128, mhc_a.out_dim, t)?;
+                } else if mhc_a.weight.cols % 64 == 0 {
                     g.gemm_dense(&mhc_a.weight, t, at(l.xn), md, mhc_a.buf.addr() + 128, mhc_a.out_dim, 0)?;
                 } else {
                     self.mv(&mhc_a.weight, at(l.xn), md, mhc_a.buf.addr() + 128, mhc_a.out_dim, t)?;
@@ -1586,7 +1930,13 @@ impl GpuModel<'_> {
                         }
                         v
                     };
-                    g.gemm_dense(qkv, t, hm, ne, at(l.a), channels, bf)?;
+                    // Wave 6: stage-exact models run the step GEMV accumulation (grouped
+                    // launch, per-row dot unchanged — see `gemv_grouped_exact`).
+                    if stage_exact && rows.is_none() {
+                        gemv_grouped_exact(&**g, qkv, hm, ne, at(l.a), channels, t)?;
+                    } else {
+                        g.gemm_dense(qkv, t, hm, ne, at(l.a), channels, bf)?;
+                    }
                     // The qkv GEMM above already quantized `h`; when it did not (IQ2_XS, or a shape the int8 GEMM
                     // skips), prepare it now so beta, alpha and the gate can all reuse one copy.
                     // Exact KLSB/float GEMMs never read the int8 activation buffer (`Backend::prequant_gemm_x` is a
@@ -1598,14 +1948,35 @@ impl GpuModel<'_> {
                             let (st, o) = (sl[r0..r1].iter().map(|&s| conv[s].addr()).collect::<Vec<_>>(), (4 * r0 * channels) as u64);
                             g.conv_silu_rows(at(l.a) + o, tab(r0), &st, conv_w.ptr, at(l.c) + o, channels, c.ssm_conv, eps)?;
                         },
+                        // Wave 8: a one-token chunk takes the step's conv_silu (which fuses the
+                        // 128-wide L2 norms when nn > 0) — the step never runs conv_seq at
+                        // nt == 1, and the fused norm's block_sum grouping is not the
+                        // l2_norm kernel's, so route to the literal step call (nn == 0 keeps
+                        // the separate l2_norm below, as the step does).
+                        None if stage_exact && t == 1 => {
+                            let nn = if dk == 128 { 2 * nk } else { 0 };
+                            g.conv_silu(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, nn, eps)?;
+                        },
                         None => g.conv_seq(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, t, 0, 0)?,
                     }
                     // The beta and alpha GEMMs (16 blocks each) run beside the norm: batch launches alternate streams.
-                    g.batch(&mut || {
-                        g.gemm_dense(beta, t, h, ne, eb, nv, sx | bf)?;
-                        g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?;
-                        g.gemm_dense(alpha, t, h, ne, eg, nv, SAME_X | bf)
-                    })?;
+                    // Wave 6: stage-exact models run the step GEMV dots (separate grouped
+                    // launches in place of the step's `gemvq2` pair — each output element is
+                    // its own row dot, identical either way); `sx` is moot for GEMV.
+                    if stage_exact && rows.is_none() {
+                        g.batch(&mut || {
+                            gemv_grouped_exact(&**g, beta, h, ne, eb, nv, t)?;
+                            // Fused into conv_silu above when nn > 0 (one-token chunk, dk == 128).
+                            if !(t == 1 && dk == 128 && nk > 0) { g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?; }
+                            gemv_grouped_exact(&**g, alpha, h, ne, eg, nv, t)
+                        })?;
+                    } else {
+                        g.batch(&mut || {
+                            g.gemm_dense(beta, t, h, ne, eb, nv, sx | bf)?;
+                            g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?;
+                            g.gemm_dense(alpha, t, h, ne, eg, nv, SAME_X | bf)
+                        })?;
+                    }
                     g.ssm_gates(eb, eg, dt_bias.ptr, a.ptr, t * nv, nv)?;
                     probe(&mut tr, "qkv", &pf.slab, at(l.a), channels, t)?;
                     probe(&mut tr, "conv", &pf.slab, at(l.c), channels, t)?;
@@ -1628,6 +1999,9 @@ impl GpuModel<'_> {
                     if rows.is_some_and(|(sl, _)| runs(sl).len() > 1) {
                         scan()?;
                         g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf)?;
+                    } else if stage_exact && rows.is_none() {
+                        // Wave 6: step-GEMV form for the z projection (see beta/alpha).
+                        g.batch(&mut || { scan()?; gemv_grouped_exact(&**g, gate, hm, ne, at(l.b), c.ssm_d_inner, t) })?;
                     } else {
                         g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
@@ -1636,7 +2010,21 @@ impl GpuModel<'_> {
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
-                    g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
+                    // Wave 6: on a hyper-connection layer the output stores into `mix`
+                    // (act 0), so the step-GEMV form applies verbatim. Wave 8: plain
+                    // layers (`mact == 2`) take the same separate store + add the covered
+                    // attention o-proj uses (grouped GEMV into `ye`, then `add`) in place
+                    // of the fused-act GEMM, whose tiling is not the step GEMV's.
+                    if stage_exact && rows.is_none() && mact == 0 {
+                        let osrc = rot(at(l.d), c.ssm_d_inner, perm, t)?;
+                        gemv_grouped_exact(&**g, out, osrc, c.ssm_d_inner, mx, ne, t)?;
+                    } else if stage_exact && rows.is_none() {
+                        let osrc = rot(at(l.d), c.ssm_d_inner, perm, t)?;
+                        gemv_grouped_exact(&**g, out, osrc, c.ssm_d_inner, at(l.ye), ne, t)?;
+                        g.add(x, at(l.ye), t * ne)?;
+                    } else {
+                        g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
+                    }
                     pp.mark(&**g, pf_prof::DELTA)?;
                 }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
@@ -1683,7 +2071,9 @@ impl GpuModel<'_> {
                     // Exact sidecar mode: projections bit-match the decode-step GEMV
                     // accumulation (gemm_dense over t rows diverges in last bits; Pass 55).
                     // Grouped: one launch per projection, each row's dot unchanged (see gemv_grouped_exact).
-                    let exact_proj = exact_chunk;
+                    // Wave 6: `stage_exact` admits the same conversions on non-covered
+                    // sidecar archs (this branch is the rows-free path by construction).
+                    let exact_proj = stage_exact;
                     if exact_proj {
                         gemv_grouped_exact(&**g, q, hm, ne, at(l.a), nh * qs, t)?;
                         gemv_grouped_exact(&**g, k, hm, ne, kraw, kv, t)?;
@@ -1691,15 +2081,29 @@ impl GpuModel<'_> {
                     } else {
                         g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     }
-                    g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
-                    if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
-                    if !exact_proj {
-                        g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
-                        g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
+                    // Wave 8: stage-exact models take the step's fused norm+rope+KV-store
+                    // launch under the step's own condition (gpu_model.rs `layer` attn
+                    // branch: use_rope, no rope offset, no window, no M-RoPE) instead of
+                    // separate rms_norm + rope_neox + kv_store: the fused kernel turns by
+                    // (float)sincos(pos * rope_f) (kernels.cu rms_norm_rope/rope_cs) where
+                    // rope_neox computes (float)sin/(float)cos of pos * pow(...) — not
+                    // provably the same bits, so route to the literal step call. Its step
+                    // table reads step[0] + tok (one row suffices); kw == 0 makes the KV
+                    // row the rope position, as the step's condition requires.
+                    if exact_proj && use_rope && self.rope_offset == 0 && kw == 0 && self.pf_mrope.is_none() {
+                        g.rms_norm_rope_qk(at(l.a), qs, qn.ptr, at(l.b), t * nh, nh, kraw, kn.ptr, kk, t * nkv, nkv,
+                            hd, eps, c.n_rot, step, c.rope_base, vv, kc[self.cur].addr(), vc[self.cur].addr())?;
+                    } else {
+                        g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
+                        if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
+                        if !exact_proj {
+                            g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
+                            g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
+                        }
+                        g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
+                        if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
+                        g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     }
-                    g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
-                    if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
                     // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
@@ -1707,24 +2111,39 @@ impl GpuModel<'_> {
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
-                    // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask.
+                    // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask
+                    // (stage-exact models always take the sel rows instead, wave 8).
                     let gather = gather && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
                     let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
-                            g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
-                            g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
+                            // Wave 6: step-form indexer projections on stage-exact models
+                            // (step uses the paired GEMV; separate grouped launches are the
+                            // same per-element row dots).
+                            if stage_exact {
+                                gemv_grouped_exact(&**g, &a.kp, h, ne, ik, dq, t)?;
+                                gemv_grouped_exact(&**g, &a.qp, h, ne, iq, nq, t)?;
+                            } else {
+                                g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
+                                g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
+                            }
                             // A sliding K/V window (`kv_reserve`): `step` holds rows, so the pool's RoPE turns by row + `kd`.
                             g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps, kd)?;
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
-                            if self.pos + t >= super::QSA_POOL * (b.top + 1) {
+                            // Wave 8: stage-exact models mirror the step here — it always runs the
+                            // select (below the threshold the kernel writes identity sel rows,
+                            // kernels.cu qsa_select) and hands the grouped decode attention the
+                            // sel rows at every position, so chunked does the same instead of
+                            // splitting dense/select at the threshold. Correct at all pos: short
+                            // prompts take the identity rows, long ones the selected blocks.
+                            if stage_exact || self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 self.rope_chunk(iqn, dq, t, super::QSA_H, rope)?;
                                 pp.mark(&**g, pf_prof::QSA_IDX)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
                                     let rows = super::QSA_ROWS.min(t - r0);
-                                    if gather {
+                                    if gather || stage_exact {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
                                                      0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw, false)?;
                                     } else {
@@ -1733,7 +2152,7 @@ impl GpuModel<'_> {
                                     }
                                 }
                                 pp.mark(&**g, pf_prof::QSA_SEL)?;
-                                if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
+                                if gather || stage_exact { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
                             } else { pp.mark(&**g, pf_prof::QSA_IDX)?; (0, 0, (0, 0)) }
                         }
                         _ => (0, 0, (0, 0)),
@@ -1751,21 +2170,20 @@ impl GpuModel<'_> {
                     // Exact sidecar mode: chunked prefill must match the decode-step attention
                     // tree bit-for-bit; attn_prefill_m_at's online-softmax accumulation does
                     // not (Pass 54/55 regression). Dense case only (no QSA mask/gather).
-                    let exact_attn = exact_chunk && qsel.0 == 0 && qm == 0;
-                    if qsel.0 != 0 {
+                    // Wave 6: `stage_exact` widens this to the dense attention of non-covered
+                    // sidecar archs. Wave 8: QSA rows take the same grouped decode attention
+                    // with their sel rows plumbed (`attn_grouped_exact`), as the step does —
+                    // no mask/gather prefill kernels on stage-exact models at any position.
+                    let exact_attn = stage_exact && qm == 0;
+                    if qsel.0 != 0 && !stage_exact {
                         // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
                         // table, not this slot's cache, and rows never take the gather gate).
                         g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
                                               1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
                     } else if rows.is_none() && exact_attn {
-                        let part = g.alloc(nh * crate::backend::ATT_SPLITS * (hd + 2) * 4)?;
-                        for r in 0..t {
-                            g.put(&[self.kv_row(self.pos + r) as i32, 0], &self.step_buf, 0)?;
-                            g.attn_decode_q(at(l.b) + (4 * r * nh * hd) as u64, kca, vca,
-                                if c.q_gate { at(l.a) + (4 * r * nh * qs) as u64 } else { 0 },
-                                at(l.d) + (4 * r * nh * hd) as u64, part.addr(), self.step_buf.addr(),
-                                nh, nkv, hd, 1.0 / (hd as f32).sqrt(), super::gq_min(self.pos + r, 1), 1, 0, 0, 0, sink_addr, win)?;
-                        }
+                        let part = g.alloc(t * nh * crate::backend::ATT_SPLITS * (hd + 2) * 4)?;
+                        attn_grouped_exact(&**g, &self.step_buf, at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, nh * qs, at(l.d), part.addr(),
+                            self.pos, self.kv_row(self.pos), t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), sink_addr, win, qsel.0, qsel.1)?;
                     } else if rows.is_none() {
                         g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
                     } else {
@@ -1775,9 +2193,15 @@ impl GpuModel<'_> {
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
-                    if exact_chunk {
+                    if stage_exact && mact == 0 {
+                        // Wave 6: HC/mHC layers store the output into `mix` (the `hc_write`
+                        // below mixes it into the streams): same step-GEMV store form.
+                        let osrc = rot(at(l.d), nh * hd, 0, t)?;
+                        gemv_grouped_exact(&**g, o, osrc, nh * hd, mx, ne, t)?;
+                    } else if stage_exact {
                         // Step tree: per-row GEMV into `ye`, then a separate residual add
                         // (gemm_dense's t-row tiling + fused add diverge in the last bits).
+                        // Wave 8: stage-exact plain layers take this too, not only covered ones.
                         let osrc = rot(at(l.d), nh * hd, 0, t)?;
                         gemv_grouped_exact(&**g, o, osrc, nh * hd, at(l.ye), ne, t)?;
                         g.add(x, at(l.ye), t * ne)?;
@@ -1794,7 +2218,9 @@ impl GpuModel<'_> {
                 let ones = self.mhc_ones.as_ref().unwrap().addr();
                 g.hc_write(at(l.hg), mx, mhc_a.buf.addr(), ne, 0x100 | s | (mhc_a.out_dim << 16), t, false)?;
                 g.rms_norm(at(l.hg), md, ones, at(l.xn), md, md, t, 1e-6)?;
-                if mhc_f.weight.cols % 64 == 0 {
+                if stage_exact && rows.is_none() {
+                    gemv_grouped_exact(&**g, &mhc_f.weight, at(l.xn), md, mhc_f.buf.addr() + 128, mhc_f.out_dim, t)?;
+                } else if mhc_f.weight.cols % 64 == 0 {
                     g.gemm_dense(&mhc_f.weight, t, at(l.xn), md, mhc_f.buf.addr() + 128, mhc_f.out_dim, 0)?;
                 } else {
                     self.mv(&mhc_f.weight, at(l.xn), md, mhc_f.buf.addr() + 128, mhc_f.out_dim, t)?;
@@ -1815,8 +2241,9 @@ impl GpuModel<'_> {
             pp.mark(&**g, pf_prof::POST)?;
             match &ly.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    if exact_chunk && ly.mhc.is_none() {
+                    if (exact_chunk || (stage_exact && ly.hc.is_none())) && ly.mhc.is_none() {
                         // Step tree: grouped GEMV gate/up into slab buffers, swiglu, grouped GEMV down, separate add.
+                        // Wave 8: stage-exact plain dense layers take this too, not only covered ones.
                         let upb = at(l.up);
                         gemv_grouped_exact(&**g, gate, hm, ne, at(l.ge), c.n_ff, t)?;
                         gemv_grouped_exact(&**g, up, hm, ne, upb, c.n_ff, t)?;
@@ -1824,13 +2251,38 @@ impl GpuModel<'_> {
                         if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
                         gemv_grouped_exact(&**g, down, at(l.ge), c.n_ff, at(l.ye), ne, t)?;
                         g.add(x, at(l.ye), t * ne)?;
+                    } else if stage_exact && ly.mhc.is_none() && ly.hc.is_some() {
+                        // Wave 6 (HC dense FFN): step form is grouped GEMV gate/up, swiglu,
+                        // grouped GEMV down into `mo`, then the gated `hc_write` into every
+                        // stream — the FFN inj gates still sit in `l.inj` from the post-mixer
+                        // hc_read above (nothing between overwrites that region). The old
+                        // fused-add GEMM wrote only stream 0, diverging structurally.
+                        let upb = at(l.up);
+                        gemv_grouped_exact(&**g, gate, hm, ne, at(l.ge), c.n_ff, t)?;
+                        gemv_grouped_exact(&**g, up, hm, ne, upb, c.n_ff, t)?;
+                        g.swiglu(at(l.ge), upb, t * c.n_ff)?;
+                        if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
+                        gemv_grouped_exact(&**g, down, at(l.ge), c.n_ff, at(l.mo), ne, t)?;
+                        g.hc_write(x, at(l.mo), at(l.inj), ne, c.hc_n, t, false)?;
+                    } else if stage_exact {
+                        // mHC dense layers (excluded from exact_chunk_covered): step-form
+                        // gate/up + swiglu here too; only the down branch below differs.
+                        let upb = at(l.up);
+                        gemv_grouped_exact(&**g, gate, hm, ne, at(l.ge), c.n_ff, t)?;
+                        gemv_grouped_exact(&**g, up, hm, ne, upb, c.n_ff, t)?;
+                        g.swiglu(at(l.ge), upb, t * c.n_ff)?;
+                        probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
                     } else {
                         g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
                         g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
                         probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
                         if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
                         if let Some((mk, _, mhc_f)) = &ly.mhc {
-                            g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
+                            if stage_exact {
+                                gemv_grouped_exact(&**g, down, at(l.ge), c.n_ff, at(l.mo), ne, t)?;
+                            } else {
+                                g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
+                            }
                             let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
                             let code_f = 0x100 | leave_bit | c.mhc_streams | (mhc_f.out_dim << 16);
                             g.hc_write(at(l.hg), at(l.mo), mhc_f.buf.addr(), ne, code_f, t, false)?;
@@ -1857,7 +2309,8 @@ impl GpuModel<'_> {
                     // Exact sidecar mode: router scores must bit-match the decode-step GEMV
                     // accumulation — a gemm_dense score flip changes topk expert choice
                     // (Pass 55: fixture step-0 logits already diverge through the router).
-                    if exact_chunk {
+                    // Wave 6: `stage_exact` applies the same on non-covered sidecar archs.
+                    if stage_exact {
                         gemv_grouped_exact(&**g, router, h, ne, at(l.rl), c.n_expert, t)?;
                         if let Some(s) = shared { if let Some(gi) = &s.gate_inp { gemv_grouped_exact(&**g, gi, h, ne, at(l.sg), 1, t)?; } }
                     } else {
@@ -1880,7 +2333,7 @@ impl GpuModel<'_> {
                     if ids_read.is_some() { PF_IDS_ASYNC_ISSUED.fetch_add(1, Relaxed); } else { PF_IDS_ASYNC_FALLBACK.fetch_add(1, Relaxed); }
                     let (sh, sg) = match shared {
                         Some(s) => {
-                            if exact_chunk {
+                            if stage_exact {
                                 // Step tree: grouped GEMV gate/up into slab buffers, then swiglu (the fused
                                 // gemm_dense silu epilogue diverges at t > 1 rows).
                                 let upb = at(l.up);
@@ -1900,10 +2353,13 @@ impl GpuModel<'_> {
                     // Join the async ids read (event sync on its copy queue only), or fall back to the sync get.
                     // The pinned buffer holds f32 words; the ids are i32 bit patterns (same 4-byte size), read
                     // back through `to_bits` — no unsafe reinterpretation, same values, same order.
+                    // Wave 5: charge the ids join (async event wait or sync get) to the MOE window.
+                    let ids_join_t0 = std::time::Instant::now();
                     let ids: Vec<i32> = match &ids_read {
                         Some(rd) => rd.rows()?.iter().map(|&f| f.to_bits() as i32).collect(),
                         None => g.get::<i32>(&pf.ints, 0, t * k)?,
                     };
+                    PF_IDS_JOIN_US.fetch_add(ids_join_t0.elapsed().as_micros() as u64, Relaxed);
                     drop(ids_read);
                     // Ids outside 0..n_expert mean the router ran on corrupt logits (issue #25: one prefill past ~128k
                     // tokens). Fail here with the place, not in the index math below. ponytail: the root cause is still open.
@@ -1915,6 +2371,7 @@ impl GpuModel<'_> {
                         self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
                     }
                     let cpu_frac = if layer_cpu { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
+                    let keep_decode_pf = self.keep_decode_set;
                     let cache = self.cache.as_mut().unwrap();
                     cache.record_prompt(il, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
@@ -1937,7 +2394,25 @@ impl GpuModel<'_> {
                         // in RAM and need no Q4/record/index staging copy or GPU reconstruction.
                         let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
                         let mut cached_cpu = Vec::new();
-                        if klsb_gpu {
+                        if klsb_gpu && crate::klsb::experts::decode_once_enabled() {
+                            // Wave 5 resolution order: staged-GPU first. The exact grouped
+                            // KLSB kernel is bit-identical (F-LAM-A4-4 residency split), so an
+                            // expert merely because its BF16 bits sit in the host exact cache
+                            // must NOT be diverted to the CPU worker ahead of the
+                            // `cpu_frac` split below (default 0): at prefill token counts the
+                            // CPU packed dots cost orders of magnitude more than the staged
+                            // upload + GPU GEMM beside the pipeline, and the diversion pinned
+                            // the profile-hottest experts to CPU for the whole prompt. The
+                            // warm host copy still serves decode-step CPU hits later; here it
+                            // only counts (cached_to_gpu_*) so central can size the removed
+                            // CPU share. `STRATA_PF_DECODE_ONCE=0` restores the diversion.
+                            for &e in &missed {
+                                if crate::expert_cache::klsb_expert_cached(model, il, e, c.n_expert) {
+                                    PF_CACHED_TO_GPU_EXPERTS.fetch_add(1, Relaxed);
+                                    PF_CACHED_TO_GPU_PAIRS.fetch_add((off[e + 1] - off[e]) as u64, Relaxed);
+                                }
+                            }
+                        } else if klsb_gpu {
                             missed.retain(|&e| {
                                 if crate::expert_cache::klsb_expert_cached(model, il, e, c.n_expert) {
                                     cached_cpu.push(e);
@@ -1962,6 +2437,19 @@ impl GpuModel<'_> {
                         }
                         (missed, cpu_experts)
                     };
+                    // Wave 5 serve-class accounting (CPU share): pairs routed to the exact
+                    // CPU worker, and the subset whose bits were already exact-cache warm.
+                    {
+                        let cpairs: usize = cpu_experts.iter().map(|&e| off[e + 1] - off[e]).sum();
+                        PF_SERVE_CPU_EXPERTS.fetch_add(cpu_experts.len() as u64, Relaxed);
+                        PF_SERVE_CPU_PAIRS.fetch_add(cpairs as u64, Relaxed);
+                        if !cpu_experts.is_empty() {
+                            let cc: usize = cpu_experts.iter()
+                                .filter(|&&e| crate::expert_cache::klsb_expert_cached(model, il, e, c.n_expert))
+                                .map(|&e| off[e + 1] - off[e]).sum();
+                            PF_SERVE_CPU_CACHED_PAIRS.fetch_add(cc as u64, Relaxed);
+                        }
+                    }
                     if klsb_layer {
                         let used_experts = (0..c.n_expert).filter(used).count();
                         if klsb_gpu {
@@ -2003,6 +2491,9 @@ impl GpuModel<'_> {
                         // The ids read was already dropped above, freeing the single pinned slot on CUDA.
                         let h_read = if *PF_ASYNC_READS { g.begin_prefill_read(&pf.slab, 4 * l.h, t * ne)? } else { None };
                         if h_read.is_some() { PF_HROWS_ASYNC_ISSUED.fetch_add(1, Relaxed); } else { PF_HROWS_ASYNC_FALLBACK.fetch_add(1, Relaxed); }
+                        // Wave 5: charge the h-row fetch/join (async read wait, or the
+                        // dtod-gather + sync get fallback) to the MOE window.
+                        let hrows_t0 = std::time::Instant::now();
                         let hs: Vec<Vec<f32>> = if let Some(read) = &h_read {
                             let all = read.rows()?;
                             for (i, &row) in needed.iter().enumerate() { remap[row] = i; }
@@ -2024,6 +2515,7 @@ impl GpuModel<'_> {
                             };
                             hv.chunks_exact(ne).map(<[f32]>::to_vec).collect()
                         };
+                        PF_HROWS_JOIN_US.fetch_add(hrows_t0.elapsed().as_micros() as u64, Relaxed);
                         drop(h_read);
                         Some((pairs, hs))
                     };
@@ -2097,6 +2589,24 @@ impl GpuModel<'_> {
                         .chain(missed.chunks(STAGE).enumerate()
                             .map(|(jj, grp)| run_at(ne0 + jj, &grp.iter().enumerate().map(|(i, &e)| (e, i)).collect::<Vec<_>>())))
                         .collect();
+                    // Wave 6: queue tracked read-ahead for every not-yet-staged group NOW
+                    // (at plan time), so the background prefetch thread faults the groups'
+                    // pages while the earlier steps' GEMMs run — instead of queueing the
+                    // hint inside each group's upload with zero lead time. Demand batches
+                    // are never dropped; `copy` below waits each batch bounded before its
+                    // upload (then faults inline as before on timeout). Residency only.
+                    let stage_tokens: Vec<Option<crate::klsb::experts::TrackedPrefetch>> = if *PF_STAGE_PREFETCH && npin.is_none() {
+                        staged.iter().enumerate().map(|(j, grp_slots)| {
+                            if j < ne0 || grp_slots.is_empty() { None } else {
+                                let grp: Vec<(usize, usize)> = grp_slots.iter().map(|s| (s.e, s.pos)).collect();
+                                let ranges = group_ranges(model, il, &lx.mats, &grp, &src_needs);
+                                if ranges.is_empty() { None } else {
+                                    PF_STAGE_ENQ.fetch_add(1, Relaxed);
+                                    Some(crate::klsb::experts::tracked_prefetch_enqueue(ranges, true))
+                                }
+                            }
+                        }).collect()
+                    } else { (0..staged.len()).map(|_| None).collect() };
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - lag and chunk s beside the copy of group s
                     // (into the section group s - stage_groups() used, done by step s - 1), where lag = groups - 1
@@ -2124,6 +2634,18 @@ impl GpuModel<'_> {
                                 ExpertSlot { e, pos: 0, w, rec, idx }
                             })
                         }).collect();
+                    // Wave 5 serve-class accounting (GPU shares): pairs served by resident
+                    // pool slots vs pairs staged to the GPU this chunk.
+                    for grp in &staged {
+                        for s in grp {
+                            PF_SERVE_STAGED_EXPERTS.fetch_add(1, Relaxed);
+                            PF_SERVE_STAGED_PAIRS.fetch_add((off[s.e + 1] - off[s.e]) as u64, Relaxed);
+                        }
+                    }
+                    for r in &res {
+                        PF_SERVE_POOL_EXPERTS.fetch_add(1, Relaxed);
+                        PF_SERVE_POOL_PAIRS.fetch_add((off[r.e + 1] - off[r.e]) as u64, Relaxed);
+                    }
                     let total = res.iter().map(|r| off[r.e + 1] - off[r.e]).sum::<usize>().max(1);
                     let mut chunks = vec![Vec::new(); ns];
                     let mut acc = 0;
@@ -2132,6 +2654,35 @@ impl GpuModel<'_> {
                         acc += off[r.e + 1] - off[r.e];
                     }
                     let mut chunks = chunks.into_iter();
+                    // Wave 4 (A) settle consumption intent (see
+                    // `ExpertCache::plan_staged_consumption`/`queue_consume_dtod`): reserve
+                    // settle victims for this layer's GPU-staged groups now (prompt[] for
+                    // this layer is recorded, `res` is this chunk's used-resident set);
+                    // zero-copy groups past `ne0` never touch the staging buffer and CPU
+                    // experts are not in `staged`, so both stay settle-time fallbacks.
+                    // Copies queue between beside steps below; tables commit after the loop.
+                    let consume_plan: Vec<crate::expert_cache::ConsumeItem> = if *crate::expert_cache::PF_DTOD_CONSUME_ON {
+                        let cgroups: Vec<Vec<usize>> = staged.iter().enumerate().map(|(j, grp)| {
+                            if npin.is_some() && j >= ne0 { Vec::new() } else { grp.iter().map(|s| s.e).collect() }
+                        }).collect();
+                        let used_res: Vec<usize> = res.iter().map(|r| r.e).collect();
+                        // Wave 5 (B): hook-structure attribution (staged vs zero-copy-excluded vs
+                        // all-CPU fallback vs CPU-served) so a zero candidate count names its
+                        // structural cause; the plan's own gates are counted in the cache.
+                        crate::expert_cache::note_consume_hook(
+                            staged.iter().map(|g| g.len() as u64).sum(),
+                            staged.iter().map(|g| g.len() as u64).sum::<u64>()
+                                - cgroups.iter().map(|g| g.len() as u64).sum::<u64>(),
+                            klsb_fallback, cpu_experts.len() as u64);
+                        cache.plan_staged_consumption(il, &cgroups, &used_res, keep_decode_pf)
+                    } else {
+                        crate::expert_cache::note_consume_hook(
+                            staged.iter().map(|g| g.len() as u64).sum(),
+                            if npin.is_some() { staged.iter().skip(ne0).map(|g| g.len() as u64).sum() } else { 0 },
+                            klsb_fallback, cpu_experts.len() as u64);
+                        Vec::new()
+                    };
+                    let mut consume_done: Vec<(crate::expert_cache::ConsumeItem, crate::expert_cache::ConsumeOutcome)> = Vec::new();
                     let mut groups = vec![];
                     // Per step: its groups and the staged group it copies.
                     let mut steps = vec![];
@@ -2202,6 +2753,14 @@ impl GpuModel<'_> {
                     if !early.is_empty() { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
                         if npin.is_some() { return Ok(()); }
+                        // Wave 6: bounded wait for this group's plan-time tracked prefetch
+                        // (faults already issued in the background); on timeout the touch +
+                        // htod below fault inline exactly as before.
+                        if let Some(Some(tok)) = stage_tokens.get(j) {
+                            let tw = std::time::Instant::now();
+                            tok.wait_tracked(std::time::Duration::from_millis(120));
+                            PF_STAGE_WAIT_US.fetch_add(tw.elapsed().as_micros() as u64, Relaxed);
+                        }
                         let grp: Vec<(usize, usize)> = staged[j].iter().map(|s| (s.e, s.pos)).collect();
                         stage_group_upload(&**g, model, il, &lx.mats, &grp, half(j), &pf.staging, &stage_idx_off, &stage_rec_off)
                     };
@@ -2220,7 +2779,7 @@ impl GpuModel<'_> {
                             sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
                         }
                         let mut gate_flags = MOE_GATE_X;
-                        for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
+                        for (step_i, ((_, cp), (gu, downs))) in steps.iter().zip(&spans).enumerate() {
                             g.beside(&mut || {
                                 if gu[0].1 > 0 {
                                     if klsb_layer {
@@ -2245,6 +2804,20 @@ impl GpuModel<'_> {
                                 if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; } }
                                 Ok(())
                             })?;
+                            // Wave 4 (A) consumption point: staged group gj = step_i - lag just
+                            // queued its GEMMs in this beside. Queue its dtod copies on the main
+                            // queue now — after those GEMMs (and after the copy-stream wait this
+                            // beside installed, covering gj's staged bytes), before the next
+                            // beside's copy into gj's section joins the main queue and may
+                            // overwrite it. Host tables move in apply_consumed after the loop.
+                            if !consume_plan.is_empty() {
+                                if let Some(gj) = step_i.checked_sub(lag) {
+                                    for it in consume_plan.iter().filter(|it| it.group == gj) {
+                                        let out = crate::expert_cache::queue_consume_dtod(&**g, il, it.e, it.slot, &it.pool, it.stride, &it.mats);
+                                        consume_done.push((it.clone(), out));
+                                    }
+                                }
+                            }
                         }
                         g.beside_join()?;
                         let gpu_time = if let Some(timer) = timer.as_mut() {
@@ -2257,6 +2830,10 @@ impl GpuModel<'_> {
                         Ok(gpu_time)
                     })?;
                     if let Some((o, cpu_time)) = cpu_out {
+                        // Wave 5: host wall of the CPU exact serve on this layer (spawn-to-join
+                        // is already inside `cpu_time`); the copy back below is H2D, not serve.
+                        PF_CPU_EXACT_US.fetch_add(cpu_time.as_micros() as u64, Relaxed);
+                        PF_CPU_EXACT_CALLS.fetch_add(1, Relaxed);
                         let dst = l.ye + (t * k * ne - o.len());
                         g.copy_independent(&mut || g.put(&o, &pf.slab, dst))?;
                         g.copy_join()?;
@@ -2266,9 +2843,14 @@ impl GpuModel<'_> {
                             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, gpu_time);
                         }
                     }
+                    // Wave 4 (A): commit queued consumption placements (tables/owners) and sync
+                    // touched tables before any later layer reads residency.
+                    if !consume_done.is_empty() {
+                        cache.apply_consumed(model, &**g, il, &consume_done)?;
+                    }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
                     if let Some(s) = shared {
-                        if exact_chunk {
+                        if stage_exact {
                             gemv_grouped_exact(&**g, &s.down, at(l.shg), c.n_ff_shexp, at(l.shy), ne, t)?;
                         } else {
                             g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?;

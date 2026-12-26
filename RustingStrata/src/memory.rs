@@ -269,6 +269,17 @@ pub fn ws_hard_trim_count() -> u64 {
     HARD_TRIMS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Avail-emergency hard trims (avail < floor+128 MiB branch only — the
+/// load-time trim wave 3 eliminates by construction; the escalation path
+/// above is a separate mechanism and keeps its own counter).
+static EMERGENCY_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Avail-emergency hard trims so far (target: 0 once projected fill
+/// accounting is registered — see `effective_file_room`).
+pub fn ws_emergency_trim_count() -> u64 {
+    EMERGENCY_TRIMS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Host bytes LOCKED with the device (`cuMemHostRegister` / `cudaHostAlloc`) that a working-set trim cannot evict,
 /// beyond the arena/extra/bus figures already counted (Pass 66 R2 trim-storm audit). Published by the CUDA backend
 /// as model-file expert pages and pinned staging are registered/unregistered. The governor folds this into its
@@ -308,6 +319,537 @@ static WS_SHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Total working-set bytes measurably shed by governor trims so far.
 pub fn ws_shed_bytes() -> u64 {
     WS_SHED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// --- Materialization-window accounting (wave 3 fill, generalized wave 4,
+/// extended through decode wave 5).
+/// One refcounted window kind covers the whole materialization span:
+/// the load fill (`note_fill_start`..`note_fill_end`, wave 3) and each
+/// prompt prefill (`MaterializeGuard`, opened at prefill entry in
+/// `gpu_model::prefill`, so nested cached-prefill segments share one epoch).
+/// Wave 5: a prefill epoch with materialization still owed EXTENDS into
+/// decode instead of closing (`mat_end`); the decode epoch closes on
+/// quiescence of the materialization stock (governor-tick sampling in
+/// `maybe_close_decode_window`) and re-opens on fresh growth
+/// (`maybe_open_decode_window`), so decode pin/exact admissions are
+/// projection-booked for the whole run — post-window emergency trims and
+/// the pagefile spike they caused are eliminated by construction.
+/// `note_fill_start` (called by `runner` before the packed-tier/GPU fill,
+/// projection already registered) snapshots the emergency-trim base, the
+/// projected resident total, the live matrix-cache bytes and the pagefile
+/// usage; the matching end records actual process WS, the minimum avail
+/// sampled during the window, the materialized (retained matrix-cache
+/// growth) bytes, and the emergency trims that fired in the epoch. With
+/// projection >= actual touch and the governor room sized by
+/// `effective_file_room` (clean) plus the projected pin remainder charged
+/// to the private floor (see `governor_accounting`), avail stays
+/// >= floor+512 MiB through fill AND prefill — above the floor+128 MiB
+/// emergency gate — so every window epoch's emergency delta is provably 0
+/// (given admission pacing, see `pin_admission_ok`), not merely observed.
+static MAT_DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Open epoch kind (wave 5): load fill, prefill, or decode. The decode epoch
+/// is the generalized wave-4 prefill window EXTENDED through decode (see
+/// `mat_end`): it stays open while materialization counters (packed matrix
+/// cache + exact-cache resident + TL stage bytes) keep growing and closes
+/// on quiescence (3 consecutive governor ticks below the growth epsilon),
+/// so pin/exact admissions during decode serves are booked against the
+/// whole remaining projection instead of the legacy per-insert gate.
+pub(crate) const MAT_KIND_FILL: u8 = 1;
+pub(crate) const MAT_KIND_PREFILL: u8 = 2;
+pub(crate) const MAT_KIND_DECODE: u8 = 3;
+static MAT_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn mat_kind() -> u8 {
+    MAT_KIND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Live exact-cache (capacity, resident) bytes.
+fn exact_cache_live() -> (u64, u64) {
+    let s = crate::model::klsb_cache_stats();
+    (s.capacity_bytes, s.resident_bytes)
+}
+
+/// Decode-window projected growth still owed: pin projection remainder plus
+/// exact-cache idle capacity (`weights::prefill_pin_remaining_bytes` +
+/// capacity-minus-resident). Resident exact bytes can grow at most to
+/// capacity regardless of admission rate, so this is the whole decode
+/// materialization the governor must reserve (pure, unit-tested).
+fn decode_projected_growth(pin_remaining: u64, exact_idle: u64) -> u64 {
+    pin_remaining.saturating_add(exact_idle)
+}
+
+fn decode_pending_growth() -> u64 {
+    if !crate::weights::fill_projection_enabled() {
+        return 0;
+    }
+    let (cap, res) = exact_cache_live();
+    decode_projected_growth(crate::weights::prefill_pin_remaining_bytes(), cap.saturating_sub(res))
+}
+
+/// Materialization stock for quiescence sampling: packed matrix-cache live
+/// bytes + exact-cache resident + TL stage bytes (all live atomics).
+fn mat_growth_sum() -> u64 {
+    let (_, res) = exact_cache_live();
+    live_matrix_cache_bytes().saturating_add(res).saturating_add(tl_cache_bytes())
+}
+
+/// Wave-5 decode-window state: last quiescence sample + quiet-tick streak,
+/// the growth sum at the last decode close (re-open baseline), and the
+/// decode epoch's own baselines/counters.
+static MAT_LAST_GROWTH_SAMPLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_QUIET_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_CLOSE_GROWTH_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_DECODE_BASE_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_DECODE_EMERGENCY_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_DECODE_EMERGENCY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_DECODE_MATERIALIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_DECODE_PROJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Decode quiescence: growth below this per governor tick counts as quiet;
+/// 3 quiet ticks close the epoch. Re-open needs 64 MiB of fresh growth.
+const MAT_QUIET_GROWTH_MAX: u64 = 32 << 20;
+const MAT_QUIET_TICKS_CLOSE: u64 = 3;
+const MAT_REOPEN_GROWTH_MIN: u64 = 64 << 20;
+/// Window start (expiry guard: a failed load/prefill that errors out before
+/// its end hook must not leave the tightened admission / quota gates engaged
+/// forever — they self-expire after 10 minutes, far beyond any real window).
+/// Wave 5 decode epochs refresh this every governor tick
+/// (`maybe_close_decode_window`), so the expiry only guards a dead governor;
+/// quiescence, not expiry, closes a live decode epoch.
+static PROCESS_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static FILL_STARTED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    PROCESS_T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Whether a materialization window (fill or prefill) is currently active
+/// (and unexpired). `fill_active_now` is kept as the wave-3 name for the
+/// same predicate.
+fn materialize_active_now() -> bool {
+    MAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) > 0
+        && now_ms().saturating_sub(FILL_STARTED_MS.load(std::sync::atomic::Ordering::Relaxed)) < 600_000
+}
+
+fn fill_active_now() -> bool {
+    materialize_active_now()
+}
+static FILL_EMERGENCY_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILL_PROJECTED_RESIDENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILL_ACTUAL_WS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILL_AVAIL_AT_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILL_EMERGENCY_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Wave 4 epoch counters (cumulative across fill + prefill epochs):
+/// emergency trims summed over closed epochs, the last epoch's minimum
+/// avail / materialized bytes / pagefile delta, and the epoch baselines.
+static MAT_EMERGENCY_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_MIN_AVAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static MAT_CACHE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_MATERIALIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_PAGEFILE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAT_PAGEFILE_DELTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fold one avail sample into the open window epoch's minimum (governor tick
+/// and admission queries). No-op outside an epoch.
+fn note_window_avail(avail: u64) {
+    if MAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        MAT_MIN_AVAIL.fetch_min(avail, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Live packed-tier matrix-cache bytes (`MATRIX_CACHE_BYTES` in packed.rs).
+fn live_matrix_cache_bytes() -> u64 {
+    crate::klsb::packed::MATRIX_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Snapshot of the materialization-window accounting counters (see
+/// `note_fill_start` / `MaterializeGuard`). Fill-epoch fields keep their
+/// wave-3 names; wave-4 fields accumulate over fill + prefill epochs.
+#[derive(Clone, Copy, Default)]
+pub struct FillCounters {
+    /// Projected resident bytes registered before the last closed epoch
+    /// (0 = none taken yet).
+    pub projected_resident: u64,
+    /// Actual process working set measured at the last epoch end.
+    pub actual_ws_at_fill_end: u64,
+    /// System available RAM measured at the last epoch end.
+    pub avail_at_fill_end: u64,
+    /// Emergency hard trims that fired during the last fill epoch (target 0).
+    pub emergency_trims_during_fill: u64,
+    /// True between window start and its matching end (fill or prefill).
+    pub fill_active: bool,
+    /// Emergency hard trims summed over all closed window epochs (target 0).
+    pub emergency_trims_during_window: u64,
+    /// Minimum system avail sampled during the last closed epoch (u64::MAX
+    /// before any epoch ran).
+    pub min_avail_during_window: u64,
+    /// Projected packed-tier cache cap registered for the prefill window.
+    pub projected_pin: u64,
+    /// Retained matrix-cache growth measured at the last epoch end
+    /// (live bytes minus the epoch-start baseline; evictions during the
+    /// epoch make this a floor on gross materialization).
+    pub materialized_bytes: u64,
+    /// Pagefile-usage growth during the last epoch (saturating; the
+    /// emergency-trim proof is the counter above, this is its cost signal).
+    pub pagefile_delta_during_window: u64,
+    /// Wave 5: true while the extended decode epoch is open.
+    pub decode_active: bool,
+    /// Emergency hard trims fired during the open/last decode epoch (target 0;
+    /// live-folded while open, frozen at decode close).
+    pub emergency_trims_during_decode: u64,
+    /// Materialization-stock growth (matrix + exact resident + TL) since the
+    /// decode epoch opened (live while open, frozen at close; target: stops
+    /// growing once the window closes on quiescence).
+    pub decode_materialized_bytes: u64,
+    /// Projected decode growth still owed at read time (pin remainder +
+    /// exact idle capacity; 0 under the kill-switch or once materialized).
+    pub projected_decode_growth: u64,
+}
+
+/// Current materialization-window accounting counters.
+pub fn fill_counters() -> FillCounters {
+    // Wave 5: fold the OPEN epoch's emergency delta in live (a decode epoch
+    // may still be open at summary time; closed-epoch sums alone would
+    // under-report it). Depth 0 => nothing open => closed sum is the total.
+    let open = MAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) > 0;
+    let live_emergency = if open {
+        ws_emergency_trim_count().saturating_sub(FILL_EMERGENCY_BASE.load(std::sync::atomic::Ordering::Relaxed))
+    } else {
+        0
+    };
+    let decode_active = open && mat_kind() == MAT_KIND_DECODE && fill_active_now();
+    FillCounters {
+        projected_resident: FILL_PROJECTED_RESIDENT.load(std::sync::atomic::Ordering::Relaxed),
+        actual_ws_at_fill_end: FILL_ACTUAL_WS.load(std::sync::atomic::Ordering::Relaxed),
+        avail_at_fill_end: FILL_AVAIL_AT_END.load(std::sync::atomic::Ordering::Relaxed),
+        emergency_trims_during_fill: FILL_EMERGENCY_TRIMS.load(std::sync::atomic::Ordering::Relaxed),
+        fill_active: fill_active_now(),
+        emergency_trims_during_window: MAT_EMERGENCY_SUM.load(std::sync::atomic::Ordering::Relaxed).saturating_add(live_emergency),
+        min_avail_during_window: MAT_MIN_AVAIL.load(std::sync::atomic::Ordering::Relaxed),
+        projected_pin: crate::weights::prefill_projection_pin_bytes(),
+        materialized_bytes: MAT_MATERIALIZED.load(std::sync::atomic::Ordering::Relaxed),
+        pagefile_delta_during_window: MAT_PAGEFILE_DELTA.load(std::sync::atomic::Ordering::Relaxed),
+        decode_active,
+        emergency_trims_during_decode: if decode_active {
+            ws_emergency_trim_count().saturating_sub(MAT_DECODE_EMERGENCY_BASE.load(std::sync::atomic::Ordering::Relaxed))
+        } else {
+            MAT_DECODE_EMERGENCY.load(std::sync::atomic::Ordering::Relaxed)
+        },
+        decode_materialized_bytes: if decode_active {
+            mat_growth_sum().saturating_sub(MAT_DECODE_BASE_SUM.load(std::sync::atomic::Ordering::Relaxed))
+        } else {
+            MAT_DECODE_MATERIALIZED.load(std::sync::atomic::Ordering::Relaxed)
+        },
+        projected_decode_growth: decode_pending_growth(),
+    }
+}
+
+/// This process's working-set bytes (Windows `K32GetProcessMemoryInfo`; 0
+/// where unmeasurable — the fill counter then reads 0, never a guess).
+pub fn process_ws_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+        }
+        let mut c = ProcessMemoryCounters {
+            cb: size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
+            return c.working_set_size as u64;
+        }
+    }
+    0
+}
+
+/// This process's pagefile usage in bytes (Windows; 0 where unmeasurable).
+/// Wave-4 window cost signal: an emergency trim spikes pagefile writes, so
+/// a zero pagefile delta corroborates the zero emergency-trim counter.
+pub fn pagefile_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+        }
+        let mut c = ProcessMemoryCounters {
+            cb: size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
+            return c.pagefile_usage as u64;
+        }
+    }
+    0
+}
+
+/// Open (or nest into) a materialization window epoch. On the outermost
+/// entry: snapshot the emergency-trim base, the projected resident total,
+/// the live matrix-cache baseline, the pagefile baseline, and the epoch
+/// minimum avail. Nested calls (cached-prefill segments inside one prompt)
+/// share the outermost epoch.
+fn mat_begin(kind: u8) {
+    if MAT_DEPTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        FILL_EMERGENCY_BASE.store(ws_emergency_trim_count(), std::sync::atomic::Ordering::Relaxed);
+        FILL_PROJECTED_RESIDENT.store(crate::weights::resident_footprint_bytes(), std::sync::atomic::Ordering::Relaxed);
+        MAT_KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
+        MAT_CACHE_BASE.store(live_matrix_cache_bytes(), std::sync::atomic::Ordering::Relaxed);
+        MAT_PAGEFILE_BASE.store(pagefile_bytes(), std::sync::atomic::Ordering::Relaxed);
+        MAT_MIN_AVAIL.store(available_ram().unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
+        FILL_STARTED_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        // Wave 5: quiescence sampling starts at the epoch's stock (decode
+        // epochs opened cold by the governor/admission paths included).
+        let sum = mat_growth_sum();
+        MAT_LAST_GROWTH_SAMPLE.store(sum, std::sync::atomic::Ordering::Relaxed);
+        MAT_QUIET_TICKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        MAT_DECODE_BASE_SUM.store(sum, std::sync::atomic::Ordering::Relaxed);
+        MAT_DECODE_EMERGENCY_BASE.store(ws_emergency_trim_count(), std::sync::atomic::Ordering::Relaxed);
+        MAT_DECODE_PROJECTED.store(decode_pending_growth(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Close one nesting level; on the outermost exit, finalize the epoch:
+/// measure actual WS + avail, fold the epoch's emergency trims into the
+/// window sum, record materialized/pagefile growth, and log the verdict.
+/// Wave 5: an outermost PREFILL close with materialization still owed
+/// (pin remainder or exact idle capacity > 0) does not finalize — the
+/// window EXTENDS into a decode epoch at the same depth-1 slot with the
+/// prefill baselines kept (emergency base, min-avail, cache/pagefile
+/// bases), so `pin_admission_ok`, `matrix_cache_admission_ok` and the
+/// governor's window quota gate govern decode materialization too. The
+/// decode epoch closes on quiescence (`maybe_close_decode_window`); the
+/// artificially held depth-1 is released there, not by any guard.
+fn mat_end(kind: u8) {
+    let prev = MAT_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    if prev == 0 {
+        // Unmatched end: nothing was open; restore the underflowed depth.
+        MAT_DEPTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    if prev > 1 {
+        return; // inner nesting level closed; epoch continues
+    }
+    if kind == MAT_KIND_PREFILL && decode_pending_growth() > 0 {
+        // Extend: restore depth 1, flip kind, snapshot decode baselines.
+        MAT_DEPTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MAT_KIND.store(MAT_KIND_DECODE, std::sync::atomic::Ordering::Relaxed);
+        let sum = mat_growth_sum();
+        MAT_DECODE_BASE_SUM.store(sum, std::sync::atomic::Ordering::Relaxed);
+        MAT_DECODE_EMERGENCY_BASE.store(ws_emergency_trim_count(), std::sync::atomic::Ordering::Relaxed);
+        MAT_DECODE_PROJECTED.store(decode_pending_growth(), std::sync::atomic::Ordering::Relaxed);
+        MAT_LAST_GROWTH_SAMPLE.store(sum, std::sync::atomic::Ordering::Relaxed);
+        MAT_QUIET_TICKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        FILL_STARTED_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(a) = available_ram() { MAT_MIN_AVAIL.fetch_min(a, std::sync::atomic::Ordering::Relaxed); }
+        let materialized = live_matrix_cache_bytes().saturating_sub(MAT_CACHE_BASE.load(std::sync::atomic::Ordering::Relaxed));
+        eprintln!("materialize accounting (prefill): materialized {} MiB so far, projected decode growth {} MiB still owed — window extended into decode (closes on quiescence)",
+            materialized >> 20, MAT_DECODE_PROJECTED.load(std::sync::atomic::Ordering::Relaxed) >> 20);
+        return;
+    }
+    finalize_epoch(kind);
+}
+
+/// Finalize the open epoch (depth already released by the caller): measure
+/// actual WS + avail, fold emergency trims, freeze decode counters when
+/// closing a decode epoch, and log the verdict.
+fn finalize_epoch(kind: u8) {
+    let fill_epoch = kind == MAT_KIND_FILL;
+    let actual = process_ws_bytes();
+    let avail = available_ram().unwrap_or(0);
+    if avail > 0 { MAT_MIN_AVAIL.fetch_min(avail, std::sync::atomic::Ordering::Relaxed); }
+    let fired = ws_emergency_trim_count().saturating_sub(FILL_EMERGENCY_BASE.load(std::sync::atomic::Ordering::Relaxed));
+    let materialized = live_matrix_cache_bytes().saturating_sub(MAT_CACHE_BASE.load(std::sync::atomic::Ordering::Relaxed));
+    let pf_delta = pagefile_bytes().saturating_sub(MAT_PAGEFILE_BASE.load(std::sync::atomic::Ordering::Relaxed));
+    FILL_ACTUAL_WS.store(actual, std::sync::atomic::Ordering::Relaxed);
+    FILL_AVAIL_AT_END.store(avail, std::sync::atomic::Ordering::Relaxed);
+    if fill_epoch {
+        FILL_EMERGENCY_TRIMS.store(fired, std::sync::atomic::Ordering::Relaxed);
+    }
+    MAT_EMERGENCY_SUM.fetch_add(fired, std::sync::atomic::Ordering::Relaxed);
+    MAT_MATERIALIZED.store(materialized, std::sync::atomic::Ordering::Relaxed);
+    MAT_PAGEFILE_DELTA.store(pf_delta, std::sync::atomic::Ordering::Relaxed);
+    if kind == MAT_KIND_DECODE {
+        let sum = mat_growth_sum();
+        MAT_DECODE_EMERGENCY.store(
+            ws_emergency_trim_count().saturating_sub(MAT_DECODE_EMERGENCY_BASE.load(std::sync::atomic::Ordering::Relaxed)),
+            std::sync::atomic::Ordering::Relaxed);
+        MAT_DECODE_MATERIALIZED.store(sum.saturating_sub(MAT_DECODE_BASE_SUM.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
+        MAT_CLOSE_GROWTH_SUM.store(sum, std::sync::atomic::Ordering::Relaxed);
+    }
+    let floor = (watchdog_floor_mb() << 20) as u64;
+    let headroom = avail.saturating_sub(floor + (128 << 20));
+    let min_avail = MAT_MIN_AVAIL.load(std::sync::atomic::Ordering::Relaxed);
+    let label = match kind {
+        MAT_KIND_FILL => "fill",
+        MAT_KIND_DECODE => "decode",
+        _ => "prefill",
+    };
+    if fill_epoch {
+        eprintln!("fill accounting: projected resident {} MiB, actual ws {} MiB, avail at fill end {} MiB ({} MiB over the emergency threshold), emergency hard trims during fill: {}",
+            FILL_PROJECTED_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) >> 20, actual >> 20, avail >> 20, headroom >> 20, fired);
+        if fired > 0 {
+            eprintln!("fill accounting: WARNING {} emergency hard trim(s) fired during fill — projection undercounted the touch (see counters: projected vs actual ws above)", fired);
+        }
+    }
+    eprintln!("materialize accounting ({}): projected resident {} MiB, projected pin {} MiB, materialized {} MiB, actual ws {} MiB, min avail {} MiB, avail at end {} MiB ({} MiB over the emergency threshold), emergency hard trims during window epoch: {}, pagefile delta {} MiB",
+        label,
+        FILL_PROJECTED_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        crate::weights::prefill_projection_pin_bytes() >> 20, materialized >> 20, actual >> 20,
+        if min_avail == u64::MAX { 0 } else { min_avail >> 20 }, avail >> 20, headroom >> 20, fired, pf_delta >> 20);
+    if kind == MAT_KIND_DECODE {
+        eprintln!("materialize accounting (decode): decode emergency trims {}, decode materialized {} MiB, projected decode growth at open {} MiB",
+            MAT_DECODE_EMERGENCY.load(std::sync::atomic::Ordering::Relaxed),
+            MAT_DECODE_MATERIALIZED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            MAT_DECODE_PROJECTED.load(std::sync::atomic::Ordering::Relaxed) >> 20);
+    }
+}
+
+/// Wave-5 decode quiescence (governor tick, 1 s): sample the
+/// materialization stock; while a decode epoch is open, refresh the expiry
+/// clock every tick (the 10-minute expiry then only guards a dead
+/// governor) and close the epoch after `MAT_QUIET_TICKS_CLOSE` consecutive
+/// ticks with growth below `MAT_QUIET_GROWTH_MAX`. Closing releases the
+/// depth-1 the prefill extension held and finalizes counters.
+fn maybe_close_decode_window() {
+    if MAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) == 0 || mat_kind() != MAT_KIND_DECODE {
+        return;
+    }
+    FILL_STARTED_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+    // Depth > 1 means a MaterializeGuard is nested inside this epoch (a
+    // governor-opened decode epoch spanning a prefill): never close under
+    // a live guard — its drop would underflow the depth bookkeeping.
+    if MAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) != 1 {
+        return;
+    }
+    let cur = mat_growth_sum();
+    let prev = MAT_LAST_GROWTH_SAMPLE.swap(cur, std::sync::atomic::Ordering::Relaxed);
+    let quiet = if cur.saturating_sub(prev) < MAT_QUIET_GROWTH_MAX {
+        MAT_QUIET_TICKS.load(std::sync::atomic::Ordering::Relaxed) + 1
+    } else {
+        0
+    };
+    MAT_QUIET_TICKS.store(quiet, std::sync::atomic::Ordering::Relaxed);
+    if quiet >= MAT_QUIET_TICKS_CLOSE {
+        // Claim the close (1 -> 0); a concurrent nested begin wins instead.
+        if MAT_DEPTH.compare_exchange(1, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+            finalize_epoch(MAT_KIND_DECODE);
+        }
+    }
+}
+
+/// Wave-5 decode re-open (governor tick / admission query): with no epoch
+/// open, fresh materialization growth since the last decode close (or
+/// never-closed pending projection under avail pressure below
+/// floor+2 GiB) opens a decode epoch so admissions are projection-booked
+/// again instead of one-by-one legacy. No-op under the kill-switch.
+fn maybe_open_decode_window(avail: Option<u64>) {
+    if MAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) > 0 || !crate::weights::fill_projection_enabled() {
+        return;
+    }
+    let Some(a) = avail else { return };
+    if a >= (watchdog_floor_mb() << 20).saturating_add(2u64 << 30) {
+        return;
+    }
+    let close_sum = MAT_CLOSE_GROWTH_SUM.load(std::sync::atomic::Ordering::Relaxed);
+    let grown = mat_growth_sum().saturating_sub(close_sum) >= MAT_REOPEN_GROWTH_MIN;
+    let pending = close_sum == 0 && decode_pending_growth() > 0;
+    if grown || pending {
+        mat_begin(MAT_KIND_DECODE);
+    }
+}
+
+/// Begin a fill accounting window (wave 3; now the fill epoch of the
+/// generalized materialization window — see the section header). Called by
+/// `runner` once the projection is registered, before any fill.
+pub fn note_fill_start() {
+    mat_begin(MAT_KIND_FILL);
+}
+
+/// End the fill epoch: measure actual WS + avail, count the emergency trims
+/// that fired during fill, and log the verdict lines. Called by `runner`
+/// after the GPU/CPU load fill completes. Prefill epochs open separately
+/// afterwards (`MaterializeGuard`); the window counters accumulate.
+pub fn note_fill_end() {
+    mat_end(MAT_KIND_FILL);
+}
+
+/// Begin a prefill materialization epoch (wave 4). Prefer
+/// `MaterializeGuard` at call sites so every exit path closes the epoch.
+pub fn note_materialize_start() {
+    mat_begin(MAT_KIND_PREFILL);
+}
+
+/// End one prefill materialization nesting level (see
+/// `note_materialize_start`); the epoch finalizes on the outermost close.
+pub fn note_materialize_end() {
+    mat_end(MAT_KIND_PREFILL);
+}
+
+/// RAII materialization-window guard (wave 4): opens a prefill epoch on
+/// construction and closes it on drop, so `?` early returns cannot leak an
+/// epoch. One guard in `prefill_with` covers every prompt path funnelling
+/// through it (plain, cached segments, pipelined); `prefill_cached_with`
+/// adds the outer guard so its segments share one epoch. Admission pacing
+/// (`pin_admission_ok`) is the enforcement; the guard only scopes the
+/// counters and the governor's window gates.
+pub struct MaterializeGuard;
+
+impl MaterializeGuard {
+    pub fn new() -> Self {
+        note_materialize_start();
+        Self
+    }
+}
+
+impl Drop for MaterializeGuard {
+    fn drop(&mut self) {
+        note_materialize_end();
+    }
 }
 
 /// Live bytes of caches the governor previously omitted (wave 3 accounting):
@@ -352,8 +894,139 @@ pub fn watchdog_floor_mb() -> u64 {
 /// available RAM sits above watchdog floor + 512 MiB. Hint/policy only — a
 /// refused admission falls back to demand reads; the watchdog floor itself is
 /// never lowered by this gate.
+/// Load-fill window (wave 3): during the FILL epoch
+/// (`note_fill_start`..`note_fill_end`), admission additionally requires the
+/// headroom above floor+512 MiB to cover the whole projected clean fill
+/// touch, so cache growth can never consume the bytes the fill itself is
+/// about to fault in. During a PREFILL epoch this gate keeps only the legacy
+/// avail check — pin pacing there is `pin_admission_ok`'s job, and its
+/// projection is the pin/cache cap, not the (already faulted) clean touch.
+/// Post-window the legacy gate applies unchanged (decode legitimately
+/// hovers near floor+512 MiB in bounded mode).
 pub fn matrix_cache_admission_ok() -> bool {
-    available_ram().is_some_and(|a| a > (watchdog_floor_mb() << 20).saturating_add(512u64 << 20))
+    let floor = watchdog_floor_mb() << 20;
+    available_ram().is_some_and(|a| {
+        note_window_avail(a);
+        if a <= floor.saturating_add(512 << 20) { return false; }
+        if fill_active_now() && mat_kind() == MAT_KIND_FILL
+            && crate::weights::fill_projection_enabled() {
+            let projected = crate::weights::fill_projection_clean_bytes();
+            if projected > 0 && a.saturating_sub(floor.saturating_add(512 << 20)) < projected { return false; }
+        }
+        // Wave 5 decode epoch: stage/admit only while avail minus the whole
+        // remaining decode projection (pin remainder + exact idle) stays at
+        // or above floor+512 MiB — the same booking `pin_admission_ok`
+        // applies, so cumulative decode materialization is self-limiting
+        // instead of crossing the emergency gate one insert at a time.
+        if fill_active_now() && mat_kind() == MAT_KIND_DECODE {
+            let growth = decode_pending_growth();
+            if growth > 0 && a.saturating_sub(growth) < floor.saturating_add(512 << 20) { return false; }
+        }
+        true
+    })
+}
+
+/// Pure pin-headroom rule (wave 4): admit one pin insert of `nbytes` iff
+/// available RAM minus the projected REMAINING window growth stays at or
+/// above floor + 512 MiB margin (the emergency gate is floor+128 MiB, so
+/// admission stops pinning a full 512 MiB before it can ever fire).
+/// `growth` is the whole un-materialized projection (`projected_total`
+/// minus live cache bytes, at least this insert) — booking it up front is
+/// what makes cumulative prefill materialization self-limiting: inserts
+/// admitted one-by-one against CURRENT avail (wave 3) each looked fine
+/// while the prefill's remaining distinct matrices (2,649 mats / 5,298 MiB
+/// in the wave-3 verification run) silently consumed the headroom the
+/// fill had left. With no projection registered, growth is this insert.
+fn pin_headroom_ok(avail: u64, floor: u64, projected_total: u64, live: u64, nbytes: u64) -> bool {
+    let margin = floor.saturating_add(512 << 20);
+    if avail <= margin { return false; }
+    let growth = if projected_total > 0 {
+        projected_total.saturating_sub(live).max(nbytes)
+    } else {
+        nbytes
+    };
+    avail.saturating_sub(growth) >= margin
+}
+
+/// Decode-epoch booking horizon (wave 7, pure): how much of the remaining
+/// decode projection (pin remainder + exact idle) one admission must book
+/// against `pin_headroom_ok`. At healthy avail the wave-6 1 GiB cap stands
+/// (whole-remainder booking there refused every pin whose CLOCK serve then
+/// re-read — the wave-5 regression). Below floor+2 GiB the WHOLE remainder
+/// is booked: at that pressure, admitting pins against a 1 GiB horizon let
+/// unbounded anon materialization drive avail into the floor (wave-6 iter1
+/// pagefile spike), and at ~16.6 GiB free the sustainable working set is
+/// what lets a run COMPLETE instead of aborting at the floor.
+fn decode_booking_horizon(remainder: u64, avail: u64, floor: u64) -> u64 {
+    const CAP: u64 = 1 << 30;
+    if avail < floor.saturating_add(2u64 << 30) { remainder } else { remainder.min(CAP) }
+}
+
+/// Pin-insert admission (wave 4): a first-touch matrix pins into the
+/// current generation only if `pin_headroom_ok` passes against the live
+/// projection — during a prefill epoch the whole remaining projected
+/// cache cap (`weights::prefill_projection_pin_bytes`); during the fill
+/// epoch the wave-3 clean-touch gate (`matrix_cache_admission_ok`);
+/// during the wave-5 decode epoch the pin remainder PLUS exact-cache idle
+/// capacity (see `decode_pending_growth`); outside any window the legacy
+/// per-insert floor+512 MiB gate with this insert booked — except that a
+/// pending projection under pressure (avail < floor+2 GiB) first opens
+/// the decode epoch (`maybe_open_decode_window`) and books against it.
+/// A refusal never sleeps demand and never bypasses pace/singleflight:
+/// the caller serves the identical bytes from the CLOCK/probation set
+/// unpinned (see packed `MatrixCache::insert`). Returns false when avail
+/// is unmeasurable (legacy fail-closed).
+pub fn pin_admission_ok(nbytes: u64) -> bool {
+    let floor = watchdog_floor_mb() << 20;
+    let Some(avail) = available_ram() else { return false };
+    note_window_avail(avail);
+    if !crate::weights::fill_projection_enabled() {
+        return avail > floor.saturating_add(512 << 20);
+    }
+    if fill_active_now() {
+        if mat_kind() == MAT_KIND_FILL {
+            return matrix_cache_admission_ok();
+        }
+        if mat_kind() == MAT_KIND_DECODE {
+            // Wave 6 (central, zero-regression fix): decode-epoch booking capped
+            // at 1 GiB of remaining-projection growth. Wave 5 booked the WHOLE
+            // remaining projection here (double-reserving against the governor
+            // target's `pin_projected` charge) — 2,244 pin refusals whose
+            // CLOCK-evicted matrices were re-read (273 loads, regression vs the
+            // waves-3/4 zero). Iteration 1 booked per-insert only — re-reads 0
+            // restored but in-run pagefile peak rose +933 MiB (unbounded anon
+            // materialization). Capped booking splits the difference:
+            // cumulative protection from the target/quota + a 1 GiB admission
+            // horizon against floor+512 MiB. Prefill/fill epochs keep
+            // whole-remainder booking. Wave 7: below floor+2 GiB the
+            // horizon becomes the WHOLE remainder (`decode_booking_horizon`)
+            // so low-avail materialization stops before anon growth can
+            // drive avail to the floor; at/above floor+2 GiB the wave-6
+            // 1 GiB cap is unchanged.
+            let (exact_cap, exact_res) = exact_cache_live();
+            let projected_total = crate::weights::prefill_projection_pin_bytes().saturating_add(exact_cap);
+            let live = live_matrix_cache_bytes().saturating_add(exact_res);
+            let horizon = decode_booking_horizon(projected_total.saturating_sub(live), avail, floor);
+            let booked_total = live.saturating_add(horizon);
+            return pin_headroom_ok(avail, floor, booked_total, live, nbytes);
+        }
+        return pin_headroom_ok(avail, floor, crate::weights::prefill_projection_pin_bytes(), live_matrix_cache_bytes(), nbytes);
+    }
+    // Wave 5: no epoch open but materialization still owed under pressure —
+    // open the decode epoch (governor tick would too) and book this insert
+    // against the whole remaining projection from the first decode serve.
+    maybe_open_decode_window(Some(avail));
+    if fill_active_now() && mat_kind() == MAT_KIND_DECODE {
+        // Wave 6/7: same decode booking as the epoch branch above (1 GiB
+        // horizon at healthy avail, whole remainder below floor+2 GiB).
+        let (exact_cap, exact_res) = exact_cache_live();
+        let projected_total = crate::weights::prefill_projection_pin_bytes().saturating_add(exact_cap);
+        let live = live_matrix_cache_bytes().saturating_add(exact_res);
+        let horizon = decode_booking_horizon(projected_total.saturating_sub(live), avail, floor);
+        let booked_total = live.saturating_add(horizon);
+        return pin_headroom_ok(avail, floor, booked_total, live, nbytes);
+    }
+    pin_headroom_ok(avail, floor, 0, 0, nbytes)
 }
 
 /// Minimum sheddable clean excess (WS minus the private/locked estimate) for a
@@ -371,6 +1044,24 @@ fn quota_step(excess: usize, under_pressure: bool) -> usize {
     (excess / 2).clamp(256 << 20, 1usize << 30)
 }
 
+/// Anti-thrash post-trim cool-down (wave 7, pure): after a quota/hard trim,
+/// suppress further governor trims for this long — 6 s base + 1 s per GiB
+/// shed in one step + 2 s per consecutive ineffective trim (shed→refault
+/// rebound), capped at 30 s. Suppression ESCALATES on ineffectiveness and
+/// never increases the shed rate: the iter3 failure (quota shed, serves
+/// immediately refault, disk thrash with avail hovering above the floor)
+/// is broken by waiting, not by shedding harder. Released early only when
+/// avail recovers above the engagement band (see the tick gate). The 6 s
+/// base (spec floor was 2 s) keeps paced trims strictly below the
+/// watchdog's 6-trims/30 s thrash threshold: paced shedding on a
+/// progressing run can never trip it; only the unsuppressed emergency
+/// cadence (repeated near-floor emergencies) can — which is the abort
+/// case, not a pacing artifact.
+fn trim_cooldown(step_bytes: usize, ineffective_streak: u32) -> std::time::Duration {
+    let secs = 6u64 + (step_bytes as u64 >> 30) + 2 * ineffective_streak as u64;
+    std::time::Duration::from_secs(secs.min(30))
+}
+
 /// Governor target accounting (wave 3), pure over its inputs. Returns
 /// `(target, untrimmable, private_anon)` in bytes:
 /// - `extra` is the `GOV_EXTRA` capacity sum; `klsb_idle_capacity` (capacity
@@ -380,64 +1071,478 @@ fn quota_step(excess: usize, under_pressure: bool) -> usize {
 ///   page-locked via `pin_host_rw` those bytes are already in `locked`, so the
 ///   overlap `min(evict, locked)` is subtracted from the locked term instead
 ///   of charging the same anon buffer twice.
-/// - locked *file* pages live inside the 8 GiB file room: the target is
-///   `max(private + 8 GiB, untrimmable)`, so locked file pages consume file
+/// - locked *file* pages live inside the file room (`effective_file_room`:
+///   projected clean touch, else legacy 8 GiB): the target is
+///   `max(private + file_room, untrimmable)`, so locked file pages consume file
 ///   room instead of being granted room on top of it (double-count).
 /// - `tl_upload` charges the TL stage + upload caches (see above).
-fn governor_accounting(arena: u64, extra: u64, evict: u64, host: u64, locked: u64, klsb_idle_capacity: u64, tl_upload: u64) -> (u64, u64, u64) {
+/// - `pin_projected` (wave 4) charges the projected-but-not-yet-materialized
+///   packed-tier cache remainder to the private floor: the target then
+///   reserves the whole prefill pin working set from window start
+///   (`private + pin_projected == max(live cache, projected cap)` since the
+///   live part already rides inside `arena`), so the governor neither fights
+///   the materialization it admitted nor trims below it. Admission pacing
+///   (`pin_admission_ok`) bounds the growth itself; this term only keeps the
+///   target honest while it happens.
+fn governor_accounting(arena: u64, extra: u64, evict: u64, host: u64, locked: u64, klsb_idle_capacity: u64, tl_upload: u64, pin_projected: u64, file_room: u64) -> (u64, u64, u64) {
     let extra_eff = extra.saturating_sub(klsb_idle_capacity);
     let locked_only = locked.saturating_sub(evict.min(locked));
     let private_anon = arena
+        .saturating_add(pin_projected)
         .saturating_add(extra_eff)
         .saturating_add(host)
         .saturating_add(evict)
         .saturating_add(tl_upload);
     let untrimmable = private_anon.saturating_add(locked_only);
-    let target = private_anon.saturating_add(8u64 << 30).max(untrimmable);
+    let target = private_anon.saturating_add(file_room).max(untrimmable);
     (target, untrimmable, private_anon)
 }
 
-/// RAM-pressure watchdog (wave 2): a hard automated kill BEFORE pagefile
-/// spill. The governor trims the working set, but total committed anon
-/// (matrix cache, arenas, staging buffers) plus OS/app pressure can still
+/// File-page room for the governor target (pure, unit-tested; wave-3
+/// load-trim elimination). With a registered projection
+/// (`weights::fill_projection_clean_bytes`, 0 under the kill-switch or
+/// before `runner` registers it) the room is the projected clean touch —
+/// floored at 2 GiB so the avail-tightening floor (`untrimmable + 2 GiB`)
+/// can never exceed the target — clamped to the current headroom above
+/// watchdog floor + 512 MiB admission margin: the target therefore never
+/// budgets more clean growth than avail can absorb without crossing the
+/// emergency gate (floor+128 MiB). Without a projection the legacy fixed
+/// 8 GiB room applies, clamped the same way.
+///
+/// By-construction argument for the fill window: registration happens
+/// before fill, `runner` bounds deferrable materialization (exact-cache
+/// capacity/preload) so projected total growth fits the headroom at fill
+/// start, and this clamp keeps `target = private + room` within avail.
+/// Clean touch beyond the room is recycled by ordinary soft quota (the OS
+/// working-set manager enforces a lowered `quota_cur` continuously, and
+/// the tightening branch engages soft shedding from floor+2 GiB avail —
+/// over a GiB above the emergency gate, at the 1 GiB/tick quota step), so
+/// avail never reaches floor+128 MiB while the window is governed:
+/// emergency hard trims during fill are 0 by arithmetic, conditioned only
+/// on the wave-3 fault-rate bound (fill fault-in <= ~1 quota step per
+/// governor tick, itself 1 s) already assumed by the pressure-scaled step.
+pub(crate) fn effective_file_room(projected_clean: u64, avail: Option<u64>, floor_bytes: u64) -> u64 {
+    const LEGACY_ROOM: u64 = 8 << 30;
+    const MIN_ROOM: u64 = 2 << 30;
+    const MARGIN: u64 = 512 << 20;
+    let want = if projected_clean > 0 { projected_clean.max(MIN_ROOM) } else { LEGACY_ROOM };
+    match avail {
+        Some(a) => want.min(a.saturating_sub(floor_bytes.saturating_add(MARGIN))),
+        None => want,
+    }
+}
+
+/// Sustainable governor target (wave 7, pure): while a materialization
+/// window is active and measured avail sits below floor+4 GiB, the target
+/// may not bless growth beyond the CURRENT working set plus measured
+/// headroom: `target = min(target, ws_now + (avail − floor − 1 GiB))`,
+/// floored at `untrimmable` (trimming counted anon/locked bytes would spill
+/// them — worse than the pressure it relieves). Invariant: whenever
+/// measurable and `ws_now + headroom >= untrimmable`,
+/// `target − ws_now <= avail − floor − 1 GiB` — the WS can only grow into
+/// headroom that measurably exists, instead of the process-local projection
+/// alone blessing a 12,880 MiB target avail cannot sustain. Inert at
+/// healthy avail (>= floor+4 GiB) and outside windows (the floor+2 GiB
+/// tightening below still applies there).
+fn sustainable_target_cap(target: u64, ws_now: u64, avail: Option<u64>, floor: u64, untrimmable: u64, window_active: bool) -> u64 {
+    if !window_active { return target; }
+    let Some(a) = avail else { return target; };
+    if a >= floor.saturating_add(4u64 << 30) { return target; }
+    let headroom = a.saturating_sub(floor).saturating_sub(1u64 << 30);
+    let cap = ws_now.saturating_add(headroom).max(untrimmable);
+    target.min(cap)
+}
+
+/// Watchdog/governor wave-7 counters (atomic-only: the watchdog poll path
+/// reads trim counters, never locks; the governor increments these).
+static WATCHDOG_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHDOG_TRIP_BELOW_FLOOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHDOG_TRIP_PAGEFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHDOG_TRIP_THRASH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHDOG_TRIP_NO_MEASURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHDOG_TRIP_DISK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Minimum avail sampled by the watchdog across the whole run (`u64::MAX`
+/// before the first poll). Unlike the window-scoped `MAT_MIN_AVAIL` this is
+/// folded on EVERY poll, window or not.
+static WATCHDOG_AVAIL_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Governor trims judged ineffective (WS did not fall within 1/8 of target
+/// by the next tick — shed pages refaulted): the shed→refault cycle count
+/// the anti-thrash cool-down escalates on (`trim_cooldown`).
+static WS_REFUALT_REBOUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Governor ticks (1 s each) spent with the target clamped by
+/// `sustainable_target_cap` (graceful-degradation time, in seconds).
+static WS_DEGRADED_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Watchdog polls taken so far.
+pub fn watchdog_poll_count() -> u64 {
+    WATCHDOG_POLLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Watchdog trips by reason: (below-floor, pagefile-growth, thrash,
+/// no-measure, disk-activity). A trip exits the process immediately, so these are
+/// defensive/test-visible rather than a post-mortem channel.
+pub fn watchdog_trip_counts() -> (u64, u64, u64, u64, u64) {
+    (
+        WATCHDOG_TRIP_BELOW_FLOOR.load(std::sync::atomic::Ordering::Relaxed),
+        WATCHDOG_TRIP_PAGEFILE.load(std::sync::atomic::Ordering::Relaxed),
+        WATCHDOG_TRIP_THRASH.load(std::sync::atomic::Ordering::Relaxed),
+        WATCHDOG_TRIP_NO_MEASURE.load(std::sync::atomic::Ordering::Relaxed),
+        WATCHDOG_TRIP_DISK.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Minimum avail the watchdog has sampled (u64::MAX before any poll).
+pub fn watchdog_avail_min() -> u64 {
+    WATCHDOG_AVAIL_MIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Governor trims judged ineffective (shed→refault rebounds) so far.
+pub fn ws_refault_rebound_count() -> u64 {
+    WS_REFUALT_REBOUNDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Seconds the governor spent target-clamped by the sustainable cap.
+pub fn governor_degraded_secs() -> u64 {
+    WS_DEGRADED_SECS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Direct avail read for the watchdog (wave 7): unlike `available_ram`, a
+/// SUCCESSFUL query returning 0 is `Some(0)` — true exhaustion — not
+/// conflated with query failure (`None`). Lock-free like `available_ram`
+/// (one Win32 call / one /proc read, no shared state), kept separate so
+/// the watchdog path touches no governor/window/latch state at all.
+fn watchdog_avail() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemStatus {
+            len: u32,
+            load: u32,
+            total: u64,
+            avail: u64,
+            rest: [u64; 5],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+        }
+        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            return Some(m.avail);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+        return t.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map(|k| k << 10);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// System-wide current pagefile usage in bytes (Windows
+/// `ullTotalPageFile − ullAvailPageFile`; Linux swap used), or `None`
+/// where unmeasurable. The watchdog's spill-in-progress signal: it grows
+/// exactly when the memory manager writes pages out, whatever the avail
+/// point value.
+pub fn pagefile_current_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemStatus {
+            len: u32,
+            load: u32,
+            total: u64,
+            avail: u64,
+            // ullTotalPageFile, ullAvailPageFile, ullTotalVirtual,
+            // ullAvailVirtual, ullAvailExtendedVirtual.
+            rest: [u64; 5],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+        }
+        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            return Some(m.rest[0].saturating_sub(m.rest[1]));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = |key: &str| t.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+        if let (Some(total), Some(free)) = (kb("SwapTotal:"), kb("SwapFree:")) {
+            return Some(total.saturating_sub(free) << 10);
+        }
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Watchdog trip predicates (wave 7, pure — unit-tested below). Poll
+/// cadence 500 ms: below-floor/no-measure streaks of 4 ≈ 2 s (spanning a
+/// governor tick); pagefile window 20 polls = 10 s; thrash window
+/// 60 polls = 30 s.
+const WD_BELOW_FLOOR_POLLS: u32 = 4;
+const WD_NO_MEASURE_POLLS: u32 = 4;
+const WD_PAGEFILE_WINDOW_POLLS: usize = 20;
+const WD_PAGEFILE_GROWTH_MAX: u64 = 256 << 20;
+const WD_THRASH_WINDOW_POLLS: usize = 60;
+const WD_THRASH_TRIMS_MIN: u64 = 6;
+
+fn wd_below_floor_trip(unhealthy_streak: u32) -> bool {
+    unhealthy_streak >= WD_BELOW_FLOOR_POLLS
+}
+
+fn wd_no_measure_trip(fail_streak: u32) -> bool {
+    fail_streak >= WD_NO_MEASURE_POLLS
+}
+
+/// Spill in progress: system pagefile usage grew by more than 256 MiB over
+/// the 10 s window while avail sits under floor+512 MiB — commit growth at
+/// near-floor avail is pager write-out, regardless of the avail point value.
+/// (Wave 8 central, two false-trip iterations: at floor+2 GiB and floor+1 GiB
+/// gates the trip fired on load-phase commit ramps — fill faults + chunked
+/// prefill staging fault-in grow system pagefile sustainedly at avail
+/// 3–4 GiB with zero spill and zero governor trims. System pagefile
+/// (total−avail) conflates working-set commit growth with write-out; only
+/// near-floor growth distinguishes spill. Below-floor trip remains the
+/// backstop at the floor itself.)
+fn wd_pagefile_trip(pf_now: u64, pf_then: u64, avail: u64, floor: u64) -> bool {
+    avail < floor.saturating_add(512u64 << 20) && pf_now.saturating_sub(pf_then) > WD_PAGEFILE_GROWTH_MAX
+}
+
+/// Wave 9 (central, user directive, refined): the watchdog protects the DISK
+/// (SSD wear) at RAM saturation — nothing else. High RAM utilization is the
+/// goal and must never trip anything. All disk-activity signals are therefore
+/// gated to the saturation zone only (avail < floor+512 MiB), where commit
+/// growth means the memory manager is writing dirty pages out:
+/// (a) avail-collapse slope: >1 GiB drop over a 10 s window, sustained two
+///     consecutive windows, inside the saturation zone — trips seconds
+///     before the floor breach while spill is underway;
+/// (b) process IO rate: read+write bytes >1 GiB/s sustained over 10 s
+///     (`GetProcessIoCounters`) inside the saturation zone — refault/write
+///     storms at saturation. Above the zone, load bursts (fill pread
+///     ~2 GiB/s at avail 10–20 GiB) and prefill burns at avail 3–4 GiB are
+///     legitimate utilization and never trip.
+const WD_SLOPE_DROP_MAX: u64 = 1 << 30;
+
+fn wd_avail_collapse_trip(avail_now: u64, avail_then: u64, floor: u64) -> bool {
+    avail_now < floor.saturating_add(512u64 << 20)
+        && avail_then.saturating_sub(avail_now) > WD_SLOPE_DROP_MAX
+}
+
+fn wd_disk_io_trip(io_delta: u64, window_polls: usize, avail: u64, floor: u64) -> bool {
+    // rate > 1 GiB/s over window_polls × 500 ms  <=>  delta > window_polls × 512 MiB
+    avail < floor.saturating_add(512u64 << 20)
+        && io_delta > (window_polls as u64) * (512u64 << 20)
+}
+
+/// Process-attributable disk bytes (reads+writes) for the IO-rate trip.
+/// Windows: `GetProcessIoCounters`. Other platforms: no signal (None —
+/// the slope/below-floor/thrash trips remain armed there).
+#[cfg(windows)]
+fn process_io_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct IoCounters {
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+    unsafe extern "system" {
+        fn GetProcessIoCounters(process: *mut std::ffi::c_void, counters: *mut IoCounters) -> i32;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    }
+    let mut c = IoCounters { read_ops: 0, write_ops: 0, other_ops: 0, read_bytes: 0, write_bytes: 0, other_bytes: 0 };
+    unsafe {
+        if GetProcessIoCounters(GetCurrentProcess(), &mut c) != 0 {
+            Some(c.read_bytes.saturating_add(c.write_bytes))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn process_io_bytes() -> Option<u64> {
+    None
+}
+
+/// Shed/refault thrash (the iter3 shape): at least 6 governor trims
+/// (soft+hard) inside 30 s while avail NEVER recovered above floor+2 GiB
+/// in the window — repeated trimming that buys nothing, disk saturated
+/// above the floor where the avail-only trip would never fire.
+fn wd_thrash_trip(trims_in_window: u64, avail_max_in_window: u64, floor: u64) -> bool {
+    trims_in_window >= WD_THRASH_TRIMS_MIN && avail_max_in_window < floor.saturating_add(2u64 << 30)
+}
+
+/// RAM watchdog (wave 2; made unconditional wave 7): a hard automated
+/// kill BEFORE pagefile spill damages the disk. The governor trims the
+/// working set, but total committed anon plus OS/app pressure can still
 /// exhaust available RAM — at that point the memory manager writes dirty
-/// anon pages to the pagefile (the saturation/spill loop bounded mode exists
-/// to prevent). This thread samples available RAM every 500 ms in bounded
-/// mode and exits the process (code 3) after ~2 s sustained below the floor
-/// (default 2048 MiB, `STRATA_RAM_FLOOR_MB` overrides, clamped 512-16384;
-/// 3072 measured false-tripping legit settle bursts in-sandbox where other
-/// apps fluctuate available RAM by ±2 GiB — 2048 still leaves >= 1.5 GiB
-/// above spill onset at observed fall rates),
-/// while seconds of headroom remain at observed consumption rates.
-/// Unconditional on success paths: it never fires above the floor.
+/// anon pages to the pagefile (the saturation/spill loop bounded mode
+/// exists to prevent). This thread exists to ALWAYS save the disk: it is
+/// armed unconditionally at runner entry (never gated on bounded mode,
+/// projection registration, window state or the bounded latch — any such
+/// dependency is a defect), polls every 500 ms on a lock-free path (direct
+/// Win32/`/proc` reads + atomic counters only: no governor, window or
+/// latch locks, no env reads after spawn), and trips on ANY of:
+/// (i) avail below the floor (default 2048 MiB, `STRATA_RAM_FLOOR_MB`
+///     user override, clamped 512-16384) for 4 consecutive polls (~2 s,
+///     spanning a governor tick — single-sample dips are fill bursts);
+/// (ii) pagefile-growth (`wd_pagefile_trip`, restored wave 9 at the
+///     saturation gate avail < floor+512 MiB, two consecutive windows):
+///     near the floor, sustained commit growth is pager write-out (SSD
+///     wear); above the zone the same growth is legitimate establishment
+///     and never trips. The watchdog protects the disk at saturation only —
+///     RAM utilization above the zone is the goal;
+/// (iii) thrash: >=6 governor trims in 30 s with avail never recovering
+///     above floor+2 GiB (`wd_thrash_trip`) — the iter3 shed/refault
+///     shape that hovered above the floor while saturating the disk;
+/// (iv) FAIL-CLOSED: avail unmeasurable for 4 consecutive polls
+///     (`wd_no_measure_trip`) — unmeasurable avail is a breach, never a
+///     pass (a successful reading of 0 is exhaustion, `Some(0)`, distinct
+///     from query failure: see `watchdog_avail`).
+/// A trip increments its reason counter, prints one stderr line naming
+/// condition/avail/pagefile, and exits via `process::exit(3)` — immediate
+/// termination: no unwinding through faulting code, no destructors, no
+/// joins, no flush storms. Spawn failure is logged loudly and re-armed on
+/// the next runner entry (never swallowed). 3072 MiB measured
+/// false-tripping legit settle bursts where other apps fluctuate avail by
+/// ±2 GiB — 2048 still leaves >= 1.5 GiB above spill onset at observed
+/// fall rates. It never fires above the floor on a healthy run.
 pub fn spawn_ram_watchdog() {
     static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SPAWNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let floor_mb: u64 = watchdog_floor_mb();
-    let _ = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || {
+    let floor_bytes: u64 = floor_mb << 20;
+    let spawned = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || {
         // Sustained-below-floor grace (root-cause fix 2026-12-25): abort only after
         // 4 consecutive below-floor polls (~2 s, spanning at least one 1 s governor
         // trim tick). Load-time fill bursts dip avail transiently while the governor
         // trims file pages back to standby; a single-sample abort killed healthy
         // runs 39 MiB below the floor before the first recovery tick.
-        let mut below = 0u32;
+        // Wave 7: `unhealthy` counts below-floor AND unmeasurable polls
+        // (fail-closed); `fail` counts unmeasurable polls alone. Reset only
+        // on a measured at/above-floor reading.
+        let mut unhealthy = 0u32;
+        let mut fail = 0u32;
+        // Ring of (avail, pagefile, trim_total) per poll, thread-local:
+        // 10 s / 30 s windows for the pagefile-growth and thrash trips.
+        let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>)> = std::collections::VecDeque::new();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if let Some(a) = available_ram()
-                && a < floor_mb << 20
-            {
-                below += 1;
-                if below >= 4 {
-                    eprintln!("*** RAM WATCHDOG: available RAM {} MiB below floor {} MiB for {} polls — aborting before pagefile spill (raise STRATA_RAM_FLOOR_MB to tolerate more pressure)", a >> 20, floor_mb, below);
-                    std::process::exit(3);
+            WATCHDOG_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let avail = watchdog_avail();
+            let pf = pagefile_current_bytes();
+            let io = process_io_bytes();
+            let trims = ws_trim_count() + ws_hard_trim_count();
+            match avail {
+                Some(a) => {
+                    fail = 0;
+                    WATCHDOG_AVAIL_MIN.fetch_min(a, std::sync::atomic::Ordering::Relaxed);
+                    if a < floor_bytes { unhealthy += 1; } else { unhealthy = 0; }
                 }
-            } else {
-                below = 0;
+                None => {
+                    fail += 1;
+                    unhealthy += 1;
+                }
+            }
+            hist.push_back((avail, pf, trims, io));
+            if hist.len() > WD_THRASH_WINDOW_POLLS + 2 {
+                hist.pop_front();
+            }
+            // Trip evaluation, priority order: no-measure, below-floor,
+            // pagefile growth, thrash. Any trip is immediate exit(3).
+            let mut reason: Option<&'static str> = None;
+            if wd_no_measure_trip(fail) {
+                reason = Some("no-measure");
+            } else if wd_below_floor_trip(unhealthy) {
+                reason = Some("below-floor");
+            } else if let (Some(a), Some(pf_now)) = (avail, pf) {
+                // Wave 8→9 (central): pagefile-growth evaluation history —
+                // single-window at floor+2GiB/+1GiB gates false-tripped on
+                // load-phase commit growth (working-set establishment, zero
+                // OS pagefile-peak movement). User directive (wave 9): the
+                // watchdog protects the DISK at saturation only; utilization
+                // above the saturation zone is the goal. Restored below at
+                // the floor+512MiB gate with two-window sustainment, where
+                // commit growth is write-out.
+                // Pagefile-growth trip restored at the saturation gate only
+                // (avail < floor+512 MiB via `wd_pagefile_trip`, sustained two
+                // consecutive 10 s windows): near the floor, commit growth IS
+                // write-out (the wave-8 trips at avail 2555–3028 MiB were this
+                // zone — disk spikes the user observed). Above the zone the
+                // same growth is legitimate working-set establishment.
+                if reason.is_none() && hist.len() > 2 * WD_PAGEFILE_WINDOW_POLLS {
+                    let pf_mid = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].1;
+                    let pf_old = hist[hist.len() - 1 - 2 * WD_PAGEFILE_WINDOW_POLLS].1;
+                    if let (Some(pf_mid), Some(pf_old)) = (pf_mid, pf_old)
+                        && wd_pagefile_trip(pf_now, pf_mid, a, floor_bytes)
+                        && wd_pagefile_trip(pf_mid, pf_old, a, floor_bytes)
+                    {
+                        reason = Some("pagefile-growth");
+                    }
+                }
+                // Disk-activity trips (wave 9): sustained avail collapse over
+                // two consecutive 10 s windows, or process IO rate >1 GiB/s
+                // over 10 s — both gated to the saturation zone
+                // (avail < floor+512 MiB). RAM utilization above the zone is
+                // the goal and never trips; these fire only when saturation
+                // turns utilization into disk spill/storm.
+                if reason.is_none() && hist.len() > 2 * WD_PAGEFILE_WINDOW_POLLS {
+                    let a_mid = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].0;
+                    let a_old = hist[hist.len() - 1 - 2 * WD_PAGEFILE_WINDOW_POLLS].0;
+                    if let (Some(am), Some(ao)) = (a_mid, a_old)
+                        && wd_avail_collapse_trip(a, am, floor_bytes)
+                        && wd_avail_collapse_trip(am, ao, floor_bytes)
+                    {
+                        reason = Some("disk-activity");
+                    }
+                }
+                if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
+                    let io_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].3;
+                    if let (Some(io_now), Some(io_then)) = (io, io_then)
+                        && wd_disk_io_trip(io_now.saturating_sub(io_then), WD_PAGEFILE_WINDOW_POLLS, a, floor_bytes)
+                    {
+                        reason = Some("disk-io");
+                    }
+                }
+                if reason.is_none() && hist.len() > WD_THRASH_WINDOW_POLLS {
+                    let start = hist.len() - 1 - WD_THRASH_WINDOW_POLLS;
+                    let trims_in_window = trims.saturating_sub(hist[start].2);
+                    let avail_max = hist.iter().skip(start).filter_map(|s| s.0).max().unwrap_or(u64::MAX);
+                    if wd_thrash_trip(trims_in_window, avail_max, floor_bytes) {
+                        reason = Some("thrash");
+                    }
+                }
+            }
+            if let Some(name) = reason {
+                let counter = match name {
+                    "below-floor" => &WATCHDOG_TRIP_BELOW_FLOOR,
+                    "pagefile-growth" => &WATCHDOG_TRIP_PAGEFILE,
+                    "disk-activity" | "disk-io" => &WATCHDOG_TRIP_DISK,
+                    "thrash" => &WATCHDOG_TRIP_THRASH,
+                    _ => &WATCHDOG_TRIP_NO_MEASURE,
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("*** RAM WATCHDOG TRIP [{}]: avail {} MiB (floor {} MiB), system pagefile {} MiB, process pagefile {} MiB, governor trims {} — aborting before pagefile spill damages the disk (STRATA_RAM_FLOOR_MB={} to tolerate more pressure)", name, avail.map_or(0, |a| a >> 20), floor_mb, pf.map_or(0, |p| p >> 20), pagefile_bytes() >> 20, trims, floor_mb);
+                std::process::exit(3);
             }
         }
     });
+    match spawned {
+        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, pagefile-growth, disk-activity, disk-io, thrash, no-measure)", floor_mb),
+        Err(e) => {
+            SPAWNED.store(false, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("*** RAM WATCHDOG SPAWN FAILED ({e}) — disk UNPROTECTED until armed; will retry on next runner entry");
+        }
+    }
 }
 
 /// Spawn the working-set governor (Windows; no-op elsewhere, returns false).
@@ -553,6 +1658,13 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
             // (tier/model), so firing it repeatedly would thrash (evict -> re-fault -> more pressure). At most one
             // hard trim per 30 s, and only after a sustained storm (5 ineffective soft trims).
             let mut last_hard: Option<std::time::Instant> = None;
+            // Wave-7 anti-thrash cool-down (see `trim_cooldown`): after any
+            // soft/hard trim, further quota trims are suppressed until this
+            // instant (released early only if avail recovers above
+            // floor+3 GiB — engagement + 1 GiB hysteresis). The
+            // avail-emergency hard trim above is NOT suppressed: it is the
+            // last-resort recovery inside the watchdog grace, not quota shed.
+            let mut suppress_until: Option<std::time::Instant> = None;
             // Current applied WS quota (gradual lowering state, disk-spike fix
             // 2026-12-25): 0 = not yet set by a trim. Reset to 0 on ANY hard
             // trim (wave 3): a quota carried across EmptyWorkingSet is stale
@@ -589,6 +1701,31 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         };
                         let tl_upload = TL_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
                             .saturating_add(UPLOAD_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed));
+                        // Read avail/floor before accounting: the file room is
+                        // projection-sized and headroom-clamped (wave 3).
+                        let floor_mb: u64 = watchdog_floor_mb();
+                        let mut avail_now = available_ram();
+                        if let Some(a) = avail_now { note_window_avail(a); }
+                        // Wave 5 decode window lifecycle (governor tick): close
+                        // on quiescence / re-open on fresh growth under pressure.
+                        maybe_close_decode_window();
+                        if MAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                            maybe_open_decode_window(avail_now);
+                        }
+                        // Wave-4 projected prefill pin remainder: live cache bytes
+                        // already ride inside `arena`, so charge only the
+                        // un-materialized projection here (see governor_accounting).
+                        // Wave 5 decode epoch: ALSO charge the exact-cache idle
+                        // capacity (`klsb_idle` = capacity - resident, charged
+                        // live-only via extra_eff above) so decode exact growth
+                        // toward capacity is reserved in the target from epoch
+                        // open — projected growth = pin remainder + exact idle.
+                        let pin_projected = crate::weights::prefill_pin_remaining_bytes();
+                        let pin_projected = if fill_active_now() && mat_kind() == MAT_KIND_DECODE {
+                            pin_projected.saturating_add(klsb_idle)
+                        } else {
+                            pin_projected
+                        };
                         let (mut target, untrimmable, _private_anon) = governor_accounting(
                             arena,
                             GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed),
@@ -597,6 +1734,8 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             locked,
                             klsb_idle,
                             tl_upload,
+                            pin_projected,
+                            effective_file_room(crate::weights::fill_projection_clean_bytes(), avail_now, floor_mb << 20),
                         );
                         // Env cap folds in as a tightening-only ceiling (floored at
                         // untrimmable + 2 GiB so it can never spill counted anon).
@@ -614,8 +1753,6 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // available RAM falls below floor+2 GiB, tighten the target by
                         // the shortfall (floored at arena+extra+2 GiB) so the trim
                         // below engages and returns file pages to standby.
-                        let floor_mb: u64 = watchdog_floor_mb();
-                        let mut avail_now = available_ram();
                         let target = {
                             let want = (floor_mb << 20) + (2u64 << 30);
                             match avail_now {
@@ -626,6 +1763,19 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 _ => target,
                             }
                         };
+                        // Wave-7 sustainable target: in a materialization
+                        // window below floor+4 GiB avail, the target may
+                        // only bless WS growth into measured headroom
+                        // (target = min(target, ws + avail−floor−1 GiB),
+                        // floored at untrimmable) — the 12,880 MiB target
+                        // avail could not sustain is what drove the
+                        // wave-6 aborts. Clamped ticks accumulate
+                        // degradation time.
+                        let target_before_cap = target;
+                        let target = sustainable_target_cap(target, c.ws as u64, avail_now, floor_mb << 20, untrimmable, fill_active_now());
+                        if target < target_before_cap {
+                            WS_DEGRADED_SECS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let target = target as usize;
                         // Trim-effectiveness signal (Pass 66 R2): the live working-set excess over target, published
                         // for the [ts] report. Large + many trims == the trim cannot reclaim the WS (locked pages or
@@ -659,6 +1809,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             hard_trims += 1;
                             last_hard = Some(std::time::Instant::now());
                             HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            EMERGENCY_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             eprintln!("working-set governor: avail-emergency hard trim #{} (EmptyWorkingSet); avail {} MiB, ws {} MiB, target {} MiB", hard_trims, av >> 20, c.ws >> 20, target >> 20);
                             // Wave 3: quota state is stale across a hard trim — reset
                             // it and re-measure NOW before any soft trim this tick
@@ -689,8 +1840,45 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // the intermittent spike-settle sawtooth seen in Task Manager.
                         // Bounded-mode avail legitimately hovers ~2.4 GiB in decode, so
                         // the gate must sit near the floor, not at floor+2 GiB.
-                        if c.ws > target + target / 4
-                            && avail_now.is_some_and(|a| a < (floor_mb << 20) + (256u64 << 20))
+                        // Wave-3 fill window, generalized wave 4: while ANY
+                        // materialization window is active (fill OR prefill —
+                        // `fill_active_now` is the generalized predicate) and
+                        // avail tightening has already engaged (avail < floor+2 GiB,
+                        // target tightened below the projection room), ordinary soft
+                        // quota applies as soon as WS exceeds the tightened target —
+                        // over a GiB above the emergency gate, so shedding starts
+                        // with >= ~1.75 GiB of avail buffer instead of 128 MiB. This
+                        // is quota-to-target only (never below `untrimmable`), the
+                        // same soft path as below; post-window the gate is unchanged.
+                        // Wave 4 closes the wave-3 residual: prefill epochs now hold
+                        // the window open, so this quota path (previously fill-only,
+                        // expiring at fill end) also covers prefill materialization.
+                        // Wave 6 iter3 tried engaging at floor+4 GiB (from +2 GiB)
+                        // to survive low-avail starts; user observed massive disk
+                        // activity + RAM pressure during that run (shed/refault
+                        // thrash), no log output — REVERTED to +2 GiB. Low-avail
+                        // robustness needs governor redesign (wave 7), not an
+                        // earlier quota gate: at ~16.6 GiB free the sustainable
+                        // WS is below the fill+prefill trajectory and the watchdog
+                        // abort (protective, no spill) is the correct outcome
+                        // until admission genuinely shrinks the working set.
+                        let fill_quota_due = fill_active_now()
+                            && crate::weights::fill_projection_enabled()
+                            && c.ws > target
+                            && avail_now.is_some_and(|a| a < (floor_mb << 20) + (2u64 << 30));
+                        // Wave-7 anti-thrash suppression: after a trim,
+                        // shed→refault oscillation is broken by waiting
+                        // (`trim_cooldown`, escalating on ineffective
+                        // trims), released early only when avail recovers
+                        // above floor+3 GiB (engagement + 1 GiB hysteresis:
+                        // the fill_quota gate engages at floor+2 GiB, the
+                        // post-window soft gate at floor+256 MiB).
+                        let trim_suppressed = suppress_until.is_some_and(|t| std::time::Instant::now() < t)
+                            && avail_now.is_some_and(|a| a < (floor_mb << 20) + (3u64 << 30));
+                        if ((c.ws > target + target / 4
+                            && avail_now.is_some_and(|a| a < (floor_mb << 20) + (256u64 << 20)))
+                            || fill_quota_due)
+                            && !trim_suppressed
                         {
                             // R2 (Pass 66): per-trim ws-delta + hard-trim escalation. If the last soft trim did not
                             // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
@@ -700,6 +1888,10 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             // mistake. The cooldown keeps EmptyWorkingSet from thrashing the file pages decode reads.
                             if last_trim_ws > 0 && c.ws + target / 8 >= last_trim_ws {
                                 ineffective += 1;
+                                // Wave 7: shed→refault rebound — counted, and
+                                // the cool-down below escalates on the streak
+                                // (never a larger shed step).
+                                WS_REFUALT_REBOUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             } else {
                                 ineffective = 0;
                             }
@@ -716,6 +1908,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                     hard_trims += 1;
                                     last_hard = Some(std::time::Instant::now());
                                     HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    suppress_until = Some(std::time::Instant::now() + trim_cooldown(quota_step(c.ws.saturating_sub(target), true), ineffective));
                                     eprintln!("working-set governor: hard trim #{} (EmptyWorkingSet) after ineffective soft trims; ws {} MiB, target {} MiB", hard_trims, c.ws >> 20, target >> 20);
                                     // Wave 3: reset quota state and re-measure before
                                     // the soft trim below, so it steps from the fresh
@@ -790,6 +1983,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 }
                                 trims += 1;
                                 WS_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                suppress_until = Some(std::time::Instant::now() + trim_cooldown(step, ineffective));
                                 if last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
                                     last_log = Some(std::time::Instant::now());
                                     eprintln!("working-set governor: trim #{trims}: ws {} MiB above target {} MiB (arena {} MiB, locked {} MiB), quota lowered", c.ws >> 20, target >> 20, arena >> 20, locked >> 20);
@@ -872,19 +2066,187 @@ mod tests {
     fn governor_accounting_counts_evict_once_and_locked_inside_file_room() {
         let gib: u64 = 1 << 30;
         // Evict buffer page-locked (in locked): charged once, not twice.
-        let (target, untrimmable, private) = governor_accounting(0, 0, gib, 0, gib, 0, 0);
+        let (target, untrimmable, private) = governor_accounting(0, 0, gib, 0, gib, 0, 0, 0, 8 * gib);
         assert_eq!((private, untrimmable), (gib, gib));
         assert_eq!(target, gib + 8 * gib);
         // Locked file pages consume file room instead of stacking on it.
-        let (target, untrimmable, private) = governor_accounting(0, 0, 0, 0, 3 * gib, 0, 0);
+        let (target, untrimmable, private) = governor_accounting(0, 0, 0, 0, 3 * gib, 0, 0, 0, 8 * gib);
         assert_eq!((private, untrimmable), (0, 3 * gib));
         assert_eq!(target, 8 * gib);
         // Locked beyond the room floors the target at untrimmable.
-        let (target, untrimmable, _) = governor_accounting(0, 0, 0, 0, 9 * gib, 0, 0);
+        let (target, untrimmable, _) = governor_accounting(0, 0, 0, 0, 9 * gib, 0, 0, 0, 8 * gib);
         assert_eq!((target, untrimmable), (9 * gib, 9 * gib));
         // Capacity converts to resident live bytes (idle capacity dropped).
-        let (_, _, private) = governor_accounting(gib, 10 * gib, 0, 0, 0, 4 * gib, 2 * gib);
+        let (_, _, private) = governor_accounting(gib, 10 * gib, 0, 0, 0, 4 * gib, 2 * gib, 0, 8 * gib);
         assert_eq!(private, gib + 6 * gib + 2 * gib);
+        // Wave 4: the projected pin remainder charges to the private floor
+        // exactly once (live cache bytes ride inside `arena`; the caller
+        // passes projection-minus-live), reserving the prefill working set.
+        let (target, untrimmable, private) = governor_accounting(gib, 0, 0, 0, 0, 0, 0, 3 * gib, 8 * gib);
+        assert_eq!(private, gib + 3 * gib);
+        assert_eq!(untrimmable, gib + 3 * gib);
+        assert_eq!(target, gib + 3 * gib + 8 * gib);
+    }
+
+    #[test]
+    fn pin_headroom_books_the_whole_remaining_projection() {
+        let gib: u64 = 1 << 30;
+        let mib: u64 = 1 << 20;
+        let floor = 2048 * mib;
+        let margin = floor + 512 * mib;
+        // Healthy headroom books the full 6 GiB cap and still admits.
+        assert!(pin_headroom_ok(10 * gib, floor, 6 * gib, 0, 2 * mib));
+        // Short headroom refuses from the FIRST insert: cumulative
+        // materialization is self-limiting, never one-by-one to the gate.
+        assert!(!pin_headroom_ok(8 * gib, floor, 6 * gib, 0, 2 * mib));
+        // Growth already materialized (live) shrinks the booked remainder.
+        assert!(pin_headroom_ok(8 * gib, floor, 6 * gib, 5 * gib, 2 * mib));
+        // At/below floor+margin nothing pins, however small the insert.
+        assert!(!pin_headroom_ok(margin, floor, 0, 0, 1));
+        assert!(!pin_headroom_ok(floor + 128 * mib, floor, 0, 0, 1));
+        // No projection: only this insert is booked against the margin.
+        assert!(pin_headroom_ok(margin + 2 * mib, floor, 0, 0, 2 * mib));
+        assert!(!pin_headroom_ok(margin + mib, floor, 0, 0, 2 * mib));
+        // Live overshoot past the soft cap saturates the remainder at 0,
+        // leaving just this insert booked.
+        assert!(pin_headroom_ok(margin + 2 * mib, floor, gib, 2 * gib, 2 * mib));
+    }
+
+    #[test]
+    fn effective_file_room_projects_and_clamps_to_headroom() {
+        let gib: u64 = 1 << 30;
+        let floor = 2048u64 << 20;
+        // No projection (kill-switch/pre-registration): legacy 8 GiB room.
+        assert_eq!(effective_file_room(0, None, floor), 8 * gib);
+        // Registered projection sizes the room (floored at 2 GiB).
+        assert_eq!(effective_file_room(5 * gib, None, floor), 5 * gib);
+        assert_eq!(effective_file_room(100 << 20, None, floor), 2 * gib);
+        // Headroom clamp: avail 10 GiB over a 2 GiB floor leaves room for
+        // floor+512 MiB margin only — excess projection is cut to headroom.
+        let avail = floor + 10 * gib;
+        assert_eq!(effective_file_room(20 * gib, Some(avail), floor), (10 * gib) - (512 << 20));
+        // At/below floor+margin the room collapses to 0 (target = untrimmable):
+        // maximum shedding exactly when avail approaches the emergency gate.
+        assert_eq!(effective_file_room(5 * gib, Some(floor + (256 << 20)), floor), 0);
+        // Legacy path clamps identically (no projection registered).
+        assert_eq!(effective_file_room(0, Some(floor + 3 * gib), floor), (3 * gib) - (512 << 20));
+    }
+
+    #[test]
+    fn decode_growth_books_pin_remainder_plus_exact_idle() {
+        assert_eq!(decode_projected_growth(0, 0), 0);
+        assert_eq!(decode_projected_growth(600, 250), 850);
+        // Saturating: a full pin projection plus full exact capacity never wraps.
+        assert_eq!(decode_projected_growth(u64::MAX - 1, 10), u64::MAX);
+        // Governor-side the booked sum charges the private floor exactly once
+        // (it arrives via the existing `pin_projected` term; live bytes ride
+        // inside `arena`, exact resident rides inside `extra_eff`).
+        let gib: u64 = 1 << 30;
+        let (target, untrimmable, private) = governor_accounting(gib, 0, 0, 0, 0, 0, 0, 3 * gib + gib / 4, 0);
+        assert_eq!(private, gib + 3 * gib + gib / 4);
+        assert_eq!(untrimmable, target);
+        // Admission-side the combined total books pin remainder + exact idle:
+        // total = pin projection + exact capacity, live = matrix + exact
+        // resident. Healthy headroom admits; short headroom refuses from the
+        // first insert (pin remainder alone would admit: 1 GiB < 8-2.5 GiB
+        // headroom, but the extra 5.5 GiB exact idle pushes past it).
+        let mib: u64 = 1 << 30 >> 10;
+        let floor = 2048 * mib;
+        assert!(pin_headroom_ok(8 * gib, floor, gib + 2 * gib, 0, mib));
+        assert!(!pin_headroom_ok(8 * gib, floor, gib + 6 * gib, gib / 2, mib));
+    }
+
+    #[test]
+    fn watchdog_trip_predicates_fire_and_hold() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 2048 * mib;
+        // (i)/(iv) streaks: 3 polls hold, 4 trip (~2 s at 500 ms cadence).
+        assert!(!wd_below_floor_trip(3));
+        assert!(wd_below_floor_trip(4));
+        assert!(!wd_no_measure_trip(3));
+        assert!(wd_no_measure_trip(4));
+        // (ii) pagefile growth >256 MiB/10 s while avail < floor+512 MiB.
+        assert!(wd_pagefile_trip(10 * gib + 300 * mib, 10 * gib, floor + 256 * mib, floor));
+        assert!(!wd_pagefile_trip(10 * gib + 256 * mib, 10 * gib, floor + 256 * mib, floor)); // strict >
+        assert!(!wd_pagefile_trip(10 * gib + 300 * mib, 10 * gib, floor + 512 * mib, floor)); // at gate: above
+        assert!(wd_pagefile_trip(10 * gib + 257 * mib, 10 * gib, floor + 512 * mib - 1, floor));
+        // (v) disk-activity: avail collapse >1 GiB/10 s while avail < floor+512 MiB (saturation zone only).
+        assert!(wd_avail_collapse_trip(floor + 256 * mib, floor + 256 * mib + 2 * gib, floor));
+        assert!(!wd_avail_collapse_trip(floor + 256 * mib, floor + 256 * mib + gib, floor)); // drop == 1 GiB: strict >
+        assert!(!wd_avail_collapse_trip(floor + 512 * mib, floor + 512 * mib + 2 * gib, floor)); // at gate: above
+        assert!(wd_avail_collapse_trip(floor + 512 * mib - 1, floor + 512 * mib - 1 + 2 * gib, floor));
+        assert!(!wd_avail_collapse_trip(floor + 5 * gib, floor + 5 * gib + 3 * gib, floor)); // healthy load burst: utilization never trips
+        // (vi) disk-io: >1 GiB/s sustained (delta > polls×512 MiB) while avail < floor+512 MiB.
+        assert!(wd_disk_io_trip(20 * 512 * mib + 1, 20, floor + 256 * mib, floor));
+        assert!(!wd_disk_io_trip(20 * 512 * mib, 20, floor + 256 * mib, floor)); // strict >
+        assert!(!wd_disk_io_trip(20 * 512 * mib + 1, 20, floor + 512 * mib, floor)); // at gate: above
+        assert!(!wd_disk_io_trip(0, 20, floor, floor));
+        assert!(!wd_pagefile_trip(10 * gib, 10 * gib, floor, floor)); // no growth, at floor
+        // (iii) thrash: >=6 trims/30 s with avail never above floor+2 GiB.
+        assert!(wd_thrash_trip(6, floor + gib, floor));
+        assert!(!wd_thrash_trip(5, floor + gib, floor));
+        assert!(!wd_thrash_trip(10, floor + 2 * gib, floor)); // recovered to gate
+        assert!(!wd_thrash_trip(10, floor + 3 * gib, floor));
+        assert!(wd_thrash_trip(6, floor, floor));
+    }
+
+    #[test]
+    fn sustainable_cap_clamps_to_measured_headroom() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 2048 * mib;
+        // Window active, avail floor+2 GiB: headroom 1 GiB → target <= ws+1 GiB.
+        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 2 * gib), floor, 5 * gib, true), 9 * gib);
+        // Healthy avail (>= floor+4 GiB): inert.
+        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 4 * gib), floor, 5 * gib, true), 12 * gib);
+        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 5 * gib), floor, 5 * gib, true), 12 * gib);
+        // No window / unmeasurable: inert.
+        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + gib), floor, 5 * gib, false), 12 * gib);
+        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, None, floor, 5 * gib, true), 12 * gib);
+        // Never below untrimmable (counted anon/locked must not be shed).
+        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor), floor, 10 * gib, true), 10 * gib);
+        // Target already below the cap: unchanged.
+        assert_eq!(sustainable_target_cap(7 * gib, 8 * gib, Some(floor + 2 * gib), floor, 5 * gib, true), 7 * gib);
+    }
+
+    #[test]
+    fn decode_horizon_books_whole_below_floor_plus_2gib() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 2048 * mib;
+        // Healthy avail: wave-6 1 GiB cap.
+        assert_eq!(decode_booking_horizon(3 * gib, floor + 3 * gib, floor), gib);
+        assert_eq!(decode_booking_horizon(3 * gib, floor + 2 * gib, floor), gib);
+        assert_eq!(decode_booking_horizon(512 * mib, floor + 3 * gib, floor), 512 * mib);
+        // Below floor+2 GiB: whole remainder booked.
+        assert_eq!(decode_booking_horizon(3 * gib, floor + 2 * gib - 1, floor), 3 * gib);
+        assert_eq!(decode_booking_horizon(3 * gib, floor + gib, floor), 3 * gib);
+        assert_eq!(decode_booking_horizon(0, floor, floor), 0);
+    }
+
+    #[test]
+    fn trim_cooldown_scales_and_caps() {
+        let mib = 1usize << 20;
+        let gib = 1usize << 30;
+        assert_eq!(trim_cooldown(256 * mib, 0), std::time::Duration::from_secs(6));
+        assert_eq!(trim_cooldown(gib, 0), std::time::Duration::from_secs(7));
+        assert_eq!(trim_cooldown(gib, 3), std::time::Duration::from_secs(13));
+        assert_eq!(trim_cooldown(8 * gib, 20), std::time::Duration::from_secs(30));
+        // Monotone in both inputs (escalation never sheds faster).
+        assert!(trim_cooldown(gib, 1) > trim_cooldown(gib, 0));
+        assert!(trim_cooldown(2 * gib, 0) > trim_cooldown(gib, 0));
+    }
+
+    #[test]
+    fn watchdog_measurements_do_not_panic() {
+        let _ = watchdog_avail();
+        let _ = pagefile_current_bytes();
+        #[cfg(windows)]
+        {
+            assert!(watchdog_avail().is_some());
+            assert!(pagefile_current_bytes().is_some());
+        }
     }
 
     #[test]

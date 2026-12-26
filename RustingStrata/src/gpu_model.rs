@@ -82,6 +82,22 @@ fn gq_min(pos: usize, nt: usize) -> i32 {
     if pos + nt < m as usize { i32::MAX } else if pos + 1 >= m as usize { 0 } else { m }
 }
 
+/// The `gq_min` of a `step_rows` forward: `i32::MAX` when every row is below `ATT_GQA_MIN`, 0 when every row
+/// is from it on, else the mixed threshold (the kernels then pick per token by its step row, as the per-row
+/// `gq_min(pos, 1)` loop did).
+fn gq_min_rows(rows: &[(usize, usize)]) -> i32 {
+    let m = att_gqa_min() as i64;
+    if rows.iter().all(|&(_, p)| p as i64 + 1 < m) { i32::MAX }
+    else if rows.iter().all(|&(_, p)| p as i64 + 1 >= m) { 0 }
+    else { m as i32 }
+}
+
+/// Grouped exact attention kill-switch (default ON): `STRATA_GROUPED_ATTN=0` restores the per-row
+/// `attn_decode_q` loops (prefill `exact_attn` in `prefill.rs`, the `step_rows` branch in `layer`) for
+/// bisection. Grouping batches tokens across launches only; each token keeps its single-token kernel,
+/// split count and merge reduction, so no logit bit moves.
+static GROUPED_ATTN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_GROUPED_ATTN").is_none_or(|v| v != "0"));
+
 /// A growth of a slot's K/V that found no VRAM and left the slot as it was (`GpuModel::kv_resize`): the caller may
 /// keep a sliding window of the rows the slot has instead (`GpuModel::kv_reserve`).
 #[derive(Debug)]
@@ -100,10 +116,23 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 static REANCHOR_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
-    /// Specter-lite prefetch accumulator (`STRATA_PREFETCH=1`): the external draft's per-layer expert counts for
-    /// the current draft phase, harvested into the target cache's heat by `ext_draft_spec_step` before the verify.
-    /// Empty = off. Decode is single-threaded, so a thread-local needs no plumbing through `GpuModel`.
+    /// Specter-lite prefetch accumulator (`STRATA_PREFETCH`, DEFAULT ON wave 8; `=0` kills it): the external
+    /// draft's per-layer expert counts for the current draft phase, harvested into the target cache's heat by
+    /// `ext_draft_spec_step` before the verify. Empty = off. Decode is single-threaded, so a thread-local
+    /// needs no plumbing through `GpuModel`.
     static PF_COUNTS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Wave-8 Specter activity counters: draft-phase harvests performed, and expert picks injected into the
+/// target cache's heat (`cache.record` ids) across those harvests. Zero harvests on a spec run proves the
+/// injection path is dormant (the pre-wave-8 fast-path bug, see `after_experts`).
+static PF_HARVESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PF_INJECTED_PICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (Specter harvests, injected picks) for the summary; central wires.
+pub fn specter_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PF_HARVESTS.load(Relaxed), PF_INJECTED_PICKS.load(Relaxed))
 }
 
 /// The narrower of two attention windows (0: none).
@@ -142,7 +171,7 @@ fn spec_adapt_on() -> bool { std::env::var_os("STRATA_SPEC_ADAPT").is_none_or(|v
 
 mod arena;
 mod host_share;
-mod prefill;
+pub mod prefill;
 pub mod pf_prof;
 pub mod rpc;
 
@@ -1179,6 +1208,10 @@ pub struct GpuModel<'a> {
     row_keys: HashMap<Vec<(usize, bool)>, u64>,
     /// Tokens `step_rows` ran, for the placement cadence.
     row_tokens: usize,
+    /// Per-layer `[kc, vc]` table of the current `step_rows` rows (`rows_pass` fills it before the graphed
+    /// forward; grouped exact attention reads row r of layer i from it). Allocated lazily, sized
+    /// `layers * 2 * row_cap` u64.
+    rows_kvt: Option<Buf>,
     /// Share of a batch step's or prompt chunk's missed experts that the CPU runs (`prefill_chunk`).
     cpu_frac: f64,
     /// Eligible MoE layers since the last CPU timing sample.
@@ -2306,7 +2339,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, hit_ready: 0, hit_late: 0, bus_picks: 0, argmax_device: 0, argmax_host: 0, route_snap_hits: 0, route_snap_misses: 0, last_misses: vec![0; nlay], mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0,
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, rows_kvt: None,
                       // KLSB prefill CPU share defaults to 0: the GPU grouped KLSB kernel is exact, so missed
                       // experts stage on the GPU beside the resident tiles instead of reconstructing on the CPU
                       // (the old 0.5 default sent half of all misses to the CPU worker). Opt in with
@@ -2930,6 +2963,23 @@ impl<'a> GpuModel<'a> {
         let roff = self.rope_offset;
         self.fill_steps_rope(nt, seq, |i| pos[i] as i32, |i| pos[i] as i32 + roff);
         self.flush_steps_rope()?;
+        // Grouped exact attention's per-slot K/V table (`rows_kvt`): one put a forward, before the graph
+        // captures or replays, mirroring the step-buffer put above. Layer i, row r: `[kc[slot], vc[slot]]`.
+        if self.rows_kvt.is_none() {
+            let n = (self.layers.len() * 2 * self.row_cap).max(1);
+            self.rows_kvt = Some(self.gpu.zeros::<u64>(n)?);
+        }
+        {
+            let mut table = vec![0u64; self.layers.len() * 2 * self.row_cap];
+            for (i, ly) in self.layers.iter().enumerate() {
+                let Mixer::Attn { kc, vc, .. } = &ly.mixer else { continue; };
+                for (r, &(sl, _, _)) in rows.iter().enumerate() {
+                    table[(i * self.row_cap + r) * 2..][..2].copy_from_slice(&[kc[sl].addr(), vc[sl].addr()]);
+                }
+            }
+            let b = self.rows_kvt.as_ref().unwrap();
+            self.gpu.put(&table, b, 0)?;
+        }
         self.rows = rows.iter().zip(pos).map(|(r, &p)| (r.0, p)).collect();
         let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
         let n = self.row_keys.len() as u64;
@@ -6174,10 +6224,10 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
-        // Specter-lite prefetch (`STRATA_PREFETCH=1`): size the draft-phase routing accumulator; the draft's
+        // Specter-lite prefetch (`STRATA_PREFETCH`, default on; `=0` kills it): size the draft-phase routing accumulator; the draft's
         // `after_experts` fills it during the chain below and it is harvested into the target cache's heat
         // right before the verify.
-        if std::env::var_os("STRATA_PREFETCH").is_some_and(|v| v != "0") {
+        if std::env::var_os("STRATA_PREFETCH").is_none_or(|v| v != "0") {
             PF_COUNTS.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.is_empty() { c.resize(self.m.cfg.n_layer * self.m.cfg.n_expert, 0); }
@@ -6235,7 +6285,7 @@ impl<'a> GpuModel<'a> {
         }
         // Specter-lite harvest: inject the draft phase's routing counts into the target cache's heat (by
         // occurrence, capped), so placement swaps in this burst's predicted experts ahead of the verify.
-        if std::env::var_os("STRATA_PREFETCH").is_some_and(|v| v != "0") {
+        if std::env::var_os("STRATA_PREFETCH").is_none_or(|v| v != "0") {
             let counts = PF_COUNTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
             if !counts.is_empty() {
                 if let Some(cache) = self.cache.as_mut() {
@@ -6249,9 +6299,11 @@ impl<'a> GpuModel<'a> {
                             }
                         }
                         if !ids.is_empty() {
+                            PF_INJECTED_PICKS.fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
                             cache.record(il, &ids);
                         }
                     }
+                    PF_HARVESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // NOTE: directed synchronous placement here (`prefetch_experts`, top-16/layer) measured
                     // 2.3x SLOWER (640 serial 6 MB copies before the verify) — specter's win needs async copies
                     // beside the draft compute on a side stream, which this is not. Heat injection only: the
@@ -7120,10 +7172,28 @@ impl<'a> GpuModel<'a> {
                             }
                             _ => (0, 0),
                         };
-                        for (r, &(sl, pos)) in self.rows.iter().enumerate() {
-                            g.attn_decode_q(at("q", r, nh * hd), kc[sl].addr(), vc[sl].addr(), if c.q_gate { at("qg", r, nh * qs) } else { 0 }, at("att", r, nh * hd),
-                                            p("attp"), step + 8 * r as u64, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq_min(pos, 1), 1, 0,
-                                            if sel == 0 { 0 } else { sel + (4 * r * sst) as u64 }, sst, sink_addr, win)?;
+                        // Grouped exact attention: one launch for every row. Each row keeps its own slot's
+                        // cache (the `rows_kvt` table `rows_pass` put), its regime (`gq_min_rows` — the
+                        // kernels pick per token by step row, where step holds the same positions the
+                        // per-row `gq_min(pos, 1)` read; `step_rows` slots are never windowed, so step
+                        // row == position), its `attp` partials row and its `sel` row.
+                        let mut grouped = false;
+                        if *GROUPED_ATTN {
+                            if let Some(b) = &self.rows_kvt {
+                                let kvt = b.addr() + (8 * (il - self.first) * 2 * self.row_cap) as u64;
+                                grouped = g.attn_grouped(p("q"), 0, 0, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"),
+                                    step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq_min_rows(&self.rows), nt, 0, sel, sst, sink_addr, win, kvt)?;
+                            }
+                        }
+                        if grouped {
+                            prefill::note_attn_grouped(nt as u64, 1);
+                        } else {
+                            prefill::note_attn_fallback(nt as u64, 0);
+                            for (r, &(sl, pos)) in self.rows.iter().enumerate() {
+                                g.attn_decode_q(at("q", r, nh * hd), kc[sl].addr(), vc[sl].addr(), if c.q_gate { at("qg", r, nh * qs) } else { 0 }, at("att", r, nh * hd),
+                                                p("attp"), step + 8 * r as u64, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq_min(pos, 1), 1, 0,
+                                                if sel == 0 { 0 } else { sel + (4 * r * sst) as u64 }, sst, sink_addr, win)?;
+                            }
                         }
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     } else if let Some(tr) = tree.as_ref() {
@@ -7760,6 +7830,10 @@ impl<'a> GpuModel<'a> {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
                 // hits and the mailbox is not touched. Reading it back to learn that would cost what R2 removes.
+                // Wave 8 note: a fully-resident external draft takes this branch, so its routing never reaches
+                // PF_COUNTS here (ids live only in the per-layer device buffer during the forward; the mailbox
+                // is not written, mb=0). The shipping draft runs starved-pool (non-fast, see load_part), where
+                // the accumulation below fires; `specter_stats()` proves harvest activity either way.
                 if fast { self.hits += k * nt; continue; }
                 // Routing words from the worker thread's RAM double buffer when available (item 5:
                 // no PCIe-mapped mailbox re-read on the decode thread); synchronous fallback otherwise.
@@ -7768,7 +7842,7 @@ impl<'a> GpuModel<'a> {
                     None => { self.route_snap_misses += 1; w.routing(il) }
                 };
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
-                // Specter-lite prefetch accumulator (`STRATA_PREFETCH=1`): the external draft's routing counts
+                // Specter-lite prefetch accumulator (`STRATA_PREFETCH`, default on): the external draft's routing counts
                 // here are harvested by `ext_draft_spec_step` into the target cache's heat before the verify, so
                 // the existing adapt/placement swaps in the experts this burst is about to route to (measured
                 // draft->target recall 69% vs 42% temporal baseline). Thread-local: decode is single-threaded.

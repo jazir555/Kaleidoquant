@@ -474,13 +474,17 @@ fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: 
     upload_klsb_expert_at_staged(m, gpu, il, name, mat, e, n_expert, dst, dst_off + mat.side_idx_off, dst_off + mat.side_rec_off, stage)
 }
 
-/// Whether all three sidecar-backed matrices of expert `e` are already decoded in the KLSB CPU exact BF16 cache.
+/// Whether all three sidecar-backed matrices of expert `e` are already admitted in the KLSB CPU exact BF16 cache.
 /// Prefill may route such a missed expert to the CPU exact worker instead of staging its Q4/sidecar streams.
+/// Wave 8: probe with the per-expert slice (`m.klsb_slice(&t)`, key `(expert q4 ptr, e*elems, elems)`)
+/// — the identical key the exact-cache fill admits under. The whole-tensor slice used before
+/// (`elem_base == 0`) only ever matched expert 0. Predicate stays admitted (`expert_cached`):
+/// the CPU serve fill-firsts a cold slot, so admitted-but-cold still serves exact bits there.
 pub(crate) fn klsb_expert_cached(m: &Model, il: usize, e: usize, n_expert: usize) -> bool {
     for name in MATS {
         let Ok(whole) = m.w.layer(il, name) else { return false };
-        let Some(ks) = m.klsb_slice(&whole) else { return false };
         let t = whole.expert(e, n_expert);
+        let Some(ks) = m.klsb_slice(&t) else { return false };
         if !ks.expert_cached(t.rows * t.cols) { return false; }
     }
     true
@@ -525,10 +529,17 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
     }
 }
 
-/// Pread bounce-ring geometry: 4 slots × 16 MiB (64 MiB governor-charged total), one side-stream
-/// event slot per ring slot (`PLE_OFFLOAD_SLOTS == 4`). The host blocks only when the ring wraps.
-const FILL_RING_SLOTS: usize = 4;
-const FILL_RING_SLOT_BYTES: usize = 16 << 20;
+/// Pread bounce-ring geometry: 16 slots × 8 MiB (128 MiB governor-charged total), one side-stream
+/// event slot per ring slot in the dedicated DMA-staging instance (disjoint range
+/// `PLE_OFFLOAD_SLOTS..PLE_OFFLOAD_SLOTS + FILL_RING_SLOTS`; direct copies keep slots
+/// `0..PLE_OFFLOAD_SLOTS`). Before a queued slot is rewritten the host waits only that slot's own
+/// side-stream event — `wait_slot` on the fill instance host-synchronizes it (see
+/// `PleOffloadCuda` in cuda/mod.rs) — overlapped by the intervening pread+queue cycles of the
+/// other 15 slots, never a device-wide fence per copy. `STRATA_FILL_FENCES=0` restores the old
+/// per-copy global `fence_host_write` for bisect only; `STRATA_FILL_ASYNC_HTOD=0` additionally
+/// routes every ring/direct copy back through synchronous `htod` (wave 4).
+pub(crate) const FILL_RING_SLOTS: usize = 16;
+const FILL_RING_SLOT_BYTES: usize = 8 << 20;
 /// Grouped-fill in-flight window: staged DMA is joined at least every ~256 MiB of issued bytes.
 const FILL_WINDOW_BYTES: u64 = 256 << 20;
 
@@ -552,39 +563,73 @@ impl BounceSlot {
     }
 }
 
-/// Async four-slot DMA staging for pool-slot fills (Pulsar-style): uploads queue on a dedicated side stream
+/// Async DMA staging for pool-slot fills (Pulsar-style): uploads queue on a dedicated side stream
 /// (`Backend::dma_staging`, never the PLE offload instance, so event slots cannot alias) under rotating event
-/// slots. `mark` orders fills after queued main-stream reads; `join` at the table-sync choke point orders
-/// consumers after fills. `STRATA_DMA_STAGE=0` disables; backends without staging and graph capture keep the
-/// synchronous `htod` path. Placement decisions are untouched — staging changes only how bytes move.
+/// slots (direct copies `0..PLE_OFFLOAD_SLOTS`, the pread ring's disjoint range above). `mark` orders fills
+/// after queued main-stream reads; `join` at the table-sync choke point orders consumers after fills.
+/// `STRATA_DMA_STAGE=0` disables; backends without staging and graph capture keep the synchronous `htod`
+/// path. Placement decisions are untouched — staging changes only how bytes move.
 pub(crate) struct DmaStage {
     enabled: bool,
     offload: Option<Arc<dyn PleOffload>>,
     next: usize,
-    used: u32,
+    /// Event slots with a queued side-stream copy consumers must wait: bits `0..PLE_OFFLOAD_SLOTS`
+    /// for direct copies, `PLE_OFFLOAD_SLOTS + idx` for ring slot `idx`.
+    used: u64,
     /// Fill anti-fault path (`STRATA_FILL_PREAD=0` restores the direct copies):
     /// mmap-sourced fill/place copies are `pread` into a fixed pinned bounce ring
-    /// (4×16 MiB, governor-charged) and DMA'd pinned→slot on the side stream, so
-    /// the driver never stages pageable-mmap memcpy synchronously in-call and
-    /// faulted file pages never enter this process's working set (Windows `cold`
-    /// is a no-op, so direct-copy faults used to accumulate unbounded). Host
-    /// blocks only when the ring wraps (fence before slot reuse); RAM sources
-    /// (pin arena, heap idx, evict buffer) keep the direct path unchanged.
-    /// Backends without pinned staging bounce through resident RAM + sync htod:
-    /// still no mmap faults, just no async overlap.
+    /// (16×8 MiB, governor-charged) and DMA'd pinned→slot on the side stream under
+    /// disjoint event slots, so the driver never stages pageable-mmap memcpy
+    /// synchronously in-call and faulted file pages never enter this process's
+    /// working set (Windows `cold` is a no-op, so direct-copy faults used to
+    /// accumulate unbounded). Before a pinned slot is rewritten the host waits
+    /// only that slot's own side-stream event (per-slot fence, overlapped by the
+    /// other slots' pread+queue cycles; `STRATA_FILL_FENCES=0` restores the old
+    /// per-copy global `fence_host_write`); RAM bounce slots need no fence
+    /// (`htod` stages/copies their bytes in-call); RAM sources (pin arena, heap
+    /// idx, evict buffer) keep the direct path unchanged. Backends without pinned
+    /// staging bounce through resident RAM + sync htod: still no mmap faults,
+    /// just no async overlap.
     pread_on: bool,
+    /// Per-slot event fences on the default path (`STRATA_FILL_FENCES=0`: old global fence).
+    per_slot_fences: bool,
     ring: Option<Vec<BounceSlot>>,
     ring_next: usize,
     ring_used: [bool; FILL_RING_SLOTS],
+    /// Whether slot `idx`'s last chunk was queued async from the pinned slot (its side-stream
+    /// event gates reuse); a fallback `htod` chunk leaves no slot event and fences globally.
+    ring_queued: [bool; FILL_RING_SLOTS],
     files: HashMap<PathBuf, Arc<std::fs::File>>,
     /// Verification counters (fill wall breakdown): pread bytes/calls/wall time,
-    /// direct-path bytes, ring reuse fences, pace sleep time.
+    /// direct-path bytes, global ring fences, per-slot event fences + host time blocked in
+    /// them, allocated ring slots/bytes, pace sleep time.
     pread_bytes: u64,
     pread_calls: u64,
     pread_ns: u128,
     direct_bytes: u64,
     ring_fences: u64,
+    slot_fences: u64,
+    slot_fence_ns: u128,
+    ring_slots: usize,
+    ring_bytes: u64,
     pace_sleep_ns: u128,
+    /// Wave-4 async-htod fill path: every ring/direct copy enqueues on the fill
+    /// side stream (`copy_pinned_to_slot`/`copy_host_to_slot`) and the host
+    /// proceeds to the next pread immediately; synchronous `htod` runs only as
+    /// a counted fallback when the backend queued nothing (or with the
+    /// `STRATA_FILL_ASYNC_HTOD=0` kill-switch). Correctness waits remain only
+    /// the per-slot reuse fence (`fence_ring_slot`) and the window `join`.
+    async_htod_on: bool,
+    htod_sync_ns: u128,
+    htod_sync_calls: u64,
+    async_enqueued: u64,
+    async_enqueue_ns: u128,
+    join_wait_ns: u128,
+    join_waits: u64,
+    /// Async copies queued since the last `join`, and their high-water mark
+    /// (reset per fill for the report).
+    window_outstanding: u64,
+    max_window_outstanding: u64,
     /// Actual bytes driven through `copy` (pace charge source, wave 2).
     copied: u64,
     /// Token-bucket pacing state (wave 2): persists across fill/swap calls so
@@ -605,9 +650,14 @@ impl DmaStage {
             enabled: std::env::var_os("STRATA_DMA_STAGE").is_none_or(|v| v != "0"),
             offload: None, next: 0, used: 0,
             pread_on: std::env::var_os("STRATA_FILL_PREAD").is_none_or(|v| v != "0"),
-            ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS],
+            per_slot_fences: std::env::var_os("STRATA_FILL_FENCES").is_none_or(|v| v != "0"),
+            ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS], ring_queued: [false; FILL_RING_SLOTS],
             files: HashMap::new(),
-            pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0, pace_sleep_ns: 0,
+            pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0,
+            slot_fences: 0, slot_fence_ns: 0, ring_slots: 0, ring_bytes: 0, pace_sleep_ns: 0,
+            async_htod_on: std::env::var_os("STRATA_FILL_ASYNC_HTOD").is_none_or(|v| v != "0"),
+            htod_sync_ns: 0, htod_sync_calls: 0, async_enqueued: 0, async_enqueue_ns: 0,
+            join_wait_ns: 0, join_waits: 0, window_outstanding: 0, max_window_outstanding: 0,
             copied: 0,
             pace_tokens: PACE_BURST,
             pace_last: std::time::Instant::now(),
@@ -616,10 +666,14 @@ impl DmaStage {
 
     pub(crate) fn disabled() -> Self {
         Self {
-            enabled: false, offload: None, next: 0, used: 0, pread_on: false,
-            ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS],
+            enabled: false, offload: None, next: 0, used: 0, pread_on: false, per_slot_fences: false,
+            ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS], ring_queued: [false; FILL_RING_SLOTS],
             files: HashMap::new(),
-            pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0, pace_sleep_ns: 0,
+            pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0,
+            slot_fences: 0, slot_fence_ns: 0, ring_slots: 0, ring_bytes: 0, pace_sleep_ns: 0,
+            async_htod_on: false,
+            htod_sync_ns: 0, htod_sync_calls: 0, async_enqueued: 0, async_enqueue_ns: 0,
+            join_wait_ns: 0, join_waits: 0, window_outstanding: 0, max_window_outstanding: 0,
             copied: 0, pace_tokens: PACE_BURST, pace_last: std::time::Instant::now(),
         }
     }
@@ -676,6 +730,29 @@ impl DmaStage {
         Ok(())
     }
 
+    /// One async copy queued on the fill side stream: bump the enqueued count
+    /// and the in-window outstanding high-water mark (cleared by `join`).
+    fn note_queued(&mut self) {
+        self.async_enqueued += 1;
+        self.window_outstanding += 1;
+        if self.window_outstanding > self.max_window_outstanding {
+            self.max_window_outstanding = self.window_outstanding;
+        }
+    }
+
+    /// Synchronous `htod` fallback, timed (wave 4): reached on the default
+    /// fill path only when the backend queued no async copy (staging-less
+    /// backend or graph capture), or everywhere with
+    /// `STRATA_FILL_ASYNC_HTOD=0`. Its host time lands in `htod_sync_ns` so
+    /// any residual sync copy on the fill path is visible in the report.
+    fn htod_sync(&mut self, gpu: &dyn Backend, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        let t0 = std::time::Instant::now();
+        let r = gpu.htod(src, dst, off);
+        self.htod_sync_ns += t0.elapsed().as_nanos();
+        self.htod_sync_calls += 1;
+        r
+    }
+
     /// Direct copy path (RAM sources, kill-switch off, graph capture): side-stream staged
     /// when the backend offers it, else synchronous `htod`. Counts pace bytes exactly once.
     pub(crate) fn copy(&mut self, gpu: &dyn Backend, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
@@ -684,18 +761,22 @@ impl DmaStage {
     }
 
     fn copy_direct(&mut self, gpu: &dyn Backend, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        if self.enabled && !gpu.capturing() {
+        if self.async_htod_on && self.enabled && !gpu.capturing() {
             self.resolve(gpu)?;
-            if let Some(p) = &self.offload {
+            if let Some(p) = self.offload.clone() {
                 let s = self.next % PLE_OFFLOAD_SLOTS;
-                if p.copy_host_to_slot(src, dst, off, s)? {
+                let t0 = std::time::Instant::now();
+                let queued = p.copy_host_to_slot(src, dst, off, s)?;
+                self.async_enqueue_ns += t0.elapsed().as_nanos();
+                if queued {
                     self.next += 1;
                     self.used |= 1 << s;
+                    self.note_queued();
                     return Ok(());
                 }
             }
         }
-        gpu.htod(src, dst, off)
+        self.htod_sync(gpu, src, dst, off)
     }
 
     /// Copy `src` (a slice of the mmap of `path` at `file_off`, byte-identical) into the
@@ -724,10 +805,11 @@ impl DmaStage {
         Ok(f)
     }
 
-    /// Lazily allocate the bounce ring once: four pinned slots via the staging backend's
-    /// `alloc_pinned` when available, else four resident RAM buffers. The full 64 MiB is
-    /// charged to the working-set governor (the additive pinned-host pool) so trims never
-    /// spill the ring to the pagefile while fills are in flight.
+    /// Lazily allocate the bounce ring once: `FILL_RING_SLOTS` pinned slots via the staging
+    /// backend's `alloc_pinned` when available, else resident RAM buffers. The full ring bytes
+    /// are charged to the working-set governor (the additive pinned-host pool) so trims never
+    /// spill the ring to the pagefile while fills are in flight; `ring_slots`/`ring_bytes`
+    /// record the allocated geometry for the fill counters.
     fn ensure_ring(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
         if self.ring.is_some() {
             return Ok(());
@@ -755,15 +837,54 @@ impl DmaStage {
             crate::say!("fill pread ring: pinned staging unavailable, bouncing through {} MiB of resident RAM (STRATA_FILL_PREAD=0 restores direct copies)", (FILL_RING_SLOTS * FILL_RING_SLOT_BYTES) >> 20);
         }
         crate::memory::add_host_share_pinned((FILL_RING_SLOTS * FILL_RING_SLOT_BYTES) as u64);
+        self.ring_slots = slots.len();
+        self.ring_bytes = (slots.len() * FILL_RING_SLOT_BYTES) as u64;
         self.ring = Some(slots);
         Ok(())
     }
 
+    /// Make ring slot `idx` safe to rewrite: its previous DMA must be done reading the bounce
+    /// buffer before `pread` overwrites it. Default path: a slot whose last chunk was queued
+    /// async (pinned *or* RAM — wave 4 enqueues RAM slots on the side stream too, so the
+    /// driver/DMA may still be reading the `Vec`) waits only its own side-stream event
+    /// (`wait_slot` on the CUDA fill instance host-synchronizes that event; the main queue
+    /// also waits it, as `join` requires) — overlapped by the other slots' pread+queue
+    /// cycles, so the host blocks ~never and no global fence serializes the pipeline. A RAM
+    /// slot whose last chunk went through synchronous `htod` needs no fence (`htod`
+    /// stages/copies its bytes in-call; nothing reads the `Vec` after it returns). The
+    /// remaining cases keep the old global `fence_host_write`: `STRATA_FILL_FENCES=0`
+    /// (bisect; RAM async chunks note a GPU read first so the fence really syncs) and a
+    /// pinned slot whose last chunk went through fallback `htod` (no slot event; a small
+    /// such copy can still be DMA-reading the slot on the main stream).
+    fn fence_ring_slot(&mut self, idx: usize) -> anyhow::Result<()> {
+        let pinned = matches!(self.ring.as_ref().unwrap()[idx], BounceSlot::Pinned(_));
+        if self.per_slot_fences && self.ring_queued[idx]
+            && let Some(p) = &self.offload {
+            let t0 = std::time::Instant::now();
+            p.wait_slot(PLE_OFFLOAD_SLOTS + idx)?;
+            self.slot_fence_ns += t0.elapsed().as_nanos();
+            self.slot_fences += 1;
+            return Ok(());
+        }
+        if self.per_slot_fences && !pinned && !self.ring_queued[idx] {
+            return Ok(());
+        }
+        if let Some(p) = &self.offload {
+            p.fence_host_write();
+        }
+        self.ring_fences += 1;
+        Ok(())
+    }
+
     /// `pread` `len` bytes from `file` at `file_off` through the ring into `dst[off..]`,
-    /// chunked to ring-slot size. Before a used slot is rewritten, `fence_host_write`
-    /// waits out device reads of its previous chunk — the only host block in the path.
-    /// Pinned slots DMA async on the side stream (event slot == ring slot); RAM slots use
-    /// sync `htod` because a pageable async copy would not be fenced by `fence_host_write`.
+    /// chunked to ring-slot size. Before a used slot is rewritten, `fence_ring_slot` makes
+    /// its previous chunk's device reads complete (per-slot event fence on the default path).
+    /// Every chunk enqueues async on the fill side stream (event slot ==
+    /// `PLE_OFFLOAD_SLOTS + idx`) — pinned slots via `copy_pinned_to_slot`, RAM slots via
+    /// `copy_host_to_slot` (wave 4) — and the host immediately preads the next chunk: no
+    /// synchronous `htod` runs within a window, only a timed fallback when the backend
+    /// queued nothing (or with `STRATA_FILL_ASYNC_HTOD=0`), so the enqueue of a whole
+    /// window runs ahead of DMA completion at ring depth and `pread` overlaps DMA.
     fn ring_copy(&mut self, gpu: &dyn Backend, file: &Arc<std::fs::File>, path: &Path, file_off: u64,
                  len: usize, dst: &Buf, off: usize) -> anyhow::Result<()> {
         self.ensure_ring(gpu)?;
@@ -773,10 +894,7 @@ impl DmaStage {
             self.ring_next += 1;
             let chunk = (len - done).min(FILL_RING_SLOT_BYTES);
             if self.ring_used[idx] {
-                if let Some(p) = &self.offload {
-                    p.fence_host_write();
-                }
-                self.ring_fences += 1;
+                self.fence_ring_slot(idx)?;
             }
             let t0 = std::time::Instant::now();
             {
@@ -790,27 +908,61 @@ impl DmaStage {
             self.pread_calls += 1;
             self.ring_used[idx] = true;
             let offload = self.offload.clone();
+            let async_on = self.async_htod_on;
+            let mut enq_ns: u128 = 0;
+            let mut sync_ns: u128 = 0;
+            let mut sync_calls: u64 = 0;
             let queued = {
                 let ring = self.ring.as_mut().unwrap();
                 match &mut ring[idx] {
                     BounceSlot::Pinned(h) => {
-                        let queued = match offload.as_ref() {
-                            Some(p) => p.copy_pinned_to_slot(h.as_ref(), 0, chunk, dst, off + done, idx)?,
-                            None => false,
-                        };
+                        let mut queued = false;
+                        if async_on && let Some(p) = offload.as_ref() {
+                            let t0 = std::time::Instant::now();
+                            queued = p.copy_pinned_to_slot(h.as_ref(), 0, chunk, dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
+                            enq_ns += t0.elapsed().as_nanos();
+                            if !queued {
+                                let t0 = std::time::Instant::now();
+                                queued = p.copy_host_to_slot(h.as_slice(), dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
+                                enq_ns += t0.elapsed().as_nanos();
+                            }
+                        }
                         if !queued {
+                            let t0 = std::time::Instant::now();
                             gpu.htod(h.as_slice(), dst, off + done)?;
+                            sync_ns += t0.elapsed().as_nanos();
+                            sync_calls += 1;
                         }
                         queued
                     }
                     BounceSlot::Ram(v) => {
-                        gpu.htod(&v[..chunk], dst, off + done)?;
-                        false
+                        let mut queued = false;
+                        if async_on && let Some(p) = offload.as_ref() {
+                            // The slot event gates the next pread overwrite (fence_ring_slot);
+                            // note the outstanding GPU read so the global-fence bisect path
+                            // (STRATA_FILL_FENCES=0) syncs the side stream too.
+                            p.note_gpu_read();
+                            let t0 = std::time::Instant::now();
+                            queued = p.copy_host_to_slot(&v[..chunk], dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
+                            enq_ns += t0.elapsed().as_nanos();
+                        }
+                        if !queued {
+                            let t0 = std::time::Instant::now();
+                            gpu.htod(&v[..chunk], dst, off + done)?;
+                            sync_ns += t0.elapsed().as_nanos();
+                            sync_calls += 1;
+                        }
+                        queued
                     }
                 }
             };
+            self.async_enqueue_ns += enq_ns;
+            self.htod_sync_ns += sync_ns;
+            self.htod_sync_calls += sync_calls;
+            self.ring_queued[idx] = queued;
             if queued {
-                self.used |= 1 << idx;
+                self.used |= 1u64 << (PLE_OFFLOAD_SLOTS + idx);
+                self.note_queued();
             }
             done += chunk;
         }
@@ -823,21 +975,34 @@ impl DmaStage {
         if self.enabled && !gpu.capturing() {
             self.resolve(gpu)?;
             if let Some(p) = &self.offload {
-                for s in 0..PLE_OFFLOAD_SLOTS { p.mark_slot_read(s)?; }
+                for s in 0..(PLE_OFFLOAD_SLOTS + FILL_RING_SLOTS) { p.mark_slot_read(s)?; }
             }
         }
         Ok(())
     }
 
     /// Make the main queue wait for every staged fill queued since the last join.
+    /// This window boundary is one of only two host waits left on the fill path
+    /// (the other is the ring-slot reuse fence): ring-slot waits host-synchronize
+    /// their event on the fill instance, charged separately as `join_waits`/
+    /// `join_wait_ns` so the report can prove sync time is join-only. Semantics
+    /// unchanged from wave 3B: after `join` returns, every destination write of
+    /// the window is complete (main queue waits each slot event, enqueued after
+    /// its copy) before placement is published.
     pub(crate) fn join(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
         if self.used != 0 && !gpu.capturing() {
             if let Some(p) = &self.offload {
-                for s in 0..PLE_OFFLOAD_SLOTS {
-                    if self.used & (1 << s) != 0 { p.wait_slot(s)?; }
+                for s in 0..(PLE_OFFLOAD_SLOTS + FILL_RING_SLOTS) {
+                    if self.used & (1u64 << s) != 0 {
+                        let t0 = std::time::Instant::now();
+                        p.wait_slot(s)?;
+                        self.join_wait_ns += t0.elapsed().as_nanos();
+                        self.join_waits += 1;
+                    }
                 }
             }
             self.used = 0;
+            self.window_outstanding = 0;
         }
         Ok(())
     }
@@ -935,12 +1100,120 @@ pub(crate) static SETTLE_DTOD_ON: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("STRATA_SETTLE_DTOD").map_or(true, |v| v.trim() != "0")
 });
 
+/// Wave 4 (A) per-layer consumption kill-switch: `STRATA_PF_DTOD_CONSUME=0` restores wave-3
+/// behavior (settle-time-only dtod attempts). Default ON (shipping path embodies the fix).
+pub(crate) static PF_DTOD_CONSUME_ON: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("STRATA_PF_DTOD_CONSUME").map_or(true, |v| v.trim() != "0")
+});
+
+/// Wave 4 (A): one planned settle-consumption placement for a staged group: expert `e` of
+/// layer `il` (in staged group `group`) is to dtod into pool `slot`, currently owned by
+/// victim `(oil, oe)`. `pool`/`stride`/`mats` are the destination geometry captured at plan
+/// time so the copy can queue between prefill beside steps without borrowing the cache
+/// (host tables move later, in `apply_consumed`).
+#[derive(Clone)]
+pub(crate) struct ConsumeItem {
+    pub group: usize,
+    pub e: usize,
+    pub slot: usize,
+    pub oil: usize,
+    pub oe: usize,
+    pub pool: Buf,
+    pub stride: usize,
+    pub mats: [Mat; 3],
+}
+
+/// Wave 4 (A) consumption counters (subset of the dtod totals: successes counted here are
+/// also `DTOD_HITS`/`DTOD_BYTES`). `consume_skips` are planned candidates whose staged entry
+/// was not live/geometry-fitting at consumption time; they are NOT dtod misses here — the
+/// settle that later places them counts its own miss reason, so hits+misses still reconciles
+/// every settle placement exactly once.
+static DTOD_CONSUME_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Wave 5 (B) plan-stage diagnostics: why `plan_staged_consumption` returns empty (each `Vec::new()`
+/// gate counted separately, behavior unchanged), plus candidates/victims/planned per call summed, so a
+/// zero-fire run attributes the binding constraint numerically (gate vs candidates vs victims vs
+/// `swap_wins` vs protect cap) instead of by inference.
+static DTOD_CONSUME_PLAN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_GATE_MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_GATE_DISABLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_GATE_PROFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_GATE_STRICT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_GATE_SHAPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_CANDIDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_VICTIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_PLANNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_SWAP_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_CAP_BLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_QUEUE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_SKIP_NOENTRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_SKIP_GEOMETRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Wave 5 (B) hook-structure counters (bumped by the prefill consumption hook via
+/// `note_consume_hook`): per MoE layer reaching the hook, how many experts were in staged groups,
+/// how many the zero-copy branch excluded from planning, fallback (all-CPU) layers, and CPU-served
+/// experts — the structural zeros that empty the plan before any gate above is consulted.
+static DTOD_CONSUME_HOOK_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_HOOK_STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_HOOK_NPIN_EXCLUDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_HOOK_FALLBACK_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_CONSUME_HOOK_CPU_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_DIAG_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Live staged-expert map (slot_key -> entry), recorded by prefill staging
 /// (`stage_group_upload`, its only writer; owners keep the `Buf` clone alive).
 static STAGED_DTOD: std::sync::LazyLock<Mutex<HashMap<(u64, usize, usize), StagedExpert>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Wave 3 (A): secondary `(il, e) -> slot_key` index (newest staged entry wins), so
+/// `peek_staged` is O(1) and deterministic — previously a linear `values().find` scan that
+/// returned an arbitrary duplicate (HashMap order) per placement. `STAGED_DTOD` stays the
+/// source of truth for slot occupancy; the index is maintained on insert/drop/clear.
+static STAGED_BY_EXPERT: std::sync::LazyLock<Mutex<HashMap<(usize, usize), (u64, usize, usize)>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static DTOD_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DTOD_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DTOD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Wave 3 (A): per-reason miss breakdown. Every settle placement is accounted exactly once:
+/// hit, or one of these reasons (sync `try_place_dtod`, async settle plan attempts counted
+/// when their DMA lands, kill-switch-off placements, and evict-RAM copies that pre-empt dtod).
+static DTOD_MISS_NO_ENTRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_MISS_GEOMETRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_MISS_DECODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_MISS_RANGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_MISS_ERROR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_MISS_DISABLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DTOD_MISS_EVICT_RAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Why a settle dtod attempt fell back to the host place (priority: decoded > geometry > range).
+#[derive(Clone, Copy)]
+pub(crate) enum DtodMiss {
+    NoEntry,
+    Geometry,
+    DecodedBf16,
+    Range,
+    Error,
+    Disabled,
+    EvictRam,
+}
+
+fn dtod_bump_miss(kind: DtodMiss) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DTOD_MISSES.fetch_add(1, Relaxed);
+    match kind {
+        DtodMiss::NoEntry => { DTOD_MISS_NO_ENTRY.fetch_add(1, Relaxed); }
+        DtodMiss::Geometry => { DTOD_MISS_GEOMETRY.fetch_add(1, Relaxed); }
+        DtodMiss::DecodedBf16 => { DTOD_MISS_DECODED.fetch_add(1, Relaxed); }
+        DtodMiss::Range => { DTOD_MISS_RANGE.fetch_add(1, Relaxed); }
+        DtodMiss::Error => { DTOD_MISS_ERROR.fetch_add(1, Relaxed); }
+        DtodMiss::Disabled => { DTOD_MISS_DISABLED.fetch_add(1, Relaxed); }
+        DtodMiss::EvictRam => { DTOD_MISS_EVICT_RAM.fetch_add(1, Relaxed); }
+    }
+}
+
+fn dtod_bump_hit(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DTOD_HITS.fetch_add(1, Relaxed);
+    DTOD_BYTES.fetch_add(bytes, Relaxed);
+}
 
 /// `(hits, misses, dtod_bytes)` process counters for the settle dtod path:
 /// a hit is a settle placement copied staging->pool device-to-device, a miss
@@ -951,30 +1224,252 @@ pub(crate) fn dtod_counters() -> (u64, u64, u64) {
     (DTOD_HITS.load(Relaxed), DTOD_MISSES.load(Relaxed), DTOD_BYTES.load(Relaxed))
 }
 
+/// Wave 3 (A): full settle-dtod accounting for the run summary. `hits + misses()` is every
+/// settle placement that reached the dtod decision (sync settle placements and async settle
+/// plan placements, counted when their DMA lands); `bytes` is device-to-device bytes copied.
+/// Wave 4 (A): `hits`/`bytes` also include placements consumed during prefill
+/// (accounting point = consumption queue time, between beside steps; those placements are
+/// resident before settle runs, so settle never recounts them). `consume_*` is that subset:
+/// hits/bytes copied at consumption, layers with a non-empty consumption plan, and planned
+/// candidates skipped at consumption (recounted, if placed, at settle time).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DtodStats {
+    pub hits: u64,
+    pub bytes: u64,
+    pub no_entry: u64,
+    pub geometry: u64,
+    pub decoded_bf16: u64,
+    pub range: u64,
+    pub error: u64,
+    pub disabled: u64,
+    pub evict_ram: u64,
+    pub consume_hits: u64,
+    pub consume_bytes: u64,
+    pub consume_layers: u64,
+    pub consume_skips: u64,
+    // Wave 5 (B) diagnostics (see the `DTOD_CONSUME_*` statics): plan-stage attribution and
+    // hook-structure counts. `consume_skips` above remains the total; `consume_skip_no_entry` +
+    // `consume_skip_geometry` split it (the remainder is the dtod-error path).
+    pub consume_plan_calls: u64,
+    pub consume_gate_mapped: u64,
+    pub consume_gate_disabled: u64,
+    pub consume_gate_profile: u64,
+    pub consume_gate_strict: u64,
+    pub consume_gate_shape: u64,
+    pub consume_candidates: u64,
+    pub consume_victims: u64,
+    pub consume_planned: u64,
+    pub consume_swap_fails: u64,
+    pub consume_cap_blocked: u64,
+    pub consume_queue_calls: u64,
+    pub consume_skip_no_entry: u64,
+    pub consume_skip_geometry: u64,
+    pub consume_hook_layers: u64,
+    pub consume_hook_staged_experts: u64,
+    pub consume_hook_npin_excluded: u64,
+    pub consume_hook_fallback_layers: u64,
+    pub consume_hook_cpu_experts: u64,
+}
+
+impl DtodStats {
+    pub fn misses(&self) -> u64 {
+        self.no_entry + self.geometry + self.decoded_bf16 + self.range + self.error + self.disabled + self.evict_ram
+    }
+}
+
+/// Wave 3 (C) summary accessors: `klsb::experts` is `pub(crate)`, so the bin crate reads the
+/// exact-cache/TLS counters through these pub wrappers instead.
+pub fn exact_cache_stats() -> crate::klsb::experts::CacheStats {
+    crate::klsb::experts::cache_stats()
+}
+
+pub fn tls_slot_stats() -> (u64, u64) {
+    crate::klsb::experts::tls_slot_stats()
+}
+
+pub fn dtod_stats() -> DtodStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = DtodStats {
+        hits: DTOD_HITS.load(Relaxed),
+        bytes: DTOD_BYTES.load(Relaxed),
+        no_entry: DTOD_MISS_NO_ENTRY.load(Relaxed),
+        geometry: DTOD_MISS_GEOMETRY.load(Relaxed),
+        decoded_bf16: DTOD_MISS_DECODED.load(Relaxed),
+        range: DTOD_MISS_RANGE.load(Relaxed),
+        error: DTOD_MISS_ERROR.load(Relaxed),
+        disabled: DTOD_MISS_DISABLED.load(Relaxed),
+        evict_ram: DTOD_MISS_EVICT_RAM.load(Relaxed),
+        consume_hits: DTOD_CONSUME_HITS.load(Relaxed),
+        consume_bytes: DTOD_CONSUME_BYTES.load(Relaxed),
+        consume_layers: DTOD_CONSUME_LAYERS.load(Relaxed),
+        consume_skips: DTOD_CONSUME_SKIPS.load(Relaxed),
+        consume_plan_calls: DTOD_CONSUME_PLAN_CALLS.load(Relaxed),
+        consume_gate_mapped: DTOD_CONSUME_GATE_MAPPED.load(Relaxed),
+        consume_gate_disabled: DTOD_CONSUME_GATE_DISABLED.load(Relaxed),
+        consume_gate_profile: DTOD_CONSUME_GATE_PROFILE.load(Relaxed),
+        consume_gate_strict: DTOD_CONSUME_GATE_STRICT.load(Relaxed),
+        consume_gate_shape: DTOD_CONSUME_GATE_SHAPE.load(Relaxed),
+        consume_candidates: DTOD_CONSUME_CANDIDATES.load(Relaxed),
+        consume_victims: DTOD_CONSUME_VICTIMS.load(Relaxed),
+        consume_planned: DTOD_CONSUME_PLANNED.load(Relaxed),
+        consume_swap_fails: DTOD_CONSUME_SWAP_FAILS.load(Relaxed),
+        consume_cap_blocked: DTOD_CONSUME_CAP_BLOCKED.load(Relaxed),
+        consume_queue_calls: DTOD_CONSUME_QUEUE_CALLS.load(Relaxed),
+        consume_skip_no_entry: DTOD_CONSUME_SKIP_NOENTRY.load(Relaxed),
+        consume_skip_geometry: DTOD_CONSUME_SKIP_GEOMETRY.load(Relaxed),
+        consume_hook_layers: DTOD_CONSUME_HOOK_LAYERS.load(Relaxed),
+        consume_hook_staged_experts: DTOD_CONSUME_HOOK_STAGED.load(Relaxed),
+        consume_hook_npin_excluded: DTOD_CONSUME_HOOK_NPIN_EXCLUDED.load(Relaxed),
+        consume_hook_fallback_layers: DTOD_CONSUME_HOOK_FALLBACK_LAYERS.load(Relaxed),
+        consume_hook_cpu_experts: DTOD_CONSUME_HOOK_CPU_EXPERTS.load(Relaxed),
+    };
+    // Wave 5 (B): emit the plan/hook attribution once, from this summary-time accessor (its only
+    // caller is the run summary), so a zero-fire run names its binding constraint in the log even
+    // where the summary formatter does not print the new fields.
+    if (s.consume_hook_layers > 0 || s.consume_plan_calls > 0)
+        && !DTOD_DIAG_PRINTED.swap(true, Relaxed)
+    {
+        crate::say!("prefill dtod consumption diagnostics: hook layers {} (klsb-fallback layers {}, cpu experts {}, staged experts {}, npin-excluded {}), plan calls {} (gates mapped {}/disabled {}/profile {}/strict {}/shape {}; candidates {}, victims {}, planned {}, swap fails {}, cap blocked {}), queued {} (hits {}, skips no-entry {}/geometry {}/error-path {})",
+            s.consume_hook_layers, s.consume_hook_fallback_layers, s.consume_hook_cpu_experts,
+            s.consume_hook_staged_experts, s.consume_hook_npin_excluded,
+            s.consume_plan_calls, s.consume_gate_mapped, s.consume_gate_disabled,
+            s.consume_gate_profile, s.consume_gate_strict, s.consume_gate_shape,
+            s.consume_candidates, s.consume_victims, s.consume_planned,
+            s.consume_swap_fails, s.consume_cap_blocked,
+            s.consume_queue_calls, s.consume_hits, s.consume_skip_no_entry,
+            s.consume_skip_geometry,
+            s.consume_skips.saturating_sub(s.consume_skip_no_entry + s.consume_skip_geometry));
+    }
+    s
+}
+
+/// Wave 5 (B): hook-structure note from the prefill consumption hook (one call per MoE layer):
+/// experts in staged groups, experts the zero-copy branch excluded from planning, whether the
+/// layer took the all-CPU KLSB fallback (no staging at all), and CPU-served expert count.
+pub(crate) fn note_consume_hook(staged_experts: u64, npin_excluded: u64, klsb_fallback: bool, cpu_experts: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DTOD_CONSUME_HOOK_LAYERS.fetch_add(1, Relaxed);
+    DTOD_CONSUME_HOOK_STAGED.fetch_add(staged_experts, Relaxed);
+    DTOD_CONSUME_HOOK_NPIN_EXCLUDED.fetch_add(npin_excluded, Relaxed);
+    if klsb_fallback { DTOD_CONSUME_HOOK_FALLBACK_LAYERS.fetch_add(1, Relaxed); }
+    DTOD_CONSUME_HOOK_CPU_EXPERTS.fetch_add(cpu_experts, Relaxed);
+}
+
 /// Record freshly staged experts (prefill staging hook). Same-slot entries are
 /// replaced, which is exactly the physical overwrite of the staging bytes.
 pub(crate) fn note_staged_experts(entries: Vec<StagedExpert>) {
     if !*SETTLE_DTOD_ON || entries.is_empty() { return; }
     let Ok(mut map) = STAGED_DTOD.lock() else { return };
-    if map.len() + entries.len() > 16384 { map.clear(); }
+    let Ok(mut by_expert) = STAGED_BY_EXPERT.lock() else { return };
+    if map.len() + entries.len() > 16384 {
+        map.clear();
+        by_expert.clear();
+    }
     for ent in entries {
-        map.insert(ent.slot_key, ent);
+        // The slot this entry overwrites may have been indexed under another expert:
+        // drop that stale index arm so peek never resolves to the new bytes.
+        if let Some(old) = map.insert(ent.slot_key, ent.clone()) {
+            if old.il != ent.il || old.e != ent.e {
+                if let Some(k) = by_expert.get(&(old.il, old.e)) {
+                    if *k == ent.slot_key {
+                        by_expert.remove(&(old.il, old.e));
+                    }
+                }
+            }
+        }
+        by_expert.insert((ent.il, ent.e), ent.slot_key);
     }
 }
 
-/// Take (remove) the live staged entry for `(il, e)`, if any. Entries for
-/// layers this cache does not hold are left in place (another split part's
-/// staging); the caller removes geometry-mismatched entries itself via
-/// `drop_staged`.
+/// Clone the live staged entry for `(il, e)`, if any (newest staged wins). Entries for
+/// layers this cache does not hold are left in place (another split part's staging);
+/// the caller removes geometry-mismatched entries itself via `drop_staged`.
 fn peek_staged(il: usize, e: usize) -> Option<StagedExpert> {
-    let map = STAGED_DTOD.lock().ok()?;
-    map.values().find(|s| s.il == il && s.e == e).cloned()
+    let key = STAGED_BY_EXPERT.lock().ok()?.get(&(il, e)).copied()?;
+    STAGED_DTOD.lock().ok()?.get(&key).cloned()
+}
+
+/// Whether `slot_key` still holds a live staged entry (async dtod revalidation at DMA time).
+fn staged_live(slot_key: (u64, usize, usize)) -> bool {
+    STAGED_DTOD.lock().is_ok_and(|m| m.contains_key(&slot_key))
 }
 
 fn drop_staged(slot_key: (u64, usize, usize)) {
-    if let Ok(mut map) = STAGED_DTOD.lock() {
-        map.remove(&slot_key);
+    let removed = STAGED_DTOD.lock().map(|mut m| m.remove(&slot_key)).ok().flatten();
+    if let Some(old) = removed {
+        if let Ok(mut by_expert) = STAGED_BY_EXPERT.lock() {
+            if let Some(k) = by_expert.get(&(old.il, old.e)) {
+                if *k == slot_key {
+                    by_expert.remove(&(old.il, old.e));
+                }
+            }
+        }
     }
+}
+
+/// Wave 4 (A): result of queueing one planned consumption dtod (see `queue_consume_dtod`).
+#[derive(Clone, Copy)]
+pub(crate) enum ConsumeOutcome {
+    /// All ranges queued; bytes counted. Host tables move in `apply_consumed`.
+    Placed(u64),
+    /// No bytes queued (no live entry / geometry mismatch): not a dtod miss here; if settle
+    /// later places this expert it counts its own miss reason there.
+    Skipped,
+    /// A dtod failed after earlier ranges may have copied (torn slot): queued as an `Error`
+    /// dtod miss; `apply_consumed` commits the slot and rewrites it from host.
+    Error,
+}
+
+/// Wave 4 (A): queue the staging->pool dtod for one planned settle-consumption placement.
+/// Revalidates the staged entry at copy time exactly like the async DMA loop: `peek_staged`
+/// (newest `(il,e)` entry) + `staged_live` slot-key liveness + the shared `dtod_plan_ranges`
+/// geometry/range planner, so the bytes copied are byte-identical staged bytes for this
+/// expert/geometry into the reserved pool slot — never a different expert or stale slot
+/// (the slot_key names the physical staging slot; a later upload over it replaces the map
+/// entry, and `staged_live`/identity checks refuse anything but this expert's entry).
+/// The caller queues this on the main queue at the point where the group's GEMMs have been
+/// queued and before the next beside copy overwrites the group's staging section (prefill
+/// step loop), which orders the copy after the staged bytes landed and before reuse.
+/// Accounting point (chosen): success is a dtod hit HERE (consumption time); the placement
+/// becomes resident in `apply_consumed`, so settle never recounts it.
+pub(crate) fn queue_consume_dtod(gpu: &dyn Backend, il: usize, e: usize, slot: usize, dst: &Buf, stride: usize, mats: &[Mat; 3]) -> ConsumeOutcome {
+    use std::sync::atomic::Ordering::Relaxed;
+    DTOD_CONSUME_QUEUE_CALLS.fetch_add(1, Relaxed);
+    let Some(st) = peek_staged(il, e) else {
+        DTOD_CONSUME_SKIPS.fetch_add(1, Relaxed);
+        DTOD_CONSUME_SKIP_NOENTRY.fetch_add(1, Relaxed);
+        return ConsumeOutcome::Skipped;
+    };
+    if st.il != il || st.e != e || !staged_live(st.slot_key) {
+        DTOD_CONSUME_SKIPS.fetch_add(1, Relaxed);
+        DTOD_CONSUME_SKIP_NOENTRY.fetch_add(1, Relaxed);
+        return ConsumeOutcome::Skipped;
+    }
+    let base = slot.saturating_mul(stride);
+    let ranges = match dtod_plan_ranges(&st, mats, base, stride, dst.len()) {
+        Ok(r) => r,
+        Err(_) => {
+            // Geometry/range/decode mismatch for this layer is permanent: leave the entry
+            // (settle re-derives and counts its reason) and queue nothing.
+            DTOD_CONSUME_SKIPS.fetch_add(1, Relaxed);
+            DTOD_CONSUME_SKIP_GEOMETRY.fetch_add(1, Relaxed);
+            return ConsumeOutcome::Skipped;
+        }
+    };
+    let mut copied = 0u64;
+    for (so, doff, len) in &ranges {
+        if gpu.dtod(&st.src, *so, dst, *doff, *len).is_err() {
+            dtod_bump_miss(DtodMiss::Error);
+            DTOD_CONSUME_SKIPS.fetch_add(1, Relaxed);
+            return ConsumeOutcome::Error;
+        }
+        copied += *len as u64;
+    }
+    drop_staged(st.slot_key);
+    dtod_bump_hit(copied);
+    DTOD_CONSUME_HITS.fetch_add(1, Relaxed);
+    DTOD_CONSUME_BYTES.fetch_add(copied, Relaxed);
+    ConsumeOutcome::Placed(copied)
 }
 
 /// Place one matrix of one expert into its slot (the unit fill groups/orders by file offset).
@@ -1205,8 +1700,12 @@ pub struct ExpertCache {
     /// skips them. Seeded from the saved routing profile at load, hottest-first as before, now pinned.
     perm: Vec<bool>,
     /// O-BET-A2-003: permanent experts per layer (`STRATA_PERM_HOT_PER_LAYER`, default `min(30, fitted/n_layer)`
-    /// so perm+dyn fits the fitted count). 0 disables the permanent bank (everything dynamic, pre-A2 behavior).
+    /// so perm+dyn fits the fitted count, then R4-capped at 50% of fitted in `fill`). 0 disables the permanent
+    /// bank (everything dynamic, pre-A2 behavior). Default-ON (wave 8): the set is re-learned at every prompt
+    /// boundary (`refresh_perm`), so it tracks observed routing instead of freezing the load profile.
     perm_hot: usize,
+    /// Wave-8 perm activity counter: prompt-boundary protection-set refreshes performed.
+    pub perm_refreshes: u64,
     /// O-BET-A2-002 CRF-LRU: decayed use-count per expert (128-token half-life), the frequency class source.
     crf: Vec<f32>,
     /// O-BET-A2-002: `tick` at which each expert was last routed, for the effective-age victim term.
@@ -1215,11 +1714,15 @@ pub struct ExpertCache {
     tick: u32,
     /// O-BET-A2-002: CRF-LRU victim policy on. `STRATA_CRF_LRU=0` falls back to the prior heat-coldest victim.
     crf_on: bool,
-    /// O-BET-A2-002/basalt O-005: seed-protect on. DEFAULT OFF (`STRATA_SEED_PROTECT=1` opts in): Betelgeuse
-    /// measured it negative (hits 2910->2718), so prompt-seeded experts only halve their CRF age when opted in.
+    /// O-BET-A2-002/basalt O-005: seed-protect on. DEFAULT ON (wave 8; `STRATA_SEED_PROTECT=0` is the kill-switch):
+    /// prompt-seeded experts halve their CRF effective age, but only inside the upstream 2048-token seed window
+    /// (`seed_window`, `seed_mark_tick` below) — the pre-wave-8 form protected stale seeds for the whole run.
     seed_protect: bool,
     /// O-BET-A2-002: per-expert prompt-seed flag (routed >=2x during the prompt), set at `settle`.
     seeded: Vec<bool>,
+    /// O-BET-A2-002: `tick` at the last seed marking; seeded protection is live only while
+    /// `tick - seed_mark_tick <= 2048` (upstream `seed_window=2048`, O-BET-A2-010).
+    seed_mark_tick: u32,
     /// O-BET-A2-002: swaps whose victim was chosen by CRF (counter, for the [ts] report).
     pub crf_swaps: u64,
     /// O-BET-A2-004 elastic dynamic bank: last logged dynamic-target recomputation (load + prompt boundaries).
@@ -1236,13 +1739,30 @@ pub struct ExpertCache {
     /// O-BET-A2-007 precision: predicted-and-routed (`useful`) over predicted (`total`) picks, for the [ts] report.
     pub pf_useful: u64,
     pub pf_total: u64,
-    /// O-BET-A2-007/R3: speculative bytes actually queued for page-cache warming (the budget-enforced Q4+sidecar
-    /// ranges; tier-served matrices go through the tier's own warm queue and are not byte-charged here).
+    /// O-BET-A2-007/R3: speculative bytes actually queued for warming — Q4+sidecar ranges to the page-cache
+    /// thread AND tier matrices (rows*cols*2 each) to the tier warm queue, both charged against the same
+    /// per-token budget (wave 8: tier-served predictions previously charged nothing, so the shipping
+    /// warming counter read 0 B/token on tier-served runs and the tier queue could be flooded unchecked).
     pub pf_bytes: u64,
-    /// O-BET-A2-007: speculative prefetch byte cap per token (`STRATA_PREFETCH_MAX`, default 16 MiB; R3).
+    /// O-BET-A2-007: speculative prefetch byte cap per token (`STRATA_PREFETCH_MAX`, default 32 MiB; wave 8:
+    /// funds ~7 experts/token at the measured per-expert range size, matching upstream `oracle_max_pf<=32`
+    /// scaled to our byte sizes; the WS-headroom gate + precision cooldown bound the storm risk).
     pf_max_bytes: usize,
-    /// O-BET-A2-007: opt-in via `STRATA_ORACLE_PREFETCH=1` (R3: default OFF — the first impl64 A/B regressed
-    /// prefill with it on). Residency-only: warms host reads (tier/pread), never VRAM.
+    /// Wave-8 oracle precision window (useful/total over the current <=256-prediction window; reset at each
+    /// evaluation). Replaces the cumulative-from-boot evaluation that permanently suspended the predictor on
+    /// its cold-start window before co-occurrence learning could mature.
+    pf_win_useful: u64,
+    pf_win_total: u64,
+    /// Wave-8 oracle suspend cooldown: decode steps remaining while warming stands down (learning continues).
+    /// Backs off 32<<min(suspends,3) steps per consecutive sub-25% window; the probe window after cooldown
+    /// re-measures precision instead of staying dark for the run.
+    pf_cooldown: u32,
+    /// Wave-8 oracle lifetime suspend count (backoff exponent source + activity evidence).
+    pub pf_suspends: u64,
+    /// Wave-8 oracle activity counter: steps stood down by the WS-headroom gate (trim-rate storm).
+    pub pf_gated_steps: u64,
+    /// O-BET-A2-007: DEFAULT ON (wave 8; `STRATA_ORACLE_PREFETCH=0` is the kill-switch). Residency-only:
+    /// warms host reads (tier/pread), never VRAM.
     oracle_on: bool,
     /// R3 WS-headroom gate: the governor trim count observed at the previous `oracle_step`. The counter moving
     /// means the governor is trimming *now* (no headroom) — stand down that token. A one-shot load-time trim must
@@ -1276,8 +1796,66 @@ pub struct ExpertCache {
     pub adapt_bg_skipped: u64,
     pub adapt_sync_fallbacks: u64,
     /// Deferred settles dispatched/published through the background thread at the first decode step.
+    /// Wave 5: settles dispatch/publish per chunk (capped plans, prompt
+    /// cleared only by the final chunk), so both counters count chunks and
+    /// `settle_bg_lag_*` is per-chunk lag (target ~adapt lag, <=1.5 tokens).
     pub settle_bg_dispatched: u64,
     pub settle_bg_published: u64,
+    /// Wave 3 (B): coalesced follow-up state. While a staging job is in flight, `adapt_async`
+    /// queues one pending adapt (its `max_swaps`) and `settle_at_decode` queues one pending
+    /// settle (its `keep_decode`) instead of dropping the round; `publish_staged` dispatches
+    /// the queued job (settle first) from a fresh snapshot the moment the in-flight plan lands.
+    adapt_pending: Option<usize>,
+    settle_queued: Option<bool>,
+    /// Coalesced follow-up dispatches from `publish_staged`.
+    pub adapt_coalesced: u64,
+    /// Max publish lag in tokens over published staged jobs (the average is summed in
+    /// `adapt_bg_lag_tokens`).
+    pub adapt_bg_lag_max: u64,
+    /// Wave 4 lag split: settle plans' lag (plan-atomic staging build; adapt lag
+    /// above is the event-dispatch bound), swaps published in lagging plans, and
+    /// adapt dispatches by trigger (cadence = direct `adapt_async`, event =
+    /// routing-event dispatch in `publish_staged`, coalesced = queued follow-up).
+    pub settle_bg_lag_tokens: u64,
+    pub settle_bg_lag_max: u64,
+    pub adapt_swaps_while_lagging: u64,
+    pub adapt_event_dispatches: u64,
+    pub adapt_cadence_dispatches: u64,
+    /// Last caller `max_swaps` seen by `adapt_async` (publish-time event dispatch
+    /// has no caller value of its own).
+    adapt_last_max_swaps: usize,
+    /// Wave 5 chunked settle: caps applied to the in-flight settle chunk
+    /// (byte budget + per-pool swap cap) and its `keep_decode`, so
+    /// `publish_staged` can tell a capped chunk (prompt stays pending,
+    /// follow-up re-queued) from the final chunk (prompt cleared).
+    settle_chunk_byte_cap: u64,
+    settle_chunk_swap_cap: usize,
+    settle_chunk_keep: bool,
+    /// Wave-6 settle-stagger counters (published async settle chunks only; placement-timing
+    /// evidence, never numerics): assembly source bytes split RAM/disk (RAM = exact-cache-warmed
+    /// or tier-pin arena reads, which are not disk traffic and are not pace-charged), pace sleep
+    /// inside published settle builds, settle-build wall, and publish-token evidence for the
+    /// hit-recovery arithmetic (total published settle swaps; swaps published at decode-relative
+    /// token <= 2 of their settle episode; chunk ordinal within the episode).
+    pub settle_asm_ram_bytes: u64,
+    pub settle_asm_disk_bytes: u64,
+    pub settle_asm_pace_ns: u128,
+    pub settle_asm_wall_ns: u128,
+    pub settle_swaps_total: u64,
+    pub settle_swaps_before_t2: u64,
+    /// Wave-8 serve-from-filled evidence (published settle chunks only): decoded-BF16
+    /// matrices whose image was copied from the exact-cache filled slot instead of a CPU
+    /// re-decode — count, avoided decode bytes (BF16 slot bytes), and filled-hit/miss over
+    /// decoded-kind serve attempts (kill-switch off makes no attempts). Verification basis:
+    /// decode wall attributable in assembly `settle_asm_wall_ns` drops by the avoided decodes.
+    pub settle_asm_redecode_avoided: u64,
+    pub settle_asm_redecode_avoided_bytes: u64,
+    pub settle_asm_filled_hits: u64,
+    pub settle_asm_filled_misses: u64,
+    settle_episode_pos: u64,
+    settle_chunk_ord: usize,
+    /// `cpu_worker::serving_miss_uses()` accounted at the last dispatch.
+    event_seen_misses: u64,
 }
 
 /// One staged adapt/settle job: a snapshot of the placement inputs (the decode thread clones ~200 KiB of
@@ -1342,9 +1920,20 @@ struct StagedSwap {
 struct StagedPlan {
     swaps: Vec<StagedSwap>,
     /// Host slot images, parallel to `swaps` (assembled on the staging thread: faults happen there).
+    /// Empty for dtod-planned swaps (their bytes DMA staging->pool instead; an empty image is
+    /// assembled on the staging thread only if DMA-time revalidation fails).
     images: Vec<Vec<u8>>,
     pool_bufs: Vec<Buf>,
     pool_slot_bytes: Vec<usize>,
+    /// Per-layer matrix layouts (the job's), for that DMA-time fallback image assembly.
+    mats: Vec<Option<[Mat; 3]>>,
+    n_expert: usize,
+    /// Wave 3 (A): settle-only dtod plans parallel to `swaps`: Some((staging buf, slot_key,
+    /// ranges)) when the swap's bytes were live in prefill staging at build time.
+    dtods: Vec<Option<(Buf, (u64, usize, usize), Vec<(usize, usize, usize)>)>>,
+    /// Build-time dtod miss reason per swap (counted when the plan's DMA lands, so a
+    /// generation-discarded plan never counts placements that did not happen).
+    dtod_miss: Vec<Option<DtodMiss>>,
     pos: u64,
     generation: u64,
     settle: bool,
@@ -1352,6 +1941,18 @@ struct StagedPlan {
     crf_swaps: u64,
     /// Settle with `restore` off: the blended counts/CRF the publish applies (protect/restore keeps decode's).
     blended: Option<(Vec<f32>, Vec<f32>)>,
+    /// Wave-6 settle assembly evidence for this plan (0 for adapt): source bytes split
+    /// RAM/disk as classified during `assemble_slot_image`, pace sleep inside the build,
+    /// and build wall. Aggregated into the cache counters only when the plan publishes.
+    settle_asm_ram: u64,
+    settle_asm_disk: u64,
+    settle_asm_pace_ns: u128,
+    settle_asm_wall_ns: u128,
+    /// Wave-8 serve-from-filled counts for this plan (decoded kind only; see ExpertCache fields).
+    settle_asm_redecode_avoided: u64,
+    settle_asm_redecode_avoided_bytes: u64,
+    settle_asm_filled_hits: u64,
+    settle_asm_filled_misses: u64,
 }
 
 struct AdaptInner {
@@ -1383,6 +1984,79 @@ fn adapt_shared_lock(shared: &AdaptShared) -> std::sync::MutexGuard<'_, AdaptInn
 /// `STRATA_ADAPT_ASYNC=0` restores the synchronous adapt/settle paths (kill-switch for the background staging).
 fn adapt_async_on() -> bool {
     std::env::var_os("STRATA_ADAPT_ASYNC").is_none_or(|v| v != "0")
+}
+
+/// Wave 4 event-triggered adapt dispatch kill-switch (`STRATA_ADAPT_EVENT=0`
+/// restores cadence-only dispatch; bisect only, default on).
+fn adapt_event_on() -> bool {
+    std::env::var_os("STRATA_ADAPT_EVENT").is_none_or(|v| v != "0")
+}
+
+/// Missed expert uses served since the last dispatch that arm an event dispatch
+/// at the next token boundary (`STRATA_ADAPT_EVENT_USES`, default 128; 0 disables).
+fn adapt_event_threshold() -> u64 {
+    static THR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *THR.get_or_init(|| std::env::var("STRATA_ADAPT_EVENT_USES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128))
+}
+
+/// Wave 4 per-job adapt caps: staged plans are built whole on the staging thread
+/// and published atomically, so job size IS the publish granularity. Capping
+/// async adapt jobs at 96 MiB (event jobs also at most 16 swaps) bounds build
+/// time to about a token; the staging thread stays fed by cadence + coalesced +
+/// event re-dispatch, so total swap throughput is unchanged. Settle jobs are
+/// NOT capped here (one-shot prompt placement; wave-4A settle section).
+const ADAPT_JOB_MAX_BYTES: u64 = 96 << 20;
+const ADAPT_EVENT_MAX_SWAPS: usize = 16;
+
+/// Wave 5 chunked settle: async settle jobs are capped like adapt jobs
+/// (<=16 swaps/pool, <=96 MiB) so each staged plan builds in about a token
+/// (image assembly + pace sleeps run on the staging thread) and publishes
+/// at the next token boundary, instead of one plan-atomic build whose lag
+/// averaged 7.50 tokens (wave 4) with every swap counted while lagging.
+/// `publish_staged` re-queues the next chunk while the prompt is still
+/// pending; only the final (uncapped) chunk clears it. Placement-only:
+/// chunking changes WHEN slots land, never the bytes a slot serves
+/// (F-LAM-A4-4). `STRATA_SETTLE_CHUNK_MB=0` restores the wave-4 whole-plan
+/// settle (bisect only); the synchronous settle path is untouched.
+const SETTLE_CHUNK_MAX_SWAPS: usize = 16;
+
+fn settle_chunk_byte_cap() -> u64 {
+    match std::env::var("STRATA_SETTLE_CHUNK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => u64::MAX,
+        Some(mb) => mb << 20,
+        None => ADAPT_JOB_MAX_BYTES,
+    }
+}
+
+/// Wave-6 settle assembly pace exemption (default on; `STRATA_SETTLE_ASM_PACE_RAM=0`
+/// restores pacing every settle assembly byte, bisect only). Pace exists for DISK
+/// protection (bounding file fault/pread rate so governor trims and the watchdog
+/// floor hold); bytes already host-resident -- an exact-cache fill read the same
+/// Q4+sidecar pages this assembly copies, or the tier-pin arena holds them in RAM --
+/// are not disk traffic and skip the pace bucket. Disk-sourced bytes are still
+/// charged at the unchanged bounded rate.
+fn settle_asm_ram_pace_exempt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_SETTLE_ASM_PACE_RAM").is_none_or(|v| v != "0"))
+}
+
+/// Wave-8 settle assembly serve-from-filled (default on; `STRATA_SETTLE_SRV_FILLED=0`
+/// restores the CPU re-decode of decoded-BF16 experts in `assemble_slot_image`, bisect
+/// only). On a filled hit the assembled image bytes are the exact-cache slot's own
+/// `reconstruct_bf16_bits` output copied verbatim — byte-identical to the re-decode they
+/// replace (same entry/q4/elem_base/len inputs; see `assemble_slot_image`).
+fn settle_srv_filled_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_SETTLE_SRV_FILLED").is_none_or(|v| v != "0"))
+}
+
+/// Wave-6 settle chunk ordering (default on; `STRATA_SETTLE_IMPACT_ORDER=0` restores
+/// pool round-robin visitation, bisect only): settle chunks visit pools in descending
+/// hottest-candidate heat order so the byte-capped chunk publish lands the experts
+/// decode needs first (highest expected token-0..2 miss-avoidance value).
+fn settle_impact_order_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_SETTLE_IMPACT_ORDER").is_none_or(|v| v != "0"))
 }
 
 impl Drop for ExpertCache {
@@ -1516,6 +2190,67 @@ pub(crate) fn map_wanted(m: &Model) -> bool {
         return false;
     }
     true
+}
+
+/// Wave 3 (A): shared dtod geometry planner for the sync settle path (`try_place_dtod`) and
+/// the async settle staging thread (`build_staged_plan`). Returns the (src_off, dst_off, len)
+/// copy ranges in the original per-matrix w/idx/rec order, or the miss reason (priority
+/// decoded-BF16 > geometry > range). The checks and ranges are exactly the pre-wave-3 inline
+/// ones: same equality set, same order, same bytes copied on success.
+fn dtod_plan_ranges(st: &StagedExpert, dm_mats: &[Mat; 3], base: usize, stride: usize, pool_len: usize) -> Result<Vec<(usize, usize, usize)>, DtodMiss> {
+    if base.checked_add(stride).is_none_or(|end| end > pool_len) {
+        return Err(DtodMiss::Range);
+    }
+    for mi in 0..3 {
+        let (sm, dm) = (st.mats[mi], dm_mats[mi]);
+        if sm.decoded_bf16() || dm.decoded_bf16() {
+            return Err(DtodMiss::DecodedBf16);
+        }
+    }
+    for mi in 0..3 {
+        let (sm, dm) = (st.mats[mi], dm_mats[mi]);
+        if sm.bytes != dm.bytes || sm.off != dm.off
+            || sm.side_idx_off != dm.side_idx_off || sm.side_rec_off != dm.side_rec_off
+            || sm.side_idx_bytes != dm.side_idx_bytes || sm.side_rec_cap != dm.side_rec_cap
+            || st.len_w[mi] != dm.bytes
+        {
+            return Err(DtodMiss::Geometry);
+        }
+        if dm.has_klsb_side() && (st.len_idx[mi] != dm.side_idx_bytes || st.len_rec[mi] > dm.side_rec_cap) {
+            return Err(DtodMiss::Geometry);
+        }
+    }
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(9);
+    for mi in 0..3 {
+        let dm = dm_mats[mi];
+        if dm.bytes > 0 {
+            if !st.w[mi].checked_add(st.len_w[mi]).is_some_and(|x| x <= st.src.len())
+                || !base.checked_add(dm.off).and_then(|d| d.checked_add(dm.bytes)).is_some_and(|x| x <= pool_len)
+            {
+                return Err(DtodMiss::Range);
+            }
+            ranges.push((st.w[mi], base.saturating_add(dm.off), dm.bytes));
+        }
+        if dm.has_klsb_side() {
+            if dm.side_idx_bytes > 0 {
+                if !st.idx[mi].checked_add(st.len_idx[mi]).is_some_and(|x| x <= st.src.len())
+                    || !base.checked_add(dm.side_idx_off).and_then(|d| d.checked_add(dm.side_idx_bytes)).is_some_and(|x| x <= pool_len)
+                {
+                    return Err(DtodMiss::Range);
+                }
+                ranges.push((st.idx[mi], base.saturating_add(dm.side_idx_off), dm.side_idx_bytes));
+            }
+            if st.len_rec[mi] > 0 {
+                if !st.rec[mi].checked_add(st.len_rec[mi]).is_some_and(|x| x <= st.src.len())
+                    || !base.checked_add(dm.side_rec_off).and_then(|d| d.checked_add(st.len_rec[mi])).is_some_and(|x| x <= pool_len)
+                {
+                    return Err(DtodMiss::Range);
+                }
+                ranges.push((st.rec[mi], base.saturating_add(dm.side_rec_off), st.len_rec[mi]));
+            }
+        }
+    }
+    Ok(ranges)
 }
 
 impl ExpertCache {
@@ -1711,15 +2446,17 @@ impl ExpertCache {
         // Betelgeuse A2 placement stack: env knobs resolved once at load. Every one is a kill-switch back to the
         // pre-A2 policy; none touches numerics.
         let crf_on = std::env::var("STRATA_CRF_LRU").map_or(true, |v| v != "0");
-        let seed_protect = std::env::var("STRATA_SEED_PROTECT").is_ok_and(|v| v == "1");
-        // R3 (regression review): the oracle prefetch is DEFAULT OFF — opt in with `STRATA_ORACLE_PREFETCH=1`. The
-        // first impl64 A/B (default-on, 64 MiB/token) regressed prefill to 0.1 tok/s: speculative page-cache
-        // warming fights the working-set governor's trims in bounded mode. It also self-suspends on measured
-        // precision and stands down while the governor is trimming (see `oracle_step`).
-        let oracle_on = std::env::var("STRATA_ORACLE_PREFETCH").is_ok_and(|v| v == "1") && !mapped;
-        // R3: per-token speculative byte budget, default 16 MiB (was 64); `STRATA_PREFETCH_MAX` overrides in MiB.
+        // Wave 8: seed-protect DEFAULT ON (`=0` kill-switch; any other value incl. unset is on). The CRF-age
+        // interaction is bounded by the 2048-token seed window (`seed_mark_tick`), matching upstream semantics.
+        let seed_protect = std::env::var("STRATA_SEED_PROTECT").map_or(true, |v| v.trim() != "0");
+        // Wave 8: oracle prefetch DEFAULT ON (`=0` kill-switch). The R3 impl64 regression (default-on,
+        // 64 MiB/token, called with prefill-shaped pressure) is bounded by the fixes in `oracle_step`: decode-only
+        // observation, a 32 MiB budget charged on BOTH warming paths, a trim-RATE (not any-trim) headroom gate,
+        // and a windowed precision cooldown with continued learning instead of a permanent cold-start suspend.
+        let oracle_on = std::env::var("STRATA_ORACLE_PREFETCH").map_or(true, |v| v.trim() != "0") && !mapped;
+        // Per-token speculative byte budget, default 32 MiB; `STRATA_PREFETCH_MAX` overrides in MiB (0 = stands down).
         let pf_max_bytes = std::env::var("STRATA_PREFETCH_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(16) .saturating_mul(1 << 20);
+            .unwrap_or(32) .saturating_mul(1 << 20);
         // O-BET-A2-003: `usize::MAX` = resolve from the fitted count in `fill` (default min(30, fitted/n_layer)).
         let perm_hot = std::env::var("STRATA_PERM_HOT_PER_LAYER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(usize::MAX);
         let ne_len = n_layers * n;
@@ -1730,15 +2467,16 @@ impl ExpertCache {
         let crf_seed = counts.clone();
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped,
             arena: arena.is_some() && !mapped, prefetch_ids, dma: DmaStage::new(),
-            perm: vec![false; ne_len], perm_hot, crf: crf_seed, last_use: vec![0; ne_len], tick: 0, crf_on, seed_protect,
-            seeded: vec![false; ne_len], crf_swaps: 0, dyn_note: String::new(),
+            perm: vec![false; ne_len], perm_hot, perm_refreshes: 0, crf: crf_seed, last_use: vec![0; ne_len], tick: 0, crf_on, seed_protect,
+            seeded: vec![false; ne_len], seed_mark_tick: 0, crf_swaps: 0, dyn_note: String::new(),
             cooc: if oracle_on { vec![0u16; n_layers * n * n] } else { Vec::new() },
             prev_route: if oracle_on { vec![-1i32; n_layers * c.n_expert_used.max(1)] } else { Vec::new() },
-            pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes, oracle_on, last_trims_seen: 0,
+            pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes, pf_win_useful: 0, pf_win_total: 0, pf_cooldown: 0, pf_suspends: 0, pf_gated_steps: 0, oracle_on, last_trims_seen: 0,
             pf_thread: if oracle_on { Some(crate::weights::Prefetch::start()) } else { None },
             adapt_tx: None, adapt_shared: None, adapt_thread: None, adapt_inflight: false, adapt_bg_off: false,
             placement_gen: 0, adapt_bg_jobs: 0, adapt_bg_published: 0, adapt_bg_lag_tokens: 0, adapt_bg_stale: 0,
-            adapt_bg_skipped: 0, adapt_sync_fallbacks: 0, settle_bg_dispatched: 0, settle_bg_published: 0 };
+            adapt_bg_skipped: 0, adapt_sync_fallbacks: 0, settle_bg_dispatched: 0, settle_bg_published: 0, adapt_pending: None, settle_queued: None, adapt_coalesced: 0, adapt_bg_lag_max: 0,
+            settle_bg_lag_tokens: 0, settle_bg_lag_max: 0, adapt_swaps_while_lagging: 0, adapt_event_dispatches: 0, adapt_cadence_dispatches: 0, adapt_last_max_swaps: 0, event_seen_misses: 0, settle_chunk_byte_cap: 0, settle_chunk_swap_cap: 0, settle_chunk_keep: false, settle_asm_ram_bytes: 0, settle_asm_disk_bytes: 0, settle_asm_pace_ns: 0, settle_asm_wall_ns: 0, settle_swaps_total: 0, settle_swaps_before_t2: 0, settle_asm_redecode_avoided: 0, settle_asm_redecode_avoided_bytes: 0, settle_asm_filled_hits: 0, settle_asm_filled_misses: 0, settle_episode_pos: u64::MAX, settle_chunk_ord: 0 };
         if mapped { return Ok(cache); }
         // Load-time once-per-entry sidecar validation is OPT-IN ONLY
         // (`STRATA_KLSB_VALIDATE_AT_LOAD=1`): walking every entry at load streams the
@@ -1807,13 +2545,14 @@ impl ExpertCache {
             // perm=1200/1222 (98%), which starved `settle`'s promotion path (only 22 churnable slots).
             let cap = (fitted / 2) / nl;
             if self.perm_hot == usize::MAX {
-                // Measured default: 0 — the permanent bank is OPT-IN via STRATA_PERM_HOT_PER_LAYER. On the
-                // acceptance workload (unfrozen prose n64, deterministic), protecting the profile's top 15/layer
-                // (600 of 1222 slots) cost 1.3 hit pts (60.3% -> 59.0%): the learned hot set does not persist
-                // across a 64-token run, and protection halves the churnable dynamic bank (swaps 506 -> 455).
-                // The mechanism, the R4 <=50% cap on any override, and the env knob all remain for
-                // longer-horizon conversations where profile persistence can pay.
-                self.perm_hot = 0;
+                // Wave 8: DEFAULT ON at the documented `min(30, fitted/n_layer)` (then R4-capped below).
+                // The pre-wave-8 default 0 measured -1.3 hit pts at top-15/layer because the protection set
+                // was frozen at load from the profile and never re-learned (persistence bug) while protection
+                // halved the churnable bank uniformly (accounting bug). Both are fixed here: `refresh_perm`
+                // re-learns the set from observed heat at every prompt boundary, and the per-layer cap below
+                // (`fitted_l / 2`) keeps at least half of every layer's fitted slots churnable, not just half
+                // of the global total. `STRATA_PERM_HOT_PER_LAYER=0` remains the kill-switch.
+                self.perm_hot = 30.min(fitted / nl);
             }
             let before = self.perm_hot;
             self.perm_hot = self.perm_hot.min(cap).min(fitted);
@@ -1821,11 +2560,18 @@ impl ExpertCache {
                 crate::say!("expert layout: STRATA_PERM_HOT_PER_LAYER={before} capped to {} (R4: perm <= 50% of fitted {fitted})", self.perm_hot);
             }
             self.perm.fill(false);
+            // Churnable-bank accounting (wave 8): per layer, at most half its fitted experts are protected.
+            let mut layer_cap = vec![self.perm_hot; self.layers.len()];
+            {
+                let mut fitted_l = vec![0usize; self.layers.len()];
+                for &i in &order { fitted_l[i / n] += 1; }
+                for l in 0..self.layers.len() { layer_cap[l] = layer_cap[l].min((fitted_l[l] / 2).max(1).min(fitted_l[l])); }
+            }
             let mut per_layer = vec![0usize; self.layers.len()];
             let mut perm_n = 0usize;
             for &i in &order {
                 let l = i / n;
-                if per_layer[l] < self.perm_hot {
+                if per_layer[l] < layer_cap[l] {
                     self.perm[i] = true;
                     per_layer[l] += 1;
                     perm_n += 1;
@@ -1870,8 +2616,14 @@ impl ExpertCache {
         struct Assign { il: usize, e: usize, slot: usize, pages: Pages }
         struct Job { ai: usize, mi: usize, span: Option<(PathBuf, u64)> }
         let t_fill = std::time::Instant::now();
-        let (pread0, calls0, pns0, direct0, fences0, psleep0) =
-            (self.dma.pread_bytes, self.dma.pread_calls, self.dma.pread_ns, self.dma.direct_bytes, self.dma.ring_fences, self.dma.pace_sleep_ns);
+        let (pread0, calls0, pns0, direct0, fences0, sfences0, sfns0, psleep0, cop0,
+             enqns0, syncns0, syncc0, joinns0, joinw0, enqq0) =
+            (self.dma.pread_bytes, self.dma.pread_calls, self.dma.pread_ns, self.dma.direct_bytes, self.dma.ring_fences, self.dma.slot_fences, self.dma.slot_fence_ns, self.dma.pace_sleep_ns, self.dma.copied,
+             self.dma.async_enqueue_ns, self.dma.htod_sync_ns, self.dma.htod_sync_calls, self.dma.join_wait_ns, self.dma.join_waits, self.dma.async_enqueued);
+        // Window-outstanding accounting is per fill (the final partial window of a
+        // previous fill is device-joined by its consumers, not by a counter reset here).
+        self.dma.window_outstanding = 0;
+        self.dma.max_window_outstanding = 0;
         let mut assigns: Vec<Assign> = Vec::with_capacity(order.len());
         let mut pool_sel: Vec<usize> = self.pools.iter().map(|p| p.owner.len()).collect();
         for (k, &i) in order.iter().enumerate() {
@@ -1889,35 +2641,170 @@ impl ExpertCache {
             }
         }
         jobs.sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.ai.cmp(&b.ai)).then_with(|| a.mi.cmp(&b.mi)));
-        let mut remaining = vec![3usize; assigns.len()];
-        let mut issued_since_join: u64 = 0;
-        for job in &jobs {
+        // Wave-5 fill-wall accounting + parallel KLSB validation. Phase inventory of
+        // this loop's wall (`t_fill` spans setup here through the `sync_table` loop
+        // below; the pre-loop `mark` at the top of `fill` is outside it): pace_wait
+        // (pace-call), per-job `place_mat` (place-total, split below by the DmaStage
+        // diffs into pread / async-enqueue / sync-htod / slot-fence / other), the
+        // validation wait, window `join` calls, loop bookkeeping (misc), and
+        // `sync_table`. `other` inside place_mat is the untimed remainder where the
+        // wave-4 run hid ~29.8s: the per-expert KLSB first-use framing-validation
+        // walk (`klsb_validated_upload` slow path: per-block record checks over the
+        // sidecar mmap, plus its page faults) and index rebasing, layer/tensor
+        // lookups, `drop_cached`/`cold` (no-ops on Windows), and any decoded-BF16
+        // `place_decoded_expert` alloc+htod. Validation is CPU work with no device
+        // effect (it only populates the validated bitmap + upload cache; the serial
+        // place then takes the bounds+rebasing fast path returning byte-identical
+        // rec bounds and index bytes, klsb.rs `validated_block_range_with`), so
+        // worker threads run it ahead of the copy loop in job order while the main
+        // thread preads/enqueues: copy issue order and staged bytes are unchanged,
+        // and the per-slot event happens-before pread overwrite plus join-before-
+        // publish ordering are untouched. `STRATA_FILL_PARALLEL_VALIDATE=0` restores
+        // the fully serial loop (bisect).
+        let parallel_validate = std::env::var_os("STRATA_FILL_PARALLEL_VALIDATE").is_none_or(|v| v != "0");
+        let validate_workers = if parallel_validate {
+            let ncpu = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+            if ncpu > 1 { ncpu.saturating_sub(1).min(16) } else { 0 }
+        } else { 0 };
+        struct VJob { il: usize, mi: usize, e: usize, b0: u64, blocks: u64 }
+        let validate_plan: Vec<Option<VJob>> = jobs.iter().map(|job| {
             let a = &assigns[job.ai];
-            self.dma.pace_wait(self.pace_rate_bounded());
-            let copied0 = self.dma.copied;
-            place_mat(&mut self.layers, &mut self.pools, n, m, gpu, a.il, a.e, a.slot, job.mi, a.pages, &mut self.dma, job.span.as_ref())?;
-            let driven = self.dma.copied - copied0;
-            self.dma.pace_charge(driven);
-            issued_since_join += driven;
-            remaining[job.ai] -= 1;
-            if remaining[job.ai] == 0 {
-                self.layers[a.il].as_mut().unwrap().table[a.e] = a.slot as i32;
+            let mat = &self.layers[a.il].as_ref().unwrap().mats[job.mi];
+            if mat.decoded_bf16() || !mat.has_klsb_side() { return None; }
+            let blocks = (mat.rows as u64 * mat.cols as u64) / 256;
+            Some(VJob { il: a.il, mi: job.mi, e: a.e, b0: a.e as u64 * blocks, blocks })
+        }).collect();
+        let validate_jobs = validate_plan.iter().filter(|p| p.is_some()).count();
+        let workers_on = validate_workers > 0 && validate_jobs > 0;
+        let vclaim = std::sync::atomic::AtomicUsize::new(0);
+        let vdone: Vec<std::sync::atomic::AtomicBool> = jobs.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let verr: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let vworker_ns = std::sync::atomic::AtomicU64::new(0);
+        let t_loop = std::time::Instant::now();
+        let setup_ns = t_loop.duration_since(t_fill).as_nanos();
+        let cuda0 = crate::cuda::fill_staging_counters();
+        let (mut pace_call_ns, mut place_total_ns, mut join_call_ns, mut misc_ns, mut validate_wait_ns) =
+            (0u128, 0u128, 0u128, 0u128, 0u128);
+        std::thread::scope(|scope| {
+            if workers_on {
+                for _ in 0..validate_workers.min(jobs.len().max(1)) {
+                    scope.spawn(|| {
+                        loop {
+                            if verr.lock().unwrap().is_some() { break; }
+                            let idx = vclaim.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= validate_plan.len() { break; }
+                            if let Some(vj) = &validate_plan[idx] {
+                                let t0 = std::time::Instant::now();
+                                // Same validation the serial place runs (geometry
+                                // ensures there still apply identically at place
+                                // time); pin-hit ranges skip it there too.
+                                let r: anyhow::Result<()> = (|| -> anyhow::Result<()> {
+                                    let whole = m.w.layer(vj.il, MATS[vj.mi])?;
+                                    if let Some(ks) = m.klsb_slice(&whole) {
+                                        let pinned = ks.entry.version == crate::klsb::VERSION_V4
+                                            && crate::klsb::pin_lookup(ks.entry.entry_index, vj.b0).is_some();
+                                        if !pinned { klsb_validated_upload(&ks, vj.b0, vj.blocks)?; }
+                                    }
+                                    Ok(())
+                                })();
+                                vworker_ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                                if let Err(e) = r
+                                    && let Ok(mut g) = verr.lock()
+                                    && g.is_none()
+                                {
+                                    *g = Some(format!("klsb: malformed sidecar for expert {} of blk.{}.{} (blocks {}..{}): {e:#}", vj.e, vj.il, MATS[vj.mi], vj.b0, vj.b0 + vj.blocks));
+                                }
+                            }
+                            vdone[idx].store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    });
+                }
             }
-            if issued_since_join >= FILL_WINDOW_BYTES {
-                self.dma.join(gpu)?;
-                issued_since_join = 0;
-            }
-        }
+            let loop_result: anyhow::Result<()> = (|| {
+                let mut remaining = vec![3usize; assigns.len()];
+                let mut issued_since_join: u64 = 0;
+                for (job_idx, job) in jobs.iter().enumerate() {
+                    if workers_on {
+                        let tw = std::time::Instant::now();
+                        while !vdone[job_idx].load(std::sync::atomic::Ordering::Acquire) {
+                            if let Some(msg) = verr.lock().unwrap().clone() {
+                                validate_wait_ns += tw.elapsed().as_nanos();
+                                return Err(anyhow::anyhow!(msg));
+                            }
+                            std::thread::yield_now();
+                        }
+                        validate_wait_ns += tw.elapsed().as_nanos();
+                    }
+                    let a = &assigns[job.ai];
+                    let tp = std::time::Instant::now();
+                    self.dma.pace_wait(self.pace_rate_bounded());
+                    pace_call_ns += tp.elapsed().as_nanos();
+                    let copied0 = self.dma.copied;
+                    let tpl = std::time::Instant::now();
+                    place_mat(&mut self.layers, &mut self.pools, n, m, gpu, a.il, a.e, a.slot, job.mi, a.pages, &mut self.dma, job.span.as_ref())?;
+                    place_total_ns += tpl.elapsed().as_nanos();
+                    let tm = std::time::Instant::now();
+                    let driven = self.dma.copied - copied0;
+                    self.dma.pace_charge(driven);
+                    issued_since_join += driven;
+                    remaining[job.ai] -= 1;
+                    if remaining[job.ai] == 0 {
+                        self.layers[a.il].as_mut().unwrap().table[a.e] = a.slot as i32;
+                    }
+                    misc_ns += tm.elapsed().as_nanos();
+                    if issued_since_join >= FILL_WINDOW_BYTES {
+                        let tj = std::time::Instant::now();
+                        self.dma.join(gpu)?;
+                        join_call_ns += tj.elapsed().as_nanos();
+                        issued_since_join = 0;
+                    }
+                }
+                Ok(())
+            })();
+            loop_result
+        })?;
+        let t_sync = std::time::Instant::now();
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
-        crate::say!("expert fill: {:.2}s wall (pread {:.2}s / {} MiB in {} calls, direct {} MiB, ring fences {}, pace sleep {:.2}s, {} experts) [STRATA_FILL_PREAD=0 restores direct copies]",
+        let sync_table_ns = t_sync.elapsed().as_nanos();
+        let wall_ns = t_fill.elapsed().as_nanos();
+        let cuda1 = crate::cuda::fill_staging_counters();
+        let ph_pread_ns = self.dma.pread_ns - pns0;
+        let ph_enq_ns = self.dma.async_enqueue_ns - enqns0;
+        let ph_sync_ns = self.dma.htod_sync_ns - syncns0;
+        let ph_slotf_ns = self.dma.slot_fence_ns - sfns0;
+        let ph_other_ns = place_total_ns.saturating_sub(ph_pread_ns + ph_enq_ns + ph_sync_ns + ph_slotf_ns);
+        let accounted_ns = setup_ns + pace_call_ns + place_total_ns + validate_wait_ns + join_call_ns + sync_table_ns + misc_ns;
+        let residual_s = (wall_ns as f64 - accounted_ns as f64) / 1.0e9;
+        crate::say!("expert fill: {:.2}s wall (pread {:.2}s / {} MiB in {} calls, direct {} MiB, ring fences {}, slot fences {} ({:.3}s blocked), ring {} slots x {} MiB, pace sleep {:.2}s, {} experts, async htod {} enqueued ({:.2}s enqueue, sync htod {:.3}s in {} calls), join waits {} ({:.3}s), max window outstanding {}, fill {:.2} GiB/s (pread {:.2} GiB/s)) [STRATA_FILL_PREAD=0 restores direct copies; STRATA_FILL_FENCES=0 restores per-copy global fences; STRATA_FILL_ASYNC_HTOD=0 restores synchronous htod fill]",
             t_fill.elapsed().as_secs_f64(),
             (self.dma.pread_ns - pns0) as f64 / 1.0e9,
             (self.dma.pread_bytes - pread0) >> 20,
             self.dma.pread_calls - calls0,
             (self.dma.direct_bytes - direct0) >> 20,
             self.dma.ring_fences - fences0,
+            self.dma.slot_fences - sfences0,
+            (self.dma.slot_fence_ns - sfns0) as f64 / 1.0e9,
+            self.dma.ring_slots,
+            self.dma.ring_bytes >> 20,
             (self.dma.pace_sleep_ns - psleep0) as f64 / 1.0e9,
-            assigns.len());
+            assigns.len(),
+            self.dma.async_enqueued - enqq0,
+            (self.dma.async_enqueue_ns - enqns0) as f64 / 1.0e9,
+            (self.dma.htod_sync_ns - syncns0) as f64 / 1.0e9,
+            self.dma.htod_sync_calls - syncc0,
+            self.dma.join_waits - joinw0,
+            (self.dma.join_wait_ns - joinns0) as f64 / 1.0e9,
+            self.dma.max_window_outstanding,
+            ((self.dma.copied - cop0) as f64 / 1073741824.0) / t_fill.elapsed().as_secs_f64().max(1e-9),
+            ((self.dma.pread_bytes - pread0) as f64 / 1073741824.0) / (((self.dma.pread_ns - pns0) as f64 / 1.0e9).max(1e-9)));
+        crate::say!("expert fill phases: setup {:.3}s pace-call {:.3}s place-total {:.3}s [pread {:.3}s + enqueue {:.3}s + sync-htod {:.3}s + slot-fence {:.3}s + other(klsb-validate/rebasing/lookups/drop/decoded) {:.3}s] validate-wait {:.3}s validate-workers {} cpu {:.3}s jobs {} join-call {:.3}s sync-table {:.3}s misc {:.3}s residual {:.3}s | cuda staging enq bind/lock/driver {:.3}/{:.3}/{:.3}s wait main-wait/host-sync {:.3}/{:.3}s [accounted+residual = wall by construction; STRATA_FILL_PARALLEL_VALIDATE=0 = serial validation; STRATA_FILL_ASYNC_HTOD=0 / STRATA_FILL_FENCES=0 bisect paths unchanged]",
+            setup_ns as f64 / 1.0e9, pace_call_ns as f64 / 1.0e9, place_total_ns as f64 / 1.0e9,
+            ph_pread_ns as f64 / 1.0e9, ph_enq_ns as f64 / 1.0e9, ph_sync_ns as f64 / 1.0e9, ph_slotf_ns as f64 / 1.0e9, ph_other_ns as f64 / 1.0e9,
+            validate_wait_ns as f64 / 1.0e9, if workers_on { validate_workers } else { 0 },
+            vworker_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1.0e9, validate_jobs,
+            join_call_ns as f64 / 1.0e9, sync_table_ns as f64 / 1.0e9, misc_ns as f64 / 1.0e9, residual_s,
+            (cuda1.0 - cuda0.0) as f64 / 1.0e9, (cuda1.1 - cuda0.1) as f64 / 1.0e9, (cuda1.2 - cuda0.2) as f64 / 1.0e9,
+            (cuda1.3 - cuda0.3) as f64 / 1.0e9, (cuda1.4 - cuda0.4) as f64 / 1.0e9);
         if load && std::env::var("STRATA_KLSB_PRELOAD").as_deref() != Ok("0")
             && let Some(side) = m.w.g.klsb()
             && side.expert_cache_free() > 0
@@ -2155,7 +3042,8 @@ impl ExpertCache {
         }
     }
 
-    /// Settle dtod: when the expert this placement installs is still live in
+    /// Settle dtod (wave 3 (A): geometry/ranges via the shared `dtod_plan_ranges`, miss
+    /// reason counted per placement): when the expert this placement installs is still live in
     /// prefill staging (`peek_staged`), copy staging -> pool slot
     /// device-to-device instead of re-placing from host (identical bytes: the
     /// staged Q4 runs and idx spans are byte-identical to the host place, and
@@ -2166,77 +3054,47 @@ impl ExpertCache {
     /// the host `place_in` unchanged. Settle-only (`dtod_settle`, set by
     /// `settle` around its swap); `STRATA_SETTLE_DTOD=0` disables.
     fn try_place_dtod(&mut self, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool) -> anyhow::Result<bool> {
-        use std::sync::atomic::Ordering::Relaxed;
         let Some(st) = peek_staged(il, e) else {
             self.dtod_misses += 1;
-            DTOD_MISSES.fetch_add(1, Relaxed);
+            dtod_bump_miss(DtodMiss::NoEntry);
             return Ok(false);
         };
         // A layer this cache does not hold belongs to another split part:
         // leave its entry alone and count a miss (host place follows).
         let Some(lx) = self.layers.get(il).and_then(|l| l.as_ref()) else {
             self.dtod_misses += 1;
-            DTOD_MISSES.fetch_add(1, Relaxed);
+            dtod_bump_miss(DtodMiss::NoEntry);
             return Ok(false);
         };
         let pool = lx.pool;
         let stride = self.pools[pool].slot_bytes;
         let base = slot.saturating_mul(stride);
-        let mut ok = base.checked_add(stride).is_some_and(|end| end <= self.pools[pool].buf.len());
-        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(9); // (src_off, dst_off, len, _)
-        if ok {
-            for mi in 0..3 {
-                let (sm, dm) = (st.mats[mi], lx.mats[mi]);
-                ok &= !sm.decoded_bf16() && !dm.decoded_bf16()
-                    && sm.bytes == dm.bytes && sm.off == dm.off
-                    && sm.side_idx_off == dm.side_idx_off && sm.side_rec_off == dm.side_rec_off
-                    && sm.side_idx_bytes == dm.side_idx_bytes && sm.side_rec_cap == dm.side_rec_cap
-                    && st.len_w[mi] == dm.bytes;
-                if dm.bytes > 0 {
-                    ok &= st.w[mi].checked_add(st.len_w[mi]).is_some_and(|x| x <= st.src.len())
-                        && base.checked_add(dm.off).and_then(|d| d.checked_add(dm.bytes)).is_some_and(|x| x <= self.pools[pool].buf.len());
-                    ranges.push((st.w[mi], base.saturating_add(dm.off), dm.bytes, 0));
-                }
-                if dm.has_klsb_side() {
-                    // Idx/rec geometry must match the pool layout exactly; the
-                    // staged rec cap must fit the pool rec cap.
-                    ok &= st.len_idx[mi] == dm.side_idx_bytes && st.len_rec[mi] <= dm.side_rec_cap;
-                    if dm.side_idx_bytes > 0 {
-                        ok &= st.idx[mi].checked_add(st.len_idx[mi]).is_some_and(|x| x <= st.src.len())
-                            && base.checked_add(dm.side_idx_off).and_then(|d| d.checked_add(dm.side_idx_bytes)).is_some_and(|x| x <= self.pools[pool].buf.len());
-                        ranges.push((st.idx[mi], base.saturating_add(dm.side_idx_off), dm.side_idx_bytes, 0));
-                    }
-                    if st.len_rec[mi] > 0 {
-                        ok &= st.rec[mi].checked_add(st.len_rec[mi]).is_some_and(|x| x <= st.src.len())
-                            && base.checked_add(dm.side_rec_off).and_then(|d| d.checked_add(st.len_rec[mi])).is_some_and(|x| x <= self.pools[pool].buf.len());
-                        ranges.push((st.rec[mi], base.saturating_add(dm.side_rec_off), st.len_rec[mi], 0));
-                    }
-                }
+        let ranges = match dtod_plan_ranges(&st, &lx.mats, base, stride, self.pools[pool].buf.len()) {
+            Ok(r) => r,
+            Err(kind) => {
+                drop_staged(st.slot_key);
+                self.dtod_misses += 1;
+                dtod_bump_miss(kind);
+                return Ok(false);
             }
-        }
-        if !ok {
-            drop_staged(st.slot_key);
-            self.dtod_misses += 1;
-            DTOD_MISSES.fetch_add(1, Relaxed);
-            return Ok(false);
-        }
+        };
         // Staging uploads queue beside prefill compute; make sure any queued
         // side-stream work has landed before the dtod reads the staging bytes.
         if self.dma.join(gpu).is_err() {
             drop_staged(st.slot_key);
             self.dtod_misses += 1;
-            DTOD_MISSES.fetch_add(1, Relaxed);
+            dtod_bump_miss(DtodMiss::Error);
             return Ok(false);
         }
         let mut copied = 0u64;
         let dst = &self.pools[pool].buf;
-        for (so, doff, len, _) in &ranges {
+        for (so, doff, len) in &ranges {
             if gpu.dtod(&st.src, *so, dst, *doff, *len).is_err() {
                 // Partial copies are harmless: the host place below rewrites
                 // every valid range of the slot.
                 drop_staged(st.slot_key);
                 self.dtod_misses += 1;
-                DTOD_MISSES.fetch_add(1, Relaxed);
+                dtod_bump_miss(DtodMiss::Error);
                 return Ok(false);
             }
             copied += *len as u64;
@@ -2245,10 +3103,191 @@ impl ExpertCache {
         self.layers[il].as_mut().unwrap().table[e] = slot as i32;
         self.dtod_hits += 1;
         self.dtod_bytes += copied;
-        DTOD_HITS.fetch_add(1, Relaxed);
-        DTOD_BYTES.fetch_add(copied, Relaxed);
+        dtod_bump_hit(copied);
         if sync { self.sync_table(gpu, il)?; }
         Ok(true)
+    }
+
+    /// Wave 4 (A): plan per-layer settle consumption for one layer's staged groups.
+    /// `groups[j]` is the expert list of staged group `j` (empty for groups never staged
+    /// in the staging buffer: CPU-served, zero-copy, or absent); `used_resident` is this
+    /// layer's resident experts routed in the current chunk (their slots are never victims:
+    /// this chunk's queued GEMMs read them). Candidates are ranked by the blended heat
+    /// `settle` will compute (the full `blend_prompt_into` over clones, so layers `<= il`
+    /// — whose current-chunk `prompt[]` is already recorded — match settle exactly for a
+    /// single-chunk prompt; layers `> il` predict from their incomplete prompt, the stated
+    /// causality bound). Victims (pool owners in the same pool, non-permanent, slot unique
+    /// per plan) are ranked exactly as `swap` ranks them (CRF score + heat tie-break, or
+    /// heat), and pairs are gated by the same `swap_thresholds(false)`/`swap_wins` as
+    /// settle (zip pairing; CRF continues past a failed pair, non-CRF breaks — mirroring
+    /// `swap`). This is settle's own swap decision taken early, per layer: a planned
+    /// placement queued by `queue_consume_dtod` and committed by `apply_consumed` is
+    /// resident before settle, so settle's planner (which recomputes from the live tables)
+    /// never reassigns it. Bounds: placements per layer <= min(candidates, eligible
+    /// victims) (protect mode: also this layer's 1/layers-in-pool share of settle's pool
+    /// swap cap); bytes <= placements * slot stride (each copy is planner-bounded by the
+    /// staged entry's own ranges). Empty when consumption/settle-dtod is off, the cache is
+    /// mapped/profile-less/strict (exactly when settle would swap nothing).
+    /// Wave 5 (B): every early return above is counted (`consume_gate_*`), with candidates /
+    /// victims / planned / `swap_wins` fails / cap-blocked summed per call (`consume_*` in
+    /// `dtod_stats()`), so an empty plan attributes to its gate numerically. CRF victims rank
+    /// by DESCENDING score like `swap` (wave-4's ascending sort paired hottest candidates with
+    /// the youngest victims and emptied later-chunk plans; tick-0 ties masked it on chunk 1).
+    pub(crate) fn plan_staged_consumption(&self, il: usize, groups: &[Vec<usize>], used_resident: &[usize], keep_decode: bool) -> Vec<ConsumeItem> {
+        use std::sync::atomic::Ordering::Relaxed;
+        DTOD_CONSUME_PLAN_CALLS.fetch_add(1, Relaxed);
+        // Wave 5 (B): the gates below are the wave-4 set, split so each early return is counted
+        // (identical conditions and returns; only attribution added).
+        if self.mapped { DTOD_CONSUME_GATE_MAPPED.fetch_add(1, Relaxed); return Vec::new(); }
+        if !*PF_DTOD_CONSUME_ON || !*SETTLE_DTOD_ON { DTOD_CONSUME_GATE_DISABLED.fetch_add(1, Relaxed); return Vec::new(); }
+        if self.profile.is_none() { DTOD_CONSUME_GATE_PROFILE.fetch_add(1, Relaxed); return Vec::new(); }
+        let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
+        if mode.eq_ignore_ascii_case("strict") { DTOD_CONSUME_GATE_STRICT.fetch_add(1, Relaxed); return Vec::new(); }
+        let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
+        let Some(lx) = self.layers.get(il).and_then(|l| l.as_ref()) else {
+            DTOD_CONSUME_GATE_SHAPE.fetch_add(1, Relaxed); return Vec::new();
+        };
+        let n = self.n_expert;
+        let nl = self.layers.len();
+        if n == 0 || il >= nl || self.prompt.len() < nl * n || self.counts.len() < nl * n
+            || self.crf.len() < nl * n || self.long.len() < nl * n || self.last_use.len() < nl * n
+        { DTOD_CONSUME_GATE_SHAPE.fetch_add(1, Relaxed); return Vec::new(); }
+        let pool = lx.pool;
+        let Some(pool_ref) = self.pools.get(pool) else {
+            DTOD_CONSUME_GATE_SHAPE.fetch_add(1, Relaxed); return Vec::new();
+        };
+        // Blended counts/CRF exactly as settle computes them (on clones; settle re-blends
+        // the real state later — blending mutates only these copies).
+        let mut bc = self.counts.clone();
+        let mut bcrf = self.crf.clone();
+        blend_prompt_into(&mut bc, &mut bcrf, &self.prompt, self.steady, protect, nl, n);
+        let heat_il = |e: usize| bc[il * n + e] + 0.01 * self.long[il * n + e];
+        let heat_of = |oil: usize, oe: usize| bc[oil * n + oe] + 0.01 * self.long[oil * n + oe];
+        // Candidates: staged-group experts, deduped, hottest first (settle's hot order).
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut cands: Vec<(usize, usize)> = Vec::new(); // (group, e)
+        for (j, grp) in groups.iter().enumerate() {
+            for &e in grp {
+                if e < n && self.layers[il].as_ref().is_some_and(|l| l.table.get(e).copied().unwrap_or(-1) < 0) && seen.insert(e) {
+                    cands.push((j, e));
+                }
+            }
+        }
+        cands.sort_by(|a, b| heat_il(b.1).total_cmp(&heat_il(a.1)).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+        DTOD_CONSUME_CANDIDATES.fetch_add(cands.len() as u64, Relaxed);
+        // Victims: this pool's owners, settle's ranking.
+        let mut used = vec![false; n];
+        for &e in used_resident { if e < n { used[e] = true; } }
+        let crf_score = |oil: usize, oe: usize| -> f32 {
+            let i = oil * n + oe;
+            let class = if bcrf[i] > 1.0 { (bcrf[i].log2() as usize).min(7) } else { 0 };
+            let mut age = self.tick.saturating_sub(self.last_use[i]) as f32;
+            if self.seed_live(i) { age /= 2.0; }
+            age / (1u32 << class) as f32
+        };
+        let mut victims: Vec<usize> = Vec::new(); // slot indices
+        for slot in 0..pool_ref.owner.len() {
+            let (oil, oe) = pool_ref.owner[slot];
+            if oil >= nl || oe >= n || self.perm.get(oil * n + oe).copied().unwrap_or(false) { continue; }
+            if oil == il && used[oe] { continue; }
+            victims.push(slot);
+        }
+        if self.crf_on {
+            // Wave 5 (B) fix: descending CRF score (oldest / least-frequent first), exactly as
+            // `swap` ranks victims (`smallest` with the b-vs-a score comparator). This wave-4
+            // sort ascended, pairing the hottest candidates with the YOUNGEST victims — the
+            // inverse of the Betelgeuse rule — so `swap_wins` failed the head pairs whenever
+            // ages differed (tick > 0); zip then consumed those candidates, emptying the plan
+            // on later chunks/turns. Heat tie-break ascending, then slot, matches `swap`.
+            victims.sort_by(|&a, &b| {
+                let (ao, ae) = pool_ref.owner[a];
+                let (bo, be) = pool_ref.owner[b];
+                crf_score(bo, be).total_cmp(&crf_score(ao, ae))
+                    .then(heat_of(ao, ae).total_cmp(&heat_of(bo, be)))
+                    .then(a.cmp(&b))
+            });
+        } else {
+            victims.sort_by(|&a, &b| {
+                let (ao, ae) = pool_ref.owner[a];
+                let (bo, be) = pool_ref.owner[b];
+                heat_of(ao, ae).total_cmp(&heat_of(bo, be)).then(a.cmp(&b))
+            });
+        }
+        DTOD_CONSUME_VICTIMS.fetch_add(victims.len() as u64, Relaxed);
+        let (ratio, bias) = swap_thresholds(false);
+        // Protect mode: settle caps total swaps per pool at (smallest pool / 10); bound this
+        // layer's share (cap / layers sharing the pool) so early consumption summed over
+        // layers cannot exceed settle's own churn budget.
+        let max_place = if protect {
+            let min_pool = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
+            let cap = (min_pool / 10).max(1);
+            let layers_in_pool = self.layers.iter().filter(|l| l.as_ref().is_some_and(|x| x.pool == pool)).count().max(1);
+            cap.div_ceil(layers_in_pool)
+        } else { usize::MAX };
+        let mut out: Vec<ConsumeItem> = Vec::new();
+        let pair_total = cands.len().min(victims.len()) as u64;
+        for (pi, (&(j, e), &slot)) in cands.iter().zip(victims.iter()).enumerate() {
+            if out.len() >= max_place {
+                // Remaining pairs this call would have attempted, dropped only by the cap.
+                DTOD_CONSUME_CAP_BLOCKED.fetch_add(pair_total - pi as u64, Relaxed);
+                break;
+            }
+            let (oil, oe) = pool_ref.owner[slot];
+            if !swap_wins(heat_il(e), heat_of(oil, oe), ratio, bias) {
+                DTOD_CONSUME_SWAP_FAILS.fetch_add(1, Relaxed);
+                if self.crf_on { continue; }
+                break;
+            }
+            out.push(ConsumeItem { group: j, e, slot, oil, oe, pool: pool_ref.buf.clone(), stride: pool_ref.slot_bytes, mats: lx.mats });
+        }
+        DTOD_CONSUME_PLANNED.fetch_add(out.len() as u64, Relaxed);
+        if !out.is_empty() { DTOD_CONSUME_LAYERS.fetch_add(1, Relaxed); }
+        out
+    }
+
+    /// Wave 4 (A): commit queued consumption placements to the host tables after the
+    /// layer's step loop (the copies already queued on the main queue; this moves owners/
+    /// tables, bumps the placement generation once, syncs touched tables, and rewrites any
+    /// torn slot from host). Victim exclusions in the plan (never a resident expert this
+    /// chunk reads, unique slots) are re-verified here; a mismatch is a loud error, never a
+    /// silent stale-slot write. `Error` outcomes were already counted as dtod misses at
+    /// queue time; `Placed` outcomes were counted as hits at queue time (instance mirrors
+    /// move here with the table commit).
+    pub(crate) fn apply_consumed(&mut self, m: &Model, gpu: &dyn Backend, il: usize, done: &[(ConsumeItem, ConsumeOutcome)]) -> anyhow::Result<()> {
+        let committed: Vec<&(ConsumeItem, ConsumeOutcome)> = done.iter().filter(|(_, o)| !matches!(o, ConsumeOutcome::Skipped)).collect();
+        if committed.is_empty() { return Ok(()); }
+        self.placement_gen = self.placement_gen.wrapping_add(1);
+        let mut touched: Vec<usize> = Vec::new();
+        for (it, out) in committed {
+            anyhow::ensure!(self.layers.get(il).and_then(|l| l.as_ref()).is_some_and(|lx| lx.table.get(it.e).copied().unwrap_or(-1) < 0),
+                "consume apply: expert {} of layer {il} already resident", it.e);
+            let pool = self.layers.get(it.oil).and_then(|l| l.as_ref()).map(|lx| lx.pool);
+            let Some(pool) = pool else { anyhow::bail!("consume apply: victim layer {} not held", it.oil) };
+            anyhow::ensure!(self.pools.get(pool).and_then(|p| p.owner.get(it.slot)) == Some(&(it.oil, it.oe))
+                && self.layers[it.oil].as_ref().is_some_and(|lx| lx.table.get(it.oe).copied() == Some(it.slot as i32)),
+                "consume apply: victim slot changed since plan (layer {}, expert {}, slot {})", it.oil, it.oe, it.slot);
+            self.layers[it.oil].as_mut().unwrap().table[it.oe] = -1;
+            self.pools[pool].owner[it.slot] = (il, it.e);
+            self.layers[il].as_mut().unwrap().table[it.e] = it.slot as i32;
+            self.swaps += 1;
+            if self.crf_on { self.crf_swaps += 1; }
+            match *out {
+                ConsumeOutcome::Placed(copied) => { self.dtod_hits += 1; self.dtod_bytes += copied; }
+                ConsumeOutcome::Error => {
+                    self.dtod_misses += 1;
+                    // Slot bytes may be torn by the partial dtod: rewrite every range from
+                    // host into the now-owned slot (the swap()+place() precedent).
+                    self.place(m, gpu, il, it.e, it.slot, false, Pages::Cold)?;
+                }
+                ConsumeOutcome::Skipped => {}
+            }
+            touched.push(it.oil);
+            touched.push(il);
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        for l in touched { self.sync_table(gpu, l)?; }
+        Ok(())
     }
 
     /// Copy expert `e` of layer `il` into `slot` of its pool and point the table at it.
@@ -2264,6 +3303,11 @@ impl ExpertCache {
         debug_assert!(!self.mapped, "a mapped cache reads every expert in place");
         if let Some(ev) = self.evict.as_mut() {
             if let Some(&(off, len)) = ev.at.get(&(il, e)) {
+                // Wave 3 (A): a settle placement served from the RAM evict arena never reaches
+                // the dtod attempt — account it so hits+misses covers every settle placement.
+                if self.dtod_settle {
+                    dtod_bump_miss(if *SETTLE_DTOD_ON { DtodMiss::EvictRam } else { DtodMiss::Disabled });
+                }
                 let p = self.layers[il].as_ref().unwrap().pool;
                 let stride = self.pools[p].slot_bytes;
                 self.dma.copy(gpu, &ev.buf[off..off + len], &self.pools[p].buf, slot * stride)?;
@@ -2276,6 +3320,9 @@ impl ExpertCache {
         }
         if self.dtod_settle && *SETTLE_DTOD_ON {
             if self.try_place_dtod(gpu, il, e, slot, sync)? { return Ok(()); }
+        } else if self.dtod_settle {
+            // Wave 3 (A): kill-switch off during a settle — counted, host place follows.
+            dtod_bump_miss(DtodMiss::Disabled);
         }
         let n = self.n_expert;
         self.dma.pace_wait(self.pace_rate_bounded());
@@ -2380,6 +3427,62 @@ impl ExpertCache {
         for c in &mut self.crf { *c *= f; }
     }
 
+    /// O-BET-A2-002/010 seed window (upstream `seed_window=2048`): seeded protection lives only this many
+    /// tokens past marking, so a prompt's seeds age out instead of protecting for the whole run.
+    const SEED_WINDOW_TOKENS: u32 = 2048;
+
+    fn seed_window_live(&self) -> bool {
+        self.tick.saturating_sub(self.seed_mark_tick) <= Self::SEED_WINDOW_TOKENS
+    }
+
+    /// Whether expert `i` currently earns the seed CRF-age halving: seed-protect on, inside the window,
+    /// and marked at the last prompt boundary. (Pre-wave-8: flag only, window never expired.)
+    fn seed_live(&self, i: usize) -> bool {
+        self.seed_protect && self.seed_window_live() && self.seeded.get(i).copied().unwrap_or(false)
+    }
+
+    /// Prompt-boundary placement marking (wave 8): seed-protect flags from the prompt just routed
+    /// (>=2 hits, upstream `seed_min_count=2`), stamped with the token clock, then the permanent set is
+    /// re-learned from observed heat (`refresh_perm`). Called from every settle entry (sync settle,
+    /// decode-entry settle, async settle dispatch) BEFORE any snapshot/snapshot-blend reads either set,
+    /// so sync and staged plans see identical placement state. Placement-only.
+    fn mark_seeds_and_perm(&mut self) {
+        if self.seed_protect {
+            for i in 0..self.prompt.len() { self.seeded[i] = self.prompt[i] >= 2.0; }
+            self.seed_mark_tick = self.tick;
+        }
+        self.refresh_perm();
+    }
+
+    /// O-BET-A2-003 learning-window fix (wave 8): re-derive the permanent set from CURRENT heat
+    /// (decode-learned `counts` + this prompt's routing + 1% long-term) among each layer's RESIDENT
+    /// experts, top `perm_hot` per layer with the per-layer churnable cap (at most half of the layer's
+    /// residents protected, mirroring `fill`). Protection flags only — no slot moves here, so a refresh
+    /// can only change FUTURE victim choices, never which bytes a token computed with (F-LAM-A4-4 safe).
+    /// Deterministic: heat descending, expert id ascending on ties (the `fill` order rule).
+    fn refresh_perm(&mut self) {
+        if self.perm_hot == 0 || self.mapped { return; }
+        let n = self.n_expert;
+        let nl = self.layers.len();
+        if n == 0 || self.perm.len() < nl * n { return; }
+        let mut new_perm = vec![false; nl * n];
+        let mut perm_n = 0usize;
+        for il in 0..nl {
+            let Some(lx) = self.layers[il].as_ref() else { continue };
+            let base = il * n;
+            let mut scored: Vec<(usize, f32)> = (0..n)
+                .filter(|&e| lx.table[e] >= 0)
+                .map(|e| (e, self.counts[base + e] + self.prompt.get(base + e).copied().unwrap_or(0.0) + 0.01 * self.long[base + e]))
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let cap_l = self.perm_hot.min((scored.len() / 2).max(1).min(scored.len()));
+            for &(e, _) in scored.iter().take(cap_l) { new_perm[base + e] = true; perm_n += 1; }
+        }
+        self.perm = new_perm;
+        self.perm_refreshes += 1;
+        self.dyn_note = format!("perm {perm_n} + dyn {} (top {} /layer, refreshed)", self.slots().saturating_sub(perm_n), self.perm_hot);
+    }
+
     /// Routing of a prefill chunk, for `settle`.
     pub fn record_prompt(&mut self, il: usize, ids: &[i32]) {
         self.recorded_picks += ids.len() as u64;
@@ -2405,12 +3508,10 @@ impl ExpertCache {
         if self.mapped { self.prompt.fill(0.0); return Ok(()); }
         // O-BET-A2-004: prompt boundary re-probes the elastic dynamic-bank target (policy surface + log only).
         self.dyn_policy(gpu);
-        // O-BET-A2-002 / basalt O-005 seed-protect (DEFAULT OFF, `STRATA_SEED_PROTECT=1` opts in): experts routed
-        // >=2x during the prompt are "seeded"; when on they halve their CRF effective age in victim choice. Betelgeuse
-        // measured this negative (hits 2910->2718), so it is opt-in. Placement-only.
-        if self.seed_protect {
-            for i in 0..self.prompt.len() { self.seeded[i] = self.prompt[i] >= 2.0; }
-        }
+        // O-BET-A2-002 / basalt O-005 seed-protect (DEFAULT ON, wave 8; `STRATA_SEED_PROTECT=0` kills it): experts
+        // routed >=2x during the prompt are "seeded" inside a 2048-token window and halve their CRF effective age.
+        // Also refreshes the permanent set from observed heat (see `mark_seeds_and_perm`). Placement-only.
+        self.mark_seeds_and_perm();
         let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
         if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
             let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
@@ -2547,7 +3648,7 @@ impl ExpertCache {
                     let i = il * n + e;
                     let class = if me.crf[i] > 1.0 { (me.crf[i].log2() as usize).min(7) } else { 0 };
                     let mut age = me.tick.saturating_sub(me.last_use[i]) as f32;
-                    if me.seed_protect && me.seeded[i] { age /= 2.0; }
+                    if me.seed_live(i) { age /= 2.0; }
                     age / (1u32 << class) as f32
                 };
                 // Within one CRF class the score ties; break ties by the same blended heat the `swap_wins`
@@ -2623,7 +3724,9 @@ impl ExpertCache {
             last_use: self.last_use.clone(),
             tick: self.tick,
             perm: self.perm.clone(),
-            seeded: self.seeded.clone(),
+            // Wave 8: bake seed-window expiry into the snapshot (the staging planner reads the cloned flags
+            // directly; an expired window must arrive as all-false, exactly as `seed_live` reads locally).
+            seeded: if self.seed_window_live() { self.seeded.clone() } else { vec![false; self.seeded.len()] },
             seed_protect: self.seed_protect,
             crf_on: self.crf_on,
             steady: self.steady,
@@ -2689,6 +3792,8 @@ impl ExpertCache {
         crate::say!("async adapt staging disabled ({err}); adapt falls back to synchronous [STRATA_ADAPT_ASYNC=0 restores it directly]");
         self.adapt_bg_off = true;
         self.adapt_inflight = false;
+        self.adapt_pending = None;
+        self.settle_queued = None;
         self.adapt_sync_fallbacks += 1;
         self.adapt_tx = None;
         if let Some(sh) = &self.adapt_shared {
@@ -2720,17 +3825,31 @@ impl ExpertCache {
     pub fn adapt_async(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize, pos: u64) -> anyhow::Result<()> {
         if self.mapped || self.profile.is_none() || std::env::var_os("STRATA_FREEZE_ADAPT").is_some() { return Ok(()); }
         if !adapt_async_on() { return self.adapt(m, gpu, max_swaps, pos); }
-        for c in &mut self.counts { *c *= KEEP; }
-        for c in &mut self.long { *c *= LONG_KEEP; }
+        // Wave 4: remember the caller's swap budget for publish-time event dispatch.
+        self.adapt_last_max_swaps = max_swaps;
         if self.adapt_inflight {
+            // Wave 3 (B): coalesce instead of dropping the round. The synchronous baseline
+            // placed swaps every cadence; the wave-2 async path silently discarded every
+            // adapt that arrived while the staging thread was busy (image assembly + faults
+            // routinely outlast the 4-token early cadence), so placements converged slower
+            // than baseline and the hit rate paid for it. Queue one follow-up (latest
+            // max_swaps wins); `publish_staged` dispatches it from a fresh snapshot the
+            // moment the in-flight plan lands, and the decay runs at that dispatch.
+            self.adapt_pending = Some(max_swaps);
             self.adapt_bg_skipped += 1;
             return Ok(());
         }
+        for c in &mut self.counts { *c *= KEEP; }
+        for c in &mut self.long { *c *= LONG_KEEP; }
         if !self.ensure_adapt_bg(m, gpu) {
             return self.swap(m, gpu, max_swaps, self.adapt_byte_budget(), pos < 64);
         }
-        let job = self.adapt_job(AdaptKind::Adapt, pos, max_swaps, self.adapt_byte_budget(), pos < 64);
-        if self.send_adapt_job(job) { return Ok(()); }
+        let job = self.adapt_job(AdaptKind::Adapt, pos, max_swaps, self.adapt_byte_budget().min(ADAPT_JOB_MAX_BYTES), pos < 64);
+        if self.send_adapt_job(job) {
+            self.adapt_cadence_dispatches += 1;
+            self.event_seen_misses = crate::cpu_worker::serving_miss_uses();
+            return Ok(());
+        }
         self.disable_adapt_bg("staging thread channel closed");
         self.swap(m, gpu, max_swaps, self.adapt_byte_budget(), pos < 64)
     }
@@ -2751,35 +3870,111 @@ impl ExpertCache {
         if self.profile.is_none() || mode.eq_ignore_ascii_case("strict") {
             // `settle` only re-probes, seeds and clears in this branch: keep those cheap parts synchronous.
             self.dyn_policy(gpu);
-            if self.seed_protect {
-                for i in 0..self.prompt.len() { self.seeded[i] = self.prompt[i] >= 2.0; }
-            }
+            self.mark_seeds_and_perm();
             self.prompt.fill(0.0);
             return Ok(());
         }
-        let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
         if self.adapt_inflight {
+            // Wave 3 (B): queue the settle for publish-time dispatch (settle has priority
+            // there); dyn_policy/seed/snapshot run with the job in `dispatch_settle_job`.
+            // The prompt stays pending meanwhile, so the decode-entry hook also retries.
+            self.settle_queued = Some(keep_decode);
             self.adapt_bg_skipped += 1;
             return Ok(());
         }
-        self.dyn_policy(gpu);
-        if self.seed_protect {
-            for i in 0..self.prompt.len() { self.seeded[i] = self.prompt[i] >= 2.0; }
-        }
         if !self.ensure_adapt_bg(m, gpu) { return self.settle(m, gpu, keep_decode); }
+        if self.dispatch_settle_job(gpu, keep_decode, pos) { return Ok(()); }
+        self.disable_adapt_bg("staging thread channel closed");
+        self.settle(m, gpu, keep_decode)
+    }
+
+    /// Dispatch one async settle job: `dyn_policy` + seed marking + snapshot + send, exactly
+    /// the tail `settle_at_decode` ran inline before wave 3. False when no staging channel
+    /// is usable (the caller falls back synchronously where a `&Model` is at hand, or leaves
+    /// the prompt pending for the next decode-entry retry).
+    fn dispatch_settle_job(&mut self, gpu: &dyn Backend, keep_decode: bool, pos: u64) -> bool {
+        let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
+        let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
+        self.dyn_policy(gpu);
+        self.mark_seeds_and_perm();
         let max_swaps = if protect {
             let min_pool = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
             (min_pool / 10).max(1)
         } else {
             usize::MAX
         };
-        let job = self.adapt_job(AdaptKind::Settle { protect, restore: keep_decode }, pos, max_swaps, u64::MAX, false);
+        // Wave 5 chunked settle: cap the job like an event adapt (per-pool
+        // swap cap + byte budget) so build+DMA per plan is about a token;
+        // `publish_staged` re-queues follow-up chunks while the plan hit
+        // either cap. Caps recorded for the publish-side capped test.
+        // Wave-6: chunk ordinal 0 of a settle episode anchors the decode-relative
+        // publish-token evidence (`settle_swaps_before_t2`); follow-up chunks of the
+        // same episode keep the anchor until the final chunk clears the prompt.
+        if self.settle_chunk_ord == 0 { self.settle_episode_pos = pos; }
+        let chunk_swaps = max_swaps.min(SETTLE_CHUNK_MAX_SWAPS);
+        let chunk_bytes = settle_chunk_byte_cap();
+        let job = self.adapt_job(AdaptKind::Settle { protect, restore: keep_decode }, pos, chunk_swaps, chunk_bytes, false);
+        self.settle_chunk_byte_cap = chunk_bytes;
+        self.settle_chunk_swap_cap = chunk_swaps;
+        self.settle_chunk_keep = keep_decode;
         if self.send_adapt_job(job) {
             self.settle_bg_dispatched += 1;
-            return Ok(());
+            true
+        } else {
+            false
         }
-        self.disable_adapt_bg("staging thread channel closed");
-        self.settle(m, gpu, keep_decode)
+    }
+
+    /// Wave 3 (B): dispatch a coalesced follow-up job (queued while one was in flight) from
+    /// a fresh snapshot. Settle goes first — its prompt routing is the placement every
+    /// following token reads; a queued adapt waits for the settle's publish. Called from
+    /// `publish_staged` after the in-flight plan lands or is discarded as stale, so the
+    /// staging thread never idles with placement work outstanding and no adapt round is
+    /// dropped. Decay runs here (at dispatch), matching `adapt_async`'s non-queued path.
+    fn dispatch_queued(&mut self, gpu: &dyn Backend, pos: u64) {
+        if self.adapt_tx.is_none() || self.adapt_inflight || self.adapt_bg_off { return; }
+        if let Some(keep) = self.settle_queued.take() {
+            if self.dispatch_settle_job(gpu, keep, pos) {
+                self.adapt_coalesced += 1;
+            }
+            // Channel dead: prompt stays pending; next decode-entry hook retries and falls
+            // back to the synchronous settle there.
+            return;
+        }
+        if let Some(max_swaps) = self.adapt_pending.take() {
+            for c in &mut self.counts { *c *= KEEP; }
+            for c in &mut self.long { *c *= LONG_KEEP; }
+            let job = self.adapt_job(AdaptKind::Adapt, pos, max_swaps, self.adapt_byte_budget().min(ADAPT_JOB_MAX_BYTES), pos < 64);
+            if self.send_adapt_job(job) {
+                self.adapt_coalesced += 1;
+                self.event_seen_misses = crate::cpu_worker::serving_miss_uses();
+            }
+        }
+    }
+
+    /// Wave 4 routing-event dispatch: when the worker loop has served at least
+    /// `adapt_event_threshold()` missed expert uses since the last dispatch and
+    /// the staging thread is free, dispatch an adapt job NOW (at this token
+    /// boundary, with this token's counts in the snapshot) instead of waiting
+    /// for the next cadence call in `after_experts`. Coalesced settle/adapt
+    /// follow-ups keep priority (checked by the caller / here). The job is
+    /// capped (bit-exactness: placement-only, as every adapt) so its plan
+    /// publishes at the next boundary instead of after a cadence-sized build.
+    fn dispatch_event_if_due(&mut self, pos: u64) {
+        if self.adapt_tx.is_none() || self.adapt_inflight || self.adapt_bg_off || self.mapped || self.profile.is_none() { return; }
+        if self.settle_queued.is_some() || self.adapt_pending.is_some() { return; }
+        if !adapt_event_on() { return; }
+        let thr = adapt_event_threshold();
+        if thr == 0 || self.adapt_last_max_swaps == 0 { return; }
+        let now = crate::cpu_worker::serving_miss_uses();
+        if now.saturating_sub(self.event_seen_misses) < thr { return; }
+        if std::env::var_os("STRATA_FREEZE_ADAPT").is_some() || self.prompt_pending() { return; }
+        self.event_seen_misses = now;
+        for c in &mut self.counts { *c *= KEEP; }
+        for c in &mut self.long { *c *= LONG_KEEP; }
+        let max_swaps = self.adapt_last_max_swaps.min(ADAPT_EVENT_MAX_SWAPS);
+        let job = self.adapt_job(AdaptKind::Adapt, pos, max_swaps, self.adapt_byte_budget().min(ADAPT_JOB_MAX_BYTES), pos < 64);
+        if self.send_adapt_job(job) { self.adapt_event_dispatches += 1; }
     }
 
     /// Publish a staged plan once at a token boundary -- the existing table-sync point. Called from
@@ -2789,6 +3984,14 @@ impl ExpertCache {
     /// that DMA -- the only wait the decode thread ever takes for staging -- then moves the host tables and
     /// runs `sync_table` per touched layer exactly as `swap` does. No plan staged: returns at once.
     pub fn publish_staged(&mut self, gpu: &dyn Backend, pos: u64) -> anyhow::Result<()> {
+        // Wave 4: routing-event dispatch at this token boundary. Coalesced
+        // follow-ups (settle first) go before event jobs; both dispatch only
+        // when the staging thread is free, so a boundary with a plan in flight
+        // keeps the legacy one-flag return below.
+        if !self.adapt_inflight && (self.settle_queued.is_some() || self.adapt_pending.is_some()) {
+            self.dispatch_queued(gpu, pos);
+        }
+        self.dispatch_event_if_due(pos);
         if self.adapt_tx.is_none() || !self.adapt_inflight { return Ok(()); }
         let Some(shared) = self.adapt_shared.clone() else {
             self.adapt_inflight = false;
@@ -2818,6 +4021,8 @@ impl ExpertCache {
                     shared.cv.notify_all();
                     self.adapt_inflight = false;
                     self.adapt_bg_stale += 1;
+                    // Wave 3 (B): a coalesced follow-up re-snapshots current state now.
+                    self.dispatch_queued(gpu, pos);
                     return Ok(());
                 }
                 g.go = true;
@@ -2862,8 +4067,50 @@ impl ExpertCache {
             self.crf = crf;
         }
         if plan.settle {
-            self.prompt.fill(0.0);
             self.settle_bg_published += 1;
+            // Wave 5 chunked settle: a capped chunk (plan bytes within one
+            // slot of the byte budget, or the per-pool swap cap across all
+            // pools) means more winning swaps may remain — keep the prompt
+            // pending and re-queue the follow-up chunk (`dispatch_queued`
+            // at the end of this call sends it from a fresh snapshot, so
+            // the staging thread never idles with settle work outstanding).
+            // Only the final uncapped chunk clears the prompt (and drops
+            // any retry-queued settle from decode-entry calls made while
+            // chunks were in flight). `settle_bg_published` now counts
+            // chunks; lag is per chunk (dispatch pos refreshed each chunk).
+            let plan_bytes: u64 = plan.swaps.iter().map(|s| self.pools[s.pool].slot_bytes as u64).sum();
+            let min_slot = self.pools.iter().map(|p| p.slot_bytes as u64).filter(|&b| b > 0).min().unwrap_or(0);
+            let byte_capped = self.settle_chunk_byte_cap != u64::MAX
+                && plan_bytes.saturating_add(min_slot) > self.settle_chunk_byte_cap;
+            let swap_capped = self.settle_chunk_swap_cap > 0 && !self.pools.is_empty()
+                && plan.swaps.len() >= self.settle_chunk_swap_cap.saturating_mul(self.pools.len());
+            // Wave-6 settle-stagger evidence: fold this chunk's assembly split and
+            // publish-token counters (chunk ordinal within the episode, swaps landed
+            // by decode-relative token 2) so verification can counter-prove the
+            // hit-recovery arithmetic from publish positions alone.
+            self.settle_asm_ram_bytes += plan.settle_asm_ram;
+            self.settle_asm_disk_bytes += plan.settle_asm_disk;
+            self.settle_asm_pace_ns += plan.settle_asm_pace_ns;
+            self.settle_asm_wall_ns += plan.settle_asm_wall_ns;
+            self.settle_asm_redecode_avoided += plan.settle_asm_redecode_avoided;
+            self.settle_asm_redecode_avoided_bytes += plan.settle_asm_redecode_avoided_bytes;
+            self.settle_asm_filled_hits += plan.settle_asm_filled_hits;
+            self.settle_asm_filled_misses += plan.settle_asm_filled_misses;
+            self.settle_swaps_total += plan.swaps.len() as u64;
+            if self.settle_episode_pos != u64::MAX && pos <= self.settle_episode_pos.saturating_add(2) {
+                self.settle_swaps_before_t2 += plan.swaps.len() as u64;
+            }
+            let chunk_ord = self.settle_chunk_ord;
+            self.settle_chunk_ord += 1;
+            if byte_capped || swap_capped {
+                self.settle_queued = Some(self.settle_chunk_keep);
+                eprintln!("settle chunk {} published at pos {}: {} swaps ({} MiB, capped — prompt stays pending for follow-up chunk)", chunk_ord, pos, plan.swaps.len(), plan_bytes >> 20);
+            } else {
+                self.prompt.fill(0.0);
+                self.settle_queued = None;
+                self.settle_chunk_ord = 0;
+                self.settle_episode_pos = u64::MAX;
+            }
         }
         touched.sort_unstable();
         touched.dedup();
@@ -2884,6 +4131,20 @@ impl ExpertCache {
         }
         self.adapt_bg_published += 1;
         self.adapt_bg_lag_tokens += lag;
+        self.adapt_bg_lag_max = self.adapt_bg_lag_max.max(lag);
+        // Wave 4 lag split: lagging plans' swaps + settle-plan lag counted apart
+        // (settle lag is plan-atomic build time; adapt lag is the event bound).
+        if lag > 0 { self.adapt_swaps_while_lagging += plan.swaps.len() as u64; }
+        if plan.settle {
+            self.settle_bg_lag_tokens += lag;
+            self.settle_bg_lag_max = self.settle_bg_lag_max.max(lag);
+        }
+        // Wave 3 (B): hand any coalesced adapt/settle to the staging thread immediately
+        // (fresh snapshot), so placement lag is the staging build time, not build + cadence.
+        self.dispatch_queued(gpu, pos);
+        // Wave 4: nothing queued — a due routing-event adapt goes out now instead
+        // of idling the staging thread until the next cadence token.
+        self.dispatch_event_if_due(pos);
         Ok(())
     }
 
@@ -2903,20 +4164,34 @@ impl ExpertCache {
         let nl = self.layers.len();
         let k = (self.prev_route.len() / nl.max(1)).max(1);
         // (1) Precision of the prediction queued for THIS token: useful = predicted-and-actually-routed.
-        if !self.pred_pending.is_empty() {
-            self.pf_total += self.pred_pending.len() as u64;
-            for &(il, e) in &self.pred_pending {
-                if obs.iter().any(|&(l, ids)| l == il && ids.contains(&(e as i32))) { self.pf_useful += 1; }
-            }
+        // Wave 8: evaluated on a rolling <=256-prediction WINDOW with a cooling-off suspend (backoff
+        // 32/64/128/256 steps, learning continues during cooldown — see (2)/(4) below). The pre-wave-8 form
+        // evaluated cumulative-from-boot precision and set `oracle_on=false` PERMANENTLY: the cold-start
+        // window (no co-occurrence learned yet) could trip it before the predictor matured, and with
+        // `oracle_on=false` the early return also stopped learning, so warming stayed 0 B for the run.
+        if self.pf_cooldown > 0 {
+            self.pf_cooldown -= 1;
             self.pred_pending.clear();
-            // R3 precision auto-suspend: once enough predictions are measured, a predictor below 25% recall is
-            // spending page-cache bytes on experts the next token will not route — stand it down for the run.
-            // (`oracle_on=false` makes every later call early-return, so this logs exactly once.)
-            if self.pf_total >= 256 && (self.pf_useful as f64) / (self.pf_total as f64) < 0.25 {
-                self.oracle_on = false;
-                crate::say!("O-BET-A2-007 oracle prefetch auto-suspended: precision {:.1}% ({} of {}) below 25% over {} tokens [STRATA_ORACLE_PREFETCH]",
-                    100.0 * self.pf_useful as f64 / self.pf_total as f64, self.pf_useful, self.pf_total, self.pf_total);
-                return;
+        } else if !self.pred_pending.is_empty() {
+            let mut hits = 0u64;
+            for &(il, e) in &self.pred_pending {
+                if obs.iter().any(|&(l, ids)| l == il && ids.contains(&(e as i32))) { hits += 1; }
+            }
+            self.pf_total += self.pred_pending.len() as u64;
+            self.pf_useful += hits;
+            self.pf_win_total += self.pred_pending.len() as u64;
+            self.pf_win_useful += hits;
+            self.pred_pending.clear();
+            if self.pf_win_total >= 256 {
+                if (self.pf_win_useful as f64) / (self.pf_win_total as f64) < 0.25 {
+                    let steps = 32u32 << self.pf_suspends.min(3);
+                    self.pf_cooldown = steps;
+                    self.pf_suspends += 1;
+                    crate::say!("O-BET-A2-007 oracle prefetch suspended {} steps: window precision {:.1}% ({} of {}) below 25% (cumulative {} of {}) [STRATA_ORACLE_PREFETCH]",
+                        steps, 100.0 * self.pf_win_useful as f64 / self.pf_win_total as f64, self.pf_win_useful, self.pf_win_total, self.pf_useful, self.pf_total);
+                }
+                self.pf_win_useful = 0;
+                self.pf_win_total = 0;
             }
         }
         // (2) Learn cross-layer co-occurrence over adjacent MoE layer pairs of this token.
@@ -2934,18 +4209,23 @@ impl ExpertCache {
             }
         }
         // (3) Predict the next token's experts and warm the non-resident ones, byte-capped.
+        // Wave-8 wiring fixes: (a) the resident filter now applies BEFORE the per-layer take, and history
+        // and co-occurrence candidates are interleaved — previously `take(2)` over the concatenated list
+        // was consumed entirely by same-layer history (prev_route always supplies >=2 ids), so the learned
+        // cross-layer co-occurrence signal (the actual oracle) never reached the warming loop;
+        // (b) the byte cap is spent round-robin across layers (rank 0 of every layer first) instead of
+        // layer-major, which starved every layer past the first few whenever the budget bound.
         let mut budget = self.pf_max_bytes;
-        let mut predicted: Vec<(usize, usize)> = Vec::new();
+        let mut per_layer: Vec<Vec<usize>> = Vec::with_capacity(obs.len());
         for &(il, _ids) in obs {
-            // Candidates: same-layer history (last token's routing of `il`), then the top co-occurrence partner of
-            // each expert this token routed at layer `il-1`. Dedup, keep the first two (selective: the byte cap
-            // only funds ~a dozen experts a token, so spread them across layers rather than flooding one).
-            let mut cand: Vec<usize> = Vec::new();
+            let resident = |e: usize| self.layers.get(il).and_then(|l| l.as_ref()).is_some_and(|l| l.table[e] >= 0);
+            let mut hist: Vec<usize> = Vec::new();
             let hb = il * k;
             for j in 0..k.min(self.prev_route.len().saturating_sub(hb)) {
                 let e = self.prev_route[hb + j];
-                if e >= 0 && (e as usize) < n && !cand.contains(&(e as usize)) { cand.push(e as usize); }
+                if e >= 0 && (e as usize) < n && !resident(e as usize) && !hist.contains(&(e as usize)) { hist.push(e as usize); }
             }
+            let mut cooc_c: Vec<usize> = Vec::new();
             if let Some(&(_, prev_ids)) = obs.iter().find(|&&(l, _)| l + 1 == il) {
                 for &a in prev_ids {
                     if a < 0 { continue; }
@@ -2956,26 +4236,41 @@ impl ExpertCache {
                         let c = self.cooc[base + b];
                         if c > best.0 { best = (c, b); }
                     }
-                    if best.0 > 0 && best.1 < n && !cand.contains(&best.1) { cand.push(best.1); }
+                    if best.0 > 0 && best.1 < n && !resident(best.1) && !hist.contains(&best.1) && !cooc_c.contains(&best.1) { cooc_c.push(best.1); }
                 }
             }
-            for &e in cand.iter().take(2) {
-                if self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) { continue; } // resident: nothing to warm
-                predicted.push((il, e));
+            // Interleave the two signals, at most 4 candidates per layer.
+            let mut cands: Vec<usize> = Vec::new();
+            let (mut hi, mut ci) = (0, 0);
+            while cands.len() < 4 && (hi < hist.len() || ci < cooc_c.len()) {
+                if hi < hist.len() { cands.push(hist[hi]); hi += 1; }
+                if ci < cooc_c.len() && cands.len() < 4 { cands.push(cooc_c[ci]); ci += 1; }
+            }
+            per_layer.push(cands);
+        }
+        let mut predicted: Vec<(usize, usize)> = Vec::new();
+        let max_rank = per_layer.iter().map(|v| v.len()).max().unwrap_or(0);
+        for rank in 0..max_rank {
+            for (li, &(il, _)) in obs.iter().enumerate() {
+                if let Some(&e) = per_layer.get(li).and_then(|v| v.get(rank)) { predicted.push((il, e)); }
             }
         }
-        // R3 WS-headroom gate: stand down while the governor is trimming *now* (page-cache pressure in bounded
-        // mode) — speculative warming only feeds the trim storm. Detected by the trim counter moving since the
-        // previous step (a one-shot load-time trim must not disable prefetch run-long). Learning (2) and the
-        // history roll-forward (4) still run, so the predictor stays warm for when headroom returns.
+        // R3 WS-headroom gate, wave-8 fix: stand down on a trim-RATE storm (>4 governor trims since the
+        // previous step), not on ANY trim. The any-movement form starved the oracle entirely in bounded
+        // mode, where routine soft trims land between most decode tokens as demand faults grow the WS —
+        // warming measured 0 B/token there even with the oracle enabled. Learning (2) and the history
+        // roll-forward (4) run regardless, so the predictor stays warm for when headroom returns.
         let trims = crate::memory::ws_trim_count();
-        let ws_headroom = trims == self.last_trims_seen;
+        let ws_headroom = trims.saturating_sub(self.last_trims_seen) <= 4;
         self.last_trims_seen = trims;
-        // Warm, in layer order, until the byte cap; record what we warmed for the precision counter.
+        if !ws_headroom && !predicted.is_empty() { self.pf_gated_steps += 1; }
+        let warming = self.pf_cooldown == 0;
+        // Warm (round-robin across layers) until the byte cap; record what we warmed for the precision counter.
         for &(il, e) in &predicted {
-            if budget == 0 || !ws_headroom { break; }
+            if budget == 0 || !ws_headroom || !warming { break; }
             let mut ranges: Vec<(usize, usize)> = Vec::new();
             let mut tier_keys: Vec<(usize, u64)> = Vec::new();
+            let mut tier_bytes: usize = 0;
             let mut ok = true;
             for name in MATS {
                 let Ok(whole) = m.w.layer(il, name) else { ok = false; continue };
@@ -2986,6 +4281,9 @@ impl ExpertCache {
                         if ks.expert_cached(n_elems) { continue; }
                         if crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base) {
                             tier_keys.push((ks.entry.entry_index, ks.elem_base));
+                            // Decoded bytes the tier warm queue will stage for this matrix (the budget
+                            // unit for the tier path, wave 8 — previously uncharged, see `pf_bytes`).
+                            tier_bytes += t.rows * t.cols * 2;
                             continue;
                         }
                         ranges.push((t.data.as_ptr() as usize, t.data.len()));
@@ -2998,17 +4296,18 @@ impl ExpertCache {
                 }
             }
             if !ok { continue; }
-            if !tier_keys.is_empty() {
-                // Tier-served: hand the expert's tier matrices to the warm queue (a no-op when pread serving is off,
-                // exactly as the demand path does); do not double-fault their Q4+sidecar spans.
-                for &(ei, eb) in &tier_keys { crate::klsb::packed::tier_warm_enqueue(ei, eb); }
-                self.pred_pending.push((il, e));
-                continue;
-            }
-            let bytes: usize = ranges.iter().map(|&(_, l)| l).sum();
+            // Wave 8: one budget for BOTH paths, charged before any enqueue. Previously a tier-served expert
+            // enqueued its matrices free (no budget, no `pf_bytes`) and any non-tier ranges it also carried
+            // were discarded unwarmed; now tier matrices go to the warm queue, remaining ranges to the
+            // page-cache thread, and the expert's total queued bytes are charged/counted once.
+            let range_bytes: usize = ranges.iter().map(|&(_, l)| l).sum();
+            let bytes = range_bytes + tier_bytes;
             if bytes == 0 || bytes > budget { continue; }
             budget -= bytes;
-            if let Some(pf) = &self.pf_thread { pf.send(ranges); }
+            for &(ei, eb) in &tier_keys { crate::klsb::packed::tier_warm_enqueue(ei, eb); }
+            if range_bytes > 0 {
+                if let Some(pf) = &self.pf_thread { pf.send(ranges); }
+            }
             self.pf_bytes += bytes as u64;
             self.pred_pending.push((il, e));
         }
@@ -3042,6 +4341,27 @@ impl ExpertCache {
     pub fn prefetch_precision(&self) -> (u64, u64) { (self.pf_useful, self.pf_total) }
     pub fn prefetch_bytes(&self) -> u64 { self.pf_bytes }
     pub fn oracle_enabled(&self) -> bool { self.oracle_on }
+    /// Wave-8 oracle activity evidence for the [ts] report (central wires): (precision-window suspends,
+    /// WS-gated steps, prompt-boundary perm refreshes, experts currently perm-protected).
+    pub fn oracle_perm_stats(&self) -> (u64, u64, u64, usize) {
+        (self.pf_suspends, self.pf_gated_steps, self.perm_refreshes, self.perm.iter().filter(|&&b| b).count())
+    }
+    /// Wave-6 settle-assembly evidence for the [ts] report: (RAM-source bytes, disk-source
+    /// bytes, pace sleep ns, build wall ns, published settle swaps, swaps published by
+    /// decode-relative token 2) over published async settle chunks.
+    pub fn settle_asm_stats(&self) -> (u64, u64, u128, u128, u64, u64) {
+        (self.settle_asm_ram_bytes, self.settle_asm_disk_bytes, self.settle_asm_pace_ns,
+         self.settle_asm_wall_ns, self.settle_swaps_total, self.settle_swaps_before_t2)
+    }
+
+    /// Wave-8 settle serve-from-filled evidence for the [ts] report (new fn; `settle_asm_stats`
+    /// tuple untouched): (CPU re-decodes avoided in assembly, avoided BF16 decode bytes,
+    /// filled hits, filled misses) over published settle chunks, decoded-BF16 kind only.
+    /// Central wires this into the summary; no existing tuple changes shape.
+    pub fn settle_asm_redecode_stats(&self) -> (u64, u64, u64, u64) {
+        (self.settle_asm_redecode_avoided, self.settle_asm_redecode_avoided_bytes,
+         self.settle_asm_filled_hits, self.settle_asm_filled_misses)
+    }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {
         let Some(profile) = &self.profile else { return Ok(()) };
@@ -3143,11 +4463,22 @@ fn adapt_bg_loop(mp: usize, gpu: Box<dyn Backend>, rx: std::sync::mpsc::Receiver
             let mut g = adapt_shared_lock(&shared);
             g.staged.take()
         };
-        let Some(plan) = plan else { continue };
+        let Some(mut plan) = plan else { continue };
         // Publish DMA on the side stream, ordered after the main queue point recorded by `mark`.
         let _ = stage.mark(&*gpu);
         let mut dma_err: Option<String> = None;
-        for (sw, img) in plan.swaps.iter().zip(plan.images.iter()) {
+        // Wave 3 (A): dtod-planned settle swaps copy staging->pool below (after the side-stream
+        // join, on the shared main stream the decode thread's next kernels submit to); their
+        // build-time miss reasons are counted here, when the placement actually lands.
+        let mut pending_dtod: Vec<(usize, Buf, (u64, usize, usize), Vec<(usize, usize, usize)>)> = Vec::new();
+        for (i, (sw, img)) in plan.swaps.iter().zip(plan.images.iter()).enumerate() {
+            if let Some((src, key, ranges)) = &plan.dtods[i] {
+                pending_dtod.push((i, src.clone(), *key, ranges.clone()));
+                continue;
+            }
+            if let Some(kind) = plan.dtod_miss[i] {
+                dtod_bump_miss(kind);
+            }
             let dst = &plan.pool_bufs[sw.pool];
             if let Err(e) = stage.copy(&*gpu, img, dst, sw.slot * plan.pool_slot_bytes[sw.pool]) {
                 dma_err = Some(format!("{e:#}"));
@@ -3157,6 +4488,63 @@ fn adapt_bg_loop(mp: usize, gpu: Box<dyn Backend>, rx: std::sync::mpsc::Receiver
         if dma_err.is_none() {
             if let Err(e) = stage.join(&*gpu) {
                 dma_err = Some(format!("{e:#}"));
+            }
+        }
+        if dma_err.is_none() && !pending_dtod.is_empty() {
+            for (i, src, key, ranges) in &pending_dtod {
+                let sw = &plan.swaps[*i];
+                let dst = &plan.pool_bufs[sw.pool];
+                // Revalidate: the staged bytes must still be the live entry for this slot
+                // (a queued prefill staging pass could have overwritten the section since
+                // the plan was built — decode itself never writes prefill staging).
+                let live = staged_live(*key);
+                let mut copied = 0u64;
+                let mut ok = live;
+                if ok {
+                    for (so, doff, len) in ranges {
+                        match gpu.dtod(src, *so, dst, *doff, *len) {
+                            Ok(()) => copied += *len as u64,
+                            Err(_) => { ok = false; break; }
+                        }
+                    }
+                }
+                if ok {
+                    dtod_bump_hit(copied);
+                    drop_staged(*key);
+                    continue;
+                }
+                // Fallback: the full host image rewrites every range of the slot (partial
+                // dtod copies above are harmless, exactly as in the sync settle path).
+                dtod_bump_miss(if live { DtodMiss::Error } else { DtodMiss::NoEntry });
+                let Some(mats) = plan.mats[sw.il].as_ref() else {
+                    dma_err = Some("klsb: staged layer lost its matrix layouts".to_string());
+                    break;
+                };
+                match assemble_slot_image(m, sw.il, sw.e, mats, plan.n_expert, plan.pool_slot_bytes[sw.pool]) {
+                    // Wave-8: fold the fallback assembly's split/counters into the plan
+                    // (dtod-planned swaps carried none) so published evidence stays complete.
+                    Ok((image, ram, disk, avoided, avoided_bytes, hits, misses)) => {
+                        plan.settle_asm_ram += ram;
+                        plan.settle_asm_disk += disk;
+                        plan.settle_asm_redecode_avoided += avoided;
+                        plan.settle_asm_redecode_avoided_bytes += avoided_bytes;
+                        plan.settle_asm_filled_hits += hits;
+                        plan.settle_asm_filled_misses += misses;
+                        if let Err(e) = stage.copy(&*gpu, &image, dst, sw.slot * plan.pool_slot_bytes[sw.pool]) {
+                            dma_err = Some(format!("{e:#}"));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        dma_err = Some(format!("{e:#}"));
+                        break;
+                    }
+                }
+            }
+            if dma_err.is_none() {
+                if let Err(e) = stage.join(&*gpu) {
+                    dma_err = Some(format!("{e:#}"));
+                }
             }
         }
         {
@@ -3187,22 +4575,90 @@ fn build_staged_plan(m: &Model, gpu: &dyn Backend, stage: &mut DmaStage, job: Ad
         }
     };
     let pool_slot_bytes: Vec<usize> = snap.pools.iter().map(|p| p.slot_bytes).collect();
-    let (swaps, next_cursor, crf_swaps) = plan_selection(&mut snap, max_swaps, byte_budget, ease);
+    // Wave-6: settle plans visit pools impact-first (descending hottest candidate);
+    // adapt keeps the legacy pool round-robin (wave-4D dispatch/selection untouched).
+    let impact_order = settle && settle_impact_order_on();
+    let (swaps, next_cursor, crf_swaps) = plan_selection(&mut snap, max_swaps, byte_budget, ease, impact_order);
     let mut images: Vec<Vec<u8>> = Vec::with_capacity(swaps.len());
+    let mut dtods: Vec<Option<(Buf, (u64, usize, usize), Vec<(usize, usize, usize)>)>> = Vec::with_capacity(swaps.len());
+    let mut dtod_miss: Vec<Option<DtodMiss>> = Vec::with_capacity(swaps.len());
+    // Wave-6 settle assembly evidence (0 for adapt): RAM/disk source split from
+    // `assemble_slot_image`, pace sleep spent in this build, and build wall.
+    let asm_t0 = std::time::Instant::now();
+    let pace_exempt = settle && settle_asm_ram_pace_exempt();
+    let (mut settle_asm_ram, mut settle_asm_disk, mut settle_asm_pace_ns) = (0u64, 0u64, 0u128);
+    let (mut settle_asm_redecode_avoided, mut settle_asm_redecode_avoided_bytes, mut settle_asm_filled_hits, mut settle_asm_filled_misses) = (0u64, 0u64, 0u64, 0u64);
+    let _ = gpu;
     for sw in &swaps {
-        stage.pace_wait(pace_rate);
         let mats = mats[sw.il].as_ref().context("klsb: staged layer lost its matrix layouts")?;
-        let image = assemble_slot_image(m, sw.il, sw.e, mats, snap.n_expert, pool_slot_bytes[sw.pool])?;
-        stage.pace_charge(image.len() as u64);
-        images.push(image);
-        let _ = gpu;
+        // Wave 3 (A): settle placements first try the same staging->pool dtod the sync
+        // settle uses (identical bytes: the staged runs are byte-identical to the host
+        // image). Previously the async settle never attempted dtod at all — its swaps
+        // always assembled host images — so the dtod counters only ever saw synchronous
+        // settles and the mechanism was unproven on the default path. A dtod-planned swap
+        // skips image assembly and pace here; the DMA loop revalidates the staged entry
+        // is still live at copy time and falls back to a freshly assembled image if not.
+        let mut hit: Option<(Buf, (u64, usize, usize), Vec<(usize, usize, usize)>)> = None;
+        let mut miss: Option<DtodMiss> = None;
+        if settle && *SETTLE_DTOD_ON {
+            match peek_staged(sw.il, sw.e) {
+                None => miss = Some(DtodMiss::NoEntry),
+                Some(st) => match dtod_plan_ranges(&st, mats, sw.slot * pool_slot_bytes[sw.pool], pool_slot_bytes[sw.pool], pool_bufs[sw.pool].len()) {
+                    Ok(ranges) => hit = Some((st.src, st.slot_key, ranges)),
+                    Err(kind) => {
+                        drop_staged(st.slot_key);
+                        miss = Some(kind);
+                    }
+                },
+            }
+        }
+        if let Some(h) = hit {
+            dtods.push(Some(h));
+            dtod_miss.push(None);
+            images.push(Vec::new());
+            continue;
+        }
+        dtods.push(None);
+        dtod_miss.push(miss);
+        if pace_exempt {
+            // Wave-6: classification requires the assembly reads, so pace sleeps
+            // after this swap's assembly but before the next swap's reads (the
+            // bucket's burst allowance covers the first swap exactly as before;
+            // sustained disk rate stays bounded because accrued disk debt is slept
+            // off at the head of every later assembly). RAM-sourced bytes never
+            // enter the bucket: pace protects the disk, and host-resident bytes
+            // (exact-cache-warmed pages / tier-pin arena) are not disk traffic.
+            let (image, ram, disk, avoided, avoided_bytes, hits, misses) = assemble_slot_image(m, sw.il, sw.e, mats, snap.n_expert, pool_slot_bytes[sw.pool])?;
+            settle_asm_ram += ram;
+            settle_asm_disk += disk;
+            settle_asm_redecode_avoided += avoided;
+            settle_asm_redecode_avoided_bytes += avoided_bytes;
+            settle_asm_filled_hits += hits;
+            settle_asm_filled_misses += misses;
+            if disk > 0 {
+                let p0 = stage.pace_sleep_ns;
+                stage.pace_wait(pace_rate);
+                settle_asm_pace_ns += stage.pace_sleep_ns - p0;
+                stage.pace_charge(disk);
+            }
+            images.push(image);
+        } else {
+            stage.pace_wait(pace_rate);
+            let (image, _, _, avoided, avoided_bytes, hits, misses) = assemble_slot_image(m, sw.il, sw.e, mats, snap.n_expert, pool_slot_bytes[sw.pool])?;
+            settle_asm_redecode_avoided += avoided;
+            settle_asm_redecode_avoided_bytes += avoided_bytes;
+            settle_asm_filled_hits += hits;
+            settle_asm_filled_misses += misses;
+            stage.pace_charge(image.len() as u64);
+            images.push(image);
+        }
     }
-    Ok(StagedPlan { swaps, images, pool_bufs, pool_slot_bytes, pos, generation, settle, next_cursor, crf_swaps, blended })
+    Ok(StagedPlan { swaps, images, pool_bufs, pool_slot_bytes, mats, n_expert: snap.n_expert, dtods, dtod_miss, pos, generation, settle, next_cursor, crf_swaps, blended, settle_asm_ram, settle_asm_disk, settle_asm_pace_ns, settle_asm_wall_ns: asm_t0.elapsed().as_nanos(), settle_asm_redecode_avoided, settle_asm_redecode_avoided_bytes, settle_asm_filled_hits, settle_asm_filled_misses })
 }
 
 /// `swap`'s selection over a snapshot, simulating its table/owner mutations on the snapshot clones so
 /// later pools and pairs see the same state `swap` would. Returns (swaps, next pool cursor, CRF swaps).
-fn plan_selection(snap: &mut AdaptSnapshot, max_swaps: usize, byte_budget: u64, ease: bool) -> (Vec<StagedSwap>, usize, u64) {
+fn plan_selection(snap: &mut AdaptSnapshot, max_swaps: usize, byte_budget: u64, ease: bool, impact_order: bool) -> (Vec<StagedSwap>, usize, u64) {
     let n = snap.n_expert;
     let (ratio, bias) = swap_thresholds(ease);
     let mut spent: u64 = 0;
@@ -3212,8 +4668,26 @@ fn plan_selection(snap: &mut AdaptSnapshot, max_swaps: usize, byte_budget: u64, 
     let start = if npools > 0 { snap.pool_cursor % npools } else { 0 };
     let mut exhausted = false;
     let mut next_cursor = snap.pool_cursor;
-    'pools: for pi in 0..npools {
-        let p = (start + pi) % npools;
+    // Wave-6 (settle only): visit pools by descending hottest nonresident candidate
+    // (the blended prompt+decode heat `swap` already ranks by), so under the chunk
+    // byte cap the pools whose experts decode needs soonest publish first. Per-pool
+    // hot/cold pairing, `swap_wins` gating, and victim choice are unchanged; adapt
+    // keeps the legacy round-robin from `pool_cursor`.
+    let visit: Vec<usize> = if impact_order && npools > 0 {
+        let heat = |i: usize, s: &AdaptSnapshot| s.counts[i] + 0.01 * s.long[i];
+        let mut order: Vec<usize> = (0..npools).collect();
+        order.sort_by(|&a, &b| {
+            let hottest = |p: usize, s: &AdaptSnapshot| (0..s.counts.len())
+                .filter(|&i| s.layer_pool[i / n] == Some(p) && s.tables[i / n].as_ref().is_some_and(|t| t[i % n] < 0))
+                .map(|i| heat(i, s))
+                .fold(f32::NEG_INFINITY, f32::max);
+            hottest(b, snap).total_cmp(&hottest(a, snap)).then(a.cmp(&b))
+        });
+        order
+    } else {
+        (0..npools).map(|pi| (start + pi) % npools).collect()
+    };
+    'pools: for &p in &visit {
         let heat = |i: usize, s: &AdaptSnapshot| s.counts[i] + 0.01 * s.long[i];
         let mut hot: Vec<usize> = (0..snap.counts.len())
             .filter(|&i| snap.layer_pool[i / n] == Some(p) && snap.tables[i / n].as_ref().is_some_and(|t| t[i % n] < 0))
@@ -3285,20 +4759,71 @@ fn img_put(image: &mut [u8], off: usize, src: &[u8]) -> anyhow::Result<()> {
 /// Assemble one expert's whole pool-slot image on the host: the same bytes `place_mat` +
 /// `upload_klsb_expert` would DMA (Q4 matrix at `mat.off`, sidecar idx/rec at their offsets, decoded
 /// BF16 at `bf16_off`, identical validation), followed by the same page drop `place_mat` applies.
-fn assemble_slot_image(m: &Model, il: usize, e: usize, mats: &[Mat; 3], n_expert: usize, slot_bytes: usize) -> anyhow::Result<Vec<u8>> {
+/// Also returns `(ram_bytes, disk_bytes)`: the source split of the bytes actually read (zero
+/// padding excluded). A read is RAM when its pages are already host-resident -- the per-expert
+/// exact cache holds a fill of this matrix (the fill's entropy decode read the same Q4+sidecar
+/// pages this assembly copies, admitted under the identical `(q4 ptr, elem_base, len)` key), or
+/// the tier-pin arena hit below serves the sidecar from RAM. Everything else (cold mmap reads)
+/// is disk. Classification only; the assembled bytes are unchanged. Wave-6 settle-build pacing
+/// charges only the disk fraction (pace protects the disk; RAM-resident bytes are not disk traffic).
+/// Wave 8: the decoded-BF16 branch serves an already-filled exact-cache slot's bits verbatim
+/// (no re-decode, no mmap reads) when present; the return also carries the serve-from-filled
+/// evidence (avoided decode count/bytes, filled hit/miss over decoded-kind attempts).
+fn assemble_slot_image(m: &Model, il: usize, e: usize, mats: &[Mat; 3], n_expert: usize, slot_bytes: usize) -> anyhow::Result<(Vec<u8>, u64, u64, u64, u64, u64, u64)> {
     let mut image = vec![0u8; slot_bytes];
+    let (mut ram_bytes, mut disk_bytes) = (0u64, 0u64);
+    let (mut avoided_decodes, mut avoided_decode_bytes, mut filled_hits, mut filled_misses) = (0u64, 0u64, 0u64, 0u64);
     for (mat_idx, mat) in mats.iter().enumerate() {
         let name = MATS[mat_idx];
         let whole = m.w.layer(il, name)?;
         let t = whole.expert(e, n_expert);
         if mat.decoded_bf16() {
             let ks = m.klsb_slice(&t).with_context(|| format!("klsb: sidecar slice missing for expert {e} of blk.{il}.{name}"))?;
-            let (bb, nb) = crate::backend::klsb_slice_geometry(&ks, mat.rows, mat.cols)?;
-            klsb_validated_upload(&ks, bb, nb)?;
-            let bytes = decode_klsb_expert_cpu(&ks, mat.rows, mat.cols);
-            anyhow::ensure!(bytes.len() == mat.bf16_bytes, "klsb: decoded BF16 size mismatch");
-            img_put(&mut image, mat.bf16_off, &bytes)?;
+            // Wave 8: serve the exact-cache filled slot when resident — the slot's bits ARE
+            // `reconstruct_bf16_bits(entry, q4, elem_base, ..)` output for this exact slice
+            // (fill decodes the same `(q4 ptr, elem_base, len)` key in 4096-elem chunks of
+            // the same call; chunking only splits `out`, the per-element result is identical),
+            // so copying them LE into the image is byte-identical to the re-decode below and
+            // touches no mmap pages. Geometry matches exactly here: decoded-slot bytes are
+            // `elems*2` BF16 bits (enforced), unlike the Q4+sidecar slot geometry in the else
+            // branch where filled BF16 bits can never be the assembled image and are not served.
+            // Validation is skipped on a hit: the fill already ran the same reconstruct over
+            // the same entry/q4 range successfully (malformed ranges panic/zero-fill there).
+            let mut served_filled = false;
+            if settle_srv_filled_on() {
+                let len = t.rows * t.cols;
+                if let Some(bits) = ks.expert_filled_bf16(len) {
+                    anyhow::ensure!(bits.len() == len && mat.bf16_bytes == bits.len() * 2,
+                        "klsb: filled exact-cache bits geometry mismatch ({} elems vs slot {} bf16 bytes)", bits.len(), mat.bf16_bytes);
+                    anyhow::ensure!(mat.bf16_off.checked_add(mat.bf16_bytes).is_some_and(|e| e <= image.len()),
+                        "klsb: staged expert overflows its slot image");
+                    for (i, b) in bits.iter().enumerate() {
+                        image[mat.bf16_off + 2 * i..mat.bf16_off + 2 * i + 2].copy_from_slice(&b.to_le_bytes());
+                    }
+                    ram_bytes += mat.bf16_bytes as u64;
+                    avoided_decodes += 1;
+                    avoided_decode_bytes += mat.bf16_bytes as u64;
+                    filled_hits += 1;
+                    served_filled = true;
+                } else {
+                    filled_misses += 1;
+                }
+            }
+            if !served_filled {
+                let (bb, nb) = crate::backend::klsb_slice_geometry(&ks, mat.rows, mat.cols)?;
+                klsb_validated_upload(&ks, bb, nb)?;
+                let bytes = decode_klsb_expert_cpu(&ks, mat.rows, mat.cols);
+                anyhow::ensure!(bytes.len() == mat.bf16_bytes, "klsb: decoded BF16 size mismatch");
+                // The decode above read this expert's Q4+sidecar mmap pages; an exact-cache
+                // fill already read (and retained) the same pages, so they are RAM-resident.
+                if ks.expert_cached(t.rows * t.cols) { ram_bytes += bytes.len() as u64; } else { disk_bytes += bytes.len() as u64; }
+                img_put(&mut image, mat.bf16_off, &bytes)?;
+            }
         } else {
+            // Same host-residency test for the Q4 copy (and, below, the sidecar fallback):
+            // per-expert slice, identical key to the exact-cache fill admission.
+            let cached = m.klsb_slice(&t).is_some_and(|ksx| ksx.expert_cached(t.rows * t.cols));
+            if cached { ram_bytes += t.data.len() as u64; } else { disk_bytes += t.data.len() as u64; }
             img_put(&mut image, mat.off, t.data)?;
             if mat.has_klsb_side() {
                 let ks = m.klsb_slice(&whole).with_context(|| format!("klsb: sidecar slice missing for blk.{il}.{name}"))?;
@@ -3314,6 +4839,8 @@ fn assemble_slot_image(m: &Model, il: usize, e: usize, mats: &[Mat; 3], n_expert
                 {
                     anyhow::ensure!(hit.rec_s.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds capacity {}", hit.rec_s.len(), mat.side_rec_cap);
                     anyhow::ensure!(hit.idx_s.len() <= mat.side_idx_bytes, "klsb: expert index exceeds capacity");
+                    // Tier-pin arena bytes are RAM by construction.
+                    ram_bytes += (hit.rec_s.len() + hit.idx_s.len()) as u64;
                     img_put(&mut image, mat.side_rec_off, hit.rec_s)?;
                     img_put(&mut image, mat.side_idx_off, hit.idx_s)?;
                     side_done = true;
@@ -3325,6 +4852,7 @@ fn assemble_slot_image(m: &Model, il: usize, e: usize, mats: &[Mat; 3], n_expert
                     let rec = &rec_s[rec_start..rec_end];
                     anyhow::ensure!(rec.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds capacity {}", rec.len(), mat.side_rec_cap);
                     anyhow::ensure!(idx_buf.len() <= mat.side_idx_bytes, "klsb: expert index exceeds capacity");
+                    if cached { ram_bytes += (rec.len() + idx_buf.len()) as u64; } else { disk_bytes += (rec.len() + idx_buf.len()) as u64; }
                     img_put(&mut image, mat.side_rec_off, rec)?;
                     img_put(&mut image, mat.side_idx_off, &idx_buf)?;
                 }
@@ -3332,7 +4860,7 @@ fn assemble_slot_image(m: &Model, il: usize, e: usize, mats: &[Mat; 3], n_expert
         }
         crate::weights::cold(t.data);
     }
-    Ok(image)
+    Ok((image, ram_bytes, disk_bytes, avoided_decodes, avoided_decode_bytes, filled_hits, filled_misses))
 }
 
 /// The counts to save: `existing` (the file's, other caches' layers included) with every layer this
@@ -3749,12 +5277,13 @@ mod tests {
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
             // Betelgeuse A2 fields, inert for these placement-flag tests: no permanent slots, CRF off, prefetch off.
-            perm: vec![false; layers * n], perm_hot: 0, crf: vec![0.0; layers * n], last_use: vec![0; layers * n], tick: 0, crf_on: false,
-            seed_protect: false, seeded: vec![false; layers * n], crf_swaps: 0, dyn_note: String::new(),
-            cooc: Vec::new(), prev_route: Vec::new(), pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes: 0, oracle_on: false, last_trims_seen: 0, pf_thread: None,
+            perm: vec![false; layers * n], perm_hot: 0, perm_refreshes: 0, crf: vec![0.0; layers * n], last_use: vec![0; layers * n], tick: 0, crf_on: false,
+            seed_protect: false, seeded: vec![false; layers * n], seed_mark_tick: 0, crf_swaps: 0, dyn_note: String::new(),
+            cooc: Vec::new(), prev_route: Vec::new(), pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes: 0, pf_win_useful: 0, pf_win_total: 0, pf_cooldown: 0, pf_suspends: 0, pf_gated_steps: 0, oracle_on: false, last_trims_seen: 0, pf_thread: None,
             adapt_tx: None, adapt_shared: None, adapt_thread: None, adapt_inflight: false, adapt_bg_off: false,
             placement_gen: 0, adapt_bg_jobs: 0, adapt_bg_published: 0, adapt_bg_lag_tokens: 0, adapt_bg_stale: 0,
-            adapt_bg_skipped: 0, adapt_sync_fallbacks: 0, settle_bg_dispatched: 0, settle_bg_published: 0 };
+            adapt_bg_skipped: 0, adapt_sync_fallbacks: 0, settle_bg_dispatched: 0, settle_bg_published: 0, adapt_pending: None, settle_queued: None, adapt_coalesced: 0, adapt_bg_lag_max: 0,
+            settle_bg_lag_tokens: 0, settle_bg_lag_max: 0, adapt_swaps_while_lagging: 0, adapt_event_dispatches: 0, adapt_cadence_dispatches: 0, adapt_last_max_swaps: 0, event_seen_misses: 0, settle_chunk_byte_cap: 0, settle_chunk_swap_cap: 0, settle_chunk_keep: false, settle_asm_ram_bytes: 0, settle_asm_disk_bytes: 0, settle_asm_pace_ns: 0, settle_asm_wall_ns: 0, settle_swaps_total: 0, settle_swaps_before_t2: 0, settle_asm_redecode_avoided: 0, settle_asm_redecode_avoided_bytes: 0, settle_asm_filled_hits: 0, settle_asm_filled_misses: 0, settle_episode_pos: u64::MAX, settle_chunk_ord: 0 };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -3789,12 +5318,17 @@ mod tests {
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
-            perm: vec![false; 8], perm_hot: 0, crf: vec![0.0; 8], last_use: vec![0; 8], tick: 0, crf_on: false,
-            seed_protect: false, seeded: vec![false; 8], crf_swaps: 0, dyn_note: String::new(),
-            cooc: Vec::new(), prev_route: Vec::new(), pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes: 0, oracle_on: false, last_trims_seen: 0, pf_thread: None,
+            perm: vec![false; 8], perm_hot: 0, perm_refreshes: 0, crf: vec![0.0; 8], last_use: vec![0; 8], tick: 0, crf_on: false,
+            seed_protect: false, seeded: vec![false; 8], seed_mark_tick: 0, crf_swaps: 0, dyn_note: String::new(),
+            cooc: Vec::new(), prev_route: Vec::new(), pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes: 0, pf_win_useful: 0, pf_win_total: 0, pf_cooldown: 0, pf_suspends: 0, pf_gated_steps: 0, oracle_on: false, last_trims_seen: 0, pf_thread: None,
             adapt_tx: None, adapt_shared: None, adapt_thread: None, adapt_inflight: false, adapt_bg_off: false,
             placement_gen: 0, adapt_bg_jobs: 0, adapt_bg_published: 0, adapt_bg_lag_tokens: 0, adapt_bg_stale: 0,
             adapt_bg_skipped: 0, adapt_sync_fallbacks: 0, settle_bg_dispatched: 0, settle_bg_published: 0,
+            adapt_pending: None, settle_queued: None, adapt_coalesced: 0, adapt_bg_lag_max: 0,
+            settle_bg_lag_tokens: 0, settle_bg_lag_max: 0, adapt_swaps_while_lagging: 0, adapt_event_dispatches: 0, adapt_cadence_dispatches: 0, adapt_last_max_swaps: 0, event_seen_misses: 0,
+            settle_chunk_byte_cap: 0, settle_chunk_swap_cap: 0, settle_chunk_keep: false,
+            settle_asm_ram_bytes: 0, settle_asm_disk_bytes: 0, settle_asm_pace_ns: 0, settle_asm_wall_ns: 0,
+            settle_swaps_total: 0, settle_swaps_before_t2: 0, settle_asm_redecode_avoided: 0, settle_asm_redecode_avoided_bytes: 0, settle_asm_filled_hits: 0, settle_asm_filled_misses: 0, settle_episode_pos: u64::MAX, settle_chunk_ord: 0,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

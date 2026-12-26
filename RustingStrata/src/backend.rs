@@ -654,6 +654,22 @@ pub trait Backend: Send {
     /// `Ok(true)`: all `nt` rows were computed; `Ok(false)`: unsupported here, nothing was run and the caller
     /// loops `gemv` per row. Default: unsupported (HIP and the test doubles keep the per-row path).
     fn gemv_grouped(&self, _w: &GpuTensor, _x: u64, _x_stride: usize, _y: u64, _y_stride: usize, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
+    /// Grouped exact decode attention for `nt` tokens: the `attn_decode_q` arguments, plus `kvt` (0 = one shared
+    /// K/V cache `kc`/`vc` for all tokens; else a table of 2 u64 per token, `[kc, vc]` of that token's slot, as
+    /// `attn_rows`). `part` holds `nt` rows of `nh * ATT_SPLITS * (hd + 2)` floats and `step` `nt` rows of two
+    /// i32 `[pos, seq]`, exactly as repeated `attn_decode_q(..., nt = 1)` calls on rows `0..nt` would read them.
+    /// Every token keeps its single-token kernel, split count and merge reduction (the kernels index the token
+    /// and select the regime per token from its step row), so grouping changes only which launch a token's
+    /// blocks ride on, never a token's result. `Ok(true)`: all `nt` tokens were computed; `Ok(false)`: nothing
+    /// was run and the caller loops `attn_decode_q` per token. The default delegates to `attn_decode_q` for a
+    /// shared cache (the batched kernels already serve several tokens per launch) and declines the per-slot
+    /// table, whose exact form needs the mixed-regime launcher (CUDA `attn_grouped` below).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_grouped(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64) -> anyhow::Result<bool> {
+        if kvt != 0 { return Ok(false); }
+        self.attn_decode_q(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win)?;
+        Ok(true)
+    }
     /// Whether this backend supports indexed-row GEMV (`gemv_rows`).
     fn supports_gemv_rows(&self) -> bool { false }
     /// `y[i] = W[ids[i]] x` for `i < n_rows` (indexed subset of rows of `w`).

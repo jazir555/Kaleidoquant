@@ -633,6 +633,41 @@ static SIDECAR_RESIDENT_REGISTERED: std::sync::atomic::AtomicU64 = std::sync::at
 /// it via `register_ple_footprint`; 0 when no PLE shard is present.
 static PLE_REGISTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Projected clean fill touch (wave 3, load-trim elimination): clean file
+/// bytes the load/fill sequence will fault into the working set (GGUF
+/// dense + fitted-expert spans, sidecar dense+fitted rec/idx, PLE shard,
+/// tier-mmap source spans). Published by `runner` BEFORE fill via
+/// `register_fill_projection_clean`; the WS governor sizes its file-page
+/// room from it (`memory::effective_file_room`) instead of the legacy fixed
+/// 8 GiB, so the quota reserves the projected touch by construction.
+/// Kill-switch: `STRATA_NO_FILL_PROJECTION=1` zeroes the getter (legacy
+/// fixed room). Never a watchdog override — the floor in `memory` is
+/// untouched by this register.
+static FILL_PROJECTION_CLEAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Projected packed-tier cache materialization for the prefill window
+/// (wave 4): the tier matrix-cache CAP (`tier_cache_cap`, pin region = 3/4 of
+/// it) registered by `packed` at tier open. Distinct matrices first-touched
+/// during prefill materialize as dirty anon arcs up to this total on top of
+/// the fill working set; booking the whole cap against the headroom at
+/// window admission (see `memory::pin_admission_ok`) is what makes cumulative
+/// prefill materialization self-limiting instead of crossing the emergency
+/// gate one governor-admitted insert at a time. Live cache bytes
+/// are already counted once via `MATRIX_CACHE_BYTES` (see `anon_caps_bytes`);
+/// this register carries the TOTAL projection, so consumers charge
+/// `prefill_pin_remaining_bytes()` (projection minus live), never both.
+/// Kill-switch: same `STRATA_NO_FILL_PROJECTION=1` gate as the clean
+/// projection (getter returns 0; legacy one-by-one admission applies).
+static PREFILL_PROJECTION_PIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether projected fill accounting is on (default; `STRATA_NO_FILL_PROJECTION=1` disables).
+pub fn fill_projection_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !std::env::var("STRATA_NO_FILL_PROJECTION").is_ok_and(|v| v.trim() == "1")
+    });
+    *ON
+}
+
 /// `STRATA_BOUNDED_FOOTPRINT=va` restores raw mapped-VA counting for bounded
 /// mode / `fits_ram` (kill-switch for the resident estimate below; default ON
 /// is the resident estimate). Read once per process.
@@ -650,8 +685,11 @@ pub fn register_footprint(bytes: u64) {
 }
 
 /// Register the resident-estimate TOTAL (touched dense+embd + sidecar
-/// fitted/rec + tier file if open + anon caps). Floored at GGUF+tier by
-/// `resident_footprint_bytes`, so it can never under-count below that floor.
+/// fitted/rec + tier file if open + anon caps + heap-owned baked/LoRA).
+/// CONTRACT: the total EXCLUDES the PLE register (`ple_footprint_bytes`);
+/// `resident_footprint_bytes` always adds PLE on top (wave-3 fix: the old
+/// `reg.max(GGUF+tier+PLE)` floor silently dropped PLE bytes whenever a
+/// publisher total exceeded the floor). Floored at GGUF+tier+PLE.
 pub fn register_resident_footprint(bytes: u64) {
     RESIDENT_REGISTERED.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
@@ -670,6 +708,47 @@ pub fn register_ple_footprint(bytes: u64) {
 /// PLE-shard bytes registered via `register_ple_footprint` (0 when absent).
 pub fn ple_footprint_bytes() -> u64 {
     PLE_REGISTERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Register the projected clean fill touch (see `FILL_PROJECTION_CLEAN`).
+/// Called before fill (and refined before the GPU expert fill); the last
+/// registration wins.
+pub fn register_fill_projection_clean(bytes: u64) {
+    FILL_PROJECTION_CLEAN.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Projected clean bytes fill will fault into the working set; 0 under the
+/// `STRATA_NO_FILL_PROJECTION=1` kill-switch (governor then uses its legacy
+/// fixed file room).
+pub fn fill_projection_clean_bytes() -> u64 {
+    if fill_projection_enabled() { FILL_PROJECTION_CLEAN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 }
+}
+
+/// Register the projected packed-tier cache materialization cap (see
+/// `PREFILL_PROJECTION_PIN`). Called by `packed` at tier open with
+/// `tier_cache_cap()`; the last registration wins.
+pub fn register_prefill_projection_pin(bytes: u64) {
+    PREFILL_PROJECTION_PIN.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Projected packed-tier cache bytes the prefill window can materialize
+/// (0 under the kill-switch or before tier open).
+pub fn prefill_projection_pin_bytes() -> u64 {
+    if fill_projection_enabled() { PREFILL_PROJECTION_PIN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 }
+}
+
+/// Projected pin bytes not yet materialized: projection minus LIVE matrix
+/// cache bytes (`MATRIX_CACHE_BYTES`, already charged live in the arena
+/// terms). Saturates at 0 when live bytes overshoot the soft cap.
+pub fn prefill_pin_remaining_bytes() -> u64 {
+    pin_remaining(
+        prefill_projection_pin_bytes(),
+        crate::klsb::packed::MATRIX_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn pin_remaining(projected: u64, live: u64) -> u64 {
+    projected.saturating_sub(live)
 }
 
 /// Raw mapped-VA footprint (legacy): live GGUF + sidecar VA plus the packed-tier
@@ -698,11 +777,25 @@ pub fn sidecar_resident_estimate() -> u64 {
 /// Anonymous-RAM caps charged to the resident estimate: tier/pin/matrix-cache/
 /// ring arenas (`klsb::arena_ram_bytes`, minus the tier RAM arena itself — the
 /// tier file term already counts those bytes, so counting both would double
-/// it) plus the exact KLSB CPU expert-cache capacity.
+/// it) plus the exact KLSB CPU expert-cache capacity plus the live KLSB
+/// upload-cache bytes (wave 3: previously governor-only, so the resident
+/// estimate undercounted it; counted exactly once here — the governor's
+/// separate private-floor charge is a different sum, not this estimate).
+/// TL stage arcs are NOT added: they are `Arc` clones of matrix-cache
+/// entries already counted via `MATRIX_CACHE_BYTES` inside
+/// `arena_ram_bytes` (sole-TL-arc residue after a cache eviction is bounded
+/// by the governor's TL charge and is ~0 at load-fill end).
+/// Wave 4: the projected-but-not-yet-materialized pin/cache remainder
+/// (`prefill_pin_remaining_bytes`) joins here so the resident estimate
+/// carries the full cache cap from tier open — live bytes (inside `arena`)
+/// plus remainder equals the projection exactly once, mirroring how the
+/// exact-cache CAPACITY (not its live bytes) is charged below.
 pub fn anon_caps_bytes() -> u64 {
     let arena = crate::klsb::arena_ram_bytes()
         .saturating_sub(crate::klsb::packed::arena_bytes());
-    arena.saturating_add(crate::model::klsb_cache_stats().capacity_bytes)
+    arena.saturating_add(prefill_pin_remaining_bytes())
+        .saturating_add(crate::model::klsb_cache_stats().capacity_bytes)
+        .saturating_add(crate::memory::upload_cache_bytes())
 }
 
 /// Resident footprint estimate (the ONE footprint `fits_ram`, bounded mode and
@@ -715,18 +808,54 @@ pub fn anon_caps_bytes() -> u64 {
 ///            + anon caps (`anon_caps_bytes`)
 ///            + registered PLE shard bytes
 /// Floored at GGUF + tier (+PLE): never below GGUF+tier by construction.
+/// PLE is added on BOTH paths: the fallback sum includes it, and the
+/// registered-total path adds it on top of the publisher total (publisher
+/// totals exclude PLE by contract — see `register_resident_footprint`).
+/// Wave-3 verdict: PLE was counted in the fallback path but silently
+/// dropped on the registered path whenever `reg > floor`; fixed below.
 pub fn resident_footprint_bytes() -> u64 {
-    let gguf = mapped_bytes();
-    let tier = crate::klsb::packed_tier_bytes();
-    let ple = ple_footprint_bytes();
+    combine_resident(
+        RESIDENT_REGISTERED.load(std::sync::atomic::Ordering::Relaxed),
+        mapped_bytes(),
+        crate::klsb::packed_tier_bytes(),
+        ple_footprint_bytes(),
+        sidecar_resident_estimate(),
+        anon_caps_bytes(),
+    )
+}
+
+/// Pure resident-total combination (unit-tested): `reg` is the publisher
+/// total EXCLUDING PLE (0 = no publisher, use the fallback sum); floored at
+/// GGUF+tier+PLE so a publisher can never under-count below that floor.
+fn combine_resident(reg: u64, gguf: u64, tier: u64, ple: u64, sidecar: u64, anon: u64) -> u64 {
     let floor = gguf.saturating_add(tier).saturating_add(ple);
-    let reg = RESIDENT_REGISTERED.load(std::sync::atomic::Ordering::Relaxed);
-    if reg > 0 { return reg.max(floor); }
-    gguf.saturating_add(sidecar_resident_estimate())
-        .saturating_add(tier)
-        .saturating_add(anon_caps_bytes())
-        .saturating_add(ple)
-        .max(floor)
+    let total = if reg > 0 {
+        reg.saturating_add(ple)
+    } else {
+        gguf.saturating_add(sidecar).saturating_add(tier).saturating_add(anon).saturating_add(ple)
+    };
+    total.max(floor)
+}
+
+#[test]
+fn pin_remaining_saturates_at_the_projection() {
+    assert_eq!(pin_remaining(600, 0), 600);
+    assert_eq!(pin_remaining(600, 250), 350);
+    // Live overshoot past the soft cap never underflows the remainder.
+    assert_eq!(pin_remaining(600, 700), 0);
+    assert_eq!(pin_remaining(0, 0), 0);
+}
+
+#[test]
+fn combine_resident_counts_ple_on_both_paths() {
+    let (gguf, tier, ple, sidecar, anon) = (100, 10, 7, 20, 5);
+    // Fallback: every class exactly once.
+    assert_eq!(combine_resident(0, gguf, tier, ple, sidecar, anon), 100 + 20 + 10 + 5 + 7);
+    // Registered total excludes PLE by contract: PLE still added, once —
+    // the pre-fix `reg.max(gguf+tier+ple)` dropped it here (200 > 117).
+    assert_eq!(combine_resident(200, gguf, tier, ple, sidecar, anon), 207);
+    // Floor still binds a too-small publisher total (PLE inside the floor).
+    assert_eq!(combine_resident(50, gguf, tier, ple, sidecar, anon), 117);
 }
 
 /// Snapshot of the mapped-vs-resident footprint split, for the harness/logs.
@@ -739,6 +868,12 @@ pub struct FootprintCounters {
     pub tier_bytes: u64,
     pub ple_registered: u64,
     pub anon_caps: u64,
+    /// Projected clean fill touch registered for the governor (0 = legacy
+    /// fixed room / kill-switch off); see `fill_projection_clean_bytes`.
+    pub fill_projection_clean: u64,
+    /// Projected packed-tier cache cap for the prefill window (0 = tier off /
+    /// kill-switch off); see `prefill_projection_pin_bytes`.
+    pub prefill_projection_pin: u64,
     pub va_mode: bool,
 }
 
@@ -752,6 +887,8 @@ pub fn footprint_counters() -> FootprintCounters {
         tier_bytes: crate::klsb::packed_tier_bytes(),
         ple_registered: ple_footprint_bytes(),
         anon_caps: anon_caps_bytes(),
+        fill_projection_clean: fill_projection_clean_bytes(),
+        prefill_projection_pin: prefill_projection_pin_bytes(),
         va_mode: bounded_footprint_va(),
     }
 }

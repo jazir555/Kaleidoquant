@@ -140,6 +140,69 @@ fn klsb_sidecar_bytes(side: &rusting_strata::klsb::Klsb, path: Option<&Path>) ->
     side.entries().map(|e| e.rec_bytes.saturating_add(e.nblocks.saturating_mul(8))).fold(0u64, u64::saturating_add)
 }
 
+/// Byte classes the load fill faults into the working set, for projected
+/// fill accounting (wave 3; see `weights::register_fill_projection_clean`).
+/// GGUF classes exclude the PLE n-gram tensor (its whole shard is counted
+/// once via the PLE register in `ple`); sidecar classes are rec+idx
+/// (`nblocks*8`, the `klsb_sidecar_bytes` convention). Draft-model and
+/// aux-GGUF tensors fold into the same classes.
+#[derive(Clone, Copy, Default)]
+struct FillClasses {
+    /// Non-expert GGUF bytes (dense + embd + shared + output): uploaded whole.
+    dense_gguf: u64,
+    /// Routed-expert GGUF bytes (all experts; fitted is a subset).
+    expert_gguf: u64,
+    /// Sidecar rec+idx of dense tensors (attached whole at load).
+    dense_rec: u64,
+    /// Sidecar rec+idx of routed-expert tensors (all; fitted is a subset).
+    expert_rec: u64,
+    /// PLE shard bytes registered at GGUF load (upper bound; rows are sparse).
+    ple: u64,
+}
+
+impl FillClasses {
+    /// Conservative clean-touch upper bound: every class faulted whole.
+    fn upper_clean(self) -> u64 {
+        self.dense_gguf.saturating_add(self.expert_gguf).saturating_add(self.dense_rec)
+            .saturating_add(self.expert_rec).saturating_add(self.ple)
+    }
+}
+
+fn gguf_fill_classes(g: &rusting_strata::gguf::Gguf, out: &mut FillClasses) {
+    for t in g.tensors.values() {
+        // The PLE n-gram table is counted via its register (whole shard).
+        if t.name == "per_layer_token_embd.weight" { continue; }
+        let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
+        let cols = t.dims.first().copied().unwrap_or(0);
+        let rows: u64 = t.dims.iter().skip(1).product();
+        let len = (ty.row_bytes(cols) as u64).saturating_mul(rows);
+        if t.name.contains("_exps.") { out.expert_gguf = out.expert_gguf.saturating_add(len); }
+        else { out.dense_gguf = out.dense_gguf.saturating_add(len); }
+    }
+}
+
+fn sidecar_fill_classes(ks: &rusting_strata::klsb::Klsb, out: &mut FillClasses) {
+    for e in ks.entries() {
+        let len = e.rec_bytes.saturating_add(e.nblocks.saturating_mul(8));
+        if e.name.contains("_exps.") { out.expert_rec = out.expert_rec.saturating_add(len); }
+        else { out.dense_rec = out.dense_rec.saturating_add(len); }
+    }
+}
+
+/// Fill byte classes for `m` (+ aux GGUF + draft model) and its sidecar.
+fn fill_classes(m: &rusting_strata::model::Model<'_>, side: Option<&rusting_strata::klsb::Klsb>) -> FillClasses {
+    let mut out = FillClasses { ple: rusting_strata::weights::ple_footprint_bytes(), ..Default::default() };
+    gguf_fill_classes(&m.w.g, &mut out);
+    if let Some(ag) = &m.w.aux_g { gguf_fill_classes(ag, &mut out); }
+    if let Some(ks) = side { sidecar_fill_classes(ks, &mut out); }
+    if let Some(dm) = &m.draft_model {
+        gguf_fill_classes(&dm.w.g, &mut out);
+        if let Some(ag) = &dm.w.aux_g { gguf_fill_classes(ag, &mut out); }
+        if let Some(ks) = dm.w.g.klsb() { sidecar_fill_classes(ks, &mut out); }
+    }
+    out
+}
+
 /// Wall time since the runner was built, for the CPU exact profile's busy/wait split.
 static RUNNER_STARTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 fn mark_runner_started() {
@@ -1590,6 +1653,118 @@ impl Runner<'_> {
                         st.prefetch_bytes, st.prefetch_bytes / st.tokens.max(1) as u64, st.tokens,
                         st.ws_trims);
                 }
+                // Wave 3 (A/B/C): settle-dtod proof (hits + per-reason misses over every settle
+                // placement), async adapt publish lag + coalescing, prestage usefulness,
+                // exact-cache/TLS slot resolution, and hot-path buffer growth (flat = zero
+                // steady-state allocation on the serve path).
+                {
+                    let d = rusting_strata::expert_cache::dtod_stats();
+                    let dtot = d.hits + d.misses();
+                    if dtot > 0 {
+                        say!("settle dtod: {}/{} settle placements device-to-device ({:.1}%), {} B copied; misses: no-entry {}, geometry {}, decoded-BF16 {}, range {}, error {}, disabled {}, evict-RAM {}",
+                            d.hits, dtot, 100.0 * d.hits as f64 / dtot as f64, d.bytes,
+                            d.no_entry, d.geometry, d.decoded_bf16, d.range, d.error, d.disabled, d.evict_ram);
+                    }
+                    if d.consume_hits + d.consume_skips > 0 {
+                        say!("prefill dtod consumption (subset of dtod totals): {} consumed, {} B over {} layers, {} skipped at consumption (settle recounts own miss reasons)",
+                            d.consume_hits, d.consume_bytes, d.consume_layers, d.consume_skips);
+                    }
+                    if d.consume_plan_calls + d.consume_hook_layers > 0 {
+                        say!("prefill dtod diagnostics: plan calls {}, gates mapped/disabled/profile/strict/shape {}/{}/{}/{}/{}, candidates {}, victims {}, planned {}, swap-fails {}, cap-blocked {}, queue calls {}, skip no-entry/geometry {}/{}; hook layers {}, staged experts {}, npin-excluded {}, fallback layers {}, cpu experts {}",
+                            d.consume_plan_calls, d.consume_gate_mapped, d.consume_gate_disabled, d.consume_gate_profile, d.consume_gate_strict, d.consume_gate_shape,
+                            d.consume_candidates, d.consume_victims, d.consume_planned, d.consume_swap_fails, d.consume_cap_blocked,
+                            d.consume_queue_calls, d.consume_skip_no_entry, d.consume_skip_geometry,
+                            d.consume_hook_layers, d.consume_hook_staged_experts, d.consume_hook_npin_excluded, d.consume_hook_fallback_layers, d.consume_hook_cpu_experts);
+                    }
+                    {
+                        let pf = rusting_strata::gpu_model::prefill::pf_fix_counters();
+                        if pf.serve_pool_pairs + pf.serve_staged_pairs + pf.serve_cpu_pairs + pf.decode_fills + pf.grouped_attn_launches > 0 {
+                            say!("prefill serves: pool {} pairs ({} experts), staged {} pairs ({} experts), cpu {} pairs ({} experts, cached-hit {}), cached-to-gpu {} pairs; stage htod {} us/{} calls, cpu-exact {} us/{} calls, ids join {} us, hrows join {} us; decode fills {}, redecode {}, decode {} us, fill-missing {} us, grown {} B, window admissions {}",
+                                pf.serve_pool_pairs, pf.serve_pool_experts, pf.serve_staged_pairs, pf.serve_staged_experts,
+                                pf.serve_cpu_pairs, pf.serve_cpu_experts, pf.serve_cpu_cached_pairs, pf.cached_to_gpu_pairs,
+                                pf.stage_htod_us, pf.stage_calls, pf.cpu_exact_us, pf.cpu_exact_calls, pf.ids_join_us, pf.hrows_join_us,
+                                pf.decode_fills, pf.pf_redecode, pf.decode_us, pf.fill_missing_us, pf.grown_bytes, pf.window_admissions);
+                        }
+                    }
+                    let sumc = |f: &dyn Fn(&rusting_strata::expert_cache::ExpertCache) -> u64| g.parts().map(|p| p.cache.as_ref().map_or(0, |c| f(c))).sum::<u64>();
+                    let (jobs, published, lag_sum, lag_max, skipped, coalesced, stale, s_disp, s_pub, s_lag_sum, s_lag_max, ev_disp, cad_disp, swaps_lag) = (
+                        sumc(&|c| c.adapt_bg_jobs), sumc(&|c| c.adapt_bg_published),
+                        sumc(&|c| c.adapt_bg_lag_tokens), sumc(&|c| c.adapt_bg_lag_max),
+                        sumc(&|c| c.adapt_bg_skipped), sumc(&|c| c.adapt_coalesced),
+                        sumc(&|c| c.adapt_bg_stale), sumc(&|c| c.settle_bg_dispatched), sumc(&|c| c.settle_bg_published),
+                        sumc(&|c| c.settle_bg_lag_tokens), sumc(&|c| c.settle_bg_lag_max),
+                        sumc(&|c| c.adapt_event_dispatches), sumc(&|c| c.adapt_cadence_dispatches),
+                        sumc(&|c| c.adapt_swaps_while_lagging));
+                    if jobs > 0 || s_disp > 0 {
+                        say!("adapt staging: jobs {}, published {}, publish lag avg {:.2} max {} tokens, coalesced {} ({} waits), stale {}, settle bg dispatched/published {}/{}, settle lag avg {:.2} max {}, adapt dispatches event {}/cadence {}, swaps while lagging {}",
+                            jobs, published, if published > 0 { lag_sum as f64 / published as f64 } else { 0.0 }, lag_max, coalesced, skipped, stale, s_disp, s_pub,
+                            if s_pub > 0 { s_lag_sum as f64 / s_pub as f64 } else { 0.0 }, s_lag_max, ev_disp, cad_disp, swaps_lag);
+                    }
+                    let (pu, pp, _, _) = rusting_strata::cpu_worker::prestage_stats();
+                    if pp > 0 {
+                        say!("prestage: {}/{} predicted experts useful ({:.1}%)", pu, pp, 100.0 * pu as f64 / pp as f64);
+                    }
+                    {
+                        let pm = rusting_strata::cpu_worker::prestage_more_stats();
+                        if pm.useful_bytes + pm.wasted_bytes + pm.peek_predicted > 0 {
+                            say!("prestage bytes: useful {} B, wasted {} B; peek-actual useful {}/{}",
+                                pm.useful_bytes, pm.wasted_bytes, pm.peek_useful, pm.peek_predicted);
+                        }
+                    }
+                    {
+                        let pf = rusting_strata::gpu_model::prefill::pf_fix_counters();
+                        if pf.bypass_v4_chunks + pf.bypass_tier_chunks + pf.cached_chunks > 0 {
+                            say!("bypass attribution: cached {} chunks ({} us), tier {} chunks (rows {} us, resolve hits {}/misses {}, tier-row v4 rows {}), v4 {} chunks ({} us; first {} ({} us), repeat {} ({} us), postadmit {} ({} us), admitted-cold {}), fill-first {}, distinct served/tier-hit/v4 {} / {} / {}",
+                                pf.cached_chunks, pf.cached_us, pf.bypass_tier_chunks, pf.bypass_tier_rows_us, pf.tier_resolve_hits, pf.tier_resolve_misses, pf.tier_row_v4_rows,
+                                pf.bypass_v4_chunks, pf.bypass_v4_rows_us, pf.bypass_v4_first_chunks, pf.bypass_v4_first_us, pf.bypass_v4_repeat_chunks, pf.bypass_v4_repeat_us, pf.bypass_v4_postadmit_chunks, pf.bypass_v4_postadmit_us, pf.bypass_v4_admitted_cold_chunks,
+                                pf.fill_first_events, pf.served_distinct_mats, pf.tier_hit_distinct_mats, pf.v4_distinct_mats);
+                        }
+                        if pf.stage_touch_us + pf.stage_wait_us + pf.stage_htod_us > 0 {
+                            say!("prefill staging: touch {} us, wait {} us, htod {} us/{} calls, tracked prefetch enq {}",
+                                pf.stage_touch_us, pf.stage_wait_us, pf.stage_htod_us, pf.stage_calls, pf.stage_prefetch_enq);
+                        }
+                    }
+                    {
+                        let mut sa = (0u64, 0u64, 0u128, 0u128, 0u64, 0u64);
+                        for p in g.parts() {
+                            if let Some(c) = &p.cache {
+                                let t = c.settle_asm_stats();
+                                sa.0 += t.0; sa.1 += t.1; sa.2 += t.2; sa.3 += t.3; sa.4 += t.4; sa.5 += t.5;
+                            }
+                        }
+                        if sa.4 > 0 {
+                            say!("settle assembly: RAM {} B, disk {} B, pace sleep {:.3}s, wall {:.3}s, swaps {} published, {} before token 2",
+                                sa.0, sa.1, sa.2 as f64 / 1e9, sa.3 as f64 / 1e9, sa.4, sa.5);
+                        }
+                    }
+                    {
+                        let mut op = (0u64, 0u64, 0u64, 0u64);
+                        let mut rd = (0u64, 0u64, 0u64, 0u64);
+                        for p in g.parts() {
+                            if let Some(c) = &p.cache {
+                                let t = c.oracle_perm_stats();
+                                op.0 += t.0; op.1 += t.1; op.2 += t.2; op.3 += t.3 as u64;
+                                let r = c.settle_asm_redecode_stats();
+                                rd.0 += r.0; rd.1 += r.1; rd.2 += r.2; rd.3 += r.3;
+                            }
+                        }
+                        let (pre_b, pre_s) = rusting_strata::klsb::packed::prewarm_stats();
+                        let (pin_n, pin_b) = rusting_strata::klsb::packed::pin_stats();
+                        let (sp_h, sp_i) = rusting_strata::gpu_model::specter_stats();
+                        say!("activations: oracle suspends {}, gated steps {}, perm refreshes {}, perm protected now {}; entropy-tier active {}, prewarm {} B ({} skipped), klsb-pin {} experts/{} B, pcores mask {:#x}; specter harvests {}, injected {}; settle redecode avoided {} ({} B, hits {}/misses {})",
+                            op.0, op.1, op.2, op.3,
+                            rusting_strata::klsb::packed::ent_active(), pre_b, pre_s, pin_n, pin_b, pin_pcores_applied_mask(),
+                            sp_h, sp_i, rd.0, rd.1, rd.2, rd.3);
+                    }
+                    let ex = rusting_strata::expert_cache::exact_cache_stats();
+                    if ex.capacity_bytes > 0 {
+                        let (tls_h, tls_m) = rusting_strata::expert_cache::tls_slot_stats();
+                        say!("exact cache: hits {}, misses {}, admissions {}, evictions {}, matrix fills {}, TLS serves {}/{}, bypass calls {}",
+                            ex.hits, ex.misses, ex.admissions, ex.evictions, ex.matrix_fills, tls_h, tls_m, ex.bypass_calls);
+                    }
+                    say!("hotpath buffer growth: worker {}, klsb batch {}",
+                        rusting_strata::cpu_worker::worker_growth(), rusting_strata::cpu_moe::hotpath_growth());
+                }
                 // Pass 66 R2: trim-effectiveness + locked-MiB inventory (the trim-storm diagnosis). The A2 line above
                 // counts trims; this says whether they reclaim anything: a large ws-over-target with many trims means
                 // the trim cannot evict the WS (locked cuMemHostRegister/cudaHostAlloc bytes vs a re-faulted hot set).
@@ -2081,6 +2256,13 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        // Wave 7: RAM watchdog armed UNCONDITIONALLY at runner entry — before
+        // fill, prefill and decode, independent of bounded mode, projection
+        // registration, window state or the bounded latch (it is the
+        // last-resort disk guard; see memory::spawn_ram_watchdog). Every
+        // generate-class entry point (generate/chat/serve/bench) funnels
+        // through here; spawn is once-per-process.
+        rusting_strata::memory::spawn_ram_watchdog();
         if rusting_strata::model::klsb_prof::enabled() { rusting_strata::model::klsb_prof_reset(); }
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
@@ -2091,6 +2273,44 @@ impl Engine {
                 say!("RAM cap: clamping --cache-ram from {} MB to {} MB", self.cache_ram, room >> 20);
                 self.cache_ram = (room >> 20) as usize;
             }
+        }
+        // Projected fill accounting (wave 3, load-trim elimination by
+        // construction): register the clean bytes the load/fill sequence
+        // below will fault into the working set BEFORE any fill runs, so
+        // the WS governor (spawned in the bounded block below) sizes its
+        // file-page room from the projection instead of a fixed 8 GiB, and
+        // deferrable materialization is bounded to the headroom in Phase B.
+        // Phase A uses the whole-universe upper bound (every expert class
+        // faulted); Phase B2 refines it with the VRAM-fitted count before
+        // the GPU expert fill. `STRATA_NO_FILL_PROJECTION=1` restores the
+        // legacy accounting (kill-switch for the NEW behavior only — the
+        // RAM watchdog floor is never a kill-switch target).
+        let projection_on = rusting_strata::weights::fill_projection_enabled();
+        let fill_cls = if projection_on { fill_classes(m, m.w.g.klsb()) } else { FillClasses::default() };
+        if projection_on {
+            rusting_strata::weights::register_fill_projection_clean(fill_cls.upper_clean());
+            // Sidecar resident publisher: measured touched set (dense whole +
+            // expert fitted upper bound 1/16 by count until Phase B2's fitted
+            // refinement), never below the legacy VA/16 fallback.
+            let sidecar_pub = fill_cls.dense_rec.saturating_add(fill_cls.expert_rec / 16)
+                .max(rusting_strata::weights::sidecar_mapped_bytes() / 16);
+            rusting_strata::weights::register_sidecar_resident(sidecar_pub);
+            // Resident-total publisher (excludes PLE by contract; PLE is
+            // added in `resident_footprint_bytes`): mapped GGUF full +
+            // sidecar publisher + anon caps + heap-owned baked/LoRA
+            // (`ram_estimate`). Tier joins in Phase B once opened. Parked
+            // states (`--cache-ram`) are charged by the governor extra after
+            // load but are 0-resident at fill end, so excluded here.
+            let total_a = rusting_strata::weights::mapped_bytes()
+                .saturating_add(sidecar_pub)
+                .saturating_add(rusting_strata::weights::anon_caps_bytes())
+                .saturating_add(m.ram_estimate() as u64);
+            rusting_strata::weights::register_resident_footprint(total_a);
+            rusting_strata::memory::note_fill_start();
+            say!("fill projection: {} MiB clean touch (dense {} + experts {} + sidecar dense {} + sidecar experts {} + ple {}), resident projection {} MiB (STRATA_NO_FILL_PROJECTION=1 disables)",
+                fill_cls.upper_clean() >> 20, fill_cls.dense_gguf >> 20, fill_cls.expert_gguf >> 20,
+                fill_cls.dense_rec >> 20, fill_cls.expert_rec >> 20, fill_cls.ple >> 20,
+                rusting_strata::weights::resident_footprint_bytes() >> 20);
         }
         let mut klsb_preload_enabled = false;
         if let Some(side) = m.w.g.klsb() {
@@ -2175,7 +2395,7 @@ impl Engine {
             } else {
                 resolve_klsb_cache_mb(self.klsb_cache_mb, env_mb.as_deref(), room, available_now, profile_exists)?
             };
-            let cache_bytes = if mb > 0 && m.cfg.n_expert > 0 { (mb << 20) as usize } else { 0 };
+            let mut cache_bytes = if mb > 0 && m.cfg.n_expert > 0 { (mb << 20) as usize } else { 0 };
             if cache_bytes > 0 {
                 side.set_expert_cache(cache_bytes);
                 if auto_budget && profile_exists {
@@ -2189,6 +2409,79 @@ impl Engine {
             rusting_strata::model::klsb_prof_set_klsb_context(side_bytes, cache_bytes as u64);
             let preload_off = std::env::var("STRATA_KLSB_PRELOAD").is_ok_and(|v| v.trim() == "0");
             klsb_preload_enabled = cache_bytes > 0 && profile_exists && !fixed && !preload_off;
+            if projection_on {
+                // Phase B (wave 3; governor sizing wave 4): the packed tier is
+                // open now — re-register the resident total including the tier
+                // file bytes, then size the exact cache from MEASURED avail at
+                // construction (see the clamp below). The wave-3 binary cut
+                // subtracted the all-experts clean-touch upper bound from
+                // headroom and zeroed the cache on every run; clean pages are
+                // evictable and the governor already clamps file room to the
+                // same headroom (wave-4B `memory.rs`), so only the anon cache
+                // is sized here, against the anon room that remains.
+                let total_b = rusting_strata::weights::mapped_bytes()
+                    .saturating_add(rusting_strata::weights::sidecar_resident_estimate())
+                    .saturating_add(rusting_strata::klsb::packed_tier_bytes())
+                    .saturating_add(rusting_strata::weights::anon_caps_bytes())
+                    .saturating_add(m.ram_estimate() as u64);
+                rusting_strata::weights::register_resident_footprint(total_b);
+                let floor_b = (rusting_strata::memory::watchdog_floor_mb() << 20) + (1u64 << 30);
+                // Governor-sized exact cache (wave 4; wave-7 unified budget):
+                // capacity = clamp(want, 0, room) with
+                // room = avail − (floor + 1 GiB margin) − committed anon
+                // (tier/pin arena + baked tensors, wave-4 booking retained)
+                // − pin-cap projection (the tier cache cap registered at open,
+                // wave-7 budget-sized in `tier_cache_cap`) − fill-retained
+                // estimate `min(fill_projection_clean_bytes()/8, 2 GiB)` (1/8
+                // retained fraction of the projected clean touch; capped at
+                // 2 GiB here because committed anon already books the
+                // committed part of fill WS and retained clean beyond 2 GiB is
+                // sheddable governor file room — the cap keeps the iter2
+                // initial capacity reachable at avail = 21 GiB for every
+                // committed ≤ 9.6 GiB: room = 21504 − 3072 − committed
+                // − pin(6144) − 2048 ≥ 384 MiB want; at the measured
+                // committed ≈ 7 GiB room = 3072 MiB). All measured NOW at
+                // cache construction.
+                // Floored at the 64 MiB working minimum when the want derives
+                // from the auto default and room allows; capacity 0 only when
+                // room < working minimum, logged with the full arithmetic
+                // below (clamped bytes = want − cap on those lines). Preload
+                // follows the computed capacity (disabled only at 0).
+                // Kill-switch `STRATA_EXACT_CACHE_LEGACY=1` restores the legacy
+                // fixed sizing (bisect only — never a watchdog/floor
+                // override); projection off (`STRATA_NO_FILL_PROJECTION=1`)
+                // zeroes both projection terms (pin cap and fill retained
+                // read 0) and also skips this clamp.
+                let legacy_exact = std::env::var("STRATA_EXACT_CACHE_LEGACY").is_ok_and(|v| v.trim() == "1");
+                if !legacy_exact && cache_bytes > 0 {
+                    let avail_now = memory::available_ram().unwrap_or(0);
+                    let committed_anon = rusting_strata::klsb::arena_ram_bytes()
+                        .saturating_add(m.ram_estimate() as u64);
+                    let pin_proj = rusting_strata::weights::prefill_projection_pin_bytes();
+                    let fill_retained = (rusting_strata::weights::fill_projection_clean_bytes() / 8).min(2u64 << 30);
+                    let room = avail_now.saturating_sub(floor_b).saturating_sub(committed_anon)
+                        .saturating_sub(pin_proj).saturating_sub(fill_retained);
+                    let want = cache_bytes as u64;
+                    const WORKING_MIN: u64 = 64 << 20;
+                    let mut cap = want.min(room) & !((1u64 << 20) - 1);
+                    if cap < WORKING_MIN && want >= WORKING_MIN && auto_budget && room >= WORKING_MIN {
+                        cap = WORKING_MIN;
+                    }
+                    if cap != want {
+                        side.set_expert_cache(cap as usize);
+                        cache_bytes = cap as usize;
+                        klsb_preload_enabled = cap > 0 && klsb_preload_enabled;
+                        if cap == 0 {
+                            say!("exact cache governor sizing: capacity 0 — avail {} MiB − floor+margin {} MiB − committed anon {} MiB − pin cap {} MiB − fill retained {} MiB = room {} MiB (< {} MiB working minimum; want {} MiB, clamped {} MiB, matrix admission {})",
+                                avail_now >> 20, floor_b >> 20, committed_anon >> 20, pin_proj >> 20, fill_retained >> 20, room >> 20, WORKING_MIN >> 20, want >> 20, (want - cap) >> 20,
+                                rusting_strata::memory::matrix_cache_admission_ok());
+                        } else {
+                            say!("exact cache governor sizing: capacity cut {} -> {} MiB (avail {} MiB − floor+margin {} MiB − committed anon {} MiB − pin cap {} MiB − fill retained {} MiB = room {} MiB, clamped {} MiB; preload follows the computed capacity)",
+                                want >> 20, cap >> 20, avail_now >> 20, floor_b >> 20, committed_anon >> 20, pin_proj >> 20, fill_retained >> 20, room >> 20, (want - cap) >> 20);
+                        }
+                    }
+                }
+            }
             if available_now > 0 && side_bytes > available_now {
                 say!("warning: KLSB sidecar is {} MiB, larger than the {} MiB of available RAM: page-cache thrash is expected{}",
                     side_bytes >> 20, available_now >> 20,
@@ -2227,9 +2520,9 @@ impl Engine {
                 if rusting_strata::memory::spawn_ws_governor(extra) {
                     say!("bounded mode: working-set governor active (sole quota owner; STRATA_WS_CAP_MB folds into its target)");
                 }
-                // Wave 2: hard RAM-pressure watchdog — automated kill before
-                // pagefile spill if available RAM crosses the floor anyway.
-                rusting_strata::memory::spawn_ram_watchdog();
+                // Wave 7: the RAM watchdog is armed unconditionally at
+                // runner entry (above), NOT here — bounded mode must never
+                // gate the disk guard.
             }
         }
         // Working-set cap (env only, non-bounded runs): applied once the tier/pin
@@ -2410,6 +2703,8 @@ impl Engine {
             {
                 say!("{line}");
             }
+            // Fill accounting window ends (wave 3) — see the GPU path.
+            if projection_on { rusting_strata::memory::note_fill_end(); }
             mark_runner_started();
             return Ok(Runner::Cpu(CpuRunner { m, st: State::new(&m.cfg), ng, drafts: (0, 0), tree, tree_stats, solo, eos }));
         };
@@ -2462,6 +2757,50 @@ impl Engine {
             anyhow::ensure!(self.prompt_cache.is_none(), "--prompt-cache does not work with --rpc");
             self.rpc_load(m, &bk, k)?
         };
+        if projection_on {
+            // Phase B2 (wave 3): refine the projection with the VRAM-fitted
+            // expert count before the GPU fill. Fitted slots are bounded by
+            // free VRAM / per-expert slot bytes (main-model GGUF experts +
+            // sidecar rec per expert); using raw free VRAM (before the
+            // loader's margin/attention reserves) over-estimates fitted, so
+            // the refined clean touch still upper-bounds the fill's fault-in:
+            // dense whole + sidecar dense whole + fitted experts + draft/aux
+            // expert tails whole + PLE shard. Expert sizes are uniform per
+            // model in practice, so the per-expert average bounds a fitted
+            // slot. The governor reads the refined value live from here on.
+            let c = &m.cfg;
+            let total_experts = (c.n_layer as u64).saturating_mul(c.n_expert as u64);
+            let mut main_cls = FillClasses::default();
+            gguf_fill_classes(&m.w.g, &mut main_cls);
+            if let Some(ks) = m.w.g.klsb() { sidecar_fill_classes(ks, &mut main_cls); }
+            let per_expert = if total_experts > 0 {
+                (main_cls.expert_gguf.saturating_add(main_cls.expert_rec)) / total_experts
+            } else { 0 };
+            if per_expert > 0
+                && let Some(dev) = bk.first()
+                && let Ok((free_vram, _)) = dev.mem_info()
+            {
+                let in_range = (c.n_layer as u64).saturating_sub(start as u64).saturating_mul(c.n_expert as u64);
+                let fitted = in_range.min((free_vram as u64).div_ceil(per_expert));
+                let fitted_clean = fitted.saturating_mul(per_expert);
+                let tail = fill_cls.expert_gguf.saturating_add(fill_cls.expert_rec)
+                    .saturating_sub(main_cls.expert_gguf.saturating_add(main_cls.expert_rec));
+                let clean_b2 = fill_cls.dense_gguf.saturating_add(fill_cls.dense_rec)
+                    .saturating_add(fitted_clean).saturating_add(tail).saturating_add(fill_cls.ple);
+                rusting_strata::weights::register_fill_projection_clean(clean_b2);
+                let per_rec = if total_experts > 0 { main_cls.expert_rec / total_experts } else { 0 };
+                let sidecar_b2 = main_cls.dense_rec.saturating_add(fitted.saturating_mul(per_rec));
+                rusting_strata::weights::register_sidecar_resident(sidecar_b2);
+                let total_b2 = rusting_strata::weights::mapped_bytes()
+                    .saturating_add(sidecar_b2)
+                    .saturating_add(rusting_strata::klsb::packed_tier_bytes())
+                    .saturating_add(rusting_strata::weights::anon_caps_bytes())
+                    .saturating_add(m.ram_estimate() as u64);
+                rusting_strata::weights::register_resident_footprint(total_b2);
+                say!("fill projection (fitted): {} MiB clean touch (fitted {} of {} experts by VRAM room)",
+                    clean_b2 >> 20, fitted, in_range);
+            }
+        }
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
         let mut g = loop {
@@ -2499,6 +2838,9 @@ impl Engine {
                 say!("{line}");
             }
         }
+        // Fill accounting window ends (wave 3): record projected-vs-actual
+        // WS, avail headroom, and emergency trims during the load fill.
+        if projection_on { rusting_strata::memory::note_fill_end(); }
         match (auto_given, g.pf_chunk_bounds()) {
             (true, Some((min, max))) => say!("prefill chunk: dynamic, {min} tokens at rest and up to {max} for a prompt (STRATA_CHUNK_MIN/MAX bound it)"),
             (true, None) => say!("prefill chunk: dynamic was dropped, this load runs a {} token chunk", g.pf_chunk()),
@@ -4161,16 +4503,94 @@ fn main() {
     }
 }
 
-/// `STRATA_PIN_PCORES=<hex mask>` (or `=1` for `FFFF`) pins the whole process to those logical CPUs before any
-/// thread spawns. On 12th-gen P+E systems, keeping the MoE workers off the E-cores cut the MoE barrier wait from
-/// about a third of the decode wall to under 7% (Execution Pass 4); off by default until verified on more shapes.
+/// Wave-8 pin-PCores evidence: the process affinity mask actually applied at startup (0 = unpinned).
+static PIN_PCORES_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The affinity mask `pin_pcores_from_env` applied (0 when unpinned / detection found no hybrid P set).
+#[allow(dead_code)]
+pub fn pin_pcores_applied_mask() -> u64 {
+    PIN_PCORES_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `STRATA_PIN_PCORES=<hex mask>` pins the whole process to those logical CPUs before any thread spawns.
+/// DEFAULT ON (wave 8) with a DETECTED mask: env unset or `=1` pins to the performance-core logical CPUs
+/// detected via `GetLogicalProcessorInformationEx` efficiency classes (the same source the cpu_worker
+/// pool pinning uses), and only on hybrid systems — a non-hybrid box detects no P set and stays unpinned.
+/// `=0` is the kill-switch; an explicit hex mask is honored verbatim. This replaces the hardcoded `0xFFFF`
+/// for `=1`, which assumed P logicals are exactly CPUs 0..16 (wrong on >16-logical P configs and on
+/// firmware that numbers E-cores first). On 12th-gen P+E systems, keeping the MoE workers off the E-cores
+/// cut the MoE barrier wait from about a third of the decode wall to under 7% (Execution Pass 4).
 fn pin_pcores_from_env() {
-    if let Ok(v) = std::env::var("STRATA_PIN_PCORES") {
-        let mask = if v == "1" { 0xFFFF } else { u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0) };
-        if mask != 0 && rusting_strata::weights::pin_process_affinity(mask) {
-            say!("pinned process affinity to 0x{mask:X}");
-        }
+    let env = std::env::var("STRATA_PIN_PCORES").ok();
+    if env.as_deref() == Some("0") {
+        return;
     }
+    let mask = match env.as_deref() {
+        Some(v) if v != "1" => u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0),
+        _ => detected_pcore_mask(),
+    };
+    if mask != 0 && rusting_strata::weights::pin_process_affinity(mask) {
+        PIN_PCORES_APPLIED.store(mask, std::sync::atomic::Ordering::Relaxed);
+        say!("pinned process affinity to 0x{mask:X}");
+    }
+}
+
+/// Logical-CPU mask (processor group 0) of the maximum-efficiency-class cores, or 0 when the topology
+/// query fails or the CPU is not hybrid (single efficiency class: nothing to pin away from). Record
+/// layout mirrors `cpu_worker::parse_core_affinity_info`: relationship+size u32s, efficiency byte at
+/// +9, group count u16 at +30, then 16-byte {mask u64, group u16, ...} entries at +32.
+#[cfg(windows)]
+fn detected_pcore_mask() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(relation: u32, buf: *mut u8, len: *mut u32) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    if len == 0 {
+        return 0;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } == 0 {
+        return 0;
+    }
+    let buf = &buf[..(len as usize).min(buf.len())];
+    // (efficiency, group, mask) per core record.
+    let mut cores: Vec<(u8, u16, u64)> = Vec::new();
+    let mut off = 0usize;
+    while let Some(size) = buf.get(off + 4..off + 8).map(|b| u32::from_ne_bytes(b.try_into().unwrap()) as usize) {
+        if size < 48 {
+            break;
+        }
+        let Some(end) = off.checked_add(size).filter(|&end| end <= buf.len()) else { break };
+        let efficiency = buf[off + 9];
+        let gcount = u16::from_ne_bytes([buf[off + 30], buf[off + 31]]) as usize;
+        let count = if gcount == 0 { 1 } else { gcount };
+        let room = ((size - 32) / 16).max(1);
+        for g in 0..count.min(room) {
+            let base = off + 32 + g * 16;
+            if base + 16 > end {
+                break;
+            }
+            let mask = u64::from_ne_bytes(buf[base..base + 8].try_into().unwrap());
+            let group = u16::from_ne_bytes([buf[base + 8], buf[base + 9]]);
+            cores.push((efficiency, group, mask));
+        }
+        off = end;
+    }
+    let Some(max_eff) = cores.iter().map(|c| c.0).max() else { return 0 };
+    if !cores.iter().any(|c| c.0 != max_eff) {
+        return 0; // non-hybrid: no E set to exclude
+    }
+    cores.iter()
+        .filter(|c| c.0 == max_eff && c.1 == 0)
+        .fold(0u64, |m, c| m | c.2)
+}
+
+#[cfg(not(windows))]
+fn detected_pcore_mask() -> u64 {
+    0
 }
 
 /// Windows 11 runs a process whose console window is not in front in "efficiency mode" (EcoQoS): lower clocks,

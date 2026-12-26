@@ -7,7 +7,7 @@ use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, KlsbSide, MOE_GATE_X, P
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1341,12 +1341,15 @@ impl Gpu {
     }
 
     /// attn_decode_gq; attn_merge also writes `out` quantized into xq when not null.
-    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
+    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize, mix: bool) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let group = nh / nkv;  // query heads per KV head, served by one block (up to 8, G * hd <= 2048)
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
-        // Rows of several sequences (kvt, `attn_rows`) run the GQA kernel with the caller's split count.
-        let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
+        // Rows of several sequences (kvt, `attn_rows`) run the GQA kernel with the caller's split count (`ns1`).
+        // `mix` (grouped exact attention, `attn_grouped`) keeps the per-token regime instead: the one-head
+        // kernel at `ns1` splits below `gq_min`, the GQA kernel at ATT_SPLITS from it on, token partials
+        // strided by ATT_SPLITS either way — bit-identical to one-token launches of either kernel.
+        let ns = if kvt != 0 && !mix { ns1 } else { ATT_SPLITS };
         let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
         // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
         if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
@@ -1537,6 +1540,17 @@ impl Gpu {
 
 impl Gpu {
     /// `htod` on stream `st`.
+    ///
+    /// Sync inventory (wave 4): the only host-blocking points are (a) driver
+    /// pageable staging for sub-`RING_MIN` non-pinned sources, returned once
+    /// staged, and (b) the pinned-ring `busy` event `synchronize()` when the
+    /// 64 MiB ring wraps onto a range still being DMA-read. Both are required
+    /// by this function's contract (callers may free/reuse `src` on return),
+    /// so general callers keep them unchanged. The expert fill path does NOT
+    /// come through here on its default route: `DmaStage` enqueues ring and
+    /// direct copies async on the fill side stream (`enqueue_copy` below,
+    /// per-slot events) and reaches `htod` only as a counted fallback when no
+    /// async copy was queued — see `STRATA_FILL_ASYNC_HTOD` in expert_cache.rs.
     fn htod_to(&self, src: &[u8], dst: &Buf, off: usize, st: &CudaStream) -> anyhow::Result<()> {
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         self.ctx.bind_to_thread()?;
@@ -1706,6 +1720,15 @@ struct PleOffloadCuda {
     slots: std::sync::Mutex<Vec<PleSlotState>>,
     gpu_use: AtomicBool,
     gather_fn: CudaFunction,
+    /// Fill-staging instance only (`Backend::dma_staging`): for ring slots
+    /// (`slot >= PLE_OFFLOAD_SLOTS`) `wait_slot` also host-synchronizes the slot's copy event,
+    /// so the fill host may rewrite that slot's pinned source buffer as soon as its own DMA
+    /// completes — per-slot and overlapped by the ring's other in-flight copies, never a
+    /// whole-device fence per copy. The PLE instance (`ple_offload`) keeps the
+    /// stream-wait-only contract (decode/verify must not block the host), and so do the
+    /// direct slots `0..PLE_OFFLOAD_SLOTS` of the fill instance. `STRATA_FILL_FENCES=0`
+    /// clears this (bisect: old per-copy global `fence_host_write`).
+    host_fence_on_wait: bool,
 }
 
 /// Maximum row count handled by the direct pinned gather (decode/verify slots; larger prefills use host staging).
@@ -1742,12 +1765,39 @@ impl PinnedHost for CudaPinnedHost {
     fn device_addr(&self) -> u64 { self.device }
 }
 
+/// Wave-5 fill-staging phase counters (cumulative ns, snapshot-diffed per fill by the
+/// `expert fill phases` report): `enqueue_copy` split (context bind / slots-lock wait /
+/// driver memcpy+event) and `wait_slot` split (main-stream wait enqueue / ring-event
+/// host synchronize). Lets the fill wall accounting prove where enqueue/wait host time
+/// goes instead of leaving it in an unaccounted residual.
+pub(crate) static FILL_STAGE_ENQ_BIND_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FILL_STAGE_ENQ_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FILL_STAGE_ENQ_DRIVER_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FILL_STAGE_WAIT_MAIN_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FILL_STAGE_WAIT_HOSTSYNC_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn fill_staging_counters() -> (u64, u64, u64, u64, u64) {
+    (FILL_STAGE_ENQ_BIND_NS.load(Relaxed), FILL_STAGE_ENQ_LOCK_NS.load(Relaxed),
+     FILL_STAGE_ENQ_DRIVER_NS.load(Relaxed), FILL_STAGE_WAIT_MAIN_NS.load(Relaxed),
+     FILL_STAGE_WAIT_HOSTSYNC_NS.load(Relaxed))
+}
+
 impl PleOffloadCuda {
-    fn new(gpu: &Gpu) -> anyhow::Result<Self> {
+    fn new(gpu: &Gpu) -> anyhow::Result<Self> { Self::with_slots(gpu, PLE_OFFLOAD_SLOTS, false) }
+
+    /// Fill-staging instance: `nslots` event slots (direct `0..PLE_OFFLOAD_SLOTS` plus the
+    /// fill ring's disjoint range) with per-slot host fences on ring-slot `wait_slot`
+    /// (kill-switch `STRATA_FILL_FENCES=0` on the struct field).
+    fn new_dma(gpu: &Gpu, nslots: usize) -> anyhow::Result<Self> {
+        let host_fence_on_wait = std::env::var_os("STRATA_FILL_FENCES").is_none_or(|v| v != "0");
+        Self::with_slots(gpu, nslots, host_fence_on_wait)
+    }
+
+    fn with_slots(gpu: &Gpu, nslots: usize, host_fence_on_wait: bool) -> anyhow::Result<Self> {
         let side = gpu.stream.fork()?;
         let gather_fn = gpu.fns.get("ple_gather_rows").context("kernel ple_gather_rows missing")?.clone();
-        let mut slots = Vec::with_capacity(PLE_OFFLOAD_SLOTS);
-        for _ in 0..PLE_OFFLOAD_SLOTS {
+        let mut slots = Vec::with_capacity(nslots);
+        for _ in 0..nslots {
             slots.push(PleSlotState {
                 main_done: None, copy_done: None, main_used: false, copy_pending: false,
                 off_dev: gpu.stream.alloc_zeros::<u64>(PLE_GATHER_MAX_ROWS)?,
@@ -1757,15 +1807,21 @@ impl PleOffloadCuda {
         Ok(Self {
             ctx: gpu.ctx.clone(), main: gpu.stream.clone(), side,
             slots: std::sync::Mutex::new(slots), gpu_use: AtomicBool::new(false), gather_fn,
+            host_fence_on_wait,
         })
     }
 
     fn enqueue_copy(&self, src: &[u8], dst: &Buf, dst_off: usize, slot: usize) -> anyhow::Result<bool> {
         anyhow::ensure!(dst_off.checked_add(src.len()).is_some_and(|end| end <= dst.len()),
             "PLE side copy: {} bytes at {dst_off} out of {}", src.len(), dst.len());
+        let t_bind = std::time::Instant::now();
         self.ctx.bind_to_thread()?;
+        FILL_STAGE_ENQ_BIND_NS.fetch_add(t_bind.elapsed().as_nanos() as u64, Relaxed);
+        let t_lock = std::time::Instant::now();
         let mut st = self.slots.lock().unwrap();
-        let i = slot.min(PLE_OFFLOAD_SLOTS - 1);
+        FILL_STAGE_ENQ_LOCK_NS.fetch_add(t_lock.elapsed().as_nanos() as u64, Relaxed);
+        let t_drv = std::time::Instant::now();
+        let i = slot.min(st.len() - 1);
         if st[i].main_used {
             if let Some(ev) = &st[i].main_done { self.side.wait(ev)?; }
             st[i].main_used = false;
@@ -1776,6 +1832,7 @@ impl PleOffloadCuda {
         let ev = self.side.record_event(None)?;
         st[i].copy_done = Some(ev);
         st[i].copy_pending = true;
+        FILL_STAGE_ENQ_DRIVER_NS.fetch_add(t_drv.elapsed().as_nanos() as u64, Relaxed);
         Ok(true)
     }
 }
@@ -1784,13 +1841,23 @@ impl PleOffload for PleOffloadCuda {
     fn alloc_pinned(&self, bytes: usize) -> anyhow::Result<Option<Box<dyn PinnedHost>>> {
         if bytes == 0 { return Ok(None); }
         self.ctx.bind_to_thread()?;
-        let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE;
-        let slice = match unsafe { self.ctx.alloc_pinned_with_flags::<u8>(bytes, flags) } {
-            Ok(s) => s,
-            Err(e) => {
-                crate::say!("PLE pinned cache: allocating {} MiB of page-locked host memory failed ({e}); using ordinary host RAM", bytes >> 20);
-                return Ok(None);
+        // DEVICEMAP|PORTABLE first (unchanged when it succeeds). Some drivers
+        // reject the combined flags; DEVICEMAP alone still yields a
+        // device-mapped pinned slab (the PLE gather contract needs the device
+        // pointer), so retry without PORTABLE before giving up to host RAM —
+        // a RAM bounce slot would force the expert fill ring onto synchronous
+        // htod staging instead of async side-stream DMA.
+        let mut slice = None;
+        let mut last_err = String::new();
+        for flags in [sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE, sys::CU_MEMHOSTALLOC_DEVICEMAP] {
+            match unsafe { self.ctx.alloc_pinned_with_flags::<u8>(bytes, flags) } {
+                Ok(s) => { slice = Some(s); break; }
+                Err(e) => last_err = format!("{e}"),
             }
+        }
+        let Some(slice) = slice else {
+            crate::say!("PLE pinned cache: allocating {} MiB of page-locked host memory failed ({last_err}); using ordinary host RAM", bytes >> 20);
+            return Ok(None);
         };
         let host_ptr = slice.as_ptr()? as usize;
         let mut dev: sys::CUdeviceptr = 0;
@@ -1826,7 +1893,7 @@ impl PleOffload for PleOffloadCuda {
         self.ctx.bind_to_thread()?;
         self.note_gpu_read();
         let mut st = self.slots.lock().unwrap();
-        let i = slot.min(PLE_OFFLOAD_SLOTS - 1);
+        let i = slot.min(st.len() - 1);
         // Reusing the pinned offset staging: make sure the previous side copy/kernel no longer reads it.
         if st[i].copy_pending {
             if let Some(ev) = &st[i].copy_done { ev.synchronize()?; }
@@ -1860,9 +1927,25 @@ impl PleOffload for PleOffloadCuda {
     fn wait_slot(&self, slot: usize) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
         let mut st = self.slots.lock().unwrap();
-        let i = slot.min(PLE_OFFLOAD_SLOTS - 1);
+        let i = slot.min(st.len() - 1);
         if st[i].copy_pending {
-            if let Some(ev) = &st[i].copy_done { self.main.wait(ev)?; }
+            if let Some(ev) = &st[i].copy_done {
+                let t_wait = std::time::Instant::now();
+                self.main.wait(ev)?;
+                FILL_STAGE_WAIT_MAIN_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Relaxed);
+                // Fill instance, ring slots only: the caller is about to rewrite this slot's
+                // pinned source buffer, so block the host until this slot's own DMA completes
+                // (the event was recorded on the side stream after its `memcpy_htod_async`, so
+                // completion means the DMA engine no longer reads the buffer). Other slots'
+                // copies keep running meanwhile; the PLE instance and direct slots keep the
+                // stream-wait-only contract above. Like the gather path, the host sync runs
+                // under the slots lock (fill callers are single-threaded per stage).
+                if self.host_fence_on_wait && i >= PLE_OFFLOAD_SLOTS {
+                    let t_sync = std::time::Instant::now();
+                    ev.synchronize()?;
+                    FILL_STAGE_WAIT_HOSTSYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, Relaxed);
+                }
+            }
             st[i].copy_pending = false;
         }
         Ok(())
@@ -1871,7 +1954,7 @@ impl PleOffload for PleOffloadCuda {
     fn mark_slot_read(&self, slot: usize) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
         let mut st = self.slots.lock().unwrap();
-        let i = slot.min(PLE_OFFLOAD_SLOTS - 1);
+        let i = slot.min(st.len() - 1);
         let ev = self.main.record_event(None)?;
         st[i].main_done = Some(ev);
         st[i].main_used = true;
@@ -1879,6 +1962,9 @@ impl PleOffload for PleOffloadCuda {
     }
 
     fn note_gpu_read(&self) { self.gpu_use.store(true, Relaxed); }
+    // Whole-stream fence for the PLE eviction path, the `STRATA_FILL_FENCES=0` bisect path, and
+    // fill fallback copies without a slot event. The fill ring's default path fences per slot in
+    // `wait_slot` (above) and never needs this per copy.
     fn fence_host_write(&self) {
         if self.gpu_use.swap(false, Relaxed) {
             let _ = self.main.synchronize();
@@ -1982,7 +2068,13 @@ impl Backend for Gpu {
 
     fn dma_staging(&self) -> anyhow::Result<Option<std::sync::Arc<dyn PleOffload>>> {
         let mut g = self.dma_stage.lock().unwrap();
-        if g.is_none() { *g = Some(Arc::new(PleOffloadCuda::new(self)?)); }
+        if g.is_none() {
+            // Fill instance only: direct slots `0..PLE_OFFLOAD_SLOTS` plus the pread ring's
+            // disjoint event slots, with per-slot host fences on ring-slot reuse (see
+            // `PleOffloadCuda::host_fence_on_wait`); the PLE instance above stays 4-slot.
+            let nslots = PLE_OFFLOAD_SLOTS + crate::expert_cache::FILL_RING_SLOTS;
+            *g = Some(Arc::new(PleOffloadCuda::new_dma(self, nslots)?));
+        }
         Ok(g.clone())
     }
 
@@ -2602,13 +2694,16 @@ impl Backend for Gpu {
                                   step: u64, t: usize, mode: u32) -> anyhow::Result<()> {
         // Canonically fused down+combine for raw KLSB slots (`klsb_moe_down_combine`): same 32-lane tree dots,
         // routed-order rn accumulation, shared term last — bit-identical to the two-launch pair below, which is
-        // why the dead BF16 fused kernel's partial-sum scheme stays dead. OPT-IN (`STRATA_FUSED_DOWN_COMBINE=1`,
-        // default off): measured ~40% slower end-to-end on the worker-bound decode path — the pick-sequential
-        // warp loop cannot hide v4 prepare latency the way moe_gemv's pick-major grid does, and the fusible
-        // overhead (ye traffic + one launch) is ~0.2% next to the CPU worker's mailbox wait. Decoded (BF16)
-        // tensors and k > 16 always take the two-launch path.
+        // why the dead BF16 fused kernel's partial-sum scheme stays dead (guard:
+        // `klsb_moe_down_combine_matches_two_launch_reference`). DEFAULT ON (wave 8;
+        // `STRATA_FUSED_DOWN_COMBINE=0` is the kill-switch back to the two-launch pair). Historical note: an
+        // earlier opt-in A/B measured ~40% slower end-to-end on the worker-bound decode path — the
+        // pick-sequential warp loop cannot hide v4 prepare latency the way moe_gemv's pick-major grid does,
+        // and the fusible overhead (ye traffic + one launch) is ~0.2% next to the CPU worker's mailbox wait.
+        // That measurement predates the current kernel's mailbox backoff; central's shipping A/B bisects it
+        // via the kill-switch. Decoded (BF16) tensors and k > 16 always take the two-launch path.
         if ty == GgmlType::Q4_0 && k > 0 && k <= 16 && rows > 0 && t > 0 && t <= 64 && cols % 32 == 0
-            && std::env::var_os("STRATA_FUSED_DOWN_COMBINE").is_some_and(|v| v != "0") {
+            && std::env::var_os("STRATA_FUSED_DOWN_COMBINE").is_none_or(|v| v != "0") {
             const WPB: usize = 8;
             let lc = LaunchConfig { grid_dim: (rows.div_ceil(WPB) as u32, t as u32, 1), block_dim: ((32 * WPB) as u32, 1, 1), shared_mem_bytes: 0 };
             launch!(self, "klsb_moe_down_combine", lc,
@@ -2830,7 +2925,7 @@ impl Backend for Gpu {
     }
 
     fn attn_rows(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
-        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
+        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits, false)
     }
 
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
@@ -3303,13 +3398,24 @@ impl Backend for Gpu {
     /// (ATT_SPLITS_1 splits), from it on one block serves all query heads of a KV head (ATT_SPLITS splits). Both
     /// kernels are launched (only one when gq_min is 0 or i32::MAX); the step decides which one works.
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS_1)
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS_1, false)
     }
 
     fn attn_decode_q(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         let xq = if llama_numerics() { 0 } else { xq };
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1)?;
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1, false)?;
         Ok(xq)
+    }
+
+    /// Grouped exact attention (`Backend::attn_grouped`): the `attn` launches themselves, with `mix` so a
+    /// per-slot table (`kvt`) keeps each token's own regime — one-head kernel at ATT_SPLITS_1 splits below
+    /// `gq_min` positions, GQA kernel at ATT_SPLITS from there on, `attn_merge` picking per token by its
+    /// step row — exactly the kernels and split counts repeated one-token `attn_decode_q` calls launch.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_grouped(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64) -> anyhow::Result<bool> {
+        let xq = if llama_numerics() { 0 } else { xq };
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, kvt, ATT_SPLITS_1, true)?;
+        Ok(true)
     }
 
     fn tree_verify_rows(&self) -> usize { tree_rows_from_env() }

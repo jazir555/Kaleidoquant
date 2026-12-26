@@ -14,7 +14,7 @@ use crate::gguf::Gguf;
 
 pub(crate) mod ent;
 pub(crate) mod experts;
-pub(crate) mod packed;
+pub mod packed;
 
 /// CLI/generate facade for the packed tier (the module itself stays internal to the crate).
 pub fn packed_init(m: &crate::model::Model) {

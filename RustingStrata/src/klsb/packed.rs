@@ -60,6 +60,213 @@ static TIER_PACE_US: AtomicU64 = AtomicU64::new(0);
 /// Retries granted to expired singleflight `Failed` entries (per-token window).
 static TIER_FAILED_RETRIES: AtomicU64 = AtomicU64::new(0);
 
+// ---- Wave 3 (no-residual): restream instrumentation + working-set pinning ----
+// Headline counters separating first-touch reads from RE-READS of a matrix already
+// served this run. A "load" is a successful whole-matrix `pread` in `stage_matrix`
+// (demand or warm); TL/matrix-cache/ring serves are not reads. Wave-2 baseline
+// (28-token prompt + 64 gen, shipping defaults): 5,324 loads over at most 4,860
+// distinct matrices — i.e. >=464 re-reads even before counting the 16,603 ring
+// fills (most of them cache hits re-published into ring slots). Target: re-reads
+// = 0 for every matrix still inside the active pin generation (see `MatrixCache`).
+/// Successful `pread` loads whose matrix was never served before this run.
+static WS_FIRST_TOUCH_LOADS: AtomicU64 = AtomicU64::new(0);
+static WS_FIRST_TOUCH_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Successful `pread` loads whose matrix WAS already served this run (restream).
+/// Zero for fallback/mmap-slice serves (those are not staged loads); a nonzero
+/// value is provably a matrix evicted after its pin generation rolled (capacity
+/// spill — see the numeric bound on `tier_cache_cap`/`MatrixCache::insert`).
+static WS_REREAD_LOADS: AtomicU64 = AtomicU64::new(0);
+static WS_REREAD_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Distinct matrices served this run (seen-set size) and their decoded bytes.
+static WS_DISTINCT_RUN: AtomicU64 = AtomicU64::new(0);
+static WS_DISTINCT_RUN_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Demand serves answered by a pinned (current-generation) cache entry.
+static WS_PIN_HITS: AtomicU64 = AtomicU64::new(0);
+/// Pin-generation rolls (previous generation demoted to CLOCK under byte pressure).
+static WS_PIN_ROLLS: AtomicU64 = AtomicU64::new(0);
+static WS_PIN_DEMOTED_MATS: AtomicU64 = AtomicU64::new(0);
+static WS_PIN_DEMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Wave 4: first-touch inserts that wanted to pin but were refused by
+/// projected-headroom admission (`memory::pin_admission_ok`) and were served
+/// unpinned from CLOCK/probation instead (identical bytes; retention only).
+/// A nonzero count with zero emergency trims in the window counters is the
+/// pacing proof: materialization stopped pinning 512 MiB+ above the gate.
+static WS_PIN_SKIPPED_HEADROOM: AtomicU64 = AtomicU64::new(0);
+static WS_PIN_SKIPPED_HEADROOM_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Wave 7 unified-budget clamp at tier open (`tier_cache_cap`): legacy-cap
+/// bytes refused because the budget term bound below the legacy formula.
+/// Printed in the ws report as the pin-site counter-proof; a refusal never
+/// alters a serve (the smaller cap only bounds retention — CLOCK/probation,
+/// demand faults and demoted pins serve identical bytes).
+static WS_PIN_CAP_CLAMPED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Ring fills skipped because the matrix was already cache-resident (the wave-2
+/// 16,603-fill restream: stager claimed a slot and re-published an Arc the demand
+/// path could already serve from the matrix cache).
+static WS_RING_REPUBLISH_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Ring fills published while NTA issuance was suppressed by the retained-matrix
+/// policy (default off; `STRATA_NTA=1` opt-in for bisect) — proves issuance ~0
+/// for resident/retained serves.
+static WS_NTA_SKIPPED_RETAINED: AtomicU64 = AtomicU64::new(0);
+/// NTA prefetches issued on first-touch fills only (bisect opt-in path).
+static WS_NTA_FIRST_TOUCH: AtomicU64 = AtomicU64::new(0);
+
+/// Active-window distinct tracking: `tier_resolve` (once per chunk, the shipping
+/// contract in `experts.rs`) feeds a fixed resolve-count epoch; the report prints
+/// the max distinct matrices/bytes in any epoch. At wave-2 rates (391,392 resolves
+/// / 92 tokens ~ 4,254/token) an 8,192-resolve epoch spans ~2 tokens — the window
+/// inside which a touched matrix must never be re-read. The pin region is sized
+/// (governor room, `tier_cache_cap`) to hold many such epochs: zero re-reads inside
+/// the active pin generation is by construction (pinned entries are never evicted
+/// and are served before any `pread`/ring path).
+const WIN_EPOCH_RESOLVES: u64 = 8192;
+struct WinState {
+    resolves_in_epoch: u64,
+    set: std::collections::HashSet<(usize, u64)>,
+    bytes_in_epoch: u64,
+    max_mats: u64,
+    max_bytes: u64,
+    epochs: u64,
+}
+static WIN_STATE: std::sync::LazyLock<Mutex<WinState>> = std::sync::LazyLock::new(|| Mutex::new(WinState {
+    resolves_in_epoch: 0,
+    set: std::collections::HashSet::new(),
+    bytes_in_epoch: 0,
+    max_mats: 0,
+    max_bytes: 0,
+    epochs: 0,
+}));
+
+fn note_resolve_window(key: (usize, u64), mat_bytes: u64) {
+    let mut w = lock(&WIN_STATE);
+    w.resolves_in_epoch += 1;
+    if w.resolves_in_epoch >= WIN_EPOCH_RESOLVES {
+        w.max_mats = w.max_mats.max(w.set.len() as u64);
+        w.max_bytes = w.max_bytes.max(w.bytes_in_epoch);
+        w.epochs += 1;
+        w.set.clear();
+        w.bytes_in_epoch = 0;
+        w.resolves_in_epoch = 0;
+    }
+    if w.set.insert(key) {
+        w.bytes_in_epoch = w.bytes_in_epoch.saturating_add(mat_bytes);
+    }
+}
+
+/// (max distinct mats, max distinct bytes, closed epochs) for the active window.
+fn window_stats() -> (u64, u64, u64) {
+    let w = lock(&WIN_STATE);
+    (w.max_mats.max(w.set.len() as u64), w.max_bytes.max(w.bytes_in_epoch), w.epochs)
+}
+
+/// Seen-set of every matrix whose staged load has succeeded this run, on the tier
+/// (per-tier: a leaked tier is process-lifetime, so this is run-scoped).
+struct SeenSet {
+    set: std::collections::HashSet<(usize, u64)>,
+}
+
+impl SeenSet {
+    fn new() -> Self {
+        Self { set: std::collections::HashSet::new() }
+    }
+    /// Record a successful load; returns true on first touch this run.
+    fn note_load(&mut self, key: (usize, u64), bytes: u64) -> bool {
+        if self.set.insert(key) {
+            WS_FIRST_TOUCH_LOADS.fetch_add(1, Relaxed);
+            WS_FIRST_TOUCH_BYTES.fetch_add(bytes, Relaxed);
+            WS_DISTINCT_RUN.fetch_add(1, Relaxed);
+            WS_DISTINCT_RUN_BYTES.fetch_add(bytes, Relaxed);
+            true
+        } else {
+            WS_REREAD_LOADS.fetch_add(1, Relaxed);
+            WS_REREAD_BYTES.fetch_add(bytes, Relaxed);
+            false
+        }
+    }
+    fn contains(&self, key: &(usize, u64)) -> bool {
+        self.set.contains(key)
+    }
+}
+
+/// Pinning kill-switch (`STRATA_TIER_PIN=0` disables pin retention for bisect;
+/// default on = the fixed policy). Demoted-pin CLOCK serving is unchanged.
+fn pin_enabled() -> bool {
+    std::env::var("STRATA_TIER_PIN").map(|v| v.trim() != "0").unwrap_or(true)
+}
+
+/// Total tier matrix-cache budget (anon RAM, governor-charged via
+/// `MATRIX_CACHE_BYTES`): sized to governor room instead of the wave-2
+/// `min(2 GiB, avail/8)` that held only ~1,024 of the 4,860 small-tier matrices.
+/// Legacy formula mirrors the arena-admissibility bound already trusted in this
+/// file (`arena_admissible_for`, avail/3 + 8 GiB headroom): `min(avail/3,
+/// avail-8GiB, 6 GiB)`. On the 32 GiB dev box (avail ~19 GiB) this admits 6 GiB;
+/// the pin region takes 3/4 (~4.5 GiB, ~2,300 matrices at the measured 2 MiB
+/// average) — several active windows (each ~2 tokens, `WIN_EPOCH_RESOLVES`) of
+/// headroom. The whole 9.5 GiB small tier does NOT fit any governor-safe cap,
+/// so a 92-token run's distinct set can exceed the pin region: the residual
+/// re-read path is exactly a matrix re-touched after its generation rolled and
+/// was CLOCK-evicted, bounded by spill bytes
+/// `max(0, distinct_run_bytes - pin_cap)` per roll and counted in `WS_REREAD_*`.
+/// `STRATA_TIER_CACHE_MIB` overrides (bisect).
+///
+/// Wave-7 unified budget (one accounting at every discretionary site in this
+/// wave): discretionary anon growth (pin cap + exact capacity) must satisfy
+/// `pin_cap + exact_cap + floor + 1 GiB + MF ≤ avail_at_booking`, where
+/// `MF = min(fill_projection_clean_bytes()/8, 11 GiB)` is the mandatory-fill
+/// retained estimate (1/8 of the projected clean touch; at tier open the
+/// register still holds the whole-universe upper bound from runner Phase A,
+/// so 1/8 ≈ the fitted retained WS the fill actually faults in — measured
+/// fill-end WS 10,764 MiB on the dev box). The cap therefore gains the budget
+/// term `avail − floor − 1 GiB − exact_est − MF` (exact_est = 384 MiB, the
+/// auto exact-cache maximum in `main.rs`): pin cap alone can no longer book
+/// against the floor, and the bytes the fill will consume are reserved before
+/// the watchdog is ever threatened. Floored at 0 (no legacy 512 MiB minimum
+/// when the budget binds); refused bytes are counted in
+/// `WS_PIN_CAP_CLAMPED_BYTES`. Equivalence at avail = 21 GiB: budget =
+/// 21504 − 3072 − 384 − MF ≥ 6784 MiB for every MF ≤ 11 GiB, above the 6 GiB
+/// ceiling, so the legacy term still binds and the cap is the iter2 6 GiB.
+/// At avail = 16,854 MiB with MF ≈ 10.5 GiB the budget term ≈ 2.9 GiB binds
+/// below avail/3 (5,618 MiB): the decode pin remainder still owed after
+/// prefill materialization shrinks by the clamped amount instead of arriving
+/// at the watchdog. Watchdog state is never read here beyond the read-only
+/// floor (`watchdog_floor_mb`); nothing bypasses, gates or starves it — a
+/// smaller cap only bounds retention, every serve falls back to identical
+/// bytes. Kill-switch `STRATA_NO_FILL_PROJECTION=1` zeroes both projections
+/// (MF = 0, budget non-binding) restoring the legacy cap.
+fn tier_cache_cap() -> u64 {
+    if let Some(mib) = std::env::var("STRATA_TIER_CACHE_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        WS_PIN_CAP_CLAMPED_BYTES.store(0, Relaxed);
+        return (mib.min(16 * 1024) << 20).clamp(64 << 20, 16 << 30);
+    }
+    let legacy = 2u64 << 30;
+    match crate::memory::available_ram() {
+        None => legacy,
+        Some(a) => {
+            let legacy_cap = (a / 3).min(a.saturating_sub(8u64 << 30)).min(6u64 << 30);
+            let floor_margin = (crate::memory::watchdog_floor_mb() << 20).saturating_add(1u64 << 30);
+            let exact_est = 384u64 << 20;
+            let fill_retained = (crate::weights::fill_projection_clean_bytes() / 8).min(11u64 << 30);
+            let budget = a.saturating_sub(floor_margin).saturating_sub(exact_est).saturating_sub(fill_retained);
+            let cap = legacy_cap.min(budget).min(6u64 << 30);
+            WS_PIN_CAP_CLAMPED_BYTES.store(legacy_cap.saturating_sub(cap), Relaxed);
+            cap
+        }
+    }
+}
+
+/// Wave-4 projection getter: the packed-tier cache cap the prefill window
+/// can materialize (pin region = 3/4 of it; the remainder is CLOCK/probation
+/// retention of demoted and unpinned matrices, so the CAP — not `pin_cap` —
+/// bounds total prefill cache growth). Registered into
+/// `weights::register_prefill_projection_pin` at tier open (see `open`); this
+/// getter reads the opened cache's own `cap` so accounting consumers never
+/// lock the cache on the insert path (`memory::pin_admission_ok` reads the
+/// weights register). 0 when no tier/cache is open.
+#[allow(dead_code)] // accounting API for governor/report consumers; insert path uses the register
+pub(crate) fn pin_projection_bytes() -> u64 {
+    tier().and_then(|t| t.matrix_cache.as_ref().map(|c| lock(c).cap))
+        .unwrap_or_else(|| crate::weights::prefill_projection_pin_bytes())
+}
+
 // ---- O-CPUCACHE-001/005 (Pass 66): cache-geometry constants, ring sizing, kill-switches ----
 /// L2 GEMV tile size in KiB (O-CPUCACHE-001): a 128-row x 2048-col BF16 tile is 512 KiB, double-buffered = 1 MiB,
 /// inside the 1.25 MiB per-P-core L2. `STRATA_L2_TILE_KIB` overrides. Hint-only: sizes prefetch distance, never math.
@@ -129,9 +336,14 @@ static PVM_RANGES: AtomicU64 = AtomicU64::new(0);
 pub fn ring_enable() -> bool {
     std::env::var("STRATA_RING_ENABLE").map(|v| v.trim() != "0").unwrap_or(true) && l3_stream_mib() > 0 && ring_mib() > 0
 }
-/// NTA kill-switch (O-CPUCACHE-003): `STRATA_NTA=0` disables non-temporal prefetch discipline on single-use tier bytes.
+/// NTA issuance (O-CPUCACHE-003, wave 3 policy): default OFF. Retained matrices
+/// (pin generation / matrix cache / ring) are multi-token working set, so NTA
+/// early-evict hints were pure issuance cost repeatedly pointed at resident bytes
+/// (wave-2: 68,005,888 prefetches / run, 4,150 MiB issued, mostly for matrices
+/// already TL/ring-resident). `STRATA_NTA=1` opts back in for bisect only, and
+/// even then only first-touch fills are hinted (see `TierRing::stager_run`).
 pub fn nta_enabled() -> bool {
-    std::env::var("STRATA_NTA").map(|v| v.trim() != "0").unwrap_or(true)
+    std::env::var("STRATA_NTA").map(|v| v.trim() != "0").unwrap_or(false)
 }
 /// PVM kill-switch (O-CPUCACHE-004): `STRATA_PVM=0` disables the batched PrefetchVirtualMemory warming path.
 pub fn pvm_enabled() -> bool {
@@ -236,6 +448,9 @@ pub(crate) struct PackedTier {
     /// Tier file length in bytes (footprint accounting; `bits.len()` counts u16
     /// elements for PKT1 and is empty for PKT2 — never use it for footprints).
     file_len: u64,
+    /// Wave-3 restream accounting: every matrix whose staged load succeeded,
+    /// used to classify each later load first-touch vs re-read (`SeenSet`).
+    seen: std::sync::Mutex<SeenSet>,
     /// Async warming queue (Pass 64-speed, fallback-only when the ring is
     /// disabled): the CPU worker enqueues tier-served miss matrices here;
     /// dedicated threads stage them while the GPU computes the current layer,
@@ -280,10 +495,12 @@ fn failed_state(attempts: u32) -> InflightState {
 
 /// Thread-local stage-cache entries per thread (tier audit #3/#5): gate/up-interleaved 32-row
 /// chunks alternate between two matrices of one expert (and the down matrix follows), so a
-/// single-entry TL missed on every task switch and paid a lock+ring scan per chunk. 8 entries
-/// (round-robin victim) hold gate+up+down of the experts one thread's chunks touch; lookups
-/// are a lock-free local scan of 8 keys with no atomics and no global lock.
-const TL_ENTRIES: usize = 8;
+/// single-entry TL missed on every task switch and paid a lock+cache scan per chunk. 16 entries
+/// (round-robin victim) hold gate+up+down of the experts one thread's chunks touch in the
+/// current window on top of the shared pin region; lookups are a lock-free local scan of 16
+/// keys with no atomics and no global lock. TL eviction never causes a re-read by itself —
+/// the shared matrix cache behind it pins the window (see `MatrixCache`).
+const TL_ENTRIES: usize = 16;
 
 struct TlStage {
     slots: [Option<((usize, (usize, u64)), std::sync::Arc<Vec<u16>>)>; TL_ENTRIES],
@@ -293,10 +510,10 @@ struct TlStage {
 }
 
 thread_local! {
-    /// Thread-local stage cache (Pass 65; 8-entry since tier audit #3/#5): chunk tasks consume
+    /// Thread-local stage cache (Pass 65; 16-entry since wave 3): chunk tasks consume
     /// consecutive rows of one matrix on one thread, so most rows hit here without the global
-    /// cache lock/hash. Holds at most 8 extra matrices per thread, uncharged (<0.5% of the
-    /// shared cap). Keyed by tier identity (leaked `PackedTier` address) + matrix key
+    /// cache lock/hash. Holds at most 16 extra matrices per thread, governor-charged via
+    /// `TL_LIVE_BYTES`/`set_tl_cache_bytes`. Keyed by tier identity (leaked `PackedTier` address) + matrix key
     /// (`(entry_index, elem_base)`): a future tier reload can never serve stale TL bytes for a
     /// different tier file.
     static TL_STAGE: std::cell::RefCell<TlStage> = std::cell::RefCell::new(TlStage {
@@ -410,6 +627,11 @@ struct CacheEntry {
     arc: std::sync::Arc<Vec<u16>>,
     referenced: bool,
     admitted: bool,
+    /// Pin generation (wave 3): 0 = unpinned (CLOCK/probation); nonzero pins the
+    /// entry to that generation. Current-generation pins are NEVER evicted — a
+    /// matrix first-touched in the active window is served from here until the
+    /// window rolls, which is what makes active-window re-reads impossible.
+    generation: u32,
 }
 
 struct MatrixCache {
@@ -421,19 +643,25 @@ struct MatrixCache {
     /// Key-only ghost queue/set of probation evictions awaiting a second touch.
     ghost: std::collections::VecDeque<(usize, u64)>,
     ghost_set: std::collections::HashSet<(usize, u64)>,
-    /// Total governor-charged bytes (admitted + probation).
+    /// Total governor-charged bytes (admitted + probation + pinned).
     bytes: u64,
     prob_bytes: u64,
     adm_bytes: u64,
+    /// Live bytes in the current pin generation.
+    pin_bytes: u64,
+    /// Current pin generation (starts at 1; 0 means unpinned).
+    cur_gen: u32,
     cap: u64,
     prob_cap: u64,
+    /// Pin-region byte budget (subset of `cap`; 0 disables pinning).
+    pin_cap: u64,
 }
 
 /// Live matrix-cache bytes, for the anon-RAM accounting in `klsb::arena_ram_bytes`.
 pub(crate) static MATRIX_CACHE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl MatrixCache {
-    fn new(cap: u64) -> Self {
+    fn new(cap: u64, pin_cap: u64) -> Self {
         let prob_cap = if cap == 0 { 0 } else { (cap / 8).max(1 << 20).min(cap) };
         Self {
             map: HashMap::new(),
@@ -444,9 +672,47 @@ impl MatrixCache {
             bytes: 0,
             prob_bytes: 0,
             adm_bytes: 0,
+            pin_bytes: 0,
+            cur_gen: 1,
             cap,
             prob_cap,
+            pin_cap: pin_cap.min(cap),
         }
+    }
+
+    /// Demote every current-generation pin to the admitted CLOCK set and advance
+    /// the generation. Called only from `insert` when the pin region cannot hold
+    /// the next first-touch matrix: eviction stays outside-window (demoted pins
+    /// compete in CLOCK; current pins are untouchable). Demotions are the counted
+    /// minimal spill — a later re-touch of a demoted+evicted matrix is a counted
+    /// `WS_REREAD_*`, never silent.
+    fn roll_generation(&mut self) {
+        let old = self.cur_gen;
+        let mut demoted_keys: Vec<(usize, u64)> = Vec::new();
+        let mut demoted_bytes = 0u64;
+        for (k, e) in self.map.iter_mut() {
+            if e.generation == old && old != 0 {
+                e.generation = 0;
+                e.admitted = true;
+                e.referenced = true;
+                let sz = (e.arc.len() * 2) as u64;
+                demoted_bytes += sz;
+                demoted_keys.push(*k);
+            }
+        }
+        if demoted_keys.is_empty() {
+            return;
+        }
+        let n_demoted = demoted_keys.len() as u64;
+        self.pin_bytes = self.pin_bytes.saturating_sub(demoted_bytes);
+        self.adm_bytes += demoted_bytes;
+        for k in demoted_keys {
+            self.order.push_back(k);
+        }
+        self.cur_gen = old.wrapping_add(1).max(1);
+        WS_PIN_ROLLS.fetch_add(1, Relaxed);
+        WS_PIN_DEMOTED_MATS.fetch_add(n_demoted, Relaxed);
+        WS_PIN_DEMOTED_BYTES.fetch_add(demoted_bytes, Relaxed);
     }
 
     fn sync(&self) {
@@ -482,16 +748,22 @@ impl MatrixCache {
 
     /// Demand hit: admitted entries set the CLOCK referenced bit; a probation
     /// hit is the second touch and promotes to admitted. Never evicts/sweeps.
-    fn get(&mut self, key: &(usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
-        let (arc, admitted) = {
+    /// Returns `(arc, pinned_now)` — pinned_now is true only for a
+    /// current-generation pin (the wave-3 zero-restream serve class).
+    fn get_ex(&mut self, key: &(usize, u64)) -> Option<(std::sync::Arc<Vec<u16>>, bool)> {
+        let (arc, admitted, pinned_now) = {
             let e = self.map.get_mut(key)?;
             e.referenced = true;
-            (e.arc.clone(), e.admitted)
+            (e.arc.clone(), e.admitted, e.generation != 0 && e.generation == self.cur_gen)
         };
         if !admitted {
             self.promote(*key);
         }
-        Some(arc)
+        Some((arc, pinned_now))
+    }
+
+    fn get(&mut self, key: &(usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+        self.get_ex(key).map(|(a, _)| a)
     }
 
     fn ghost_push(&mut self, key: (usize, u64)) {
@@ -528,7 +800,11 @@ impl MatrixCache {
             let Some(front) = self.order.pop_front() else { break };
             enum Act { Rotate, Evict, Stale }
             let act = match self.map.get(&front) {
-                Some(e) if e.admitted => if e.referenced { Act::Rotate } else { Act::Evict },
+                // Current-generation pins are never evicted (wave-3 invariant);
+                // demoted pins carry gen 0 and compete here normally.
+                Some(e) if e.admitted => {
+                    if e.generation != 0 && e.generation == self.cur_gen || e.referenced { Act::Rotate } else { Act::Evict }
+                }
                 _ => Act::Stale,
             };
             match act {
@@ -550,21 +826,29 @@ impl MatrixCache {
     }
 
     /// Insert a freshly loaded matrix. Returns victim `Arc`s for the caller to
-    /// drop outside the cache lock. First touch lands in probation unless the
-    /// key is in the ghost set (second demand) or already resident (a duplicate
-    /// load racing a resident copy also counts as the second touch).
-    fn insert(&mut self, key: (usize, u64), v: std::sync::Arc<Vec<u16>>) -> Vec<std::sync::Arc<Vec<u16>>> {
+    /// drop outside the cache lock. `pin` (wave 3, first-touch loads only):
+    /// lands in the current pin generation — never probationary (probation was
+    /// the wave-2 re-read factory: first touches evicted before their second
+    /// touch) and never evicted until its generation rolls. Unpinned first
+    /// touches keep the wave-1/2 path: probation unless ghost re-admission.
+    /// A duplicate load racing a resident copy replaces bytes in place and
+    /// keeps the existing segment (a resident pin stays pinned).
+    fn insert(&mut self, key: (usize, u64), v: std::sync::Arc<Vec<u16>>, pin: bool) -> Vec<std::sync::Arc<Vec<u16>>> {
         let nbytes = (v.len() * 2) as u64;
         let mut victims: Vec<std::sync::Arc<Vec<u16>>> = Vec::new();
         if self.map.contains_key(&key) {
-            let (old_arc, was_admitted) = {
+            let (old_arc, was_admitted, was_pinned) = {
                 let e = self.map.get_mut(&key).expect("contains checked");
-                (std::mem::replace(&mut e.arc, v), e.admitted)
+                let pinned = e.generation != 0 && e.generation == self.cur_gen;
+                (std::mem::replace(&mut e.arc, v), e.admitted, pinned)
             };
             let old_sz = (old_arc.len() * 2) as u64;
             victims.push(old_arc);
             self.bytes = self.bytes.saturating_sub(old_sz) + nbytes;
-            if was_admitted {
+            if was_pinned {
+                self.pin_bytes = self.pin_bytes.saturating_sub(old_sz) + nbytes;
+                if let Some(e) = self.map.get_mut(&key) { e.referenced = true; }
+            } else if was_admitted {
                 self.adm_bytes = self.adm_bytes.saturating_sub(old_sz) + nbytes;
                 if let Some(e) = self.map.get_mut(&key) { e.referenced = true; }
             } else {
@@ -576,11 +860,39 @@ impl MatrixCache {
             self.sync();
             return victims;
         }
+        // Wave-3 pin admission: governor gate (watchdog floor + 512 MiB, read-only
+        // query) — a refused pin falls back to CLOCK/probation, never to a sleep.
+        // Wave 4 pin pacing: pinning is admitted against the PROJECTED
+        // remaining window growth (`pin_admission_ok` books the whole
+        // un-materialized cache cap during a prefill epoch), not current
+        // avail alone. A refusal serves this matrix from CLOCK/probation
+        // unpinned (identical bytes, retention policy only), counted below;
+        // no generation roll is triggered by a skipped pin, demand never
+        // sleeps here, and pace/singleflight upstream are untouched.
+        let want_pin = pin && self.pin_cap > 0 && crate::memory::pin_admission_ok(nbytes);
+        if pin && self.pin_cap > 0 && !want_pin {
+            WS_PIN_SKIPPED_HEADROOM.fetch_add(1, Relaxed);
+            WS_PIN_SKIPPED_HEADROOM_BYTES.fetch_add(nbytes, Relaxed);
+        }
+        if want_pin {
+            if self.pin_bytes.saturating_add(nbytes) > self.pin_cap {
+                // Window exceeds the pin region: roll (demote-only spill, counted)
+                // and start a fresh generation. Matrices of the NEW generation
+                // are again untouchable; only demoted outsiders compete in CLOCK.
+                self.roll_generation();
+            }
+            let generation = self.cur_gen;
+            self.map.insert(key, CacheEntry { arc: v, referenced: true, admitted: true, generation });
+            self.bytes += nbytes;
+            self.pin_bytes += nbytes;
+            self.sync();
+            return victims;
+        }
         let ghost_admit = self.ghost_set.remove(&key) && crate::memory::matrix_cache_admission_ok();
         if ghost_admit {
             TIER_ADMISSION_HITS.fetch_add(1, Relaxed);
         }
-        self.map.insert(key, CacheEntry { arc: v, referenced: ghost_admit, admitted: ghost_admit });
+        self.map.insert(key, CacheEntry { arc: v, referenced: ghost_admit, admitted: ghost_admit, generation: 0 });
         self.bytes += nbytes;
         if ghost_admit {
             self.adm_bytes += nbytes;
@@ -604,6 +916,11 @@ fn cache_get(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Optio
     lock(cache).get(key)
 }
 
+/// Demand get reporting whether the hit was a current-generation pin.
+fn cache_get_ex(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Option<(std::sync::Arc<Vec<u16>>, bool)> {
+    lock(cache).get_ex(key)
+}
+
 fn cache_peek(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
     lock(cache).peek(key)
 }
@@ -612,8 +929,8 @@ fn cache_contains(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> 
     lock(cache).contains(key)
 }
 
-fn cache_insert(cache: &std::sync::Mutex<MatrixCache>, key: (usize, u64), v: std::sync::Arc<Vec<u16>>) {
-    let victims = { lock(cache).insert(key, v) };
+fn cache_insert(cache: &std::sync::Mutex<MatrixCache>, key: (usize, u64), v: std::sync::Arc<Vec<u16>>, pin: bool) {
+    let victims = { lock(cache).insert(key, v, pin) };
     drop(victims);
 }
 
@@ -763,6 +1080,15 @@ impl TierRing {
             if len == 0 || len * 2 > (32 << 20) { continue; }
             let bytes = (len * 2) as usize;
             if self.budget > 0 && (bytes as u64) > self.budget { continue; }
+            // Wave 3: the ring is a first-touch path only. A matrix already
+            // cache-resident (demand-loaded or previously staged) needs no slot,
+            // no fill and no NTA — wave 2 claimed a slot, hit the cache inside
+            // `stage_matrix`, and re-published the same Arc (16,603 fills vs
+            // 5,324 loads). Skip counted; demand serves it from TL/cache.
+            if tier.matrix_cache.as_ref().is_some_and(|c| cache_contains(c, &key)) {
+                WS_RING_REPUBLISH_SKIPS.fetch_add(1, Relaxed);
+                continue;
+            }
             let Some(i) = self.claim_slot_for(bytes as u64) else {
                 // Backpressure: no free slot. Re-queue and stall (counted), never drop the demand.
                 RING_STALLS.fetch_add(1, Relaxed);
@@ -771,13 +1097,22 @@ impl TierRing {
                 continue;
             };
             let slot = &self.slots[i];
+            let already_seen = tier.seen_before(key);
             let published: Option<Arc<Vec<u16>>> = tier.stage_matrix(key, off, len, bytes, true);
             match published {
                 Some(arc) => {
                     let nbytes = (arc.len() * 2) as u64;
-                    // O-CPUCACHE-003: NTA eviction discipline on the freshly staged tier bytes (T1 hot prefix +
-                    // NTA single-use remainder), run here on the stager thread as the slot flips READY.
-                    nta_prefetch_matrix(&arc);
+                    // Wave 3 NTA policy: retained matrices get NO default NTA
+                    // issuance (they are pinned/multi-token working set, not
+                    // single-use streams). Only the bisect opt-in
+                    // (`STRATA_NTA=1`) hints, and only on first-touch fills.
+                    if nta_enabled() && !already_seen {
+                        let before = NTA_PREFETCHES.load(Relaxed);
+                        nta_prefetch_matrix(&arc);
+                        WS_NTA_FIRST_TOUCH.fetch_add(NTA_PREFETCHES.load(Relaxed).saturating_sub(before), Relaxed);
+                    } else {
+                        WS_NTA_SKIPPED_RETAINED.fetch_add(1, Relaxed);
+                    }
                     *lock(&slot.key) = Some(key);
                     *lock(&slot.buf) = Some(arc);
                     slot.last_use.store(self.clock.fetch_add(1, Relaxed), Relaxed);
@@ -861,8 +1196,9 @@ fn pick_admissible(cands: &[(PathBuf, u64)], admissible: impl Fn(u64) -> bool) -
 /// Default selection auto-picks the largest tier whose RAM-arena admission passes (Pass 63): the full
 /// 38.5 GiB tier can never be arena-admitted (12 GiB cap), so on RAM-tight boxes it always fell back to
 /// mmap fault churn while the 9.5 GiB `.packedtier.small` runs resident. Candidates in order: entropy
-/// tier (only under `STRATA_ENTROPY_TIER`), full tier, small tier. With `STRATA_PACKED_TIER_RAM=0`
-/// (explicit arena opt-out) the legacy default applies. An explicit `STRATA_PACKED_TIER=<path>` wins.
+/// tier (DEFAULT ON, wave 8; `STRATA_ENTROPY_TIER=0` is the kill-switch), full tier, small tier. With
+/// `STRATA_PACKED_TIER_RAM=0` (explicit arena opt-out) the same order applies over mmap opens, now with
+/// the small-tier fallback the ram-off branch previously lacked. An explicit `STRATA_PACKED_TIER=<path>` wins.
 pub(crate) fn init(m: &Model) {
     let mode = std::env::var("STRATA_PACKED_TIER").unwrap_or_default();
     let Some(ks) = m.w.g.klsb() else {
@@ -880,12 +1216,17 @@ pub(crate) fn init(m: &Model) {
     };
     let ram_off = std::env::var_os("STRATA_PACKED_TIER_RAM").is_some_and(|v| v == "0");
     let opened = if mode.is_empty() || mode == "1" {
-        let ent_on = std::env::var_os("STRATA_ENTROPY_TIER").is_some_and(|v| v != "0");
+        let ent_on = std::env::var_os("STRATA_ENTROPY_TIER").is_none_or(|v| v != "0");
         if ram_off {
             if ent_on {
-                PackedTier::open(&derived(".packedtier2"), m).or_else(|| PackedTier::open(&derived(".packedtier"), m))
+                PackedTier::open(&derived(".packedtier2"), m)
+                    .or_else(|| PackedTier::open(&derived(".packedtier"), m))
+                    // Wave 8: the ram-off branch previously never fell back to the small tier, so a
+                    // missing/corrupt PKT2+full pair silently disabled the tier entirely.
+                    .or_else(|| PackedTier::open(&derived(".packedtier.small"), m))
             } else {
                 PackedTier::open(&derived(".packedtier"), m)
+                    .or_else(|| PackedTier::open(&derived(".packedtier.small"), m))
             }
         } else {
             let mut cands: Vec<PathBuf> = Vec::new();
@@ -904,15 +1245,19 @@ pub(crate) fn init(m: &Model) {
                     PackedTier::open(p, m)
                 }
                 None => {
-                    // No arena admission (RAM fraction bound): fall back to the SMALL
-                    // tier mmap only (9.5 GiB hot subset). The full 38.5 GiB BF16 tier
-                    // is never auto-opened (universe audit 2026-12-25): it duplicates
-                    // every expert already in Q4+sidecar and its fault/pread churn
-                    // sustains disk reads + WS sawtooth. Explicit
+                    // No arena admission (RAM fraction bound): fall back to an mmap tier. Wave 8: the
+                    // entropy tier is tried first (its compressed mmap faults strictly fewer bytes per
+                    // matrix than the raw small tier) — previously this branch never tried PKT2 at all,
+                    // so a RAM-tight box that could not arena-admit PKT2 also never served it mmap'd.
+                    // The full 38.5 GiB BF16 tier is still never auto-opened (universe audit
+                    // 2026-12-25): it duplicates every expert already in Q4+sidecar and its fault/pread
+                    // churn sustains disk reads + WS sawtooth. Explicit
                     // STRATA_PACKED_TIER=<path> still wins above.
-                    eprintln!("packed tier: no tier is RAM-arena admissible ({} MiB free; anonymous cap avail/3 + 8 GiB headroom) — using the small tier mmap (hot subset; full tier never auto-opened)",
-                        crate::memory::available_ram().map_or(0, |a| a >> 20));
-                    PackedTier::open(&derived(".packedtier.small"), m)
+                    let ent_mmap = ent_on.then(|| PackedTier::open(&derived(".packedtier2"), m)).flatten();
+                    eprintln!("packed tier: no tier is RAM-arena admissible ({} MiB free; anonymous cap avail/3 + 8 GiB headroom) — using the {} mmap (hot subset; full tier never auto-opened)",
+                        crate::memory::available_ram().map_or(0, |a| a >> 20),
+                        if ent_mmap.is_some() { "entropy" } else { "small" });
+                    ent_mmap.or_else(|| PackedTier::open(&derived(".packedtier.small"), m))
                 }
             }
         }
@@ -929,6 +1274,13 @@ fn tier() -> Option<&'static PackedTier> {
 /// Whether `init` activated a packed tier (PKT1 raw or PKT2 entropy) for this process.
 pub(crate) fn active() -> bool {
     tier().is_some()
+}
+
+/// Whether the activated tier is the PKT2 entropy tier (wave-8 activity evidence for the summary:
+/// `STRATA_ENTROPY_TIER` default-on is proven active iff this is true on a box with a PKT2 file).
+#[allow(dead_code)]
+pub fn ent_active() -> bool {
+    tier().is_some_and(|t| t.ent.is_some())
 }
 
 /// Anonymous RAM committed by the tier's RAM arena (0 when the tier is mmap-backed or off).
@@ -1100,6 +1452,17 @@ fn alloc_large_pages(len: usize) -> Option<&'static mut [u8]> {
     }
 }
 
+/// Wave-8 prewarm activity counters (see the prewarm block in `PackedTier::open`): bytes streamed into
+/// the OS cache at open, and opens whose prewarm was skipped by the admission gate.
+static PREWARM_BYTES: AtomicU64 = AtomicU64::new(0);
+static PREWARM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// (prewarm bytes streamed, prewarm admits skipped) for the summary; central wires.
+#[allow(dead_code)]
+pub fn prewarm_stats() -> (u64, u64) {
+    (PREWARM_BYTES.load(Relaxed), PREWARM_SKIPPED.load(Relaxed))
+}
+
 impl PackedTier {
     fn open(path: &Path, m: &Model) -> Option<&'static PackedTier> {
         let Ok(mut file) = std::fs::File::open(path) else { return None };
@@ -1227,17 +1590,37 @@ impl PackedTier {
             }
             entries.insert((entry_index, elem_base), (off, len_elems, rows, cols, if ent { seg_len } else { len_elems * 2 }));
         }
-        // Sequential read-ahead at open (load time, before token 0): faulting every page in order streams the file
-        // at disk speed instead of stalling decode on random 4 KiB faults. Opt-in (`STRATA_PACKED_TIER_PREWARM=1`):
-        // on RAM-tight boxes the multi-GB read-ahead evicts the sidecar's hot pages and costs more than it saves.
+        // Sequential prewarm at open (load time, before token 0), DEFAULT ON (wave 8;
+        // `STRATA_PACKED_TIER_PREWARM=0` is the kill-switch). Mmap-backed tiers only (a RAM-arena tier was
+        // already copied whole above). Two fixes over the opt-in form: (1) the file is STREAMED through a
+        // separate handle in 1 MiB reads instead of touching every mmap page — faulting the mapping pulled
+        // the tier into the process working set, where the governor then trimmed it (and the sidecar pages
+        // behind it) on quota; streamed reads land in the OS cache as clean standby pages the quota never
+        // counts. (2) Admission gate: only files the arena policy would admit (<=12 GiB, <=avail/3,
+        // +8 GiB headroom) are prewarmed, so an explicit 38 GiB full-tier mmap cannot add a multi-minute
+        // load-time read on a RAM-tight box (counted in PREWARM_SKIPPED).
         if let Some(map) = map_holder {
-            if std::env::var_os("STRATA_PACKED_TIER_PREWARM").is_some_and(|v| v != "0") {
-                let mut sink = 0u8;
-                for i in (0..map.len()).step_by(4096) {
-                    sink = sink.wrapping_add(map[i]);
+            if std::env::var_os("STRATA_PACKED_TIER_PREWARM").is_none_or(|v| v != "0") {
+                if arena_admissible_for(map.len() as u64, crate::memory::available_ram()) {
+                    use std::io::Read;
+                    let mut prewarmed = 0u64;
+                    if let Ok(mut f) = std::fs::File::open(path) {
+                        let mut buf = vec![0u8; 1 << 20];
+                        loop {
+                            match f.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    prewarmed += n as u64;
+                                    std::hint::black_box(buf[0]);
+                                }
+                            }
+                        }
+                    }
+                    PREWARM_BYTES.fetch_add(prewarmed, Relaxed);
+                    eprintln!("packed tier: pre-warmed {} MiB sequentially at open (OS cache, streamed)", prewarmed >> 20);
+                } else {
+                    PREWARM_SKIPPED.fetch_add(1, Relaxed);
                 }
-                std::hint::black_box(sink);
-                eprintln!("packed tier: pre-warmed {} MiB sequentially at open", map.len() >> 20);
             }
         }
         let (bits, ent_data): (&'static [u16], Option<EntData>) = if ent {
@@ -1281,19 +1664,28 @@ impl PackedTier {
         // demand path (`row_with` -> `stage_lookup`) reads from RAM; the mmap-slice shipping path keeps serving
         // cold matrices, so this adds a fast path without forcing the slower paced-pread serving mode.
         let matrix_cache = src.is_some().then(|| {
-            // Wave 2 refined: cap the cache — it is dirty anon RAM (spill fuel under pressure, and empirically the
-            // main avail-RAM consumer during decode in-sandbox where WS-quota trimming is unavailable: err 203).
-            // Pass 66 (R2 + O-CPUCACHE-002b): the staging ring's stager pre-warms demanded matrices through this
-            // same cache (stage_matrix from_warm), filling it faster than the old two-thread warm path. The old
-            // 2.5 GiB (avail/6) cap dips under the RAM watchdog floor on the 32 GiB box with the 31 GiB model +
-            // 52 GiB sidecar + 41 GiB tier all mapped: the cache is dirty anon (untrimmable, spill fuel) and the
-            // pread path adds it on top of the decode working set, where the mmap-slice path (pread_ok false) keeps
-            // tier bytes in reclaimable file pages instead. Sized to avail/8 capped at 2 GiB (root-cause fix 2026-12-25: the 512 MiB cap starved the cache that pread serving depends on) so the ring's pre-warm
-            // + the cache leave real headroom above the watchdog floor; CLOCK keeps the hottest matrices and a
-            // smaller cache only costs extra pread latency on genuinely cold matrices (the ring + layer-ahead hide
-            // most of it). `STRATA_TIER_PREAD=0` (mmap slices) bypasses this cache entirely.
-            let cap = (2u64 << 30).min(crate::memory::available_ram().map_or(2u64 << 30, |a| (a / 8).max(1u64 << 29)));
-            std::sync::Mutex::new(MatrixCache::new(cap))
+            // Wave 3: cap sized to governor room (`tier_cache_cap`: avail/3 +
+            // 8 GiB headroom, 6 GiB ceiling — the same fraction this file already
+            // trusts for arena admission) instead of wave-2's avail/8-capped-2GiB,
+            // which held ~1,024 of 4,860 matrices and re-streamed the rest every
+            // token. 3/4 of the cap is the pin region (current-generation pins
+            // never evict); the remainder is the CLOCK/probation set for demoted
+            // and unpinned matrices. `STRATA_TIER_CACHE_MIB` overrides;
+            // `STRATA_TIER_PIN=0` zeroes the pin region (bisect). The cache is
+            // dirty anon RAM charged via `MATRIX_CACHE_BYTES`; admission is
+            // additionally gated per-insert by `matrix_cache_admission_ok`.
+            let cap = tier_cache_cap();
+            let pin_cap = if pin_enabled() { cap * 3 / 4 } else { 0 };
+            // Wave 4: register the full cache cap as the prefill-window
+            // materialization projection BEFORE any fill/prefill runs, so
+            // the governor's private floor and pin admission book the whole
+            // cumulative growth against headroom from the start. Wave 7: the
+            // registered value is the unified-budget cap from
+            // `tier_cache_cap` (clamped bytes in `WS_PIN_CAP_CLAMPED_BYTES`),
+            // so every downstream booking inherits the floor + 1 GiB + MF
+            // reservation without re-deriving it.
+            crate::weights::register_prefill_projection_pin(cap);
+            std::sync::Mutex::new(MatrixCache::new(cap, pin_cap))
         });
         // O-CPUCACHE-002b: the staging ring is created for any file-backed tier when the ring is enabled (default
         // on; `STRATA_RING_ENABLE=0` is the kill-switch). The ring stagers pread whole matrices from the file
@@ -1317,6 +1709,7 @@ impl PackedTier {
             entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok, matrix_cache,
             inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
             pace: std::sync::Mutex::new((256.0 * 1024.0 * 1024.0, std::time::Instant::now())),
+            seen: std::sync::Mutex::new(SeenSet::new()),
             file_len: len,
             warm: std::sync::Mutex::new((std::collections::VecDeque::new(), std::collections::HashSet::new())),
             warm_cv: std::sync::Condvar::new(),
@@ -1432,27 +1825,39 @@ impl PackedTier {
         self.row_fallback(off, seg_len, r, cols, f)
     }
 
-    /// O-CPUCACHE-002b: lookup-only staging fast path (thread-local -> ring -> matrix cache), no `pread` and no
-    /// loader pacing. A matrix the ring stager pre-warmed (or the cache already holds) is returned for the demand
-    /// path to slice from RAM; `None` means the caller falls through to pread (if enabled) or the mmap slice. This
-    /// is what makes the ring active on the mmap-slice shipping path, not only the pread mode. Counted as a ring
-    /// acquire (consumer ack) / cache hit so the A/B log shows the accelerator hot.
+    /// Whether this matrix's staged load has already succeeded this run
+    /// (wave-3 first-touch classification without recording a new load).
+    fn seen_before(&self, key: (usize, u64)) -> bool {
+        lock(&self.seen).contains(&key)
+    }
+
+    /// O-CPUCACHE-002b: lookup-only staging fast path (thread-local -> matrix cache
+    /// -> ring), no `pread` and no loader pacing. Wave 3 order: the cache (pin
+    /// region first by construction) is checked BEFORE the ring, so a resident
+    /// matrix is served without a ring acquire/refill and a pinned hit is counted
+    /// separately (`WS_PIN_HITS`). The ring remains the pre-warm staging buffer
+    /// for matrices the stager filled but demand has not inserted yet; `None`
+    /// means the caller falls through to pread (if enabled) or the mmap slice.
     fn stage_lookup(&self, key: (usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
         let tier_id = self as *const Self as usize;
         if let Some(arc) = tl_stage_get(tier_id, key) {
             TIER_TL_HITS.fetch_add(1, Relaxed);
             return Some(arc);
         }
-        if let Some(ring) = &self.ring
-            && let Some(arc) = ring.acquire(key)
+        if let Some(cache) = &self.matrix_cache
+            && let Some((arc, pinned_now)) = cache_get_ex(cache, &key)
         {
+            if pinned_now {
+                WS_PIN_HITS.fetch_add(1, Relaxed);
+            } else {
+                TIER_CACHE_HITS.fetch_add(1, Relaxed);
+            }
             tl_stage_set(tier_id, key, arc.clone());
             return Some(arc);
         }
-        if let Some(cache) = &self.matrix_cache
-            && let Some(arc) = cache_get(cache, &key)
+        if let Some(ring) = &self.ring
+            && let Some(arc) = ring.acquire(key)
         {
-            TIER_CACHE_HITS.fetch_add(1, Relaxed);
             tl_stage_set(tier_id, key, arc.clone());
             return Some(arc);
         }
@@ -1583,26 +1988,35 @@ impl PackedTier {
             TIER_TL_HITS.fetch_add(1, Relaxed);
             return Some(arc);
         }
-        // O-CPUCACHE-002b: the staging ring is the demand fast path — the dedicated stager thread pre-filled it, so
-        // a READY slot answers without the matrix-cache lock/hash and without a singleflight wait. The acquire runs
-        // the consumer-ack handshake (READY->IN_USE->READY, matrix retained for reuse) and counts it. A miss falls
-        // through to the cache/singleflight pread exactly as before; the stager's own `from_warm` calls skip this.
+        // Wave 3 order: TL -> matrix cache (pin region) -> ring -> pread. Resident
+        // matrices — above all current-generation pins — are served straight from
+        // the cache without a ring acquire; the ring (checked next, demand only)
+        // covers stager fills not yet inserted. The stager's own `from_warm`
+        // calls skip both fast paths except the cache peek below.
+        if let Some(cache) = &self.matrix_cache {
+            if from_warm {
+                // Background re-validation only peeks — a warm check must not
+                // mark never-demanded referenced/promote it.
+                if let Some(arc) = cache_peek(cache, &key) {
+                    tl_stage_set(tier_id, key, arc.clone());
+                    return Some(arc);
+                }
+            } else if let Some((arc, pinned_now)) = cache_get_ex(cache, &key) {
+                if pinned_now {
+                    WS_PIN_HITS.fetch_add(1, Relaxed);
+                } else {
+                    TIER_CACHE_HITS.fetch_add(1, Relaxed);
+                }
+                tl_stage_set(tier_id, key, arc.clone());
+                return Some(arc);
+            }
+        }
         if !from_warm
             && let Some(ring) = &self.ring
             && let Some(arc) = ring.acquire(key)
         {
             tl_stage_set(tier_id, key, arc.clone());
             return Some(arc);
-        }
-        if let Some(cache) = &self.matrix_cache {
-            // Demand touches (referenced/promotion); background re-validation
-            // only peeks — a warm check must not mark never-demanded referenced.
-            let hit = if from_warm { cache_peek(cache, &key) } else { cache_get(cache, &key) };
-            if let Some(arc) = hit {
-                TIER_CACHE_HITS.fetch_add(1, Relaxed);
-                tl_stage_set(tier_id, key, arc.clone());
-                return Some(arc);
-            }
         }
         let src = self.src.as_ref()?;
         // Load timing starts before the pace reservation/registration so the
@@ -1688,7 +2102,7 @@ impl PackedTier {
         // check and registration must not duplicate the loader's pread. On a
         // hit the pace reservation is refunded (no load happened).
         let recheck = match &self.matrix_cache {
-            Some(cache) => if from_warm { cache_peek(cache, &key) } else { cache_get(cache, &key) },
+            Some(cache) => if from_warm { cache_peek(cache, &key) } else { cache_get_ex(cache, &key).map(|(a, _)| a) },
             None => None,
         };
         if let Some(arc) = recheck {
@@ -1722,11 +2136,20 @@ impl PackedTier {
         match staged {
             Some(buf) => {
                 let arc = std::sync::Arc::new(buf);
+                // Wave-3 restream accounting: classify this read first-touch vs
+                // re-read BEFORE insert. First touches pin into the current
+                // generation (never re-read while the window is active); a
+                // re-read here means spill after a roll (counted, bounded by
+                // demoted bytes) and inserts unpinned into CLOCK.
+                let first_touch = {
+                    let load_bytes = (arc.len() * 2) as u64;
+                    lock(&self.seen).note_load(key, load_bytes)
+                };
                 // Cache insert precedes Ready publication: a caller arriving
                 // after the in-flight entry is removed still hits the cache.
                 // Victim freeing happens outside the cache lock (`cache_insert`).
                 if let Some(cache) = &self.matrix_cache {
-                    cache_insert(cache, key, arc.clone());
+                    cache_insert(cache, key, arc.clone(), first_touch);
                 }
                 *lock(&inflight.state) = InflightState::Ready(arc.clone());
                 inflight.cv.notify_all();
@@ -1836,6 +2259,8 @@ pub(crate) fn tier_resolve(slice: &KlsbSlice<'_>, cols: usize) -> Option<TierHan
     }
     TIER_RESOLVES.fetch_add(1, Relaxed);
     TIER_CALLS.fetch_add(1, Relaxed);
+    // Wave-3 active-window distinct tracking (once per chunk resolve).
+    note_resolve_window(key, (len * 2) as u64);
     if tl_stage_get(t as *const PackedTier as usize, key).is_some() {
         TIER_RESOLVE_TL_HITS.fetch_add(1, Relaxed);
     }
@@ -1874,6 +2299,11 @@ pub(crate) fn tier_warm_enqueue(entry_index: usize, elem_base: u64) {
     // queue is fallback-only, used solely when the ring is disabled
     // (`ring == None`, e.g. `STRATA_RING_ENABLE=0`) — enqueuing both made the
     // ring and warm threads race duplicate loads of the same matrix.
+    // Wave 3: never enqueue a matrix the cache already holds — the stager skips
+    // it as a republish anyway; skipping here also avoids the queue churn.
+    if t.matrix_cache.as_ref().is_some_and(|c| cache_contains(c, &key)) {
+        return;
+    }
     if let Some(ring) = t.ring.as_ref() {
         ring.enqueue(key);
         return;
@@ -1918,7 +2348,7 @@ pub(crate) fn report() {
         let rows = TIER_ROWS.load(Relaxed);
         // Prefetch timeliness (O-CPUCACHE-005): pre-issued (tl + cache) hits over all served rows. A high share means
         // the warming/layer-ahead pipeline answered demand before it faulted; the complement is demand-loaded cold.
-        let pre = TIER_TL_HITS.load(Relaxed) + TIER_CACHE_HITS.load(Relaxed);
+        let pre = TIER_TL_HITS.load(Relaxed) + TIER_CACHE_HITS.load(Relaxed) + WS_PIN_HITS.load(Relaxed);
         let served = pre + TIER_LOADS.load(Relaxed);
         let timely = if served > 0 { 100.0 * pre as f64 / served as f64 } else { 0.0 };
         crate::say!("packed tier: {calls} row groups / {rows} token dots served from {} mapped matrices (stage: tl {} / cache {} hits, {} loads avg {} us incl pace, waiter waits {} ({} us, skip {}), admission {}, failed retries {}, pace {} us, fallback {}, prefetch timely {:.1}%, ahead enq {}, chunk resolves {} (tl {})",
@@ -1941,6 +2371,28 @@ pub(crate) fn report() {
             RING_BYTES.load(Relaxed) >> 20,
             NTA_BYTES.load(Relaxed) >> 20, NTA_PREFETCHES.load(Relaxed),
             PVM_BATCHES.load(Relaxed), PVM_RANGES.load(Relaxed));
+        // Wave-3 restream verdict: first-touch vs RE-READ loads, run distinct,
+        // active-window (epoch) max distinct, pin spills, and ring/NTA waste
+        // eliminated. RE-READS = 0 is the no-residual target for the active
+        // window; nonzero values are cross-generation spill only (see
+        // `tier_cache_cap` bound) and are bounded by demoted bytes above.
+        let (win_mats, win_bytes, win_epochs) = window_stats();
+        // Wave-7 unified-budget refusal counters (pin-cap clamp at open +
+        // exact-cache growth refusals from `experts::decode_stats`): the
+        // counter-proof that discretionary growth was refused at the booking
+        // sites instead of arriving at the watchdog. Refusals serve identical
+        // bytes via CLOCK/probation/bypass fallbacks (residency only).
+        let exact_ds = super::experts::decode_stats();
+        crate::say!("packed ws: distinct {} mats / {} MiB, first-touch {} loads ({} MiB), RE-READS {} loads ({} MiB), window max {} mats / {} MiB over {} epochs, pin hits {}, pin rolls {} (demoted {} mats / {} MiB), pin skipped-headroom {} ({} MiB), ring republish skips {}, NTA skipped-retained {}, NTA first-touch {}, pin-cap clamped {} MiB, exact growth refused {} ({} MiB)",
+            WS_DISTINCT_RUN.load(Relaxed), WS_DISTINCT_RUN_BYTES.load(Relaxed) >> 20,
+            WS_FIRST_TOUCH_LOADS.load(Relaxed), WS_FIRST_TOUCH_BYTES.load(Relaxed) >> 20,
+            WS_REREAD_LOADS.load(Relaxed), WS_REREAD_BYTES.load(Relaxed) >> 20,
+            win_mats, win_bytes >> 20, win_epochs,
+            WS_PIN_HITS.load(Relaxed),
+            WS_PIN_ROLLS.load(Relaxed), WS_PIN_DEMOTED_MATS.load(Relaxed), WS_PIN_DEMOTED_BYTES.load(Relaxed) >> 20,
+            WS_PIN_SKIPPED_HEADROOM.load(Relaxed), WS_PIN_SKIPPED_HEADROOM_BYTES.load(Relaxed) >> 20,
+            WS_RING_REPUBLISH_SKIPS.load(Relaxed), WS_NTA_SKIPPED_RETAINED.load(Relaxed), WS_NTA_FIRST_TOUCH.load(Relaxed),
+            WS_PIN_CAP_CLAMPED_BYTES.load(Relaxed) >> 20, exact_ds.growth_refused, exact_ds.growth_refused_bytes >> 20);
     }
 }
 
@@ -2233,6 +2685,17 @@ fn pin_cap(avail: Option<u64>, tier_bytes: u64, headroom: u64, file_backed: bool
     }
 }
 
+/// Wave-8 KLSB-pin activity counters: experts actually pinned and arena bytes committed by `pin_init`
+/// (0 when the pin is off / cap is 0 / no profile). Read via `pin_stats`.
+static PIN_EXPERTS: AtomicU64 = AtomicU64::new(0);
+static PIN_ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// (pinned experts, arena bytes) for the summary; central wires alongside `arena_ram_bytes` at load.
+#[allow(dead_code)]
+pub fn pin_stats() -> (u64, u64) {
+    (PIN_EXPERTS.load(Relaxed), PIN_ARENA_BYTES.load(Relaxed))
+}
+
 /// Pin hot v4 idx+rec+Q4 spans so decode reads contiguous resident pages instead of faulting
 /// scattered mmap records all generation (Pass 24). Default storage is Pass 28's file-backed
 /// cache (`%TEMP%\strata-pin.dat`, `STRATA_KLSB_PIN_FILE=<path>` to override): storage is
@@ -2240,23 +2703,28 @@ fn pin_cap(avail: Option<u64>, tier_bytes: u64, headroom: u64, file_backed: bool
 /// on first use (Pass 38 — the eager copy faulted ~3.9 GiB of scattered spans at startup and
 /// thrashed, Pass 36), so the OS evicts cold pinned experts under pressure instead of paging
 /// anonymous memory (the Pass 25 `pagefile.sys` freeze). Env:
-/// `STRATA_KLSB_PIN_RAM=<expert count>` (absent/0 = off), `STRATA_KLSB_PIN_SKIP=<rank offset>`
+/// `STRATA_KLSB_PIN_RAM=<expert count>` (DEFAULT ON at 750 experts, wave 8; `=0` is the kill-switch;
+/// unparsable values fall back to the 750 default), `STRATA_KLSB_PIN_SKIP=<rank offset>`
 /// (default 2500 ≈ GPU pool + packed-tier coverage), `STRATA_KLSB_PIN_FILE=0` for the legacy
 /// anonymous arena (commit-budgeted against the packed tier, see `pin_cap`). Partial arena kept.
 pub(crate) fn pin_init(m: &Model) {
     let want: usize = std::env::var("STRATA_KLSB_PIN_RAM")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(750);
     if want == 0 {
         return;
     }
-    // Bounded memory mode (Pass 63): the file-backed pin materializes spans into a
-    // writable mapping during decode — dirty pages that flush to disk all run. In
-    // deep-bound mode the pin stays off (the tier serves these experts anyway).
-    if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + tier_bytes()) {
-        eprintln!("klsb pin: bounded memory mode — pin disabled (no dirty file-backed spans during decode)");
-        return;
+    // Bounded memory mode (Pass 63 form, wave-8 fix): the file-backed pin materializes spans into a
+    // writable mapping during decode — dirty pages that flush to disk all run, competing with demand
+    // reads. The pre-wave-8 form therefore disabled the pin outright in bounded mode, which is the
+    // shipping mode — the feature could never activate there. Bounded mode now selects the anonymous
+    // arena instead (no writeback ever; `pin_cap`'s anonymous branch budgets it against the tier arena
+    // plus the 10 GiB headroom, and stops at 0 when no commit budget exists), so the pin is sized by
+    // the existing cap math rather than switched off.
+    let bounded = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + tier_bytes());
+    if bounded {
+        eprintln!("klsb pin: bounded memory mode — pin uses the anonymous arena (no dirty file-backed spans during decode)");
     }
     let skip: usize = std::env::var("STRATA_KLSB_PIN_SKIP")
         .ok()
@@ -2264,7 +2732,8 @@ pub(crate) fn pin_init(m: &Model) {
         .unwrap_or(2500);
     let file_env = std::env::var("STRATA_KLSB_PIN_FILE").ok();
     let file_trimmed = file_env.as_deref().map(str::trim);
-    let file_backed = file_trimmed != Some("0");
+    // Bounded mode forces the anonymous arena (see above); an explicit `=0` already selected it.
+    let file_backed = file_trimmed != Some("0") && !bounded;
     let file_path: Option<PathBuf> = if file_backed {
         Some(match file_trimmed {
             Some("1") | None => std::env::temp_dir().join("strata-pin.dat"),
@@ -2425,6 +2894,8 @@ pub(crate) fn pin_init(m: &Model) {
         detail,
         skip + picks.len()
     );
+    PIN_EXPERTS.store(pinned_experts as u64, Relaxed);
+    PIN_ARENA_BYTES.store(used, Relaxed);
     crate::klsb::set_pin_arena(crate::klsb::PinArena::new(storage, index));
 }
 

@@ -4,14 +4,14 @@
 use super::{Klsb, KlsbSlice, bf16_bits_to_f32, exact_tree};
 use crate::model::Model;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 type Key = (usize, u64, usize);
-type Slot = Arc<OnceLock<Box<[u16]>>>;
+type Slot = Arc<OnceLock<Arc<[u16]>>>;
 
 static FORCE_PRELOAD: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("STRATA_KLSB_PRELOAD").as_deref() == Ok("1")
@@ -53,6 +53,290 @@ static G_MATRIX_FILLS: AtomicU64 = AtomicU64::new(0);
 static G_MATRIX_FILL_BYTES: AtomicU64 = AtomicU64::new(0);
 static G_BYPASS_ROWS: AtomicU64 = AtomicU64::new(0);
 static G_BYPASS_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Wave 3 (C): Matrix serves resolved from the per-thread weak slot cache (no cache lock, no
+/// HashMap lookup, no probation mutation). A TLS hit still bumps G_HITS; every 32nd hit for a
+/// key re-marks the entry under the lock (`Cache::hit`) so CLOCK second-chance semantics are
+/// preserved at 1/32 the lock rate. Eviction can reclaim a TLS-cached matrix between marks;
+/// the next serve then falls through `reserve` (probation re-admits on the following serve) —
+/// residency only: bypass and cached dots are bit-identical, so no token changes.
+static G_TLS_HITS: AtomicU64 = AtomicU64::new(0);
+static G_TLS_MARKS: AtomicU64 = AtomicU64::new(0);
+
+/// (tls_serves_without_lock, lock_re_marks) for the `Matrix::new` hot path.
+pub fn tls_slot_stats() -> (u64, u64) {
+    (G_TLS_HITS.load(Relaxed), G_TLS_MARKS.load(Relaxed))
+}
+
+/// Wave 5 decode-once kill-switch (default ON): `STRATA_PF_DECODE_ONCE=0` restores the legacy
+/// two-touch probation admission, the fixed load-time capacity, and the prefill CPU-first
+/// diversion of exact-cache-warm experts (`gpu_model::prefill`). Bisect only.
+static DECODE_ONCE_ON: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os("STRATA_PF_DECODE_ONCE").map_or(true, |v| v != "0")
+});
+
+pub(crate) fn decode_once_enabled() -> bool { *DECODE_ONCE_ON }
+
+/// Wave 6 fill-before-serve kill-switch (default ON): an admitted-but-cold slot
+/// is filled (singleflight `OnceLock`) and served from the packed bits instead
+/// of bypassing per row. `STRATA_PF_FILL_FIRST=0` restores the legacy bypass.
+/// Byte-identical either way: `fill` and the v4 row kernels both decode via
+/// `reconstruct_bf16_cached_*_v4` (klsb.rs) and the parity test
+/// (`cold_row_tiled_dot_matches_cached_and_existing_bits`) asserts the bits.
+static FILL_FIRST_ON: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os("STRATA_PF_FILL_FIRST").map_or(true, |v| v != "0")
+});
+
+pub(crate) fn fill_first_enabled() -> bool { *FILL_FIRST_ON }
+
+/// Wave 5 decode-phase counters (run-wide; residency/timing only, no logit bit moves):
+/// entropy-decode fills and their wall time, re-decodes of an already-filled key (the headline
+/// `PF_REDECODE` cost — target equals the distinct-expert count once each), the `fill_missing`
+/// wall reported by the CPU serve, tier-resolve/full-bypass serve times from `dot_chunk` /
+/// `dot_flat_chunk`, exact-cache growth bytes admitted under the governor room, and in-window
+/// first-touch admissions.
+static G_DECODE_FILLS: AtomicU64 = AtomicU64::new(0);
+static G_DECODE_US: AtomicU64 = AtomicU64::new(0);
+static G_REDECODE: AtomicU64 = AtomicU64::new(0);
+static G_FILL_MISSING_US: AtomicU64 = AtomicU64::new(0);
+static G_TIER_RESOLVE_US: AtomicU64 = AtomicU64::new(0);
+static G_TIER_RESOLVE_CALLS: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_TIER_US: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_TIER_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_US: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static G_CACHED_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static G_GROWN_BYTES: AtomicU64 = AtomicU64::new(0);
+static G_WINDOW_ADMISSIONS: AtomicU64 = AtomicU64::new(0);
+/// Wave-7 unified-budget growth refusals (`Cache::try_grow` returning false
+/// under the budget gate while the cache is enabled): refused steps and the
+/// `want` bytes they asked for. Surfaced as `DecodeStats::growth_refused{,_bytes}`
+/// and printed in the packed ws report. A refusal rejects only the window
+/// admission (identical tier/v4 bypass bytes serve the row); it never sleeps
+/// demand and never touches watchdog state.
+static G_GROWTH_REFUSED: AtomicU64 = AtomicU64::new(0);
+static G_GROWTH_REFUSED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Wave 6 bypass attribution. Legacy `bypass_tier_us`/`bypass_v4_us` keep their
+/// wave-5 brackets (failed-resolve + row loop; see the timers in `dot_chunk`) for
+/// comparability; the `*_rows_us` counters are the row loop alone (legacy minus
+/// `tier_resolve_us`), and the first/repeat/post-admission split classifies each
+/// v4 chunk by slot/fill history (see `audit_classify_v4`). Bypass-path only:
+/// the cached fast path takes no audit lock.
+static G_BYPASS_TIER_ROWS_US: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_ROWS_US: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_FIRST_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_FIRST_US: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_REPEAT_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_REPEAT_US: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_POSTADMIT_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_POSTADMIT_US: AtomicU64 = AtomicU64::new(0);
+static G_BYPASS_V4_ADMITTED_COLD_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static G_TIER_RESOLVE_HITS: AtomicU64 = AtomicU64::new(0);
+static G_TIER_RESOLVE_MISSES: AtomicU64 = AtomicU64::new(0);
+static G_TIER_ROW_V4_ROWS: AtomicU64 = AtomicU64::new(0);
+static G_CACHED_US: AtomicU64 = AtomicU64::new(0);
+static G_FILL_FIRST_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Wave 6 distinct-matrix audit sets (bypass path only, one short lock per
+/// bypass chunk; cleared with the counter resets, capped like `Cache::filled`).
+/// `filled_ever` is fed by `Matrix::fill`; `v4_seen` only by v4-classified
+/// chunks; `tier_seen` only by tier hits. Distinct counts are the set sizes.
+#[derive(Default)]
+struct AuditSets {
+    filled_ever: HashSet<Key>,
+    v4_seen: HashSet<Key>,
+    tier_seen: HashSet<Key>,
+}
+
+static AUDIT_SETS: OnceLock<Mutex<AuditSets>> = OnceLock::new();
+
+fn audit_sets() -> &'static Mutex<AuditSets> {
+    AUDIT_SETS.get_or_init(|| Mutex::new(AuditSets::default()))
+}
+
+fn audit_clear() {
+    if let Ok(mut s) = audit_sets().lock() {
+        *s = AuditSets::default();
+    }
+}
+
+fn audit_note_filled(key: Key) {
+    if let Ok(mut s) = audit_sets().lock() {
+        if s.filled_ever.len() > (1 << 20) {
+            s.filled_ever.clear();
+        }
+        s.filled_ever.insert(key);
+    }
+}
+
+fn audit_note_tier_hit(key: Key) {
+    if let Ok(mut s) = audit_sets().lock() {
+        if s.tier_seen.len() > (1 << 20) {
+            s.tier_seen.clear();
+        }
+        s.tier_seen.insert(key);
+    }
+}
+
+/// V4 chunk classes (wave 6): `First` = never filled and never v4-served before
+/// (probation first touch, or a window admission that was refused); `Repeat` =
+/// v4-served before, still never filled (refused/deferred/disabled repeats);
+/// `PostAdmit` = filled at least once this epoch, now bypassing v4 again (the
+/// routing/retention bug class — target 0). Admission ticks are not consulted:
+/// classification is by fill/serve history only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum V4Class {
+    First,
+    Repeat,
+    PostAdmit,
+}
+
+fn audit_classify_v4(key: Key) -> V4Class {
+    let Ok(mut s) = audit_sets().lock() else { return V4Class::First };
+    if s.v4_seen.len() > (1 << 20) {
+        s.v4_seen.clear();
+    }
+    let class = if s.filled_ever.contains(&key) {
+        V4Class::PostAdmit
+    } else if s.v4_seen.contains(&key) {
+        V4Class::Repeat
+    } else {
+        V4Class::First
+    };
+    s.v4_seen.insert(key);
+    class
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecodeStats {
+    pub decode_fills: u64,
+    pub redecode: u64,
+    pub decode_us: u64,
+    pub fill_missing_us: u64,
+    pub tier_resolve_us: u64,
+    pub tier_resolve_calls: u64,
+    pub bypass_tier_us: u64,
+    pub bypass_tier_chunks: u64,
+    pub bypass_v4_us: u64,
+    pub bypass_v4_chunks: u64,
+    pub cached_chunks: u64,
+    pub grown_bytes: u64,
+    pub window_admissions: u64,
+    /// Wave-7 unified-budget refusals (see `G_GROWTH_REFUSED`): growth steps
+    /// refused by `try_grow`'s budget gate and the bytes they wanted.
+    pub growth_refused: u64,
+    pub growth_refused_bytes: u64,
+    /// Wave 6 attribution (see the `G_*` block): row-loop-only bypass times,
+    /// per-class v4 chunks/times, tier resolve hit/miss, tier-chunk v4 fallback
+    /// rows, cached dot time, fill-first events, and distinct served matrices.
+    pub bypass_tier_rows_us: u64,
+    pub bypass_v4_rows_us: u64,
+    pub bypass_v4_first_chunks: u64,
+    pub bypass_v4_first_us: u64,
+    pub bypass_v4_repeat_chunks: u64,
+    pub bypass_v4_repeat_us: u64,
+    pub bypass_v4_postadmit_chunks: u64,
+    pub bypass_v4_postadmit_us: u64,
+    pub bypass_v4_admitted_cold_chunks: u64,
+    pub tier_resolve_hits: u64,
+    pub tier_resolve_misses: u64,
+    pub tier_row_v4_rows: u64,
+    pub cached_us: u64,
+    pub fill_first_events: u64,
+    pub v4_distinct_mats: u64,
+    pub tier_hit_distinct_mats: u64,
+    pub served_distinct_mats: u64,
+}
+
+pub fn decode_stats() -> DecodeStats {
+    let mut ds = DecodeStats {
+        decode_fills: G_DECODE_FILLS.load(Relaxed),
+        redecode: G_REDECODE.load(Relaxed),
+        decode_us: G_DECODE_US.load(Relaxed),
+        fill_missing_us: G_FILL_MISSING_US.load(Relaxed),
+        tier_resolve_us: G_TIER_RESOLVE_US.load(Relaxed),
+        tier_resolve_calls: G_TIER_RESOLVE_CALLS.load(Relaxed),
+        bypass_tier_us: G_BYPASS_TIER_US.load(Relaxed),
+        bypass_tier_chunks: G_BYPASS_TIER_CHUNKS.load(Relaxed),
+        bypass_v4_us: G_BYPASS_V4_US.load(Relaxed),
+        bypass_v4_chunks: G_BYPASS_V4_CHUNKS.load(Relaxed),
+        cached_chunks: G_CACHED_CHUNKS.load(Relaxed),
+        grown_bytes: G_GROWN_BYTES.load(Relaxed),
+        window_admissions: G_WINDOW_ADMISSIONS.load(Relaxed),
+        growth_refused: G_GROWTH_REFUSED.load(Relaxed),
+        growth_refused_bytes: G_GROWTH_REFUSED_BYTES.load(Relaxed),
+        bypass_tier_rows_us: G_BYPASS_TIER_ROWS_US.load(Relaxed),
+        bypass_v4_rows_us: G_BYPASS_V4_ROWS_US.load(Relaxed),
+        bypass_v4_first_chunks: G_BYPASS_V4_FIRST_CHUNKS.load(Relaxed),
+        bypass_v4_first_us: G_BYPASS_V4_FIRST_US.load(Relaxed),
+        bypass_v4_repeat_chunks: G_BYPASS_V4_REPEAT_CHUNKS.load(Relaxed),
+        bypass_v4_repeat_us: G_BYPASS_V4_REPEAT_US.load(Relaxed),
+        bypass_v4_postadmit_chunks: G_BYPASS_V4_POSTADMIT_CHUNKS.load(Relaxed),
+        bypass_v4_postadmit_us: G_BYPASS_V4_POSTADMIT_US.load(Relaxed),
+        bypass_v4_admitted_cold_chunks: G_BYPASS_V4_ADMITTED_COLD_CHUNKS.load(Relaxed),
+        tier_resolve_hits: G_TIER_RESOLVE_HITS.load(Relaxed),
+        tier_resolve_misses: G_TIER_RESOLVE_MISSES.load(Relaxed),
+        tier_row_v4_rows: G_TIER_ROW_V4_ROWS.load(Relaxed),
+        cached_us: G_CACHED_US.load(Relaxed),
+        fill_first_events: G_FILL_FIRST_EVENTS.load(Relaxed),
+        // Distinct counts are filled in below (one audit lock, summary only).
+        v4_distinct_mats: 0,
+        tier_hit_distinct_mats: 0,
+        served_distinct_mats: 0,
+    };
+    if let Ok(s) = audit_sets().lock() {
+        ds.v4_distinct_mats = s.v4_seen.len() as u64;
+        ds.tier_hit_distinct_mats = s.tier_seen.len() as u64;
+        ds.served_distinct_mats = s.v4_seen.union(&s.tier_seen).count() as u64;
+    }
+    ds
+}
+
+/// Charge one `fill_missing` wall (CPU serve hot path, `cpu_moe::expert_rows`).
+pub(crate) fn note_fill_missing_us(us: u64) {
+    bump(&G_FILL_MISSING_US, us);
+}
+
+/// Public exact-cache stats for the run summary (the bin crate cannot see `pub(crate)` items).
+pub fn exact_cache_stats() -> CacheStats {
+    cache_stats()
+}
+
+thread_local! {
+    static SLOT_TLS: std::cell::RefCell<HashMap<Key, (std::sync::Weak<OnceLock<Arc<[u16]>>>, u32)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Resolve `key` from this thread's weak slot cache. `Some(slot)` when the entry is still
+/// admitted (a strong holder exists somewhere: the cache map or an in-flight Matrix). The
+/// sampled re-mark (every 32nd hit) is the only lock this path ever takes.
+fn tls_slot(key: &Key, cache: &Mutex<Cache>) -> Option<Slot> {
+    let (slot, mark) = SLOT_TLS.with(|c| {
+        let mut m = c.borrow_mut();
+        let e = m.get_mut(key)?;
+        let s = e.0.upgrade()?;
+        e.1 = e.1.wrapping_add(1);
+        Some((s, e.1 % 32 == 0))
+    })?;
+    bump(&G_TLS_HITS, 1);
+    bump(&G_HITS, 1);
+    if mark {
+        if let Ok(mut c) = cache.lock() {
+            c.hit(key);
+        }
+        bump(&G_TLS_MARKS, 1);
+    }
+    Some(slot)
+}
+
+fn tls_put(key: Key, slot: &Slot) {
+    SLOT_TLS.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() > 8192 {
+            m.clear();
+        }
+        m.insert(key, (Arc::downgrade(slot), 0));
+    });
+}
 
 #[inline]
 fn bump(counter: &AtomicU64, n: u64) {
@@ -73,9 +357,20 @@ fn reset_global(capacity: u64) {
         &G_RESIDENT, &G_PINNED_BYTES, &G_PINNED_MATRICES, &G_HITS, &G_MISSES, &G_EVICTIONS,
         &G_ADMISSIONS, &G_ADMISSION_DEFERRED, &G_ADMISSION_REJECTED, &G_PRELOADS, &G_PRELOAD_BYTES,
         &G_MATRIX_FILLS, &G_MATRIX_FILL_BYTES, &G_BYPASS_ROWS, &G_BYPASS_CALLS,
+        &G_TLS_HITS, &G_TLS_MARKS,
+        &G_DECODE_FILLS, &G_DECODE_US, &G_REDECODE, &G_FILL_MISSING_US,
+        &G_TIER_RESOLVE_US, &G_TIER_RESOLVE_CALLS, &G_BYPASS_TIER_US, &G_BYPASS_TIER_CHUNKS,
+        &G_BYPASS_V4_US, &G_BYPASS_V4_CHUNKS, &G_CACHED_CHUNKS, &G_GROWN_BYTES,
+        &G_WINDOW_ADMISSIONS, &G_GROWTH_REFUSED, &G_GROWTH_REFUSED_BYTES,
+        &G_BYPASS_TIER_ROWS_US, &G_BYPASS_V4_ROWS_US, &G_BYPASS_V4_FIRST_CHUNKS,
+        &G_BYPASS_V4_FIRST_US, &G_BYPASS_V4_REPEAT_CHUNKS, &G_BYPASS_V4_REPEAT_US,
+        &G_BYPASS_V4_POSTADMIT_CHUNKS, &G_BYPASS_V4_POSTADMIT_US,
+        &G_BYPASS_V4_ADMITTED_COLD_CHUNKS, &G_TIER_RESOLVE_HITS, &G_TIER_RESOLVE_MISSES,
+        &G_TIER_ROW_V4_ROWS, &G_CACHED_US, &G_FILL_FIRST_EVENTS,
     ] {
         c.store(0, Relaxed);
     }
+    audit_clear();
     G_CAPACITY.store(capacity, Relaxed);
 }
 
@@ -83,10 +378,20 @@ pub(crate) fn reset_cache_counters() {
     for c in [
         &G_HITS, &G_MISSES, &G_EVICTIONS, &G_ADMISSIONS, &G_ADMISSION_DEFERRED, &G_ADMISSION_REJECTED,
         &G_PRELOADS, &G_PRELOAD_BYTES, &G_MATRIX_FILLS, &G_MATRIX_FILL_BYTES, &G_BYPASS_ROWS,
-        &G_BYPASS_CALLS,
+        &G_BYPASS_CALLS, &G_TLS_HITS, &G_TLS_MARKS,
+        &G_DECODE_FILLS, &G_DECODE_US, &G_REDECODE, &G_FILL_MISSING_US,
+        &G_TIER_RESOLVE_US, &G_TIER_RESOLVE_CALLS, &G_BYPASS_TIER_US, &G_BYPASS_TIER_CHUNKS,
+        &G_BYPASS_V4_US, &G_BYPASS_V4_CHUNKS, &G_CACHED_CHUNKS, &G_GROWN_BYTES,
+        &G_WINDOW_ADMISSIONS, &G_GROWTH_REFUSED, &G_GROWTH_REFUSED_BYTES,
+        &G_BYPASS_TIER_ROWS_US, &G_BYPASS_V4_ROWS_US, &G_BYPASS_V4_FIRST_CHUNKS,
+        &G_BYPASS_V4_FIRST_US, &G_BYPASS_V4_REPEAT_CHUNKS, &G_BYPASS_V4_REPEAT_US,
+        &G_BYPASS_V4_POSTADMIT_CHUNKS, &G_BYPASS_V4_POSTADMIT_US,
+        &G_BYPASS_V4_ADMITTED_COLD_CHUNKS, &G_TIER_RESOLVE_HITS, &G_TIER_RESOLVE_MISSES,
+        &G_TIER_ROW_V4_ROWS, &G_CACHED_US, &G_FILL_FIRST_EVENTS,
     ] {
         c.store(0, Relaxed);
     }
+    audit_clear();
 }
 
 pub(crate) fn cache_stats() -> CacheStats {
@@ -115,6 +420,10 @@ struct Entry {
     referenced: bool,
     pinned: bool,
     heat: f32,
+    /// Materialization-window generation that admitted this entry (0 = outside any
+    /// window / profile pin). Current-generation entries are unevictable while the
+    /// window is open — the packed-tier pin-generation rule, mirrored here read-only.
+    generation: u64,
 }
 
 pub(super) struct Cache {
@@ -124,6 +433,16 @@ pub(super) struct Cache {
     clock: VecDeque<Key>,
     probation: HashMap<Key, u8>,
     stats: CacheStats,
+    /// Current materialization-window generation (advanced on each window entry).
+    generation: u64,
+    in_window: bool,
+    /// False only after `disable()` (explicit zero capacity): governor growth must
+    /// never resurrect an explicitly disabled cache.
+    enabled: bool,
+    /// Every key ever entropy-decoded into a slot this cache epoch (re-decode audit:
+    /// a fill whose key is already present is a `G_REDECODE` — a second KLSB entropy
+    /// decode + BF16 materialization of the same matrix).
+    filled: HashSet<Key>,
 }
 
 impl Cache {
@@ -135,6 +454,10 @@ impl Cache {
             clock: VecDeque::new(),
             probation: HashMap::new(),
             stats: CacheStats { capacity_bytes: capacity as u64, ..CacheStats::default() },
+            generation: 0,
+            in_window: false,
+            enabled: capacity > 0,
+            filled: HashSet::new(),
         }
     }
 
@@ -152,6 +475,10 @@ impl Cache {
         self.clear_slots();
         self.capacity = capacity;
         self.free = capacity;
+        self.generation = 0;
+        self.in_window = false;
+        self.enabled = capacity > 0;
+        self.filled.clear();
         self.stats = CacheStats { capacity_bytes: capacity as u64, ..CacheStats::default() };
         reset_global(capacity as u64);
     }
@@ -160,6 +487,9 @@ impl Cache {
         self.clear_slots();
         self.capacity = 0;
         self.free = 0;
+        self.in_window = false;
+        self.enabled = false;
+        self.filled.clear();
         self.stats = CacheStats::default();
         reset_global(0);
     }
@@ -197,6 +527,8 @@ impl Cache {
             return false;
         }
         let mut tries = self.slots.len().saturating_mul(2).saturating_add(2);
+        let in_window = self.in_window_on();
+        let cur_generation = self.generation;
         while self.free < bytes {
             if tries == 0 {
                 return false;
@@ -204,7 +536,7 @@ impl Cache {
             tries -= 1;
             let Some(old) = self.clock.pop_front() else { return false };
             let Some(entry) = self.slots.get_mut(&old) else { continue };
-            if entry.pinned {
+            if entry.pinned || (in_window && entry.generation != 0 && entry.generation == cur_generation) {
                 self.clock.push_back(old);
                 continue;
             }
@@ -223,11 +555,11 @@ impl Cache {
         true
     }
 
-    fn insert(&mut self, key: Key, bytes: usize, pinned: bool, heat: f32, preload: bool) -> Slot {
+    fn insert(&mut self, key: Key, bytes: usize, pinned: bool, heat: f32, generation: u64, preload: bool) -> Slot {
         self.free -= bytes;
         self.clock.push_back(key);
         let slot = Arc::new(OnceLock::new());
-        self.slots.insert(key, Entry { slot: slot.clone(), referenced: false, pinned, heat });
+        self.slots.insert(key, Entry { slot: slot.clone(), referenced: false, pinned, heat, generation });
         self.stats.resident_bytes += bytes as u64;
         bump(&G_RESIDENT, bytes as u64);
         if pinned {
@@ -248,7 +580,108 @@ impl Cache {
         slot
     }
 
+    fn in_window_on(&self) -> bool {
+        *DECODE_ONCE_ON && self.in_window
+    }
+
+    /// Track the materialization window (`memory::fill_counters().fill_active`: the load
+    /// fill epoch and each prefill epoch). Entering a window advances the generation so
+    /// entries admitted inside it pin against eviction until the window closes; outside
+    /// any window the legacy CLOCK/probation rules below apply unchanged.
+    fn sync_window(&mut self) {
+        if !*DECODE_ONCE_ON {
+            self.in_window = false;
+            return;
+        }
+        let active = crate::memory::fill_counters().fill_active;
+        if active && !self.in_window {
+            self.generation = self.generation.wrapping_add(1).max(1);
+            self.in_window = true;
+        } else if !active {
+            self.in_window = false;
+        }
+    }
+
+    /// Governor-gated capacity growth (wave 5 decode-once sizing; wave 7
+    /// unified budget): grow by 256 MiB steps, only while
+    /// `avail − (floor + 1 GiB) − pin_remaining − committed − MF > 0` and
+    /// `memory::matrix_cache_admission_ok()` holds, where
+    /// - `pin_remaining` is the packed-tier pin cap not yet materialized
+    ///   (`weights::prefill_pin_remaining_bytes`),
+    /// - `committed` is this cache's idle capacity (`self.free`): capacity
+    ///   already booked whose resident growth is still owed, so total exact
+    ///   exposure after any step stays within the booked capacity,
+    /// - `MF` is the still-owed mandatory-fill retained clean estimate:
+    ///   `min(fill_projection_clean_bytes()/8, 2 GiB)` while the load fill
+    ///   has not closed (`fill_counters().actual_ws_at_fill_end == 0`), and
+    ///   0 afterwards — post-fill, retained clean pages are already net of
+    ///   live avail, so booking them again would double-count (resident
+    ///   exact bytes already in avail are likewise never re-booked; only
+    ///   idle capacity is).
+    /// The cache therefore sizes itself to the measured distinct-expert
+    /// working set actually admitted (one step at a time, on demand) and can
+    /// never consume the bytes the tier projection or the emergency-trim
+    /// gate are arithmetically owed — avail after any growth step stays
+    /// >= floor + 1 GiB + pin remainder + committed + MF (above the
+    /// floor + 128 MiB emergency gate), so emergency trims stay 0 by the
+    /// same proof shape as `memory::pin_headroom_ok`. Partial steps
+    /// (`0 < grow < want`, MiB-aligned) still grow and are not refusals;
+    /// budget refusals are counted in `G_GROWTH_REFUSED{,_BYTES}` (the
+    /// decode-once kill-switch and an explicitly disabled cache are not
+    /// budget refusals and stay uncounted). `G_CAPACITY` is republished
+    /// live so the WS governor's idle-capacity conversion charges the
+    /// growth. Watchdog state is never read beyond the read-only floor —
+    /// this gate only shrinks admission to measured avail; a refusal falls
+    /// back to identical bypass bytes.
+    fn try_grow(&mut self, need: usize) -> bool {
+        if !*DECODE_ONCE_ON || !self.enabled {
+            return false;
+        }
+        let want = need.saturating_sub(self.free).max(256 << 20);
+        let refuse = |want: usize| {
+            bump(&G_GROWTH_REFUSED, 1);
+            bump(&G_GROWTH_REFUSED_BYTES, want as u64);
+        };
+        let Some(avail) = crate::memory::available_ram() else {
+            refuse(want);
+            return false;
+        };
+        if !crate::memory::matrix_cache_admission_ok() {
+            refuse(want);
+            return false;
+        }
+        let floor_margin = (crate::memory::watchdog_floor_mb() << 20).saturating_add(1u64 << 30);
+        let pin_remain = crate::weights::prefill_pin_remaining_bytes();
+        let committed = self.free as u64;
+        let fill_retained = if crate::memory::fill_counters().actual_ws_at_fill_end == 0 {
+            (crate::weights::fill_projection_clean_bytes() / 8).min(2u64 << 30)
+        } else {
+            0
+        };
+        let Some(head) = avail
+            .checked_sub(floor_margin)
+            .and_then(|h| h.checked_sub(pin_remain))
+            .and_then(|h| h.checked_sub(committed))
+            .and_then(|h| h.checked_sub(fill_retained))
+        else {
+            refuse(want);
+            return false;
+        };
+        let grow = want.min(head as usize) & !((1usize << 20) - 1);
+        if grow == 0 {
+            refuse(want);
+            return false;
+        }
+        self.capacity = self.capacity.saturating_add(grow);
+        self.free = self.free.saturating_add(grow);
+        self.stats.capacity_bytes = self.capacity as u64;
+        G_CAPACITY.store(self.capacity as u64, Relaxed);
+        bump(&G_GROWN_BYTES, grow as u64);
+        true
+    }
+
     fn reserve(&mut self, key: Key) -> Option<Slot> {
+        self.sync_window();
         if self.capacity == 0 {
             return None;
         }
@@ -258,6 +691,28 @@ impl Cache {
         }
         self.miss();
         let bytes = key.2.checked_mul(2)?;
+        if self.in_window_on() && self.enabled {
+            // Decode-once admission inside a materialization window: first touch
+            // admits immediately (no probation round-trip — the window's distinct
+            // experts are exactly the working set, and a deferred first serve pays
+            // the tier/v4 bypass decode before the slot fill pays it again), tagged
+            // with the window generation so `make_room` cannot evict it until the
+            // window closes. Capacity grows under the governor gate above when the
+            // pinned generation fills the configured cache; refusal falls back to
+            // the identical bypass bytes, never a different dot.
+            if bytes > self.capacity && !self.try_grow(bytes) {
+                self.rejected();
+                return None;
+            }
+            while !self.make_room(bytes) {
+                if !self.try_grow(bytes) {
+                    self.rejected();
+                    return None;
+                }
+            }
+            bump(&G_WINDOW_ADMISSIONS, 1);
+            return Some(self.insert(key, bytes, false, 1.0, self.generation, false));
+        }
         if bytes > self.capacity {
             self.rejected();
             return None;
@@ -271,7 +726,7 @@ impl Cache {
             self.rejected();
             return None;
         }
-        Some(self.insert(key, bytes, false, 1.0, false))
+        Some(self.insert(key, bytes, false, 1.0, 0, false))
     }
 
     fn preload_reserve(&mut self, key: Key, heat: f32) -> Option<Slot> {
@@ -298,7 +753,7 @@ impl Cache {
             self.rejected();
             return None;
         }
-        Some(self.insert(key, bytes, true, heat, true))
+        Some(self.insert(key, bytes, true, heat, 0, true))
     }
 
     #[cfg(test)]
@@ -342,6 +797,36 @@ impl KlsbSlice<'_> {
     pub(crate) fn expert_cached(&self, len: usize) -> bool {
         let key = (self.q4.as_ptr() as usize, self.elem_base, len);
         self.klsb.experts.get().is_some_and(|c| c.lock().unwrap().slots.contains_key(&key))
+    }
+
+    /// Admitted slot handle for this slice's `(q4 ptr, elem_base, len)` key, under the same
+    /// single `Mutex` discipline as `expert_cached` (clone the `Arc<OnceLock>` out, drop the
+    /// lock, then read the fill state). Wave-8 settle assembly serves filled bytes from the
+    /// returned handle, so the lock is held only for the map lookup + clone.
+    fn filled_slot(&self, len: usize) -> Option<Slot> {
+        let key = (self.q4.as_ptr() as usize, self.elem_base, len);
+        self.klsb.experts.get().and_then(|c| c.lock().unwrap().slots.get(&key).map(|e| e.slot.clone()))
+    }
+
+    /// Whether this expert matrix is admitted AND already filled (its `OnceLock` initialized):
+    /// the strict form of `expert_cached` for callers that need the decoded bits resident, not
+    /// merely a cold reservation. Same key/locking as `expert_cached`.
+    ///
+    /// Thread-safety / write-once proof: a slot's bits are written exactly once, by
+    /// `Matrix::fill`'s `get_or_init` (experts.rs fill site; no `set`/`get_mut` on any slot
+    /// exists in this module), after which every reader holds `&Arc<[u16]>` — immutable bytes.
+    /// The returned `Arc` clone therefore stays valid and byte-identical even if the entry is
+    /// later evicted from the cache map (eviction only drops the map's strong `Arc`).
+    pub(crate) fn expert_filled(&self, len: usize) -> bool {
+        self.filled_slot(len).is_some_and(|s| s.get().is_some())
+    }
+
+    /// Clone of this expert matrix's already-filled exact BF16 bits (`Arc<[u16]>`), or `None`
+    /// when unadmitted or admitted-but-cold. The clone is an `Arc` bump, never a copy of the
+    /// bits, and outlives slot eviction (see `expert_filled`'s write-once proof). Same
+    /// key/locking discipline as `expert_cached`.
+    pub(crate) fn expert_filled_bf16(&self, len: usize) -> Option<Arc<[u16]>> {
+        self.filled_slot(len).and_then(|s| s.get().cloned())
     }
 
     /// `(ptr, len)` byte ranges of the sidecar record stream and index entries an expert matrix of `len`
@@ -530,14 +1015,77 @@ impl<'a> Matrix<'a> {
     pub(crate) fn new(slice: KlsbSlice<'a>, len: usize) -> Self {
         let key = (slice.q4.as_ptr() as usize, slice.elem_base, len);
         let slot = slice.klsb.experts.get().and_then(|cache| {
+            // Wave 3 (C): the per-thread weak cache serves steady-state repeats with no lock
+            // and no HashMap lookup; the sampled re-mark keeps CLOCK referenced/heat honest.
+            if let Some(s) = tls_slot(&key, cache) {
+                return Some(s);
+            }
             let mut cache = cache.lock().unwrap();
-            if *FORCE_PRELOAD && !cache.slots.contains_key(&key) {
+            let slot = if *FORCE_PRELOAD && !cache.slots.contains_key(&key) {
                 cache.preload_reserve(key, 0.0)
             } else {
                 cache.reserve(key)
+            };
+            if let Some(s) = &slot {
+                tls_put(key, s);
             }
+            slot
         });
         Self { slice, len, slot }
+    }
+
+    /// Batch `new` for one layer serve: TLS hits resolve lock-free; every miss against the
+    /// same sidecar cache resolves under ONE lock acquisition (previously 3 x ng lock +
+    /// HashMap + probation round-trips per serve). Admission/eviction decisions and counter
+    /// bumps are exactly `Cache::reserve`'s, in item order, so residency choices are unchanged
+    /// apart from the sampled TLS re-mark above. Items from a different sidecar than the
+    /// first resolve individually via `new`; `None` items (tensors with no sidecar slice)
+    /// stay `None`.
+    pub(crate) fn new_many(items: Vec<Option<(KlsbSlice<'a>, usize)>>) -> Vec<Option<Matrix<'a>>> {
+        let mut out: Vec<Option<Matrix<'a>>> = Vec::with_capacity(items.len());
+        let Some(Some(first)) = items.iter().find(|i| i.is_some()) else {
+            return (0..items.len()).map(|_| None).collect();
+        };
+        let cache = first.0.klsb.experts.get();
+        let mut pending: Vec<usize> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let Some((slice, len)) = item else {
+                out.push(None);
+                continue;
+            };
+            let same = slice.klsb as *const Klsb == first.0.klsb as *const Klsb;
+            let key = (slice.q4.as_ptr() as usize, slice.elem_base, *len);
+            let slot = if same {
+                cache.and_then(|c| tls_slot(&key, c))
+            } else {
+                None
+            };
+            if slot.is_some() {
+                out.push(Some(Matrix { slice: *slice, len: *len, slot }));
+            } else if same && cache.is_some() {
+                pending.push(i);
+                out.push(Some(Matrix { slice: *slice, len: *len, slot: None }));
+            } else {
+                out.push(Some(Matrix::new(*slice, *len)));
+            }
+        }
+        if let Some(cache) = cache.filter(|_| !pending.is_empty()) {
+            let mut c = cache.lock().unwrap();
+            for &i in &pending {
+                let (slice, len) = items[i].unwrap();
+                let key = (slice.q4.as_ptr() as usize, slice.elem_base, len);
+                let slot = if *FORCE_PRELOAD && !c.slots.contains_key(&key) {
+                    c.preload_reserve(key, 0.0)
+                } else {
+                    c.reserve(key)
+                };
+                if let Some(s) = &slot {
+                    tls_put(key, s);
+                }
+                out[i] = Some(Matrix { slice, len, slot });
+            }
+        }
+        out
     }
 
     pub(crate) fn new_pinned(slice: KlsbSlice<'a>, len: usize, heat: f32) -> Self {
@@ -556,6 +1104,8 @@ impl<'a> Matrix<'a> {
 
     pub(crate) fn fill(&self) {
         let Some(slot) = &self.slot else { return };
+        if slot.get().is_some() { return; }
+        let key: Key = (self.slice.q4.as_ptr() as usize, self.slice.elem_base, self.len);
         slot.get_or_init(|| {
             let s = &self.slice;
             assert!(s.elem_base.checked_add(self.len as u64).is_some_and(|e| e <= s.entry.n_elems));
@@ -571,13 +1121,29 @@ impl<'a> Matrix<'a> {
             crate::model::klsb_prof::add_fill(self.len, elapsed);
             bump(&G_MATRIX_FILLS, 1);
             bump(&G_MATRIX_FILL_BYTES, self.len as u64);
+            // Wave 5 decode-once audit: this closure is the one entropy-decode +
+            // BF16-materialization site for an admitted slot. Count every execution
+            // and flag keys decoded before (evicted then re-admitted and re-filled).
+            bump(&G_DECODE_FILLS, 1);
+            bump(&G_DECODE_US, elapsed.as_micros() as u64);
             if let Some(cache) = s.klsb.experts.get() {
                 let mut c = cache.lock().unwrap();
                 c.stats.matrix_fills += 1;
                 c.stats.matrix_fill_bytes += self.len as u64;
+                if c.filled.len() > (1 << 20) {
+                    c.filled.clear();
+                }
+                if !c.filled.insert(key) {
+                    bump(&G_REDECODE, 1);
+                }
             }
-            bits.into_boxed_slice()
+            audit_note_filled(key);
+            Arc::from(bits)
         });
+    }
+
+    fn key(&self) -> Key {
+        (self.slice.q4.as_ptr() as usize, self.slice.elem_base, self.len)
     }
 
     pub(crate) fn dot(&self, r: usize, cols: usize, xs: &[f32], stride: usize,
@@ -595,8 +1161,24 @@ impl<'a> Matrix<'a> {
                             tokens: &[usize], out: &mut [f32], scale: f32) {
         let nrows = r1 - r0;
         assert_eq!(out.len(), nrows * tokens.len());
-        let prof_t0 = crate::model::klsb_prof::enabled().then(std::time::Instant::now);
+        let t_entry = std::time::Instant::now();
+        let prof_t0 = crate::model::klsb_prof::enabled().then_some(t_entry);
         let prof_elems = cols * tokens.len() * nrows;
+        // Wave 6 fill-before-serve (see `fill_first_enabled`): an admitted-but-
+        // cold slot (caller skipped `fill_missing`, or a concurrent serve
+        // admitted but has not filled yet) is filled singleflight here and
+        // served from the packed bits — one entropy pass instead of per-row
+        // v4 reconstruct now plus a whole-mat fill on the next serve.
+        // `expert_rows` pre-fills, so this fires only on races it cannot
+        // cover; unadmitted slots (probation/refused) are untouched, so
+        // admission decisions and order are unchanged.
+        let mut fill_el_us: u64 = 0;
+        if matches!(&self.slot, Some(s) if s.get().is_none()) && fill_first_enabled() {
+            bump(&G_FILL_FIRST_EVENTS, 1);
+            let f0 = std::time::Instant::now();
+            self.fill();
+            fill_el_us = f0.elapsed().as_micros() as u64;
+        }
         // Indexed access keeps the per-token bounds check; chunks_exact over the flat
         // range is the same slice when token indices are consecutive (the common case).
         let apply = |row: &[u16], out: &mut [f32]| {
@@ -613,29 +1195,81 @@ impl<'a> Matrix<'a> {
             }
         };
         if let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) {
+            bump(&G_CACHED_CHUNKS, 1);
             for (i, r) in (r0..r1).enumerate() {
                 apply(&bits[r * cols..(r + 1) * cols], &mut out[i * tokens.len()..(i + 1) * tokens.len()]);
             }
             if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
+            // Wave 6: cached dot time (fill-first fill excluded — charged to
+            // `decode_us` by `fill` itself); prof-only before, now always-on.
+            bump(&G_CACHED_US, (t_entry.elapsed().as_micros() as u64).saturating_sub(fill_el_us));
             return;
         }
         bump(&G_BYPASS_ROWS, nrows as u64);
         bump(&G_BYPASS_CALLS, 1);
-        if let Some(handle) = super::packed::tier_resolve(&self.slice, cols) {
+        // Wave 5: time the tier resolve (includes any first-touch tier load the
+        // singleflight stages) separately from the row loop it enables, and the
+        // v4 per-row fallback separately again. One clock per chunk-task, bypass only.
+        let tb0 = std::time::Instant::now();
+        let th = super::packed::tier_resolve(&self.slice, cols);
+        let resolve_us = tb0.elapsed().as_micros() as u64;
+        bump(&G_TIER_RESOLVE_US, resolve_us);
+        bump(&G_TIER_RESOLVE_CALLS, 1);
+        // Wave 6: resolve hit/miss split (calls = hits + misses) and distinct
+        // tier-hit matrices for the coverage audit.
+        if th.is_some() {
+            bump(&G_TIER_RESOLVE_HITS, 1);
+            audit_note_tier_hit(self.key());
+        } else {
+            bump(&G_TIER_RESOLVE_MISSES, 1);
+        }
+        if let Some(handle) = th {
             super::packed::add_rows(nrows * tokens.len());
             let gl = tokens.len();
             for (i, r) in (r0..r1).enumerate() {
                 let out_i = &mut out[i * gl..(i + 1) * gl];
                 if handle.with_row(r, cols, |row| apply(row, out_i)).is_none() {
+                    // Tier-chunk row that fell back to per-row v4 (counted so
+                    // the tier class cannot hide v4 rows).
+                    bump(&G_TIER_ROW_V4_ROWS, 1);
                     self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, out_i, scale);
                 }
             }
+            let tier_total_us = tb0.elapsed().as_micros() as u64;
+            bump(&G_BYPASS_TIER_US, tier_total_us);
+            bump(&G_BYPASS_TIER_ROWS_US, tier_total_us.saturating_sub(resolve_us));
+            bump(&G_BYPASS_TIER_CHUNKS, 1);
             if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
             return;
         }
         let gl = tokens.len();
+        // Admitted-but-cold reaching v4 means fill-first is disabled (or the
+        // fill raced): count it apart from the unadmitted classes.
+        if self.slot.is_some() {
+            bump(&G_BYPASS_V4_ADMITTED_COLD_CHUNKS, 1);
+        }
+        let v4_class = audit_classify_v4(self.key());
         for (i, r) in (r0..r1).enumerate() {
             self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, &mut out[i * gl..(i + 1) * gl], scale);
+        }
+        let v4_total_us = tb0.elapsed().as_micros() as u64;
+        bump(&G_BYPASS_V4_US, v4_total_us);
+        bump(&G_BYPASS_V4_CHUNKS, 1);
+        let v4_rows_us = v4_total_us.saturating_sub(resolve_us);
+        bump(&G_BYPASS_V4_ROWS_US, v4_rows_us);
+        match v4_class {
+            V4Class::First => {
+                bump(&G_BYPASS_V4_FIRST_CHUNKS, 1);
+                bump(&G_BYPASS_V4_FIRST_US, v4_rows_us);
+            }
+            V4Class::Repeat => {
+                bump(&G_BYPASS_V4_REPEAT_CHUNKS, 1);
+                bump(&G_BYPASS_V4_REPEAT_US, v4_rows_us);
+            }
+            V4Class::PostAdmit => {
+                bump(&G_BYPASS_V4_POSTADMIT_CHUNKS, 1);
+                bump(&G_BYPASS_V4_POSTADMIT_US, v4_rows_us);
+            }
         }
         if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_v4(prof_elems, t0.elapsed()); }
     }
@@ -651,35 +1285,86 @@ impl<'a> Matrix<'a> {
         let nrows = r1 - r0;
         let ntok = xs.len() / cols;
         assert_eq!(out.len(), nrows * ntok);
-        let prof_t0 = crate::model::klsb_prof::enabled().then(std::time::Instant::now);
+        let t_entry = std::time::Instant::now();
+        let prof_t0 = crate::model::klsb_prof::enabled().then_some(t_entry);
         let prof_elems = cols * ntok * nrows;
+        // Wave 6 fill-before-serve (see `dot_chunk`).
+        let mut fill_el_us: u64 = 0;
+        if matches!(&self.slot, Some(s) if s.get().is_none()) && fill_first_enabled() {
+            bump(&G_FILL_FIRST_EVENTS, 1);
+            let f0 = std::time::Instant::now();
+            self.fill();
+            fill_el_us = f0.elapsed().as_micros() as u64;
+        }
         let apply = |row: &[u16], out: &mut [f32]| {
             for (v, x) in out.iter_mut().zip(xs.chunks_exact(cols)) {
                 *v = packed_dot(row, x) * scale;
             }
         };
         if let Some(bits) = self.slot.as_ref().and_then(|s| s.get()) {
+            bump(&G_CACHED_CHUNKS, 1);
             for (i, r) in (r0..r1).enumerate() {
                 apply(&bits[r * cols..(r + 1) * cols], &mut out[i * ntok..(i + 1) * ntok]);
             }
             if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
+            bump(&G_CACHED_US, (t_entry.elapsed().as_micros() as u64).saturating_sub(fill_el_us));
             return;
         }
         bump(&G_BYPASS_ROWS, nrows as u64);
         bump(&G_BYPASS_CALLS, 1);
-        if let Some(handle) = super::packed::tier_resolve(&self.slice, cols) {
+        // Wave 5: tier-resolve / tier-row / v4-fallback timing, as in `dot_chunk`.
+        let tb0 = std::time::Instant::now();
+        let th = super::packed::tier_resolve(&self.slice, cols);
+        let resolve_us = tb0.elapsed().as_micros() as u64;
+        bump(&G_TIER_RESOLVE_US, resolve_us);
+        bump(&G_TIER_RESOLVE_CALLS, 1);
+        if th.is_some() {
+            bump(&G_TIER_RESOLVE_HITS, 1);
+            audit_note_tier_hit(self.key());
+        } else {
+            bump(&G_TIER_RESOLVE_MISSES, 1);
+        }
+        if let Some(handle) = th {
             super::packed::add_rows(nrows * ntok);
             for (i, r) in (r0..r1).enumerate() {
                 let out_i = &mut out[i * ntok..(i + 1) * ntok];
                 if handle.with_row(r, cols, |row| apply(row, out_i)).is_none() {
+                    bump(&G_TIER_ROW_V4_ROWS, 1);
                     self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, ntok, out_i, scale);
                 }
             }
+            let tier_total_us = tb0.elapsed().as_micros() as u64;
+            bump(&G_BYPASS_TIER_US, tier_total_us);
+            bump(&G_BYPASS_TIER_ROWS_US, tier_total_us.saturating_sub(resolve_us));
+            bump(&G_BYPASS_TIER_CHUNKS, 1);
             if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_packed(prof_elems, t0.elapsed()); }
             return;
         }
+        if self.slot.is_some() {
+            bump(&G_BYPASS_V4_ADMITTED_COLD_CHUNKS, 1);
+        }
+        let v4_class = audit_classify_v4(self.key());
         for (i, r) in (r0..r1).enumerate() {
             self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, ntok, &mut out[i * ntok..(i + 1) * ntok], scale);
+        }
+        let v4_total_us = tb0.elapsed().as_micros() as u64;
+        bump(&G_BYPASS_V4_US, v4_total_us);
+        bump(&G_BYPASS_V4_CHUNKS, 1);
+        let v4_rows_us = v4_total_us.saturating_sub(resolve_us);
+        bump(&G_BYPASS_V4_ROWS_US, v4_rows_us);
+        match v4_class {
+            V4Class::First => {
+                bump(&G_BYPASS_V4_FIRST_CHUNKS, 1);
+                bump(&G_BYPASS_V4_FIRST_US, v4_rows_us);
+            }
+            V4Class::Repeat => {
+                bump(&G_BYPASS_V4_REPEAT_CHUNKS, 1);
+                bump(&G_BYPASS_V4_REPEAT_US, v4_rows_us);
+            }
+            V4Class::PostAdmit => {
+                bump(&G_BYPASS_V4_POSTADMIT_CHUNKS, 1);
+                bump(&G_BYPASS_V4_POSTADMIT_US, v4_rows_us);
+            }
         }
         if let Some(t0) = prof_t0 { crate::model::klsb_prof::add_moe_dot_v4(prof_elems, t0.elapsed()); }
     }
@@ -826,10 +1511,38 @@ fn tracked_queue() -> &'static (Mutex<TrackedQueue>, std::sync::Condvar) {
                 }
                 batch.token.mark(1);
                 crate::klsb::packed::note_pvm_batch(batch.ranges.len());
+                // Wave 3 (C): return the batch buffer to the recycle pool so steady-state
+                // read-ahead batches allocate nothing (the demand caller re-takes it).
+                recycle_ranges(batch.ranges);
             }
         });
         (Mutex::new(TrackedQueue { demand: VecDeque::new(), pred: VecDeque::new() }), std::sync::Condvar::new())
     })
+}
+
+/// Recycled `(ptr, len)` range buffers: processed/dropped batches return theirs here so the
+/// CPU worker's steady-state read-ahead enqueues reuse a warm allocation instead of
+/// allocating per layer. Pure buffer reuse — batch contents are unchanged.
+static RANGE_POOL: OnceLock<Mutex<Vec<Vec<(usize, usize)>>>> = OnceLock::new();
+
+fn recycle_ranges(r: Vec<(usize, usize)>) {
+    if r.capacity() == 0 {
+        return;
+    }
+    let pool = RANGE_POOL.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut p) = pool.lock() {
+        if p.len() < 64 {
+            p.push(r);
+        }
+    }
+}
+
+/// Take a recycled ranges buffer (empty, warm capacity) or a fresh one.
+pub(crate) fn tracked_ranges_buffer() -> Vec<(usize, usize)> {
+    RANGE_POOL
+        .get()
+        .and_then(|p| p.lock().ok().and_then(|mut p| p.pop()))
+        .unwrap_or_default()
 }
 
 /// Enqueue a read-ahead batch with completion tracking. `demand` batches are never dropped
@@ -847,7 +1560,7 @@ pub(crate) fn tracked_prefetch_enqueue(ranges: Vec<(usize, usize)>, demand: bool
         TRACKED_ENQ_PRED.fetch_add(1, Relaxed);
     }
     let (lock, cv) = tracked_queue();
-    let mut dropped: Vec<TrackedPrefetch> = Vec::new();
+    let mut dropped: Vec<TrackedBatch> = Vec::new();
     {
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if demand {
@@ -855,7 +1568,7 @@ pub(crate) fn tracked_prefetch_enqueue(ranges: Vec<(usize, usize)>, demand: bool
         } else {
             while q.pred.len() >= 32 {
                 match q.pred.pop_front() {
-                    Some(old) => dropped.push(old.token),
+                    Some(old) => dropped.push(old),
                     None => break,
                 }
             }
@@ -864,7 +1577,8 @@ pub(crate) fn tracked_prefetch_enqueue(ranges: Vec<(usize, usize)>, demand: bool
     }
     for d in dropped {
         TRACKED_DROPPED_PRED.fetch_add(1, Relaxed);
-        d.mark(2);
+        d.token.mark(2);
+        recycle_ranges(d.ranges);
     }
     cv.notify_one();
     token

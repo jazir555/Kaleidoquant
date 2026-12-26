@@ -4854,6 +4854,9 @@ struct KlsbExpertWorkspace {
     hr: Vec<Vec<f32>>,
     gate_cap: Vec<f32>,
     up_cap: Vec<f32>,
+    /// Wave 3 (C): recycled output buffer handed through the caller's sink (see
+    /// `klsb_expert_batch_impl`); steady-state serves allocate no fresh `out` vec.
+    out_buf: Vec<f32>,
     left: Vec<std::sync::atomic::AtomicUsize>,
     down_chunks: Vec<std::sync::atomic::AtomicUsize>,
     down_left: Vec<std::sync::atomic::AtomicUsize>,
@@ -4861,6 +4864,15 @@ struct KlsbExpertWorkspace {
 
 thread_local! {
     static KLSB_EXPERT_WS: std::cell::RefCell<KlsbExpertWorkspace> = std::cell::RefCell::new(KlsbExpertWorkspace::default());
+}
+
+/// Wave 3 (C): workspace buffer growth events on the KLSB expert hot path (a grow is the
+/// only allocation a steady-state serve should ever need; warm serves record zero here).
+static HOTPATH_GROWTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// KLSB hot-path buffer growth events since process start (steady state: flat).
+pub fn hotpath_growth() -> u64 {
+    HOTPATH_GROWTH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static VALIDATED_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4880,6 +4892,7 @@ fn klsb_expert_batch_impl(
     pairs: &[(usize, usize, f32)],
     apply_lora: bool,
     capture: bool,
+    out_sink: &mut Vec<f32>,
 ) -> KlsbExpertOut {
     use std::sync::atomic::{AtomicUsize, Ordering::{AcqRel, Relaxed, Release}};
     let prof = crate::model::klsb_prof::enabled();
@@ -4922,13 +4935,22 @@ fn klsb_expert_batch_impl(
     let ge_v: Vec<Tensor> = (0..ng).map(|gi| gate.expert(ws.g_exp[gi], n_exp)).collect();
     let ue_v: Vec<Tensor> = (0..ng).map(|gi| up.expert(ws.g_exp[gi], n_exp)).collect();
     let de_v: Vec<Tensor> = (0..ng).map(|gi| down.expert(ws.g_exp[gi], n_exp)).collect();
-    let matrix = |t: &Tensor| m.klsb_slice(t).map(|s| klslb::experts::Matrix::new(s, t.rows * t.cols));
-    let kl_g: Vec<_> = ge_v.iter().map(matrix).collect();
-    let kl_u: Vec<_> = ue_v.iter().map(matrix).collect();
-    let kl_d: Vec<_> = de_v.iter().map(matrix).collect();
-    let fill_t0 = prof.then(std::time::Instant::now);
+    // Wave 3 (C): one batch slot resolution per matrix kind (TLS hits lock-free, misses under
+    // a single cache lock) instead of 3 x ng lock + HashMap + probation round-trips per serve.
+    let kl_g = klslb::experts::Matrix::new_many(ge_v.iter().map(|t| m.klsb_slice(t).map(|s| (s, t.rows * t.cols))).collect());
+    let kl_u = klslb::experts::Matrix::new_many(ue_v.iter().map(|t| m.klsb_slice(t).map(|s| (s, t.rows * t.cols))).collect());
+    let kl_d = klslb::experts::Matrix::new_many(de_v.iter().map(|t| m.klsb_slice(t).map(|s| (s, t.rows * t.cols))).collect());
+    // Wave 5: the fill wall (entropy decodes of admitted-but-cold slots on this serve)
+    // is charged unconditionally to the decode-once counters; the prof mirror stays gated.
+    // Wave 6 (audit): fill-before-serve invariant — every admitted slot resolved
+    // above is filled before any chunk task below runs, so a window-admissible
+    // first touch serves cached, never bypass-then-fill. `dot_chunk` hardens
+    // the admitted-cold races this pre-fill cannot cover (STRATA_PF_FILL_FIRST).
+    let fill_t0 = std::time::Instant::now();
     klslb::experts::fill_missing(kl_g.iter().chain(&kl_u).chain(&kl_d).flatten());
-    if let Some(t0) = fill_t0 { crate::model::klsb_prof::add_fill_wall(t0.elapsed()); }
+    let fill_el = fill_t0.elapsed();
+    klslb::experts::note_fill_missing_us(fill_el.as_micros() as u64);
+    if prof { crate::model::klsb_prof::add_fill_wall(fill_el); }
     if validated_probe() {
         if let Some(m) = kl_g.first().and_then(|o| o.as_ref()) {
             eprintln!("VALIDATED_PROBE il={il} gate_slot_hash={:016x}", m.probe_slot_hash());
@@ -4937,12 +4959,25 @@ fn klsb_expert_batch_impl(
 
     // Rotated inputs for Gyro files (routed experts read rotated inputs; LoRA reads the plain activation).
     if let Some(r) = rot {
-        ws.hr.clear();
+        // Wave 3 (C): rotate in place into the reused workspace rows (the old `rotated()`
+        // allocated a fresh Vec per token per layer; this is the identical FWHT on the
+        // identical values, so bits are unchanged).
+        if ws.hr.capacity() < hs.len() {
+            HOTPATH_GROWTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        ws.hr.resize_with(hs.len(), Vec::new);
         if hs.len() <= 4 {
-            for h in hs { ws.hr.push(r.rotated(h)); }
+            for (dst, h) in ws.hr.iter_mut().zip(hs) {
+                dst.resize(h.len(), 0.0);
+                dst.copy_from_slice(h);
+                r.rotate(dst);
+            }
         } else {
-            let v: Vec<Vec<f32>> = hs.par_iter().map(|h| r.rotated(h)).collect();
-            ws.hr = v;
+            ws.hr.par_iter_mut().zip(hs.par_iter()).for_each(|(dst, h)| {
+                dst.resize(h.len(), 0.0);
+                dst.copy_from_slice(h);
+                r.rotate(dst);
+            });
         }
     }
     let any_gu_klsb = kl_g.iter().any(Option::is_some) || kl_u.iter().any(Option::is_some);
@@ -4959,7 +4994,10 @@ fn klsb_expert_batch_impl(
         ws.xq_in.resize(hs.len(), Vec::new());
         for t in 0..hs.len() {
             let src: &[f32] = if rot.is_some() { &ws.hr[t] } else { hs[t] };
-            ws.xq_in[t] = quantize_q8k(src);
+            // Wave 3 (C): refill the reused per-token buffer instead of allocating a fresh
+            // `quantize_q8k` Vec every serve (same blocks, same order).
+            ws.xq_in[t].clear();
+            ws.xq_in[t].extend(src.chunks(256).map(quantize_q8k_block));
         }
     }
 
@@ -5005,7 +5043,10 @@ fn klsb_expert_batch_impl(
         ws.down_left[gi].store(da, Relaxed);
     }
 
-    let mut out = vec![0f32; k * ne];
+    // Wave 3 (C): the output buffer comes from the caller's sink (the workspace's recycled
+    // buffer moves in, the caller's previous buffer moves back to the workspace at the end).
+    let mut out = std::mem::replace(out_sink, std::mem::take(&mut ws.out_buf));
+    out.resize(k * ne, 0.0);
     {
         let order = &ws.order;
         let g_start = &ws.g_start;
@@ -5106,9 +5147,12 @@ fn klsb_expert_batch_impl(
                             unsafe { *act_ptr.0.add(pair_base + r) = ops::silu(gv) * uv; }
                         }
                         if let Some(r) = rot {
+                            // Wave 3 (C): rotate in place in the workspace row (was a fresh
+                            // `rotated()` allocation per pair per layer; identical FWHT/bits).
                             let act_p = unsafe { std::slice::from_raw_parts(act_ptr.0.add(pair_base), ff) };
-                            let rot_p = r.rotated(act_p);
-                            unsafe { std::ptr::copy_nonoverlapping(rot_p.as_ptr(), rot_ptr.0.add(pair_base), ff); }
+                            let rot_dst = unsafe { std::slice::from_raw_parts_mut(rot_ptr.0.add(pair_base), ff) };
+                            rot_dst.copy_from_slice(act_p);
+                            r.rotate(rot_dst);
                         }
                         let src_ptr = if rot.is_some() {
                             unsafe { rot_ptr.0.add(pair_base) }
@@ -5122,8 +5166,11 @@ fn klsb_expert_batch_impl(
                         }
                         if need_down_xq {
                             let src = unsafe { std::slice::from_raw_parts(src_ptr, ff) };
-                            let q = quantize_q8k(src);
-                            unsafe { *xq_down_ptr.0.add(p) = q; }
+                            // Wave 3 (C): refill the reused slot instead of allocating a fresh
+                            // `quantize_q8k` Vec per pair (same blocks, same order).
+                            let dst = unsafe { &mut *xq_down_ptr.0.add(p) };
+                            dst.clear();
+                            dst.extend(src.chunks(256).map(quantize_q8k_block));
                         }
                     }
                     down_chunks[gi].store(da, Release);
@@ -5206,11 +5253,40 @@ fn klsb_expert_batch_impl(
         let elems = k as u64 * (3usize * ff * ne) as u64;
         crate::model::klsb_prof::add_moe_call(ng, k, elems, t0.elapsed());
     }
-    KlsbExpertOut { out, gate, up }
+    // Wave 3 (C): the filled buffer returns through the caller's sink; the caller's previous
+    // buffer becomes the workspace recycle for the next serve. `KlsbExpertOut::out` is left
+    // empty (legacy callers read the sink now).
+    let drained = std::mem::replace(out_sink, out);
+    ws.out_buf = drained;
+    KlsbExpertOut { out: Vec::new(), gate, up }
 }
 
 fn bf16_round_into(src: &[f32], dst: &mut [f32]) {
     klslb::bf16_round_into(src, dst);
+}
+
+/// Sink-based KLSB batch: fills `sink` with the pair rows (capacity reused across serves,
+/// wave 3 (C)). Bits are `expert_outputs_klsb`'s — same batch impl, same order.
+#[allow(clippy::too_many_arguments)]
+fn expert_outputs_klsb_into(
+    m: &Model,
+    il: usize,
+    gate: &Tensor,
+    up: &Tensor,
+    down: &Tensor,
+    hs: &[&[f32]],
+    pairs: &[(usize, usize, f32)],
+    apply_lora: bool,
+    sink: &mut Vec<f32>,
+) {
+    if pairs.is_empty() {
+        sink.clear();
+        return;
+    }
+    KLSB_EXPERT_WS.with(|c| {
+        let mut ws = c.borrow_mut();
+        let _ = klsb_expert_batch_impl(&mut ws, m, il, gate, up, down, hs, pairs, apply_lora, false, sink);
+    });
 }
 
 fn expert_outputs_klsb(
@@ -5223,11 +5299,30 @@ fn expert_outputs_klsb(
     pairs: &[(usize, usize, f32)],
     apply_lora: bool,
 ) -> Vec<f32> {
-    if pairs.is_empty() { return Vec::new(); }
-    KLSB_EXPERT_WS.with(|c| {
-        let mut ws = c.borrow_mut();
-        klsb_expert_batch_impl(&mut ws, m, il, gate, up, down, hs, pairs, apply_lora, false).out
-    })
+    let mut sink = Vec::new();
+    expert_outputs_klsb_into(m, il, gate, up, down, hs, pairs, apply_lora, &mut sink);
+    sink
+}
+
+/// `expert_rows` into a caller-owned buffer for the KLSB path (the CPU worker's decode
+/// serve): true when the KLSB batch filled `out` (same gate and bits as
+/// `expert_rows_fused`'s KLSB branch), false to leave the caller on the `expert_rows`
+/// fallback. Wave 3 (C): the decode loop reuses one buffer across layers — steady state
+/// allocates nothing here.
+pub fn expert_rows_into(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)], out: &mut Vec<f32>) -> bool {
+    if pairs.is_empty() {
+        out.clear();
+        return true;
+    }
+    let t = |s: &str| m.w.layer(il, s).ok();
+    if let (Some(gate), Some(up), Some(down)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"))
+        && klsb_experts_active(m, &gate, &up, &down)
+    {
+        let hs_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
+        expert_outputs_klsb_into(m, il, &gate, &up, &down, &hs_refs, pairs, true, out);
+        return true;
+    }
+    false
 }
 
 /// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert).
@@ -5382,6 +5477,9 @@ pub struct DecodeExpertScratch {
     gate_up: Vec<f32>,
     output: Vec<f32>,
     combined: Vec<f32>,
+    /// Wave 3 (C): reused KLSB pair list + output sink (were fresh collects per serve).
+    pairs: Vec<(usize, usize, f32)>,
+    klsb_out: Vec<f32>,
     input: Vec<Q8K>,
     #[cfg(target_feature = "avx2")]
     input_iq4xs: Vec<avx2::Iq4XsQ8>,
@@ -5394,6 +5492,7 @@ impl DecodeExpertScratch {
     pub fn new() -> Self {
         Self {
             gate_up: Vec::new(), output: Vec::new(), combined: Vec::new(),
+            pairs: Vec::new(), klsb_out: Vec::new(),
             input: Vec::new(),
             #[cfg(target_feature = "avx2")]
             input_iq4xs: Vec::new(),
@@ -5411,9 +5510,10 @@ impl DecodeExpertScratch {
         let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
         let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
         if klsb_experts_active(m, &gate, &up, &down) {
-            let pairs: Vec<(usize, usize, f32)> = sel.iter().map(|&(e, _)| (0, e, 0.0)).collect();
-            let o = expert_outputs_klsb(m, il, &gate, &up, &down, &[h], &pairs, true);
-            for (oj, &(_, w)) in o.chunks_exact(ne).zip(sel) {
+            self.pairs.clear();
+            self.pairs.extend(sel.iter().map(|&(e, _)| (0, e, 0.0)));
+            expert_outputs_klsb_into(m, il, &gate, &up, &down, &[h], &self.pairs, true, &mut self.klsb_out);
+            for (oj, &(_, w)) in self.klsb_out.chunks_exact(ne).zip(sel) {
                 for (yy, oo) in self.combined.iter_mut().zip(oj) { *yy += w * oo; }
             }
             return &self.combined;
@@ -5681,6 +5781,8 @@ pub struct MultiExpertScratch {
     gate_up: Vec<f32>,
     down_out: Vec<f32>,
     ys: Vec<f32>,
+    /// Wave 3 (C): reused KLSB batch output sink (was a fresh `out` vec per serve).
+    klsb_out: Vec<f32>,
     xq: Vec<Vec<Q8K>>,
     xqf: Vec<Vec<Q8K>>,
     #[cfg(target_feature = "avx2")]
@@ -5694,7 +5796,7 @@ impl MultiExpertScratch {
     pub fn new() -> Self {
         Self {
             pairs: Vec::new(), order: Vec::new(), g_exp: Vec::new(), g_start: Vec::new(), g_len: Vec::new(),
-            toks_flat: Vec::new(), loc: Vec::new(), gate_up: Vec::new(), down_out: Vec::new(), ys: Vec::new(),
+            toks_flat: Vec::new(), loc: Vec::new(), gate_up: Vec::new(), down_out: Vec::new(), ys: Vec::new(), klsb_out: Vec::new(),
             xq: Vec::new(), xqf: Vec::new(),
             #[cfg(target_feature = "avx2")]
             xq_iq4xs: Vec::new(),
@@ -5714,14 +5816,14 @@ impl MultiExpertScratch {
             let hs_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
             let res = KLSB_EXPERT_WS.with(|c| {
                 let mut ws = c.borrow_mut();
-                klsb_expert_batch_impl(&mut ws, m, il, &gate, &up, &down, &hs_refs, pairs, false, true)
+                klsb_expert_batch_impl(&mut ws, m, il, &gate, &up, &down, &hs_refs, pairs, false, true, &mut self.klsb_out)
             });
             self.loc.resize(k, (0, k, 0));
             for (p, loc) in self.loc.iter_mut().take(k).enumerate() { *loc = (0, k, p); }
             self.down_out.resize(k * ne, 0.0);
             self.gate_up.resize(2 * ff * k, 0.0);
             for p in 0..k {
-                let out_p = &res.out[p * ne..(p + 1) * ne];
+                let out_p = &self.klsb_out[p * ne..(p + 1) * ne];
                 for r in 0..ne { self.down_out[r * k + p] = out_p[r]; }
                 let gate_p = &res.gate[p * ff..(p + 1) * ff];
                 let up_p = &res.up[p * ff..(p + 1) * ff];
@@ -6044,8 +6146,8 @@ impl MultiExpertScratch {
                 }
                 if pairs.is_empty() { self.pairs = pairs; return Some(&self.ys[..hs.len() * ne]); }
                 let hs_refs: Vec<&[f32]> = hs.iter().map(Vec::as_slice).collect();
-                let o = expert_outputs_klsb(m, il, &gate, &up, &down, &hs_refs, &pairs, false);
-                for (oj, &(t_idx, _, w)) in o.chunks_exact(ne).zip(&pairs) {
+                expert_outputs_klsb_into(m, il, &gate, &up, &down, &hs_refs, &pairs, false, &mut self.klsb_out);
+                for (oj, &(t_idx, _, w)) in self.klsb_out.chunks_exact(ne).zip(&pairs) {
                     let dst = &mut self.ys[t_idx * ne..(t_idx + 1) * ne];
                     for (yy, oo) in dst.iter_mut().zip(oj) { *yy += w * oo; }
                 }

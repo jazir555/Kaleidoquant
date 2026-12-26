@@ -42,6 +42,18 @@ static PRESTAGE_PREDICTED: AtomicU64 = AtomicU64::new(0);
 static PRESTAGE_USEFUL: AtomicU64 = AtomicU64::new(0);
 static PRESTAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static PRESTAGE_EXPERTS: AtomicU64 = AtomicU64::new(0);
+/// Wave 4 prestage accounting: prev-token-prediction useful/wasted enqueued bytes
+/// (charged at consume), and the peek-actual class counted separately (its ranges
+/// are confirmed misses from the next layer's mailbox, useful by construction).
+static PRESTAGE_USEFUL_BYTES: AtomicU64 = AtomicU64::new(0);
+static PRESTAGE_WASTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PRESTAGE_PEEK_PREDICTED: AtomicU64 = AtomicU64::new(0);
+static PRESTAGE_PEEK_USEFUL: AtomicU64 = AtomicU64::new(0);
+/// Wave 4: CPU-missed expert uses the worker loop has served (per layer, tail-kept
+/// misses). `expert_cache` polls this as its routing-event clock for event-triggered
+/// adapt dispatch (see `serving_miss_uses`). Counted only on the tracked-prefetch
+/// path (the shipping bounded path); the fits-RAM path keeps the cadence dispatch.
+static SERVING_MISS_USES: AtomicU64 = AtomicU64::new(0);
 
 /// (useful, predicted, enqueued bytes, enqueued experts) for prev-token predictions.
 pub fn prestage_stats() -> (u64, u64, u64, u64) {
@@ -53,14 +65,67 @@ pub fn prestage_stats() -> (u64, u64, u64, u64) {
     )
 }
 
-/// Byte budget per token for prediction read-ahead batches (`STRATA_PRESTAGE_MAX_MB`, default 64 MiB):
+/// Wave 4 prestage counters beyond the legacy tuple: peek-actual class and
+/// prev-token-prediction useful/wasted enqueued bytes.
+pub struct PrestageMore {
+    pub peek_predicted: u64,
+    pub peek_useful: u64,
+    pub useful_bytes: u64,
+    pub wasted_bytes: u64,
+}
+
+pub fn prestage_more_stats() -> PrestageMore {
+    PrestageMore {
+        peek_predicted: PRESTAGE_PEEK_PREDICTED.load(Ordering::Relaxed),
+        peek_useful: PRESTAGE_PEEK_USEFUL.load(Ordering::Relaxed),
+        useful_bytes: PRESTAGE_USEFUL_BYTES.load(Ordering::Relaxed),
+        wasted_bytes: PRESTAGE_WASTED_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+/// Wave 5 predictor stand-down (mirrors the expert-cache oracle auto-suspend):
+/// once >=32 MiB of prediction bytes have been measured at consume and the
+/// useful ratio is below 50%, further prediction enqueues stop for the run —
+/// wasted read-ahead bytes are bounded by the first measured window instead
+/// of growing to GBs (wave 4: 4.65 GiB wasted against 2.69 GiB useful,
+/// competing with demand faults and regressing generation throughput).
+/// Hint-only: demand ranges fault inline exactly as before.
+static PRESTAGE_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+pub fn prestage_suspended() -> bool {
+    PRESTAGE_SUSPENDED.load(Ordering::Relaxed)
+}
+
+fn prestage_admit() -> bool {
+    if PRESTAGE_SUSPENDED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let useful = PRESTAGE_USEFUL_BYTES.load(Ordering::Relaxed);
+    let wasted = PRESTAGE_WASTED_BYTES.load(Ordering::Relaxed);
+    let total = useful.saturating_add(wasted);
+    if total >= (32 << 20) && useful.saturating_mul(2) < total {
+        PRESTAGE_SUSPENDED.store(true, Ordering::Relaxed);
+        eprintln!("prestage: predictor suspended (useful {} B of {} B measured, ratio {:.1}% < 50% over >=32 MiB) [wave-5 waste bound; demand faults inline]",
+            useful, total, 100.0 * useful as f64 / total as f64);
+        return false;
+    }
+    true
+}
+
+/// CPU-missed expert uses served by the worker loop (wave-4 routing-event clock).
+pub fn serving_miss_uses() -> u64 {
+    SERVING_MISS_USES.load(Ordering::Relaxed)
+}
+
+/// Byte budget per prediction read-ahead batch (`STRATA_PRESTAGE_MAX_MB`, default 16 MiB;
+/// wave 4 default was 64 MiB per layer, which let a mispredicting token flood the queue):
 /// a prediction batch is truncated to the budget (hint semantics -- the demand path faults inline
 /// exactly as before), so a mispredicting token can never flood the read-ahead queue. Demand batches
-/// (REQ-peek confirmed) are never budgeted.
+/// are never budgeted.
 fn prestage_budget_bytes() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let mb: usize = std::env::var("STRATA_PRESTAGE_MAX_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
+        let mb: usize = std::env::var("STRATA_PRESTAGE_MAX_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16);
         mb.saturating_mul(1 << 20)
     })
 }
@@ -90,7 +155,7 @@ impl RoutingSnapShared {
         }
     }
 
-    fn put(&self, seq: u32, il: usize, words: Vec<u32>, nt: usize) {
+    fn put(&self, seq: u32, il: usize, words: &[u32], nt: usize) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let slot = &mut slots[(seq as usize) % 2];
         if slot.seq != seq {
@@ -98,11 +163,14 @@ impl RoutingSnapShared {
             slot.layers.clear();
         }
         match slot.layers.iter_mut().find(|(l, _, _)| *l == il) {
+            // Wave 3 (C): copy into the slot's existing buffer (keeps its capacity) instead
+            // of allocating a fresh Vec per layer per token at the call site.
             Some(e) => {
-                e.1 = words;
+                e.1.clear();
+                e.1.extend_from_slice(words);
                 e.2 = nt;
             }
-            None => slot.layers.push((il, words, nt)),
+            None => slot.layers.push((il, words.to_vec(), nt)),
         }
     }
 
@@ -135,6 +203,7 @@ pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
 }
 
 /// `tail_keep` with the rank in effect, counting the CPU picks it sees and drops.
+#[allow(dead_code)] // kept API; the worker loop uses `tail_keep_into` (wave 3 (C))
 pub(crate) fn tail_select(v: &[u32], kt: usize, k: usize) -> Vec<bool> {
     let rank = TAIL_SKIP.load(Ordering::Relaxed);
     let keep = tail_keep(v, kt, k, rank);
@@ -182,15 +251,57 @@ impl Mailbox {
     }
 }
 
-/// Sorted, deduped CPU-missed experts of a mailbox request (slot -1, optionally tail-kept).
+/// Wave 3 (C): loop-buffer growth events (a grow is the only allocation a steady-state
+/// serve should need; warm serves record zero). Counted at the reused-buffer sites below.
+static WORKER_GROWTH: AtomicU64 = AtomicU64::new(0);
+
+/// Worker loop buffer growth events since process start (steady state: flat).
+pub fn worker_growth() -> u64 {
+    WORKER_GROWTH.load(Ordering::Relaxed)
+}
+
+fn growth_bump(before_cap: usize, after_cap: usize) {
+    if after_cap > before_cap {
+        WORKER_GROWTH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `tail_keep` into a reused buffer (wave 3 (C)): the rank-0 hot path is a resize+fill with
+/// no allocation; the ranked path fills `out` directly (same HashMap best-rank table, same
+/// writes) instead of allocating `tail_keep`'s Vec first.
+pub fn tail_keep_into(out: &mut Vec<bool>, v: &[u32], kt: usize, k: usize, rank: usize) {
+    let cap0 = out.capacity();
+    out.resize(kt, true);
+    if rank != 0 {
+        let w = |j: usize| f32::from_bits(v[kt + j]);
+        let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
+        let rank_of = |j: usize| { let t0 = j / k * k; (t0..t0 + k).filter(|&i| w(i) > w(j) || (w(i) == w(j) && i < j)).count() };
+        let mut best = std::collections::HashMap::<u32, usize>::new();
+        for j in (0..kt).filter(|&j| cpu(j)) {
+            let r = rank_of(j);
+            best.entry(v[j]).and_modify(|b| *b = (*b).min(r)).or_insert(r);
+        }
+        for j in (0..kt).filter(|&j| cpu(j)) { out[j] = best[&v[j]] < rank; }
+    }
+    growth_bump(cap0, out.capacity());
+}
+
+/// Sorted, deduped CPU-missed experts of a mailbox request (slot -1, optionally tail-kept),
+/// into a reused buffer (wave 3 (C); same filter/sort/dedup as `missed_experts`).
 /// `v` is ids/weights/slots for `kt` picks (`kt = k * ntok`).
-fn missed_experts(v: &[u32], kt: usize, keep: Option<&[bool]>) -> Vec<usize> {
-    let mut missed: Vec<_> = (0..kt)
+fn missed_experts_into(out: &mut Vec<usize>, v: &[u32], kt: usize, keep: Option<&[bool]>) {
+    out.clear();
+    out.extend((0..kt)
         .filter(|&j| v[2 * kt + j] as i32 == -1 && keep.is_none_or(|keep| keep[j]))
-        .map(|j| v[j] as usize)
-        .collect();
-    missed.sort_unstable();
-    missed.dedup();
+        .map(|j| v[j] as usize));
+    out.sort_unstable();
+    out.dedup();
+}
+
+#[allow(dead_code)] // kept wrapper; the worker loop uses `missed_experts_into`
+fn missed_experts(v: &[u32], kt: usize, keep: Option<&[bool]>) -> Vec<usize> {
+    let mut missed = Vec::new();
+    missed_experts_into(&mut missed, v, kt, keep);
     missed
 }
 
@@ -199,35 +310,47 @@ fn missed_experts(v: &[u32], kt: usize, keep: Option<&[bool]>) -> Vec<usize> {
 /// tier-served experts enqueue an async tier warm instead of Q4+sidecar ranges (prefetching
 /// those spans too would double-fault every miss and evict tier pages, Pass 63). Pure
 /// residency hint: identical bytes with or without it.
+#[allow(dead_code)] // kept wrapper; the worker loop uses `expert_ranges_into`/`_push`
 fn expert_ranges(m: &Model, il: usize, experts: &[usize]) -> Vec<(usize, usize)> {
-    experts
-        .iter()
-        .flat_map(|&e| {
-            ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().filter_map(move |s| {
-                let t = m.w.layer(il, s).ok()?;
-                let mat = t.expert(e, m.cfg.n_expert);
-                let n_elems = mat.rows * mat.cols;
-                let ks = m.klsb_slice(&mat);
-                if ks.as_ref().is_some_and(|ks| ks.expert_cached(n_elems)) {
-                    return None;
-                }
-                if ks.as_ref().is_some_and(|ks| crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base)) {
-                    let ks = ks.as_ref().unwrap();
-                    crate::klsb::packed::tier_warm_enqueue(ks.entry.entry_index, ks.elem_base);
-                    return None;
-                }
-                let mut ranges = vec![(mat.data.as_ptr() as usize, mat.data.len())];
-                if let Some(ks) = &ks
-                    && let Some((rec, idx)) = ks.expert_sidecar_ranges(n_elems)
-                {
-                    if rec.1 > 0 { ranges.push(rec); }
-                    if idx.1 > 0 { ranges.push(idx); }
-                }
-                Some(ranges)
-            })
-        })
-        .flatten()
-        .collect()
+    let mut out = Vec::new();
+    expert_ranges_push(&mut out, m, il, experts);
+    out
+}
+
+/// Append `expert_ranges`' ranges for `experts` to `out` (wave 3 (C): no per-expert /
+/// per-matrix intermediate Vecs, and the caller reuses one buffer across layers). Same
+/// ranges in the same order, same tier-warm side effects per expert.
+fn expert_ranges_push(out: &mut Vec<(usize, usize)>, m: &Model, il: usize, experts: &[usize]) {
+    let cap0 = out.capacity();
+    for &e in experts {
+        for s in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+            let Ok(t) = m.w.layer(il, s) else { continue };
+            let mat = t.expert(e, m.cfg.n_expert);
+            let n_elems = mat.rows * mat.cols;
+            let ks = m.klsb_slice(&mat);
+            if ks.as_ref().is_some_and(|ks| ks.expert_cached(n_elems)) {
+                continue;
+            }
+            if ks.as_ref().is_some_and(|ks| crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base)) {
+                let ks = ks.as_ref().unwrap();
+                crate::klsb::packed::tier_warm_enqueue(ks.entry.entry_index, ks.elem_base);
+                continue;
+            }
+            out.push((mat.data.as_ptr() as usize, mat.data.len()));
+            if let Some(ks) = &ks
+                && let Some((rec, idx)) = ks.expert_sidecar_ranges(n_elems)
+            {
+                if rec.1 > 0 { out.push(rec); }
+                if idx.1 > 0 { out.push(idx); }
+            }
+        }
+    }
+    growth_bump(cap0, out.capacity());
+}
+
+fn expert_ranges_into(out: &mut Vec<(usize, usize)>, m: &Model, il: usize, experts: &[usize]) {
+    out.clear();
+    expert_ranges_push(out, m, il, experts);
 }
 
 pub struct CpuWorker {
@@ -307,9 +430,38 @@ impl CpuWorker {
             // source when the next REQ is not up yet) and the pending prediction for the next
             // layer: (layer, was-peek-actual, token).
             let mut prev_pids: Vec<Vec<usize>> = vec![Vec::new(); moe_layers.len()];
-            let mut pred_next: Option<(usize, bool, crate::klsb::experts::TrackedPrefetch, Vec<usize>)> = None;
+            // Wave 4 prestage: token-before-last misses per layer (rotation at the
+            // swap site); the predictor keeps only experts missed in BOTH of the
+            // last two tokens at that layer.
+            let mut prev2_pids: Vec<Vec<usize>> = vec![Vec::new(); moe_layers.len()];
+            // Wave 5 prestage: token-before-that misses per layer (third rotation
+            // swap); the predictor now keeps only experts missed in ALL THREE of
+            // the last three tokens at that layer — the wave-4 two-token
+            // intersection still wasted 63% of fetched bytes (4.65 GiB wasted vs
+            // 2.69 GiB useful), because two-token-stable experts rotate out on
+            // the third token. Three-token persistence is the strongest
+            // stability signal the miss lists carry.
+            let mut prev3_pids: Vec<Vec<usize>> = vec![Vec::new(); moe_layers.len()];
+            // (layer, was-peek-actual, token, [(expert, enqueued bytes)]): bytes ride
+            // along so consume charges useful/wasted prestage bytes. Wave 5: the
+            // was-peek-actual flag is always false — peek-actual production was
+            // removed (structurally unreachable, see the enqueue site), so the
+            // peek counters stay 0 by construction (kept for summary compat).
+            let mut pred_next: Option<(usize, bool, crate::klsb::experts::TrackedPrefetch, Vec<(usize, u64)>)> = None;
 
             let mut route_words = Vec::new();
+            // Wave 3 (C): reused per-layer serve buffers (were one+ fresh Vec allocations per
+            // layer per token). `ranges_buf` starts from the tracked-prefetch recycle pool.
+            let mut keep_buf: Vec<bool> = Vec::new();
+            let mut pairs_buf: Vec<(usize, usize, f32)> = Vec::new();
+            let mut pair_dst_buf: Vec<(usize, usize)> = Vec::new();
+            let mut kept_buf: Vec<usize> = Vec::new();
+            let mut missed_buf: Vec<usize> = Vec::new();
+            let mut demand_buf: Vec<usize> = Vec::new();
+            let mut pred_buf: Vec<usize> = Vec::new();
+            let mut peek_words: Vec<u32> = Vec::new();
+            let mut ranges_buf: Vec<(usize, usize)> = crate::klsb::experts::tracked_ranges_buffer();
+            let mut out_buf: Vec<f32> = Vec::new();
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
             let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(ntok_max);
@@ -343,37 +495,91 @@ impl CpuWorker {
                     unsafe { read_wc(at(IDS), &mut route_words) };
                     // Routing-words snapshot for the decode thread's `after_experts` (item 5):
                     // served from this RAM double buffer instead of a PCIe-mapped mailbox re-read.
-                    snap_th.put(seq, il, route_words[..3 * kt].to_vec(), nt);
+                    snap_th.put(seq, il, &route_words[..3 * kt], nt);
                     let v = &route_words;
-                    let keep = tail_select(v, kt, k);
+                    // Wave 3 (C): tail-keep into the reused buffer (rank-0 hot path allocates
+                    // nothing); pick/drop counters exactly as `tail_select`'s.
+                    {
+                        let rank = TAIL_SKIP.load(Ordering::Relaxed);
+                        tail_keep_into(&mut keep_buf, v, kt, k, rank);
+                        if rank > 0 {
+                            let cpu = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1);
+                            let (picks, dropped) = cpu.fold((0, 0), |(p, d), j| (p + 1, d + u64::from(!keep_buf[j])));
+                            TAIL_PICKS.fetch_add(picks, Ordering::Relaxed);
+                            TAIL_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+                        }
+                    }
+                    let keep = &keep_buf;
                     // completion-tracked predictive prefetch (decode audit #3): consume the
                     // prediction enqueued during the previous layer's compute (peek-actual
                     // ranges cover this layer fully; prev-token ranges only partially).
+                    // Wave 5: always false (peek-actual production removed); kept
+                    // so the demand-enqueue guard below reads unchanged.
+                    #[allow(unused_mut)]
                     let mut peek_covered = false;
-                    if let Some((pil, actual, tok, pred_experts)) = pred_next.take() {
+                    // Wave 3 (B/C): experts whose ranges the consumed prediction/peek already
+                    // enqueued for this layer, so the demand enqueue below does not re-issue
+                    // the same page faults. `missed_ready` reuses the consume path's actual
+                    // miss list instead of computing it a second time.
+                    let mut pred_enq: Vec<usize> = Vec::new();
+                    let mut missed_ready = false;
+                    if let Some((pil, _actual, _tok, pred_experts)) = pred_next.take() {
                         if pil == il {
-                            if actual {
-                                tok.wait_tracked(Duration::from_millis(10));
-                                peek_covered = true;
-                            } else {
+                            {
+                                // Wave 5: the peek-actual arm is gone with its
+                                // production (see enqueue site: next-layer REQ is
+                                // structurally not up before this layer's DONE on
+                                // the tracked path, so the class never fired —
+                                // wave-4 summary peek-actual 0/0). Predictions are
+                                // always prev-token class now; `_tok` (the tracked
+                                // token) is dropped unwatched, as before.
                                 // A prediction never blocks (item 3): no wait at all -- the demand path
                                 // below faults inline exactly as before. Measure its precision against
                                 // this layer's actual misses for the prestage hit-rate counters.
-                                let actual_missed = missed_experts(v, kt, Some(&keep));
-                                PRESTAGE_PREDICTED.fetch_add(pred_experts.len() as u64, Ordering::Relaxed);
-                                PRESTAGE_USEFUL.fetch_add(pred_experts.iter().filter(|e| actual_missed.contains(e)).count() as u64, Ordering::Relaxed);
+                                // Wave 3 (B): PREDICTED is charged at enqueue time over exactly the
+                                // budget-kept experts (below); USEFUL counts kept experts that this
+                                // layer actually missed on.
+                                // Wave 4: per-expert bytes ride in `pred_experts`, so the same
+                                // pass charges useful vs wasted enqueued bytes.
+                                missed_experts_into(&mut missed_buf, v, kt, Some(keep));
+                                missed_ready = true;
+                                let mut useful_n = 0u64;
+                                let mut useful_b = 0u64;
+                                let mut wasted_b = 0u64;
+                                for &(e, sz) in &pred_experts {
+                                    if missed_buf.contains(&e) { useful_n += 1; useful_b += sz; } else { wasted_b += sz; }
+                                }
+                                PRESTAGE_USEFUL.fetch_add(useful_n, Ordering::Relaxed);
+                                PRESTAGE_USEFUL_BYTES.fetch_add(useful_b, Ordering::Relaxed);
+                                PRESTAGE_WASTED_BYTES.fetch_add(wasted_b, Ordering::Relaxed);
                             }
+                            pred_enq = pred_experts.iter().map(|&(e, _)| e).collect();
+                        } else {
+                            // Prediction landed for a layer that never served (skip/race):
+                            // its predicted bytes are wasted by definition — charge them
+                            // and drop the ids.
+                            let wasted_b: u64 = pred_experts.iter().map(|&(_, sz)| sz).sum();
+                            PRESTAGE_WASTED_BYTES.fetch_add(wasted_b, Ordering::Relaxed);
                         }
                     }
                     let mut demand_token: Option<crate::klsb::experts::TrackedPrefetch> = None;
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
                     if let Some(pre) = &pre {
-                        let missed = missed_experts(v, kt, Some(&keep));
-                        if tracked {
-                            prev_pids[pos] = missed.clone();
+                        if !missed_ready {
+                            missed_experts_into(&mut missed_buf, v, kt, Some(keep));
                         }
                         if !peek_covered {
-                            let rs = expert_ranges(m, il, &missed);
+                            // Demand ranges skip experts the consumed prediction already
+                            // enqueued (identical ptr/len ranges would fault twice).
+                            if pred_enq.is_empty() {
+                                expert_ranges_into(&mut ranges_buf, m, il, &missed_buf);
+                            } else {
+                                demand_buf.clear();
+                                demand_buf.extend(missed_buf.iter().copied().filter(|e| !pred_enq.contains(e)));
+                                expert_ranges_into(&mut ranges_buf, m, il, &demand_buf);
+                            }
+                            let rs = std::mem::take(&mut ranges_buf);
+                            ranges_buf = crate::klsb::experts::tracked_ranges_buffer();
                             // A verify of more than two tokens reads many experts: queueing all their reads before the
                             // compute threads fault on them reads a cold drive about twice as fast as racing them (the
                             // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).
@@ -385,6 +591,25 @@ impl CpuWorker {
                                 demand_token = Some(crate::klsb::experts::tracked_prefetch_enqueue(rs, true));
                             } else if nt > 2 && !cfg!(windows) { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
                         }
+                        // Wave 4: routing-event clock for expert_cache's event-triggered
+                        // adapt dispatch — missed uses actually served this layer.
+                        SERVING_MISS_USES.fetch_add(missed_buf.len() as u64, Ordering::Relaxed);
+                        if tracked {
+                            // Wave 3 (C): move this layer's miss list into `prev_pids[pos]`
+                            // by buffer swap (was a clone per layer per token); the swapped-out
+                            // vec becomes next layer's `missed_buf` (cleared on refill).
+                            // Wave 4: second rotation leaves the previous token's list in
+                            // `prev2_pids[pos]` for the intersection predictor.
+                            std::mem::swap(&mut missed_buf, &mut prev_pids[pos]);
+                            std::mem::swap(&mut missed_buf, &mut prev2_pids[pos]);
+                            // Wave 5: third rotation — prev3 takes prev2's old
+                            // (t-2) list, missed_buf ends holding the t-3 list
+                            // (cleared/refilled at the next layer's consume).
+                            std::mem::swap(&mut missed_buf, &mut prev3_pids[pos]);
+                        }
+                    }
+                    if !pred_enq.is_empty() {
+                        pred_buf = std::mem::take(&mut pred_enq);
                     }
                     // O-CPUCACHE-002a (Pass 66): layer-ahead peek. The GPU raises each forward's MoE requests in
                     // order, so by the time this layer's experts compute, the next layer's request is usually already
@@ -393,10 +618,12 @@ impl CpuWorker {
                     // matrices stage behind this layer's compute instead of stalling the loop when it reaches them.
                     // Warming only: no expert's bytes, order, or kernel changes (F-LAM-A4-4 residency rule — a hint
                     // never selects math). `STRATA_PREFETCH_AHEAD=0` disables it.
-                    // Decode audit #3: in tracked mode the peek ALSO enqueues the next layer's
-                    // non-tier ranges (confirmed demand from the peeked REQ, or a prev-token
-                    // prediction when REQ is not up yet / at the wrap to the next token's first
-                    // layer), so it completes behind this layer's compute instead of racing it.
+                    // Decode audit #3 / wave 5: the peek branch below WARMS tier
+                    // matrices only (its former tracked peek-actual range enqueue
+                    // was removed — structurally unreachable, see the branch);
+                    // next-layer read-ahead ranges come from the prev-token
+                    // prediction (REQ not up / wrap) so they complete behind this
+                    // layer's compute instead of racing it.
                     if crate::klsb::packed::prefetch_ahead() {
                         let wrap = pos + 1 >= moe_layers.len();
                         let (nxt, npos) = if wrap { (moe_layers[0], 0) } else { (moe_layers[pos + 1], pos + 1) };
@@ -407,10 +634,16 @@ impl CpuWorker {
                                 fence(Ordering::SeqCst);
                                 let nnt = (rd(NTOK) as usize).clamp(1, lay.ntok);
                                 let nkt = k * nnt;
-                                let mut nw = vec![0u32; (3 * nkt).next_multiple_of(4)];
-                                unsafe { read_wc((w(nb + IDS)) as *const u32, &mut nw) };
-                                let nmissed = missed_experts(&nw, nkt, None);
-                                for &e in &nmissed {
+                                // Wave 3 (C): reused peek/mailbox + miss buffers (were fresh
+                                // allocations per layer).
+                                {
+                                    let cap0 = peek_words.capacity();
+                                    peek_words.resize((3 * nkt).next_multiple_of(4), 0);
+                                    growth_bump(cap0, peek_words.capacity());
+                                }
+                                unsafe { read_wc((w(nb + IDS)) as *const u32, &mut peek_words) };
+                                missed_experts_into(&mut pred_buf, &peek_words, nkt, None);
+                                for &e in &pred_buf {
                                     for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
                                         let Ok(t) = m.w.layer(nxt, name) else { continue };
                                         let mat = t.expert(e, m.cfg.n_expert);
@@ -424,35 +657,98 @@ impl CpuWorker {
                                         }
                                     }
                                 }
-                                if tracked {
-                                    let rs = expert_ranges(m, nxt, &nmissed);
-                                    if !rs.is_empty() {
-                                        pred_next = Some((nxt, true, crate::klsb::experts::tracked_prefetch_enqueue(rs, true), nmissed));
-                                    }
-                                }
+                                // Wave 5: peek-actual tracked production REMOVED.
+                                // Evidence it can never fire on the tracked path:
+                                // this peek runs BEFORE this layer's compute/DONE,
+                                // and the GPU combine for a missed layer waits on
+                                // this worker's DONE before raising the next
+                                // layer's REQ — so rd(REQ)==seq here is false on
+                                // every served miss (the only way to reach this
+                                // code; no-miss layers SKIP before it). The wave-4
+                                // shipping run confirms: peek-actual 0/0 while the
+                                // prev-token class measured GBs (tracked was on).
+                                // The tier-warm loop above is kept (warming-only,
+                                // fires on the rare racy REQ-up cases that do occur,
+                                // e.g. Vulkan verdict give-ups); demand ranges for
+                                // the next layer are enqueued by the prediction
+                                // branch below or the next iteration's demand pass.
                             } else if tracked && pre.is_some() {
                                 // REQ not up yet (or the wrap to the next token's first layer):
-                                // predict from the previous token's missed experts for `nxt`.
-                                let pred_experts = prev_pids[npos].clone();
-                                if !pred_experts.is_empty() {
-                                    let mut rs = expert_ranges(m, nxt, &pred_experts);
-                                    // Byte-budgeted pre-stage (item 3): truncate the prediction batch
-                                    // to the per-token budget; a truncated expert's demand path is
-                                    // unchanged (it faults inline on the worker compute threads).
+                                // predict from KNOWN routing history for `nxt`.
+                                // Wave 5 predictor: intersection of the last THREE
+                                // tokens' misses at `nxt` (prev ∩ prev2 ∩ prev3),
+                                // replacing the wave-4 two-token intersection that
+                                // still wasted 63% of fetched bytes (wave-3 full
+                                // prev-token set: 28.4% useful). Three-token-stable
+                                // experts are the temporally stable set; an empty
+                                // intersection predicts nothing (demand faults inline
+                                // exactly as before). When REQ IS up, the peek branch
+                                // above only warms tier matrices (wave 5: peek-actual
+                                // production removed as structurally unreachable) and
+                                // this prediction still does not run — the next
+                                // iteration's demand pass enqueues confirmed ranges.
+                                // Wave 3 (B): the budget is applied per expert (never mid-expert,
+                                // so a kept expert's ranges always land whole), and
+                                // PREDICTED/EXPERTS count exactly the kept experts — previously
+                                // both counted the full prediction while the batch was truncated
+                                // by ranges, overstating the prediction denominator and hiding
+                                // the useful ratio.
+                                // Wave 5 also: experts whose matrices are ALL already
+                                // cached/tier-served (zero read-ahead ranges) are
+                                // skipped BEFORE `expert_ranges_push` — previously
+                                // they were counted PREDICTED with 0 bytes and,
+                                // worse, entered `pred_enq`, suppressing their
+                                // demand enqueue. And `prestage_admit` bounds total
+                                // waste: below 50% measured useful over >=32 MiB
+                                // the predictor stands down for the run.
+                                if !prev_pids[npos].is_empty() && !prev2_pids[npos].is_empty() && !prev3_pids[npos].is_empty() && prestage_admit() {
+                                    ranges_buf.clear();
+                                    pred_buf.clear();
                                     let mut budget_left = prestage_budget_bytes();
-                                    let mut kept = 0usize;
                                     let mut kept_bytes = 0u64;
-                                    for &(_, len) in &rs {
-                                        if len > budget_left { break; }
-                                        budget_left -= len;
-                                        kept += 1;
-                                        kept_bytes += len as u64;
+                                    let mut pred_sizes: Vec<(usize, u64)> = Vec::new();
+                                    for &e in &prev_pids[npos] {
+                                        if !prev2_pids[npos].contains(&e) || !prev3_pids[npos].contains(&e) { continue; }
+                                        // Wave 5 zero-range prefilter (same cached/tier
+                                        // tests `expert_ranges_push` applies): skip
+                                        // experts with no read-ahead ranges at all —
+                                        // no push, no tier warm, no PREDICTED count,
+                                        // no demand suppression via `pred_enq`.
+                                        let mut any_range = false;
+                                        for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                                            let Ok(t) = m.w.layer(nxt, name) else { continue };
+                                            let mat = t.expert(e, m.cfg.n_expert);
+                                            let n_elems = mat.rows * mat.cols;
+                                            let ks = m.klsb_slice(&mat);
+                                            if ks.as_ref().is_some_and(|ks| ks.expert_cached(n_elems)) { continue; }
+                                            if ks.as_ref().is_some_and(|ks| crate::klsb::packed::tier_serves(ks.entry.entry_index, ks.elem_base)) { continue; }
+                                            any_range = true;
+                                            break;
+                                        }
+                                        if !any_range { continue; }
+                                        let start = ranges_buf.len();
+                                        expert_ranges_push(&mut ranges_buf, m, nxt, std::slice::from_ref(&e));
+                                        let sz: usize = ranges_buf[start..].iter().map(|&(_, l)| l).sum();
+                                        if sz == 0 {
+                                            ranges_buf.truncate(start);
+                                            continue;
+                                        }
+                                        if sz > budget_left {
+                                            ranges_buf.truncate(start);
+                                            break;
+                                        }
+                                        budget_left -= sz;
+                                        kept_bytes += sz as u64;
+                                        pred_buf.push(e);
+                                        pred_sizes.push((e, sz as u64));
                                     }
-                                    rs.truncate(kept);
-                                    if !rs.is_empty() {
+                                    if !ranges_buf.is_empty() {
                                         PRESTAGE_BYTES.fetch_add(kept_bytes, Ordering::Relaxed);
-                                        PRESTAGE_EXPERTS.fetch_add(pred_experts.len() as u64, Ordering::Relaxed);
-                                        pred_next = Some((nxt, false, crate::klsb::experts::tracked_prefetch_enqueue(rs, false), pred_experts));
+                                        PRESTAGE_EXPERTS.fetch_add(pred_buf.len() as u64, Ordering::Relaxed);
+                                        PRESTAGE_PREDICTED.fetch_add(pred_buf.len() as u64, Ordering::Relaxed);
+                                        let rs = std::mem::take(&mut ranges_buf);
+                                        ranges_buf = crate::klsb::experts::tracked_ranges_buffer();
+                                        pred_next = Some((nxt, false, crate::klsb::experts::tracked_prefetch_enqueue(rs, false), pred_sizes));
                                     }
                                 }
                             }
@@ -467,8 +763,9 @@ impl CpuWorker {
                     }
                     if nt > 1 {
                         // Verify batch: per-token miss rows in routed order (see the nt == 1 path below).
-                        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
-                        let mut pair_dst: Vec<(usize, usize)> = Vec::new();
+                        // Wave 3 (C): reused pair buffers (were fresh Vecs per layer).
+                        pairs_buf.clear();
+                        pair_dst_buf.clear();
                         let mut t_active = 0usize;
                         for t in 0..nt {
                             if !(t * k..(t + 1) * k).any(|j| v[2 * kt + j] as i32 == -1) { continue; }
@@ -481,20 +778,28 @@ impl CpuWorker {
                             for j in t * k..(t + 1) * k {
                                 if v[2 * kt + j] as i32 == -1 {
                                     if keep[j] {
-                                        pairs.push((t_active, v[j] as usize, f32::from_bits(v[kt + j])));
-                                        pair_dst.push((t, ord));
+                                        pairs_buf.push((t_active, v[j] as usize, f32::from_bits(v[kt + j])));
+                                        pair_dst_buf.push((t, ord));
                                     }
                                     ord += 1;
                                 }
                             }
                             t_active += 1;
                         }
-                        if t_active > 0 && !pairs.is_empty() {
-                            let rows = crate::cpu_moe::expert_rows(m, il, &multi_hs[..t_active], &pairs);
+                        if t_active > 0 && !pairs_buf.is_empty() {
+                            // Wave 3 (C): KLSB serves fill the reused `out_buf`; other paths
+                            // keep the allocating `expert_rows` fallback bit-for-bit.
+                            let rows_owned: Vec<f32>;
+                            let rows: &[f32] = if crate::cpu_moe::expert_rows_into(m, il, &multi_hs[..t_active], &pairs_buf, &mut out_buf) {
+                                &out_buf
+                            } else {
+                                rows_owned = crate::cpu_moe::expert_rows(m, il, &multi_hs[..t_active], &pairs_buf);
+                                &rows_owned
+                            };
 
-                            for (oi, &(t, ord)) in pair_dst.iter().enumerate() {
+                            for (oi, &(t, ord)) in pair_dst_buf.iter().enumerate() {
                                 unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr().add(oi * n), at(lay.y + t * lay.k * n + ord * n) as *mut f32, n) };
-                                let w = pairs[oi].2;
+                                let w = pairs_buf[oi].2;
                                 unsafe {
                                     let dst = at(lay.p + t * n) as *mut f32;
                                     let src = rows.as_ptr().add(oi * n);
@@ -511,12 +816,22 @@ impl CpuWorker {
                         if (0..k).any(|j| v[2 * kt + j] as i32 == -1) {
                             unsafe { std::ptr::write_bytes(at(lay.y) as *mut f32, 0, k * n) };
                             unsafe { std::ptr::write_bytes(at(lay.p) as *mut f32, 0, n) };
-                            let kept: Vec<usize> = (0..k).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).collect();
-                            if !kept.is_empty() {
+                            kept_buf.clear();
+                            kept_buf.extend((0..k).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]));
+                            if !kept_buf.is_empty() {
                                 unsafe { read_wc(at(lay.h), &mut hidden_words) };
                                 for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
-                                let pairs: Vec<(usize, usize, f32)> = kept.iter().map(|&j| (0, v[j] as usize, f32::from_bits(v[kt + j]))).collect();
-                                let rows = crate::cpu_moe::expert_rows(m, il, std::slice::from_ref(&hidden), &pairs);
+                                pairs_buf.clear();
+                                pairs_buf.extend(kept_buf.iter().map(|&j| (0, v[j] as usize, f32::from_bits(v[kt + j]))));
+                                // Wave 3 (C): KLSB serves fill the reused `out_buf` (zero steady-state
+                                // allocation); other paths keep the `expert_rows` fallback bits.
+                                let rows_owned: Vec<f32>;
+                                let rows: &[f32] = if crate::cpu_moe::expert_rows_into(m, il, std::slice::from_ref(&hidden), &pairs_buf, &mut out_buf) {
+                                    &out_buf
+                                } else {
+                                    rows_owned = crate::cpu_moe::expert_rows(m, il, std::slice::from_ref(&hidden), &pairs_buf);
+                                    &rows_owned
+                                };
 
                                 if layer_hash {
                                     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -529,7 +844,7 @@ impl CpuWorker {
                                 let mut mord = 0usize;
                                 for j in 0..k {
                                     if v[2 * kt + j] as i32 == -1 {
-                                        if let Some(oi) = kept.iter().position(|&jj| jj == j) {
+                                        if let Some(oi) = kept_buf.iter().position(|&jj| jj == j) {
                                             unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr().add(oi * n), at(lay.y + mord * n) as *mut f32, n) };
                                         }
                                         mord += 1;
@@ -537,7 +852,7 @@ impl CpuWorker {
                                 }
                                 unsafe {
                                     let dst = at(lay.p) as *mut f32;
-                                    for (oi, &j) in kept.iter().enumerate() {
+                                    for (oi, &j) in kept_buf.iter().enumerate() {
                                         let w = f32::from_bits(v[kt + j]);
                                         let src = rows.as_ptr().add(oi * n);
                                         for i in 0..n { *dst.add(i) += w * *src.add(i); }
