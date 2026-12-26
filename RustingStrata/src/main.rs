@@ -1746,6 +1746,7 @@ impl Runner<'_> {
                             say!("prefill staging: touch {} us, wait {} us, htod {} us/{} calls, tracked prefetch enq {}",
                                 pf.stage_touch_us, pf.stage_wait_us, pf.stage_htod_us, pf.stage_calls, pf.stage_prefetch_enq);
                         }
+                        say!("{}", rusting_strata::gpu_model::prefill::pf_fix_counters_report());
                     }
                     {
                         let mut sa = (0u64, 0u64, 0u128, 0u128, 0u64, 0u64);

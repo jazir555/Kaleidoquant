@@ -344,6 +344,312 @@ impl PfSpanTable {
     }
 }
 
+const ENGRAM_ALIGN: usize = 64 << 10;
+
+static ENGRAM_ARENA_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var_os("STRATA_ENGRAM_ARENA").is_none_or(|v| v != "0")
+});
+static ENGRAM_ARENA_MB: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+    std::env::var("STRATA_ENGRAM_ARENA_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+});
+static ENGRAM_ARENA: std::sync::Mutex<Option<(usize, EngramArena)>> = std::sync::Mutex::new(None);
+
+static PF_ENGRAM_PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_SLOTS: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_TENSORS: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_BASE_TILES: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_REBASED_TILES: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_PREAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_SKIPPED_REBASE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_EXPERTS: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_LAYERS: AtomicU64 = AtomicU64::new(0);
+static PF_ENGRAM_INIT_FAIL: AtomicU64 = AtomicU64::new(0);
+
+struct EngramMatrix {
+    q4_file: (std::path::PathBuf, u64),
+    rec_file: (std::path::PathBuf, u64),
+    idx_file: (std::path::PathBuf, u64),
+    idx_src: usize,
+    idx_len: usize,
+    idx_width: usize,
+    q4_off: usize,
+    rec_off: usize,
+    idx_off: usize,
+    bytes_e: usize,
+    blocks_e: u64,
+    elems_e: u64,
+    n_elems: u64,
+    rec_bytes: u64,
+    idx32: bool,
+}
+
+struct EngramLayer {
+    il: usize,
+    mats: [EngramMatrix; 3],
+    slot_len: usize,
+}
+
+struct EngramSlot {
+    layer: Option<usize>,
+    populated: Vec<u64>,
+    host: usize,
+    dev: u64,
+}
+
+struct EngramArenaInner {
+    _backing: Vec<u8>,
+    n_expert: usize,
+    slots: std::sync::Mutex<Vec<EngramSlot>>,
+    layers: Vec<Option<EngramLayer>>,
+}
+
+#[derive(Clone)]
+struct EngramArena(std::sync::Arc<EngramArenaInner>);
+
+fn engram_span_table(m: &Model) -> PfSpanTable {
+    let anon = m.w.g.anon_spans();
+    let mut spans = Vec::new();
+    for info in m.w.g.tensors.values() {
+        let b = m.w.g.bytes(info);
+        let (s, l) = (b.as_ptr() as usize, b.len());
+        if l == 0 || anon.iter().any(|&(a, n)| s >= a && s + l <= a + n) { continue; }
+        let (p, off) = m.w.g.file_of(info);
+        spans.push(PfSpan { start: s, end: s + l, path: p.to_path_buf(), file_off: off });
+    }
+    if let Some(ks) = m.w.g.klsb() {
+        let path = ks.file_path().to_path_buf();
+        for il in 0..m.cfg.n_layer {
+            for name in MATS {
+                let Ok(w) = m.w.layer(il, name) else { continue };
+                let Some(s) = m.klsb_slice(&w) else { continue };
+                let (idx, rec) = ks.entry_slices_strict(s.entry);
+                if !idx.is_empty() {
+                    spans.push(PfSpan { start: idx.as_ptr() as usize, end: idx.as_ptr() as usize + idx.len(),
+                                        path: path.clone(), file_off: s.entry.idx_off });
+                }
+                if !rec.is_empty() {
+                    spans.push(PfSpan { start: rec.as_ptr() as usize, end: rec.as_ptr() as usize + rec.len(),
+                                        path: path.clone(), file_off: s.entry.rec_off });
+                }
+            }
+        }
+    }
+    spans.sort_unstable_by_key(|s| s.start);
+    PfSpanTable { spans }
+}
+
+fn engram_layer_desc(m: &Model, il: usize, table: &PfSpanTable) -> Option<EngramLayer> {
+    let n_expert = m.cfg.n_expert;
+    if n_expert == 0 { return None; }
+    let ks_all = m.w.g.klsb()?;
+    let mut mats = Vec::with_capacity(3);
+    let mut cursor = 0usize;
+    for name in MATS {
+        let whole = m.w.layer(il, name).ok()?;
+        let ks = m.klsb_slice(&whole)?;
+        let e = ks.entry;
+        let t = whole.expert(0, n_expert);
+        if t.ty != crate::quant::GgmlType::Q4_0 || ks.elem_base != 0 { return None; }
+        if e.version != 2 && e.version != 4 && e.version != 6 { return None; }
+        let elems_e = (t.rows as u64).checked_mul(t.cols as u64)?;
+        if elems_e == 0 || elems_e % 256 != 0 { return None; }
+        let blocks_e = elems_e / 256;
+        if e.n_elems != elems_e.checked_mul(n_expert as u64)? || e.nblocks != blocks_e.checked_mul(n_expert as u64)? { return None; }
+        let rec_s = ks_all.rec_slice(e)?;
+        let idx_s = ks_all.idx_slice(e)?;
+        let idx_width = if e.version >= 4 { e.idx_width as usize } else { 8 };
+        let idx_len = (e.nblocks as usize).checked_mul(idx_width)?;
+        if idx_width != 4 && idx_width != 8 || idx_s.len() != idx_len && idx_s.len() != idx_len + idx_width { return None; }
+        let q4_len = whole.data.len();
+        if q4_len != n_expert.checked_mul((elems_e as usize) / 256 * 144)? { return None; }
+        let q4_src = whole.data.as_ptr() as usize;
+        let rec_src = rec_s.as_ptr() as usize;
+        let idx_src = idx_s.as_ptr() as usize;
+        let jobs = table.resolve(&[(q4_src, q4_len), (rec_src, rec_s.len()), (idx_src, idx_len)]);
+        if jobs.len() != 3 { return None; }
+        cursor = cursor.next_multiple_of(ENGRAM_ALIGN);
+        let q4_off = cursor; cursor = cursor.checked_add(q4_len)?;
+        cursor = cursor.next_multiple_of(ENGRAM_ALIGN);
+        let rec_off = cursor; cursor = cursor.checked_add(rec_s.len())?;
+        cursor = cursor.next_multiple_of(ENGRAM_ALIGN);
+        let idx_off = cursor; cursor = cursor.checked_add(idx_s.len().checked_add(idx_width)?)?;
+        let flags = crate::backend::klsb_kernel_flags(e.version, idx_width as u8, e.v4_bitmap_mode, e.v4_compact_pool);
+        mats.push(EngramMatrix {
+            q4_file: (jobs[0].0.clone(), jobs[0].1),
+            rec_file: (jobs[1].0.clone(), jobs[1].1),
+            idx_file: (jobs[2].0.clone(), jobs[2].1),
+            idx_src, idx_len, idx_width,
+            q4_off, rec_off, idx_off,
+            bytes_e: q4_len / n_expert, blocks_e, elems_e, n_elems: e.n_elems,
+            rec_bytes: rec_s.len() as u64,
+            idx32: flags & crate::backend::KLSB_KERNEL_IDX32 != 0,
+        });
+    }
+    Some(EngramLayer { il, mats: mats.try_into().ok()?, slot_len: cursor.next_multiple_of(ENGRAM_ALIGN) })
+}
+
+fn engram_arena_init(m: &Model, g: &dyn Backend) -> Option<EngramArena> {
+    if !*ENGRAM_ARENA_ON { return None; }
+    let key = g as *const dyn Backend as *const u8 as usize;
+    {
+        let guard = ENGRAM_ARENA.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, a)) = guard.as_ref() && *k == key { return Some(a.clone()); }
+    }
+    let budget = (*ENGRAM_ARENA_MB).map(|mb| mb.saturating_mul(1 << 20))
+        .unwrap_or_else(|| crate::memory::reconciled_headroom_for(crate::memory::AnonCommit::Exact)
+            .unwrap_or(0).min(3 << 30));
+    engram_arena_init_budget(m, g, budget)
+}
+
+fn engram_arena_init_budget(m: &Model, g: &dyn Backend, budget: u64) -> Option<EngramArena> {
+    let key = g as *const dyn Backend as *const u8 as usize;
+    {
+        let guard = ENGRAM_ARENA.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, a)) = guard.as_ref() && *k == key { return Some(a.clone()); }
+    }
+    let table = engram_span_table(m);
+    let layers: Vec<Option<EngramLayer>> = (0..m.cfg.n_layer)
+        .map(|il| engram_layer_desc(m, il, &table)).collect();
+    let max_slot = layers.iter().flatten().map(|l| l.slot_len).max().unwrap_or(0);
+    if max_slot == 0 || budget < max_slot as u64 {
+        PF_ENGRAM_INIT_FAIL.fetch_add(1, Relaxed);
+        return None;
+    }
+    let nslots = ((budget / max_slot as u64) as usize).clamp(1, 2);
+    let slot_len = max_slot.next_multiple_of(ENGRAM_ALIGN);
+    let total = slot_len.checked_mul(nslots)?;
+    let backing = vec![0u8; total.checked_add(ENGRAM_ALIGN)?];
+    let ptr = backing.as_ptr() as usize;
+    let base = ptr + (ENGRAM_ALIGN - ptr % ENGRAM_ALIGN) % ENGRAM_ALIGN;
+    let Some(dev_base) = g.host_register(base, total).ok().flatten() else {
+        PF_ENGRAM_INIT_FAIL.fetch_add(1, Relaxed);
+        return None;
+    };
+    PF_ENGRAM_PINNED_BYTES.fetch_add(total as u64, Relaxed);
+    PF_ENGRAM_SLOTS.fetch_add(nslots as u64, Relaxed);
+    PF_ENGRAM_TENSORS.fetch_add(3u64 * nslots as u64 * layers.iter().filter(|l| l.is_some()).count() as u64, Relaxed);
+    for s in 0..nslots {
+        let sbase = base + s * slot_len;
+        for layer in layers.iter().flatten() {
+            for mat in &layer.mats {
+                let dst = unsafe { std::slice::from_raw_parts_mut((sbase + mat.idx_off + mat.idx_len) as *mut u8, mat.idx_width) };
+                if mat.idx32 {
+                    dst.copy_from_slice(&(mat.rec_bytes as u32).to_le_bytes());
+                } else {
+                    dst.copy_from_slice(&mat.rec_bytes.to_le_bytes());
+                }
+            }
+        }
+    }
+    let bitmap_words = m.cfg.n_expert.div_ceil(64);
+    let slots = (0..nslots).map(|s| EngramSlot {
+        layer: None, populated: vec![0u64; bitmap_words],
+        host: base + s * slot_len, dev: dev_base + (s * slot_len) as u64,
+    }).collect();
+    let arena = EngramArena(std::sync::Arc::new(EngramArenaInner {
+        _backing: backing, n_expert: m.cfg.n_expert,
+        slots: std::sync::Mutex::new(slots), layers,
+    }));
+    *ENGRAM_ARENA.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, arena.clone()));
+    Some(arena)
+}
+
+impl EngramArena {
+    fn layer(&self, il: usize) -> Option<&EngramLayer> { self.0.layers.get(il)?.as_ref() }
+
+    fn fill(&self, layer: &EngramLayer, experts: &[usize]) -> anyhow::Result<u64> {
+        use anyhow::Context as _;
+        let mut slots = self.0.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let si = layer.il % slots.len();
+        let slot = &mut slots[si];
+        if slot.layer != Some(layer.il) {
+            slot.layer = Some(layer.il);
+            for w in &mut slot.populated { *w = 0; }
+        }
+        let mut need: Vec<usize> = Vec::new();
+        for &e in experts {
+            if e >= self.0.n_expert { continue; }
+            if (slot.populated[e >> 6] >> (e & 63)) & 1 == 0 { need.push(e); }
+        }
+        if need.is_empty() { return Ok(0); }
+        need.sort_unstable();
+        need.dedup();
+        let mut files: std::collections::HashMap<std::path::PathBuf, std::fs::File> = std::collections::HashMap::new();
+        let mut total = 0u64;
+        for mat in &layer.mats {
+            let idx = unsafe { std::slice::from_raw_parts(mat.idx_src as *const u8, mat.idx_len) };
+            let nblocks = mat.idx_len / mat.idx_width;
+            let read_idx = |b: u64| -> u64 {
+                let p = (b as usize) * mat.idx_width;
+                if p + mat.idx_width <= idx.len() {
+                    let mut v = 0u64;
+                    for j in 0..mat.idx_width { v |= (idx[p + j] as u64) << (8 * j); }
+                    v
+                } else { mat.rec_bytes }
+            };
+            let mut i = 0;
+            while i < need.len() {
+                let e0 = need[i];
+                let mut e1 = e0 + 1;
+                while i + 1 < need.len() && need[i + 1] == e1 { i += 1; e1 += 1; }
+                i += 1;
+                let q4_off = e0 * mat.bytes_e;
+                let q4_len = (e1 - e0) * mat.bytes_e;
+                let b0 = e0 as u64 * mat.blocks_e;
+                let b1 = (e1 as u64 * mat.blocks_e).min(nblocks as u64);
+                let rs = read_idx(b0);
+                let re = read_idx(b1);
+                anyhow::ensure!(re >= rs && re <= mat.rec_bytes, "engram arena: rec span {}..{} out of range", rs, re);
+                let idx_start = (b0 as usize) * mat.idx_width;
+                let idx_end = ((b1 + 1) as usize).min(nblocks) * mat.idx_width;
+                let jobs = [
+                    (&mat.q4_file, q4_off as u64, q4_len, mat.q4_off + q4_off),
+                    (&mat.rec_file, rs, (re - rs) as usize, mat.rec_off + rs as usize),
+                    (&mat.idx_file, idx_start as u64, idx_end - idx_start, mat.idx_off + idx_start),
+                ];
+                for (src, file_off, len, dst_off) in jobs {
+                    if len == 0 { continue; }
+                    let f = match files.entry(src.0.clone()) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                            std::fs::File::open(&src.0).with_context(|| format!("open {}", src.0.display()))?),
+                    };
+                    let dst = unsafe { std::slice::from_raw_parts_mut((slot.host + dst_off) as *mut u8, len) };
+                    pf_pread_into(f, src.1 + file_off, dst)?;
+                    total += len as u64;
+                }
+            }
+        }
+        for &e in &need { slot.populated[e >> 6] |= 1 << (e & 63); }
+        PF_ENGRAM_PREAD_BYTES.fetch_add(total, Relaxed);
+        PF_ENGRAM_SKIPPED_REBASE_BYTES.fetch_add(total, Relaxed);
+        PF_ENGRAM_EXPERTS.fetch_add(need.len() as u64, Relaxed);
+        Ok(total)
+    }
+
+    fn bases(&self, layer: &EngramLayer, e: usize, mi: usize) -> (u64, u64, u64, u64, u64) {
+        let slots = self.0.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &slots[layer.il % slots.len()];
+        let mat = &layer.mats[mi];
+        (slot.dev + mat.q4_off as u64, slot.dev + mat.rec_off as u64, slot.dev + mat.idx_off as u64,
+         e as u64 * mat.elems_e, mat.n_elems)
+    }
+
+    #[cfg(test)]
+    fn prepare_slot(&self, layer: &EngramLayer) {
+        let mut slots = self.0.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let si = layer.il % slots.len();
+        let slot = &mut slots[si];
+        slot.layer = None;
+        for w in &mut slot.populated { *w = 0; }
+        for mat in &layer.mats {
+            let dst = unsafe { std::slice::from_raw_parts_mut((slot.host + mat.idx_off + mat.idx_len) as *mut u8, mat.idx_width) };
+            if mat.idx32 { dst.copy_from_slice(&(mat.rec_bytes as u32).to_le_bytes()); }
+            else { dst.copy_from_slice(&mat.rec_bytes.to_le_bytes()); }
+        }
+    }
+}
+
 /// Grouped exact dense-projection kill-switch (default ON): `STRATA_GROUPED_DENSE_PREFILL=0` restores the
 /// per-row `gemv` loops in every `exact_chunk` dense projection below. The grouped launch (`Backend::
 /// gemv_grouped`) batches tokens across rows of x only; each row's dot keeps the step GEMV's accumulation
@@ -533,6 +839,16 @@ pub struct PfFixCounters {
     pub v4_distinct_mats: u64,
     pub tier_hit_distinct_mats: u64,
     pub served_distinct_mats: u64,
+    pub engram_arena_pinned_bytes: u64,
+    pub engram_arena_slots: u64,
+    pub engram_arena_tensors_pinned: u64,
+    pub engram_arena_base_tiles: u64,
+    pub engram_arena_rebased_tiles: u64,
+    pub engram_arena_pread_bytes: u64,
+    pub engram_arena_skipped_rebase_bytes: u64,
+    pub engram_arena_experts: u64,
+    pub engram_arena_layers: u64,
+    pub engram_arena_init_fail: u64,
 }
 
 #[allow(dead_code)]
@@ -627,6 +943,16 @@ pub fn pf_fix_counters() -> PfFixCounters {
         v4_distinct_mats: ds.v4_distinct_mats,
         tier_hit_distinct_mats: ds.tier_hit_distinct_mats,
         served_distinct_mats: ds.served_distinct_mats,
+        engram_arena_pinned_bytes: PF_ENGRAM_PINNED_BYTES.load(Relaxed),
+        engram_arena_slots: PF_ENGRAM_SLOTS.load(Relaxed),
+        engram_arena_tensors_pinned: PF_ENGRAM_TENSORS.load(Relaxed),
+        engram_arena_base_tiles: PF_ENGRAM_BASE_TILES.load(Relaxed),
+        engram_arena_rebased_tiles: PF_ENGRAM_REBASED_TILES.load(Relaxed),
+        engram_arena_pread_bytes: PF_ENGRAM_PREAD_BYTES.load(Relaxed),
+        engram_arena_skipped_rebase_bytes: PF_ENGRAM_SKIPPED_REBASE_BYTES.load(Relaxed),
+        engram_arena_experts: PF_ENGRAM_EXPERTS.load(Relaxed),
+        engram_arena_layers: PF_ENGRAM_LAYERS.load(Relaxed),
+        engram_arena_init_fail: PF_ENGRAM_INIT_FAIL.load(Relaxed),
     }
 }
 
@@ -637,13 +963,19 @@ pub fn pf_fix_counters_report() -> String {
     format!(
         "prefill fix phases: stage {} us, grouped-gemm {} us, join {} us (beside-entry {} / beside {} / copy {}), \
          prefetch enq {} B ({} batches), used {} B, ahead {} B (useful {} B), dropped {} B, timed-out {} B, wait {} us; \
-         early staged {} experts / {} B (used {})",
+         early staged {} experts / {} B (used {}); \
+         engram arena: slots {} tensors {} pinned {} MiB, layers {}, base-tiles {} / rebased-tiles {}, \
+         pread {} MiB, rebase-avoided {} MiB, experts {}, init-fail {}",
         c.pf_stage_wall_us, c.pf_gemm_wall_us, c.pf_join_wall_us,
         c.pf_join_beside_entry_us, c.pf_join_beside_us, c.pf_join_copy_us,
         c.pf_prefetch_enq_bytes, c.stage_prefetch_enq, c.pf_prefetch_used_bytes,
         c.pf_prefetch_ahead_bytes, c.pf_prefetch_ahead_used_bytes,
         c.pf_prefetch_drop_bytes, c.pf_prefetch_timeout_bytes, c.stage_wait_us,
-        c.early_staged_experts, c.early_staged_bytes, c.early_used_experts)
+        c.early_staged_experts, c.early_staged_bytes, c.early_used_experts,
+         c.engram_arena_slots, c.engram_arena_tensors_pinned, c.engram_arena_pinned_bytes >> 20,
+         c.engram_arena_layers, c.engram_arena_base_tiles, c.engram_arena_rebased_tiles,
+         c.engram_arena_pread_bytes >> 20, c.engram_arena_skipped_rebase_bytes >> 20,
+         c.engram_arena_experts, c.engram_arena_init_fail)
 }
 
 /// Number of staging sections rotated by the copy and compute pipeline. The step loop runs grouped GEMMs `lag`
@@ -722,7 +1054,7 @@ fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration
 /// One routed expert slot's addresses for the three expert matrices: Q4 bytes and, when sidecar-backed, its KLSB
 /// record and rebased index streams. `pos` is the expert's position within a staging section.
 #[derive(Clone, Copy)]
-struct ExpertSlot { e: usize, pos: usize, w: [u64; 3], rec: [u64; 3], idx: [u64; 3] }
+struct ExpertSlot { e: usize, pos: usize, w: [u64; 3], rec: [u64; 3], idx: [u64; 3], arena: bool }
 
 /// Bytes of one staging section: the matrices' expert-major weight blocks, then each sidecar matrix's index section
 /// (`STAGE * idx_bytes`) and record section (`STAGE * rec_cap`). Mirrors the expert-pool slot layout, but the
@@ -1145,7 +1477,7 @@ pub struct Scratch {
     /// ids | xrow | inv, `chunk * k` each.
     ints: Buf,
     tiles: Buf,
-    /// Four-u64 tile list for exact KLSB grouped prefill (sidecar models only).
+    /// Tile list for exact KLSB grouped prefill (4-u64 rebased + 6-u64 arena base, sidecar models only).
     ktiles: Option<Buf>,
     staging: Buf,
 }
@@ -1230,7 +1562,7 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
         ints: 4 * chunk * k,
         tiles: 2 * n_tiles,
-        ktiles: if c.is_moe() && klsb { 4 * n_tiles } else { 0 },
+        ktiles: if c.is_moe() && klsb { 6 * n_tiles } else { 0 },
         staging: if c.is_moe() { stage_groups() * stage_section } else { 0 },
     }
 }
@@ -2016,6 +2348,7 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let pf = self.pf.as_ref().unwrap();
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
+        let arena = engram_arena_init(&self.m, &**g);
         // Persistent pread-ring DmaStage for this chunk's Q4+sidecar staging (allocated once per
         // process/backend). Its `mark`/`join` order the side-stream copies with `pf.staging` reads.
         PF_AHEAD_RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2139,6 +2472,12 @@ impl GpuModel<'_> {
         };
         let stage_early = |cache: &ExpertCache, il, experts: &[usize], stage: &mut DmaStage| -> anyhow::Result<()> {
             let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
+            if let Some(al) = arena.as_ref().and_then(|a| a.layer(il)) {
+                let t0 = std::time::Instant::now();
+                arena.as_ref().unwrap().fill(al, experts)?;
+                PF_PHASE_STAGE_WALL_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                return Ok(());
+            }
             let (_, sides) = source_sides(model, il);
             let (idx_off, rec_off) = stage_side_layout(&lx.mats, sides);
             let section_len = pf.staging.len() / stage_groups();
@@ -2864,6 +3203,14 @@ impl GpuModel<'_> {
                         }
                         (missed, cpu_experts)
                     };
+                    let arena_layer = if klsb_layer && klsb_gpu { arena.as_ref().and_then(|a| a.layer(il)) } else { None };
+                    let arena_on = arena_layer.is_some();
+                    if arena_on {
+                        PF_ENGRAM_LAYERS.fetch_add(1, Relaxed);
+                        let t0 = std::time::Instant::now();
+                        arena.as_ref().unwrap().fill(arena_layer.unwrap(), &missed)?;
+                        PF_PHASE_STAGE_WALL_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                    }
                     // Wave 5 serve-class accounting (CPU share): pairs routed to the exact
                     // CPU worker, and the subset whose bits were already exact-cache warm.
                     {
@@ -2994,7 +3341,7 @@ impl GpuModel<'_> {
                                 idx[mi] = sp + (half(j) + stage_idx_off[mi] + i * idx_bytes) as u64;
                             }
                         }
-                        ExpertSlot { e: 0, pos: i, w, rec, idx }
+                        ExpertSlot { e: 0, pos: i, w, rec, idx, arena: arena_on }
                     };
                     // A run's expert addresses: its weights in the registered file (STRATA_ZERO_COPY_EXPERTS) or its
                     // staging slot. Only experts missed at this layer read in place; the early (pre-staged) ones stay
@@ -3006,6 +3353,13 @@ impl GpuModel<'_> {
                             if let Some(b) = &npin {
                                 if j >= ne0 {
                                     for mi in 0..3 { s.w[mi] = b[mi] + (e * lx.mats[mi].bytes) as u64; }
+                                }
+                            }
+                            if arena_on {
+                                let al = arena_layer.unwrap();
+                                for mi in 0..3 {
+                                    let (q4, r, ix, _, _) = arena.as_ref().unwrap().bases(al, e, mi);
+                                    s.w[mi] = q4; s.rec[mi] = r; s.idx[mi] = ix;
                                 }
                             }
                             s
@@ -3021,7 +3375,7 @@ impl GpuModel<'_> {
                     // while the earlier steps' grouped GEMMs run. `copy` below waits each batch bounded before
                     // its upload (then preads inline as before on timeout). Only clean file-cache pages are
                     // touched — no mmap fault storm; demand batches are bounded by `PF_PREAD_CAP_BYTES`.
-                    let pf_on = *PF_STAGE_PREFETCH && npin.is_none();
+                    let pf_on = *PF_STAGE_PREFETCH && npin.is_none() && !arena_on;
                     let span_table = pf_on.then(|| pf_span_table(model, il));
                     let mut ahead_prev = PF_AHEAD_RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let stage_tokens: Vec<Option<(PfPreadToken, u64)>> = if let Some(table) = &span_table {
@@ -3089,7 +3443,7 @@ impl GpuModel<'_> {
                                         idx[mi] = side[mi].1 + (ss * side[mi].2) as u64;
                                     }
                                 }
-                                ExpertSlot { e, pos: 0, w, rec, idx }
+                                ExpertSlot { e, pos: 0, w, rec, idx, arena: false }
                             })
                         }).collect();
                     // Wave 5 serve-class accounting (GPU shares): pairs served by resident
@@ -3121,7 +3475,7 @@ impl GpuModel<'_> {
                     // Copies queue between beside steps below; tables commit after the loop.
                     let consume_plan: Vec<crate::expert_cache::ConsumeItem> = if *crate::expert_cache::PF_DTOD_CONSUME_ON {
                         let cgroups: Vec<Vec<usize>> = staged.iter().enumerate().map(|(j, grp)| {
-                            if npin.is_some() && j >= ne0 { Vec::new() } else { grp.iter().map(|s| s.e).collect() }
+                            if arena_on || npin.is_some() && j >= ne0 { Vec::new() } else { grp.iter().map(|s| s.e).collect() }
                         }).collect();
                         let used_res: Vec<usize> = res.iter().map(|r| r.e).collect();
                         // Wave 5 (B): hook-structure attribution (staged vs zero-copy-excluded vs
@@ -3136,7 +3490,8 @@ impl GpuModel<'_> {
                     } else {
                         crate::expert_cache::note_consume_hook(
                             staged.iter().map(|g| g.len() as u64).sum(),
-                            if npin.is_some() { staged.iter().skip(ne0).map(|g| g.len() as u64).sum() } else { 0 },
+                            if arena_on { staged.iter().map(|g| g.len() as u64).sum() }
+                            else if npin.is_some() { staged.iter().skip(ne0).map(|g| g.len() as u64).sum() } else { 0 },
                             klsb_fallback, cpu_experts.len() as u64);
                         Vec::new()
                     };
@@ -3153,21 +3508,33 @@ impl GpuModel<'_> {
                     }
                     let mut tiles = Vec::new();
                     let mut ktiles = Vec::new();
-                    let push = |tiles: &mut Vec<u64>, ktiles: &mut Vec<u64>, grp: &[ExpertSlot], mi: usize, base: usize| {
+                    let mut kbase = Vec::new();
+                    let push = |tiles: &mut Vec<u64>, ktiles: &mut Vec<u64>, kbase: &mut Vec<u64>,
+                                grp: &[ExpertSlot], mi: usize, base: usize| -> ((usize, usize), (usize, usize)) {
                         let start = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
+                        let bstart = kbase.len() / 6;
                         for slot in grp {
                             let e = slot.e;
                             for m0 in row_ranges[e].clone().step_by(GEMM_BM) {
-                                let mc = (m0 - base) as u64 | (GEMM_BM.min(row_ranges[e].end - m0) as u64) << 32;
+                                let cnt = GEMM_BM.min(row_ranges[e].end - m0);
+                                let mc = (m0 - base) as u64 | (cnt as u64) << 32;
                                 if klsb_layer {
-                                    ktiles.extend([slot.w[mi], slot.rec[mi], slot.idx[mi], mc]);
+                                    if slot.arena {
+                                        let al = arena_layer.unwrap();
+                                        let (q4, r, ix, elem_base, n_elems) = arena.as_ref().unwrap().bases(al, e, mi);
+                                        kbase.extend_from_slice(&crate::cuda::Gpu::klsb_gemm_grouped_base_tile(q4, r, ix, m0 - base, cnt, elem_base, n_elems));
+                                        PF_ENGRAM_BASE_TILES.fetch_add(1, Relaxed);
+                                    } else {
+                                        ktiles.extend([slot.w[mi], slot.rec[mi], slot.idx[mi], mc]);
+                                        PF_ENGRAM_REBASED_TILES.fetch_add(1, Relaxed);
+                                    }
                                 } else {
                                     tiles.extend([slot.w[mi], mc]);
                                 }
                             }
                         }
                         let end = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
-                        (start, end - start)
+                        ((start, end - start), (bstart, kbase.len() / 6 - bstart))
                     };
                     // Per step: the gate and up tiles of all its groups (one launch each: more blocks, less tail), then
                     // per group its down tiles and the slot rows lo..hi it covers. The down GEMM reads rows lo..hi of
@@ -3175,28 +3542,31 @@ impl GpuModel<'_> {
                     let mut spans = Vec::new();
                     for (gs, _) in &steps {
                         let gu = [0, 1].map(|mi| {
-                            let s = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
-                            for gi in gs.clone() { push(&mut tiles, &mut ktiles, &groups[gi], mi, 0); }
-                            let end = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
-                            (s, end - s)
+                            let (s, bs) = if klsb_layer { (ktiles.len() / 4, kbase.len() / 6) } else { (tiles.len() / 2, 0) };
+                            for gi in gs.clone() { push(&mut tiles, &mut ktiles, &mut kbase, &groups[gi], mi, 0); }
+                            let (e, be) = if klsb_layer { (ktiles.len() / 4, kbase.len() / 6) } else { (tiles.len() / 2, 0) };
+                            ((s, e - s), (bs, be - bs))
                         });
                         let downs: Vec<_> = gs.clone().filter(|&gi| !groups[gi].is_empty()).map(|gi| {
                             let grp = &groups[gi];
                             let (lo, hi) = (row_ranges[grp[0].e].start, row_ranges[grp[grp.len() - 1].e].end);
-                            (push(&mut tiles, &mut ktiles, grp, 2, lo), lo, hi)
+                            let (r, b) = push(&mut tiles, &mut ktiles, &mut kbase, grp, 2, lo);
+                            (r, b, lo, hi)
                         }).collect();
                         spans.push((gu, downs));
                     }
                     if klsb_layer {
                         let kbuf = pf.ktiles.as_ref().context("prefill KLSB tile list missing")?;
-                        anyhow::ensure!(8 * ktiles.len() <= kbuf.len(), "prefill KLSB tile list overflow");
+                        anyhow::ensure!(8 * (ktiles.len() + kbase.len()) <= kbuf.len(), "prefill KLSB tile list overflow");
                         g.put(&ktiles, kbuf, 0)?;
+                        if !kbase.is_empty() { g.put(&kbase, kbuf, ktiles.len())?; }
                     } else {
                         anyhow::ensure!(8 * tiles.len() <= pf.tiles.len(), "prefill tile list overflow");
                         g.put(&tiles, &pf.tiles, 0)?;
                     }
                     let tp = |s: usize| pf.tiles.addr() + 16 * s as u64;
                     let ktp = |s: usize| pf.ktiles.as_ref().unwrap().addr() + 32 * s as u64;
+                    let kbtp = |s: usize| pf.ktiles.as_ref().unwrap().addr() + 8 * (ktiles.len() + 6 * s) as u64;
                     let xrow_d = pf.ints.addr() + 4 * (n * k) as u64;
                     let [mg, mu, md] = lx.mats;
                     // Gyro files: the routed experts read the rotated h and the rotated SwiGLU output (`config::Hadamard`).
@@ -3214,7 +3584,7 @@ impl GpuModel<'_> {
                         PF_PHASE_JOIN_COPY_US.fetch_add(tj.elapsed().as_micros() as u64, Relaxed);
                     }
                     let copy = |j: usize, stage: &mut DmaStage| -> anyhow::Result<()> {
-                        if npin.is_some() { return Ok(()); }
+                        if npin.is_some() || arena_on { return Ok(()); }
                         let t0 = std::time::Instant::now();
                         // Bounded wait for this group's plan-time file-backed read-ahead.
                         if let Some(Some((tok, bytes))) = stage_tokens.get(j) {
@@ -3248,28 +3618,42 @@ impl GpuModel<'_> {
                             let out = &mut cpu_out;
                             sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
                         }
+                        let klsb_launch = |mat: &Mat, r: (usize, usize), b: (usize, usize), x: u64,
+                                           x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32| -> anyhow::Result<()> {
+                            if r.1 > 0 {
+                                g.klsb_gemm_grouped_mode(mat.rows, mat.cols, ktp(r.0), &ktiles[4 * r.0..4 * (r.0 + r.1)],
+                                    x, x_stride, n_x, xrow, y, y_stride, mat.scale, act, mat.klsb_kernel_flags())?;
+                            }
+                            if b.1 > 0 {
+                                g.klsb_gemm_grouped_base_mode(mat.rows, mat.cols, kbtp(b.0), &kbase[6 * b.0..6 * (b.0 + b.1)],
+                                    x, x_stride, n_x, xrow, y, y_stride, mat.scale, act, mat.klsb_kernel_flags())?;
+                            }
+                            Ok(())
+                        };
                         let mut gate_flags = MOE_GATE_X;
                         for (step_i, ((_, cp), (gu, downs))) in steps.iter().zip(&spans).enumerate() {
                             let bt0 = std::time::Instant::now();
                             g.beside(&mut || {
                                 PF_PHASE_JOIN_BESIDE_ENTRY_US.fetch_add(bt0.elapsed().as_micros() as u64, Relaxed);
                                 let gt0 = std::time::Instant::now();
-                                if gu[0].1 > 0 {
+                                if (gu[0].0).1 > 0 || (gu[0].1).1 > 0 {
                                     if klsb_layer {
-                                        g.klsb_gemm_grouped_mode(mg.rows, mg.cols, ktp(gu[0].0), &ktiles[4 * gu[0].0..4 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, mg.scale, gate_flags, mg.klsb_kernel_flags())?;
+                                        klsb_launch(&mg, gu[0].0, gu[0].1, hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
                                         gate_flags |= SAME_X;
-                                        g.klsb_gemm_grouped_mode(mu.rows, mu.cols, ktp(gu[1].0), &ktiles[4 * gu[1].0..4 * (gu[1].0 + gu[1].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, mu.scale, 1 | gate_flags, mu.klsb_kernel_flags())?;
+                                        klsb_launch(&mu, gu[1].0, gu[1].1, hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | gate_flags)?;
                                     } else {
-                                        g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
+                                        let ((s0, n0), _) = gu[0];
+                                        let ((s1, n1), _) = gu[1];
+                                        g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
                                         gate_flags |= SAME_X;
-                                        g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(gu[1].0), &tiles[2 * gu[1].0..2 * (gu[1].0 + gu[1].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | gate_flags)?;
+                                        g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(s1), &tiles[2 * s1..2 * (s1 + n1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | gate_flags)?;
                                     }
                                 }
-                                for &((s0, n0), lo, hi) in downs {
+                                for &((s0, n0), (bs0, bn0), lo, hi) in downs {
                                     let ge = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
                                     if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
                                     if klsb_layer {
-                                        g.klsb_gemm_grouped_mode(md.rows, md.cols, ktp(s0), &ktiles[4 * s0..4 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, md.scale, 0, md.klsb_kernel_flags())?;
+                                        klsb_launch(&md, (s0, n0), (bs0, bn0), ge, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
                                     } else {
                                         g.gemm_grouped(md.ty, md.rows, md.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
                                     }
@@ -5756,5 +6140,104 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_arena_base_tile_matches_rebased_tile() {
+        let Ok(gpu) = crate::cuda::Gpu::new(0) else { crate::say!("skipping engram arena parity: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let mut arena: Option<super::EngramArena> = None;
+        let locked_before = crate::memory::locked_bytes();
+        let pinned_before = super::pf_fix_counters().engram_arena_pinned_bytes;
+        let pread_before = super::pf_fix_counters().engram_arena_pread_bytes;
+        for (bitmap, compact, idx_width) in [(false, true, 4u8), (true, false, 8), (false, false, 8)] {
+            let dir = std::env::temp_dir().join(format!("rs-engram-arena-{}-{}-{}-{}",
+                std::process::id(), bitmap as u8, compact as u8, idx_width));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf_v4(&dir, "arena", bitmap, compact, idx_width);
+            let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+            gg.attach_klsb(&klsb_path).unwrap();
+            let m = Model::load(&gg).unwrap();
+            let table = super::engram_span_table(&m);
+            let al = super::engram_layer_desc(&m, 0, &table).expect("synthetic v4 layer must be arena-eligible");
+            let arena = arena.get_or_insert_with(|| super::engram_arena_init_budget(&m, b, 16 << 20)
+                .expect("pinned arena registration failed"));
+            let after = super::pf_fix_counters();
+            assert!(after.engram_arena_pinned_bytes > pinned_before, "pinned arena bytes not charged");
+            assert!(crate::memory::locked_bytes() >= locked_before + (after.engram_arena_pinned_bytes - pinned_before));
+            arena.prepare_slot(&al);
+            let experts = [1usize, 3];
+            let pread = arena.fill(&al, &experts).unwrap();
+            assert!(pread > 0, "arena fill must pread active rows");
+            assert!(arena.fill(&al, &experts).unwrap() == 0, "repeat fill must skip populated experts");
+            assert!(super::pf_fix_counters().engram_arena_pread_bytes >= pread_before + pread);
+
+            let ks = m.klsb_slice(&m.w.layer(0, super::MATS[0]).unwrap()).unwrap();
+            let n_exp = m.cfg.n_expert;
+            let mat = &al.mats[0];
+            let rows_e = m.w.layer(0, super::MATS[0]).unwrap().expert(0, n_exp).rows;
+            let cols = m.w.layer(0, super::MATS[0]).unwrap().expert(0, n_exp).cols;
+            let elems_e = mat.elems_e;
+            let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+            let whole = m.w.layer(0, super::MATS[0]).unwrap();
+
+            let mut tiles_rebased: Vec<u64> = Vec::new();
+            let mut tiles_base: Vec<u64> = Vec::new();
+            let mut keep: Vec<Buf> = Vec::new();
+            for (ti, &e) in experts.iter().enumerate() {
+                let (rs, re, idx_buf) = crate::expert_cache::klsb_validated_upload(&ks, e as u64 * mat.blocks_e, mat.blocks_e).unwrap();
+                let q4_dev = b.alloc(mat.bytes_e).unwrap();
+                b.htod(&whole.data[e * mat.bytes_e..(e + 1) * mat.bytes_e], &q4_dev, 0).unwrap();
+                let rec_dev = b.alloc((re - rs) as usize).unwrap();
+                b.htod(&rec_s[rs..re], &rec_dev, 0).unwrap();
+                let idx_dev = b.alloc(idx_buf.len()).unwrap();
+                b.htod(&idx_buf, &idx_dev, 0).unwrap();
+                let m0 = if ti == 0 { 0 } else { 9 };
+                let cnt = if ti == 0 { 9 } else { 5 };
+                tiles_rebased.extend_from_slice(&[q4_dev.addr(), rec_dev.addr(), idx_dev.addr(), (m0 as u64) | ((cnt as u64) << 32)]);
+                let (q4, rec, idx, elem_base, n_elems) = arena.bases(&al, e, 0);
+                tiles_base.extend_from_slice(&crate::cuda::Gpu::klsb_gemm_grouped_base_tile(
+                    q4, rec, idx, m0, cnt, elem_base, n_elems));
+                assert_eq!(n_elems, ks.entry.n_elems);
+                assert_eq!(elem_base, e as u64 * elems_e);
+                keep.push(q4_dev);
+                keep.push(rec_dev);
+                keep.push(idx_dev);
+            }
+            let xrows: Vec<i32> = vec![4, 0, 2, 1, 4, 3, 0, 2, 1, 3, 0, 4, 1, 2];
+            let xrow_dev = b.zeros::<i32>(xrows.len()).unwrap();
+            b.put(&xrows, &xrow_dev, 0).unwrap();
+            let xs: Vec<f32> = (0..(xrows.len() + 4) * cols).map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.004).collect();
+            let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+            b.put(&xs, &x_buf, 0).unwrap();
+            let y_rebased = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            let y_base = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            b.sync().unwrap();
+            let flags = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width,
+                ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+            let nt = xs.len() / cols;
+            let tr_dev = b.zeros::<u64>(tiles_rebased.len()).unwrap();
+            let tb_dev = b.zeros::<u64>(tiles_base.len()).unwrap();
+            b.put(&tiles_rebased, &tr_dev, 0).unwrap();
+            b.put(&tiles_base, &tb_dev, 0).unwrap();
+            b.sync().unwrap();
+            b.klsb_gemm_grouped_mode(rows_e, cols, tr_dev.addr(), &tiles_rebased,
+                x_buf.addr(), cols, nt, xrow_dev.addr(), y_rebased.addr(), rows_e, 0.75, 0, flags).unwrap();
+            b.sync().unwrap();
+            b.klsb_gemm_grouped_base_mode(rows_e, cols, tb_dev.addr(), &tiles_base,
+                x_buf.addr(), cols, nt, xrow_dev.addr(), y_base.addr(), rows_e, 0.75, 0, flags).unwrap();
+            b.sync().unwrap();
+            let yr: Vec<f32> = b.get(&y_rebased, 0, xrows.len() * rows_e).unwrap();
+            let yb: Vec<f32> = b.get(&y_base, 0, xrows.len() * rows_e).unwrap();
+            assert_eq!(yb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                       yr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                       "arena backed 6-word tile must be bit-identical to rebased 4-word tile");
+            assert!(yb.iter().any(|v| *v != 0.0), "parity test produced no nonzero output");
+            drop(keep);
+            drop(m);
+            drop(gg);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -2777,6 +2777,13 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn klsb_gemm_grouped_base_mode(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+                                   x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize,
+                                   scale: f32, act: i32, mode: u32) -> anyhow::Result<()> {
+        Gpu::klsb_gemm_grouped_base_mode(self, rows, cols, tiles, tiles_host, x, x_stride, n_x, xrow, y, y_stride, scale, act, mode)
+    }
+
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
         #[cfg(test)]
         if ty == GgmlType::BF16 { TEST_BF16_EXPERT_PLAIN_LAUNCHES.fetch_add(1, Relaxed); }

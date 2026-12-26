@@ -22,5 +22,6 @@ pub fn register_host_memory(gpu: &Gpu, p: usize, len: usize) -> anyhow::Result<O
         return Ok(None);
     }
     gpu.pinned.lock().unwrap().push((p, len, false));
+    crate::memory::add_locked_bytes(len as i64);
     Ok(Some(dev))
 }
