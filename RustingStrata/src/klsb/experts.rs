@@ -837,14 +837,16 @@ impl KlsbSlice<'_> {
         let b0 = self.elem_base / 256;
         let b1 = self.elem_base.checked_add(len as u64)?.div_ceil(256);
         let idx = self.klsb.idx_slice(self.entry)?;
+        let w = u64::from(self.entry.idx_width);
+        if w != 4 && w != 8 { return None; }
         let lo = b0.saturating_sub(1);
         let hi = b1.checked_add(1)?.min(self.entry.nblocks);
-        let start = usize::try_from(lo.checked_mul(8)?).ok()?;
-        let end = usize::try_from(hi.checked_mul(8)?).ok()?;
+        let start = usize::try_from(lo.checked_mul(w)?).ok()?;
+        let end = usize::try_from(hi.checked_mul(w)?).ok()?;
         let idx_s = idx.get(start..end)?;
         let mut rec_range = (rec.as_ptr() as usize, rec.len());
         if b0 > 0
-            && let (Some(first), Some(prev)) = (self.klsb.idx_u64(self.entry, b0), self.klsb.idx_u64(self.entry, b0 - 1))
+            && let (Some(first), Some(prev)) = (self.klsb.idx_at(self.entry, b0), self.klsb.idx_at(self.entry, b0 - 1))
             && first.checked_sub(prev).is_some_and(|n| n <= 800)
             && let Some(end) = first.checked_add(rec.len() as u64)
             && let (Ok(a), Ok(b)) = (usize::try_from(prev), usize::try_from(end))
@@ -1752,6 +1754,32 @@ mod tests {
         assert_eq!(ranked, vec![(0, 2, 10.0), (0, 1, 2.5), (1, 0, 2.5)]);
         assert!(RoutingProfile::parse(&raw[..20], 2, 3).is_none());
         assert!(RoutingProfile::parse(&raw, 0, 3).is_none());
+    }
+
+    #[test]
+    fn expert_sidecar_ranges_prefault_span_tracks_idx_width() {
+        let mut spans = Vec::new();
+        for (tag, w) in [("prefault-w4", 4u8), ("prefault-w8", 8u8)] {
+            let (q4, targets) = crate::klsb::tests::v4_make_q4_and_targets(&[256, 16], 0x1357);
+            let recs = crate::klsb::tests::v4_encode_records(&q4, targets.len(), &targets, false, true);
+            let fx = crate::klsb::tests::write_v4_files(
+                tag, "blk.0.test.weight", &[256, 16], q4, targets, recs,
+                false, Some(w), true, crate::klsb::VERSION_V4, 2,
+            );
+            let k = crate::klsb::Klsb::open(&fx.klsb_path).unwrap();
+            let e = k.get(fx.name).unwrap();
+            assert_eq!(e.idx_width, w);
+            let idx_base = k.idx_slice(e).unwrap().as_ptr() as usize;
+            let ks = KlsbSlice { klsb: &k, entry: e, q4: &fx.q4, elem_base: 2 * 256 };
+            let ((_, rl), (ip, il)) = ks.expert_sidecar_ranges(256).unwrap();
+            // b0=2, b1=3, lo=1, hi=4 -> [1*w, 4*w) = 3*w bytes of idx read-ahead.
+            assert_eq!(ip - idx_base, w as usize, "prefault starts at lo*idx_width");
+            assert_eq!(il, 3 * w as usize, "prefault covers (hi-lo)*idx_width bytes");
+            let want_rec = k.idx_at(e, 3).unwrap() - k.idx_at(e, 1).unwrap();
+            assert_eq!(rl as u64, want_rec, "rec span still uses width-correct idx values");
+            spans.push((w, il));
+        }
+        assert_eq!(spans, vec![(4, 12), (8, 24)], "idx_width=4 prefaults half the bytes of idx_width=8");
     }
 
     fn test_model(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, crate::gguf::Gguf) {

@@ -46,7 +46,8 @@ static TEST_KLSB_PREFILL_GPU_LAYERS: std::sync::atomic::AtomicUsize = std::sync:
 static PF_ASYNC_READS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_ASYNC_READS").is_none_or(|v| v != "0"));
 static PF_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_EARLY").is_none_or(|v| v != "0"));
 static PF_EARLY_BUDGET_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    let mb: u64 = std::env::var("STRATA_PF_EARLY_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(192);
+    let mb: u64 = std::env::var("STRATA_PF_EARLY_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
+    let mb = if std::env::var_os("STRATA_PF_EARLY_BUDGET_UNCAP").is_some() { mb } else { mb.min(64) };
     mb.saturating_mul(1 << 20)
 });
 
@@ -102,6 +103,8 @@ static PF_HROWS_JOIN_US: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_TOUCH_US: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_ENQ: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_PACE_US: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_PACE_SLEEPS: AtomicU64 = AtomicU64::new(0);
 /// One-line `exact_chunk_covered` clause diagnostic (wave 6): prints cfg feature
 /// flags, per-layer mixer/FFN counts and which covered clauses fail, once per process.
 static CHUNK_COVERED_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -249,6 +252,8 @@ pub struct PfFixCounters {
     pub stage_touch_us: u64,
     pub stage_wait_us: u64,
     pub stage_prefetch_enq: u64,
+    pub stage_pace_us: u64,
+    pub stage_pace_sleeps: u64,
     pub cpu_exact_us: u64,
     pub cpu_exact_calls: u64,
     pub ids_join_us: u64,
@@ -331,6 +336,8 @@ pub fn pf_fix_counters() -> PfFixCounters {
         stage_touch_us: PF_STAGE_TOUCH_US.load(Relaxed),
         stage_wait_us: PF_STAGE_WAIT_US.load(Relaxed),
         stage_prefetch_enq: PF_STAGE_ENQ.load(Relaxed),
+        stage_pace_us: PF_STAGE_PACE_US.load(Relaxed),
+        stage_pace_sleeps: PF_STAGE_PACE_SLEEPS.load(Relaxed),
         cpu_exact_us: PF_CPU_EXACT_US.load(Relaxed),
         cpu_exact_calls: PF_CPU_EXACT_CALLS.load(Relaxed),
         ids_join_us: PF_IDS_JOIN_US.load(Relaxed),
@@ -374,10 +381,12 @@ pub fn pf_fix_counters() -> PfFixCounters {
 /// deepens the lag to 3 steps of compute to hide copies behind (one more staging section of VRAM), but it also
 /// reorders the resident-chunk/staged-group interleave into `ye`, so it is opt-in only; the default-on lag
 /// deepening is the ahead path (next-layer experts staged a full layer early, now also in bounded mode).
-/// Clamped to [2, 8].
+/// Clamped to [2, 3] (wave 9 staging budget: 3 sections x ~8.1 MiB ~= 390 MiB VRAM; `STRATA_PF_STAGE_GROUPS_UNCAP`
+/// restores the old [2, 8] range for bisection).
 fn stage_groups() -> usize {
     static GROUPS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("STRATA_PF_STAGE_GROUPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(3).clamp(2, 8)
+        let max = if std::env::var_os("STRATA_PF_STAGE_GROUPS_UNCAP").is_some() { 8 } else { 3 };
+        std::env::var("STRATA_PF_STAGE_GROUPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(3).clamp(2, max)
     });
     *GROUPS
 }
@@ -636,6 +645,34 @@ fn group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
     ranges
 }
 
+/// Pace a staged group's page-touch to the RAM governor's fill/quota cadence. A single prompt pass
+/// faults ~40 x distinct experts; without pacing the anon+clean fault-in outruns the governor's
+/// 256 MiB/tick quota step and drives avail into the floor. Rate scales with the bytes about to be
+/// touched and with `memory::available_ram()` against `memory::watchdog_floor_mb()` and
+/// `memory::ws_over_target()`; sleeps are residency-only (never change a logit bit).
+/// Kill-switch: `STRATA_PF_STAGE_PACE=0`.
+fn pace_stage_touch(ranges: &[(usize, usize)]) {
+    if std::env::var_os("STRATA_PF_STAGE_PACE").is_some_and(|v| v == "0") { return; }
+    let Some(avail) = crate::memory::available_ram() else { return; };
+    let floor = crate::memory::watchdog_floor_mb() << 20;
+    let (rate, min_us, max_us) = if avail < floor.saturating_add(512 << 20) {
+        (32u64 << 20, 40_000u64, 400_000u64)
+    } else if avail < floor.saturating_add(2u64 << 30) || crate::memory::ws_over_target() > (256 << 20) {
+        (128u64 << 20, 12_000u64, 160_000u64)
+    } else if avail < floor.saturating_add(4u64 << 30) {
+        (512u64 << 20, 0u64, 24_000u64)
+    } else {
+        return;
+    };
+    let bytes: u64 = ranges.iter().map(|&(_, n)| n as u64).sum();
+    let us = bytes.saturating_mul(1_000_000).checked_div(rate).unwrap_or(0).clamp(min_us, max_us);
+    if us == 0 { return; }
+    let d = std::time::Duration::from_micros(us);
+    std::thread::sleep(d);
+    PF_STAGE_PACE_US.fetch_add(us, Relaxed);
+    PF_STAGE_PACE_SLEEPS.fetch_add(1, Relaxed);
+}
+
 /// Fault every page of `ranges` in parallel (one volatile byte per 4 KiB page plus the
 /// last byte), so the serial `htod` ring/pageable memcpys that follow read resident
 /// pages instead of faulting them one syscall at a time on the GEMM-issue thread.
@@ -681,7 +718,9 @@ fn stage_group_upload_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 
     // Wave 6: fault this group's pages in parallel before the serial htod loop below
     // (the 274 ms/call stage wall was cold-page faults serialized on the issue thread
     // inside `beside`, draining the GEMM lag). Same ranges the upload reads.
-    touch_ranges_parallel(&group_ranges(m, il, mats, grp, &needs));
+    let ranges = group_ranges(m, il, mats, grp, &needs);
+    pace_stage_touch(&ranges);
+    touch_ranges_parallel(&ranges);
     for (mi, (name, mat)) in MATS.iter().zip(mats).enumerate() {
         let w = m.w.layer(il, name)?;
         let pin_entry = m.klsb_slice(&w).map(|s| s.entry.entry_index);
@@ -756,9 +795,9 @@ fn stage_group_upload_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, up: usize, hr: usize,
-             xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
+             xn: usize, xnq: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize, hq: usize }
 
-pub(super) struct Scratch {
+pub struct Scratch {
     pub chunk: usize,
     lay: Lay,
     slab: Buf,
@@ -826,14 +865,15 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
     let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
     let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
-    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    let (mut xn, mut xnq, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv) = Default::default();
+    let (mut inj, mut mix, mut mo, mut emb, mut hq) = Default::default();
     if c.hc_n > 0 {
         at = base;
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+        (xn, xnq, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(hd * 9 / 32), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
         at = at.max(total);
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
+        (inj, mix, mo, emb, hq) = (take(c.hc_n), take(ne), take(ne), take(ne), take(ne * 9 / 32));
         total = at;
     } else if c.mhc_streams > 0 {
         let md = c.mhc_streams * ne;
@@ -847,7 +887,7 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
     Plan {
-        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, up, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, up, hr, xn, xnq, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb, hq },
         total,
         feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
@@ -943,14 +983,8 @@ impl GpuModel<'_> {
     ///
     /// Wave 8 converted the qwen4exp chunked stages to step forms (QSA sel
     /// plumbing, fused rope, conv_silu at t==1, separate store+add, HC
-    /// write+norm equivalence) and admitted the combo by name — REVERTED by
-    /// central after integration: the chunked path's prefill staging burn
-    /// (~5.9 GiB avail: staging faults + materialization on top of fill WS)
-    /// breaches the RAM floor during decode at realistic avail (~20 GiB),
-    /// watchdog-aborting the run. Token identity was never reached (no
-    /// completed chunked shipping run). The conversions remain in the chunk
-    /// body (forced path) harmlessly; the flip returns when chunk-path
-    /// footprint is budgeted (wave 9). Until then qwen4exp defaults to step.
+    /// write+norm equivalence) and wave 9 budgeted the chunk-path staging
+    /// footprint, so the combo is admitted by default (alongside `attn_only`).
     pub(crate) fn exact_chunk_covered(&self) -> bool {
         let c = &self.m.cfg;
         let attn_only = c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0
@@ -958,9 +992,8 @@ impl GpuModel<'_> {
         let qwen4_combo = c.arch == "qwen4exp" && c.hc_n > 0 && c.idx_top_k > 0 && c.mhc_streams == 0
             && self.layers.iter().all(|l| l.mhc.is_none()
                 && matches!(l.mixer, super::Mixer::Attn { qn: Some(_), kn: Some(_), .. } | super::Mixer::Delta { .. })
-                && (matches!(l.ffn, super::Ffn::Moe { .. }) || l.hc.is_some()));
-        let _ = qwen4_combo; // computed for the diagnostic; admission reverted (see above)
-        let covered = self.m.w.g.klsb().is_some() && attn_only;
+                && matches!(l.ffn, super::Ffn::Moe { .. }));
+        let covered = self.m.w.g.klsb().is_some() && (attn_only || qwen4_combo);
         // Wave 6 diagnostic (once per process): name every failing covered clause for
         // the loaded model, with cfg flags and per-layer feature counts. Purely
         // observational — it never changes the result above.
@@ -1668,7 +1701,8 @@ impl GpuModel<'_> {
         // `hc_read`/`ple` then take the same `gemvq`/`gemvn` branches as the decode
         // step tree, per-row identical kernels, only the token batching differs).
         // Non-exact models keep the dense-GEMM chunk path unchanged.
-        let ha = HcAt { xn: at(l.xn), xnq: 0, lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: ple_emb, pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
+        let ha = HcAt { xn: at(l.xn), xnq: if c.hc_n > 0 { at(l.xnq) } else { 0 }, lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h,
+                        hq: if c.hc_n > 0 { at(l.hq) } else { 0 }, emb: ple_emb, pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
                         pn: at(l.pn), pv: at(l.pv), gemm: self.m.w.g.klsb().is_none() && !crate::model::canonical_bf16_asked() };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
@@ -1776,12 +1810,19 @@ impl GpuModel<'_> {
         // PLE), each stage below still converts independently to its step-kernel
         // form where that form is per-row token-independent (grouped GEMV, decode
         // attention, separate swiglu, step-form HC/PLE reads via `ha.gemm == false`
-        // above). `stage_exact` only selects those per-stage conversions inside the
-        // chunked body: it never admits the arch as covered (the gate above stays
-        // closed until central's forced-chunk differential proves bit-identity),
-        // and the step path that every exact default runs is untouched.
+        // above). `stage_exact` selects those per-stage conversions inside the
+        // chunked body; `exact_chunk` admits covered archs (including the qwen4exp
+        // combo) to it by default, with `exact_gate` guarding every lossy fallback.
         let stage_exact = exact_chunk || self.m.w.g.klsb().is_some();
+        let hc_defer = c.hc_n > 0 && rows.is_none() && self.dflash.is_none() && self.mtp.as_ref().is_none_or(|h| h.eagle.is_none());
+        let mut hc_pend: Option<(u64, usize)> = None;
+        let exact_admit = exact_chunk && rows.is_none();
+        let exact_gate = |what: &str| -> anyhow::Result<()> {
+            anyhow::ensure!(!exact_admit, "exact chunked prefill reached non-exact {what}");
+            Ok(())
+        };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            anyhow::ensure!(!exact_admit || stage_exact, "exact chunked prefill requires stage-exact conversions");
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
             let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
@@ -1847,7 +1888,12 @@ impl GpuModel<'_> {
                     // The last stack goes to row 0 of `x` (the next chunk's first entry, and the logits) before it is
                     // overwritten.
                     g.dtod(&pf.slab, 4 * ((t - 1) * d + s * ne), &self.x, 4 * s * ne, 4 * ne)?;
-                    g.gemm_dense(mh.eh_proj.as_ref().unwrap(), tm, at(l.a), 2 * ne, x + so, d, 0)?;
+                    if stage_exact {
+                        gemv_grouped_exact(&**g, mh.eh_proj.as_ref().unwrap(), at(l.a), 2 * ne, x + so, d, tm)?;
+                    } else {
+                        exact_gate("mtp hc eh_proj gemm_dense")?;
+                        g.gemm_dense(mh.eh_proj.as_ref().unwrap(), tm, at(l.a), 2 * ne, x + so, d, 0)?;
+                    }
                 }
                 t = tm;
                 g.put(&[mh.pos as i32, 0], &self.step_buf, 2)?;
@@ -1872,7 +1918,12 @@ impl GpuModel<'_> {
                 t = tm;
                 g.rms_norm(x, ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, t, eps)?;
                 g.rms_norm(h, ne, mh.hnorm.ptr, at(l.a + ne), 2 * ne, ne, t, eps)?;
-                g.gemm_dense(mh.eh_proj.as_ref().unwrap(), t, at(l.a), 2 * ne, x, ne, 0)?;
+                if stage_exact {
+                    gemv_grouped_exact(&**g, mh.eh_proj.as_ref().unwrap(), at(l.a), 2 * ne, x, ne, t)?;
+                } else {
+                    exact_gate("mtp eh_proj gemm_dense")?;
+                    g.gemm_dense(mh.eh_proj.as_ref().unwrap(), t, at(l.a), 2 * ne, x, ne, 0)?;
+                }
                 g.put(&[mh.pos as i32, 0], &self.step_buf, 2)?;
                 g.put(&[mh.pos as i32 + self.rope_offset, 0], &self.rope_buf, 2)?;
                 step += 8;
@@ -1882,6 +1933,14 @@ impl GpuModel<'_> {
             // A batched step (`rows`) may take the decode GEMM; one request keeps the prefill GEMM's bits.
             let bf = if rows.is_some() { BATCHED } else { 0 };
             let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() { (at(l.mix), 0) } else { (x, 2) };
+            let mut hc_pre: Option<(u64, bool)> = None;
+            if let Some((pend, pnt)) = hc_pend.take() {
+                if ly.ple.is_some() || ly.hc.is_none() || ly.mhc.is_some() {
+                    g.hc_write(x, pend, at(l.inj), ne, c.hc_n, pnt, true)?;
+                } else {
+                    hc_pre = Some((pend, true));
+                }
+            }
             if let Some(pl) = &ly.ple {
                 if let Some((_, evslot, pending)) = &mut ple_upload {
                     if *pending { self.ple_wait_prefill(*evslot)?; *pending = false; }
@@ -1901,6 +1960,7 @@ impl GpuModel<'_> {
                     // the same per-row dot over the chunk.
                     gemv_grouped_exact(&**g, &mhc_a.weight, at(l.xn), md, mhc_a.buf.addr() + 128, mhc_a.out_dim, t)?;
                 } else if mhc_a.weight.cols % 64 == 0 {
+                    exact_gate("mhc_a gemm_dense")?;
                     g.gemm_dense(&mhc_a.weight, t, at(l.xn), md, mhc_a.buf.addr() + 128, mhc_a.out_dim, 0)?;
                 } else {
                     self.mv(&mhc_a.weight, at(l.xn), md, mhc_a.buf.addr() + 128, mhc_a.out_dim, t)?;
@@ -1910,7 +1970,7 @@ impl GpuModel<'_> {
             } else {
                 match (&ly.attn_norm, &ly.hc) {
                     (Some(an), _) => g.rms_norm(x, ne, an.ptr, h, ne, ne, t, eps)?,
-                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha, None)?,
+                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha, hc_pre)?,
                     _ => unreachable!(),
                 }
             }
@@ -1935,6 +1995,7 @@ impl GpuModel<'_> {
                     if stage_exact && rows.is_none() {
                         gemv_grouped_exact(&**g, qkv, hm, ne, at(l.a), channels, t)?;
                     } else {
+                        exact_gate("delta qkv gemm_dense")?;
                         g.gemm_dense(qkv, t, hm, ne, at(l.a), channels, bf)?;
                     }
                     // The qkv GEMM above already quantized `h`; when it did not (IQ2_XS, or a shape the int8 GEMM
@@ -1971,6 +2032,7 @@ impl GpuModel<'_> {
                             gemv_grouped_exact(&**g, alpha, h, ne, eg, nv, t)
                         })?;
                     } else {
+                        exact_gate("delta beta/alpha gemm_dense")?;
                         g.batch(&mut || {
                             g.gemm_dense(beta, t, h, ne, eb, nv, sx | bf)?;
                             g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?;
@@ -1997,12 +2059,14 @@ impl GpuModel<'_> {
                     // The z GEMM runs beside the scan, on the SMs its last wave of blocks leaves idle. Runs of rows of
                     // one slot read each other's state, so those go in order, outside a batch.
                     if rows.is_some_and(|(sl, _)| runs(sl).len() > 1) {
+                        exact_gate("delta z rows gemm_dense")?;
                         scan()?;
                         g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf)?;
                     } else if stage_exact && rows.is_none() {
                         // Wave 6: step-GEMV form for the z projection (see beta/alpha).
                         g.batch(&mut || { scan()?; gemv_grouped_exact(&**g, gate, hm, ne, at(l.b), c.ssm_d_inner, t) })?;
                     } else {
+                        exact_gate("delta z gemm_dense")?;
                         g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
@@ -2023,11 +2087,13 @@ impl GpuModel<'_> {
                         gemv_grouped_exact(&**g, out, osrc, c.ssm_d_inner, at(l.ye), ne, t)?;
                         g.add(x, at(l.ye), t * ne)?;
                     } else {
+                        exact_gate("delta out gemm_dense")?;
                         g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
                     }
                     pp.mark(&**g, pf_prof::DELTA)?;
                 }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
+                    exact_gate("minicpm5_moe attn gemm_dense")?;
                     anyhow::ensure!(rows.is_none(), "MiniCPM5 prefill currently supports one sequence");
                     let (kk, vv) = (at(l.c), at(l.c + 2 * n * kv));
                     g.gemm_dense(q, t, hm, ne, at(l.b), nh * hd, 0)?;
@@ -2045,6 +2111,7 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
+                    exact_gate("rows attn gemm_dense")?;
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     // As `batch_rows` on a dense model: each row reads and extends its own slot's KV.
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
@@ -2079,6 +2146,7 @@ impl GpuModel<'_> {
                         gemv_grouped_exact(&**g, k, hm, ne, kraw, kv, t)?;
                         gemv_grouped_exact(&**g, v, hm, ne, vv, kv, t)?;
                     } else {
+                        exact_gate("attn q gemm_dense")?;
                         g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     }
                     // Wave 8: stage-exact models take the step's fused norm+rope+KV-store
@@ -2097,6 +2165,7 @@ impl GpuModel<'_> {
                         g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
                         if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
                         if !exact_proj {
+                            exact_gate("attn k/v gemm_dense")?;
                             g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
                             g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                         }
@@ -2125,6 +2194,7 @@ impl GpuModel<'_> {
                                 gemv_grouped_exact(&**g, &a.kp, h, ne, ik, dq, t)?;
                                 gemv_grouped_exact(&**g, &a.qp, h, ne, iq, nq, t)?;
                             } else {
+                                exact_gate("qsa indexer gemm_dense")?;
                                 g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                                 g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
                             }
@@ -2176,6 +2246,7 @@ impl GpuModel<'_> {
                     // no mask/gather prefill kernels on stage-exact models at any position.
                     let exact_attn = stage_exact && qm == 0;
                     if qsel.0 != 0 && !stage_exact {
+                        exact_gate("attn_prefill_gather")?;
                         // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
                         // table, not this slot's cache, and rows never take the gather gate).
                         g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
@@ -2185,8 +2256,10 @@ impl GpuModel<'_> {
                         attn_grouped_exact(&**g, &self.step_buf, at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, nh * qs, at(l.d), part.addr(),
                             self.pos, self.kv_row(self.pos), t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), sink_addr, win, qsel.0, qsel.1)?;
                     } else if rows.is_none() {
+                        exact_gate("attn_prefill_m_at")?;
                         g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
                     } else {
+                        exact_gate("attn_prefill_m")?;
                         g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
                     }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
@@ -2206,6 +2279,7 @@ impl GpuModel<'_> {
                         gemv_grouped_exact(&**g, o, osrc, nh * hd, at(l.ye), ne, t)?;
                         g.add(x, at(l.ye), t * ne)?;
                     } else {
+                        exact_gate("attn o gemm_dense")?;
                         g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
                     }
                     pp.mark(&**g, pf_prof::ATTN)?;
@@ -2221,6 +2295,7 @@ impl GpuModel<'_> {
                 if stage_exact && rows.is_none() {
                     gemv_grouped_exact(&**g, &mhc_f.weight, at(l.xn), md, mhc_f.buf.addr() + 128, mhc_f.out_dim, t)?;
                 } else if mhc_f.weight.cols % 64 == 0 {
+                    exact_gate("mhc_f gemm_dense")?;
                     g.gemm_dense(&mhc_f.weight, t, at(l.xn), md, mhc_f.buf.addr() + 128, mhc_f.out_dim, 0)?;
                 } else {
                     self.mv(&mhc_f.weight, at(l.xn), md, mhc_f.buf.addr() + 128, mhc_f.out_dim, t)?;
@@ -2230,10 +2305,7 @@ impl GpuModel<'_> {
             } else {
                 match (&ly.post_norm, &ly.hc) {
                     (Some(pn), _) => g.rms_norm(x, ne, pn.ptr, h, ne, ne, t, eps)?,
-                    (None, Some(hr)) => {
-                        g.hc_write(x, mx, at(l.inj), ne, c.hc_n, t, false)?;
-                        self.hc_read(&hr[1], x, t, &ha, None)?;
-                    }
+                    (None, Some(hr)) => self.hc_read(&hr[1], x, t, &ha, Some((mx, false)))?,
                     _ => unreachable!(),
                 }
             }
@@ -2273,6 +2345,7 @@ impl GpuModel<'_> {
                         g.swiglu(at(l.ge), upb, t * c.n_ff)?;
                         probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
                     } else {
+                        exact_gate("dense ffn gemm_dense")?;
                         g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
                         g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
                         probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
@@ -2281,6 +2354,7 @@ impl GpuModel<'_> {
                             if stage_exact {
                                 gemv_grouped_exact(&**g, down, at(l.ge), c.n_ff, at(l.mo), ne, t)?;
                             } else {
+                                exact_gate("dense mhc down gemm_dense")?;
                                 g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
                             }
                             let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
@@ -2290,6 +2364,7 @@ impl GpuModel<'_> {
                                 g.dtod(&pf.slab, 4 * l.mo, &pf.slab, 0, 4 * t * ne)?;
                             }
                         } else {
+                            exact_gate("dense down gemm_dense")?;
                             g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                         }
                     }
@@ -2314,6 +2389,7 @@ impl GpuModel<'_> {
                         gemv_grouped_exact(&**g, router, h, ne, at(l.rl), c.n_expert, t)?;
                         if let Some(s) = shared { if let Some(gi) = &s.gate_inp { gemv_grouped_exact(&**g, gi, h, ne, at(l.sg), 1, t)?; } }
                     } else {
+                        exact_gate("moe router gemm_dense")?;
                         g.batch(&mut || {
                             g.gemm_dense(router, t, h, ne, at(l.rl), c.n_expert, 0)?;
                             if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
@@ -2341,6 +2417,7 @@ impl GpuModel<'_> {
                                 gemv_grouped_exact(&**g, &s.up, h, ne, upb, c.n_ff_shexp, t)?;
                                 g.swiglu(at(l.shg), upb, t * c.n_ff_shexp)?;
                             } else {
+                                exact_gate("shared gate/up gemm_dense")?;
                                 g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
                                 g.gemm_dense(&s.up, t, h, ne, at(l.shg), c.n_ff_shexp, 1 | SAME_X | bf)?;
                             }
@@ -2853,6 +2930,7 @@ impl GpuModel<'_> {
                         if stage_exact {
                             gemv_grouped_exact(&**g, &s.down, at(l.shg), c.n_ff_shexp, at(l.shy), ne, t)?;
                         } else {
+                            exact_gate("shared down gemm_dense")?;
                             g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?;
                         }
                     }
@@ -2890,7 +2968,9 @@ impl GpuModel<'_> {
                         }
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
-                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    if ly.hc.is_some() {
+                        if hc_defer { hc_pend = Some((fx, t)); } else { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    }
                 }
             }
             pp.mark(&**g, pf_prof::MOE)?;
@@ -2904,6 +2984,9 @@ impl GpuModel<'_> {
                 }
             }
             g.kick()?;
+        }
+        if let Some((pend, pnt)) = hc_pend.take() {
+            g.hc_write(x, pend, at(l.inj), ne, c.hc_n, pnt, true)?;
         }
         if let Some((_, evslot, _)) = &ple_upload {
             self.ple_mark_prefill_read(*evslot)?;
@@ -3565,6 +3648,217 @@ mod tests {
         (gguf, klsb)
     }
 
+    /// Tiny qwen4exp with KLSB-sidecar routed experts, hyper-connections, PLE, QSA indexer and hybrid
+    /// Delta/Attn mixers (the `qwen4_combo` shape). Used by the forced-chunk exactness differential.
+    fn write_synthetic_qwen4exp_klsb_gguf(dir: &std::path::Path, tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        const N: usize = 64;
+        const NE: usize = 4;
+        const HC: usize = 2;
+        const RANK: usize = 16;
+        const NLAY: usize = 4;
+        const DU: usize = HC * N;
+        let (ssm_inner, ssm_state, ssm_group, ssm_rank, ssm_conv): (u64, u64, u64, u64, u64) = (128, 32, 1, 2, 3);
+        let channels = (ssm_inner + 2 * ssm_group * ssm_state) as usize;
+        let dv = (ssm_inner / ssm_rank) as usize;
+        let mut kvs = Vec::new();
+        let kv_n = std::cell::Cell::new(0u64);
+        let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { kv_n.set(kv_n.get() + 1); w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+        let u = |b: &mut Vec<u8>, k: &str, v: u32| w_kv(b, k, 4, &v.to_le_bytes());
+        let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+        let f32 = |b: &mut Vec<u8>, k: &str, v: f32| w_kv(b, k, 6, &v.to_le_bytes());
+        let arr_u64 = |b: &mut Vec<u8>, k: &str, vs: &[u64]| {
+            let mut p = Vec::new();
+            p.extend(10u32.to_le_bytes());
+            p.extend((vs.len() as u64).to_le_bytes());
+            for &v in vs { p.extend(v.to_le_bytes()); }
+            w_kv(b, k, 9, &p);
+        };
+        let arr_bool = |b: &mut Vec<u8>, k: &str, vs: &[bool]| {
+            let mut p = Vec::new();
+            p.extend(7u32.to_le_bytes());
+            p.extend((vs.len() as u64).to_le_bytes());
+            p.extend(vs.iter().map(|&v| u8::from(v)));
+            w_kv(b, k, 9, &p);
+        };
+        s(&mut kvs, "general.architecture", "qwen4exp");
+        s(&mut kvs, "tokenizer.ggml.model", "gpt2");
+        u(&mut kvs, "qwen4exp.block_count", NLAY as u32);
+        u(&mut kvs, "qwen4exp.embedding_length", N as u32);
+        u(&mut kvs, "qwen4exp.feed_forward_length", N as u32);
+        u(&mut kvs, "qwen4exp.attention.head_count", 1);
+        u(&mut kvs, "qwen4exp.attention.head_count_kv", 1);
+        u(&mut kvs, "qwen4exp.attention.key_length", N as u32);
+        f32(&mut kvs, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+        arr_bool(&mut kvs, "qwen4exp.attention.recurrent_layers", &[true, false, true, false]);
+        f32(&mut kvs, "qwen4exp.rope.freq_base", 10000.0);
+        u(&mut kvs, "qwen4exp.ssm.inner_size", ssm_inner as u32);
+        u(&mut kvs, "qwen4exp.ssm.state_size", ssm_state as u32);
+        u(&mut kvs, "qwen4exp.ssm.group_count", ssm_group as u32);
+        u(&mut kvs, "qwen4exp.ssm.time_step_rank", ssm_rank as u32);
+        u(&mut kvs, "qwen4exp.ssm.conv_kernel", ssm_conv as u32);
+        u(&mut kvs, "qwen4exp.hyper_connection.count", HC as u32);
+        u(&mut kvs, "qwen4exp.hyper_connection.low_rank", RANK as u32);
+        u(&mut kvs, "qwen4exp.embedding_length_per_layer_input", 32);
+        arr_u64(&mut kvs, "qwen4exp.ple.layer_multipliers", &[3, 5, 7]);
+        arr_u64(&mut kvs, "qwen4exp.ple.head_offsets", &[0, 8]);
+        arr_u64(&mut kvs, "qwen4exp.ple.head_vocab_sizes", &[8, 8]);
+        u(&mut kvs, "qwen4exp.ple.eos_token_id", 0);
+        u(&mut kvs, "qwen4exp.ple.heads_per_ngram", 1);
+        u(&mut kvs, "qwen4exp.ple.ngram_size", 3);
+        u(&mut kvs, "qwen4exp.ple.conv_kernel", 4);
+        u(&mut kvs, "qwen4exp.expert_count", NE as u32);
+        u(&mut kvs, "qwen4exp.expert_used_count", 2);
+        u(&mut kvs, "qwen4exp.expert_feed_forward_length", N as u32);
+        u(&mut kvs, "qwen4exp.attention.indexer.head_count", 4);
+        u(&mut kvs, "qwen4exp.attention.indexer.key_length", 128);
+        u(&mut kvs, "qwen4exp.attention.indexer.top_k", 8);
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut n_tensors = 0u64;
+        let mut fseed = 5u32;
+        let mut f32_data = |dims: &[u64], scale: f32| -> Vec<u8> {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let mut v = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                fseed = fseed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let x = if scale == 0.0 { 1.0 } else { scale * ((fseed >> 8) as f32 / 16777216.0 * 2.0 - 1.0) };
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+            v
+        };
+        let mut add = |name: &str, dims: &[u64], ty: u32, data: &[u8]| {
+            w_s(&mut hdr, name);
+            hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(ty.to_le_bytes());
+            let off = body.len();
+            hdr.extend((off as u64).to_le_bytes());
+            body.extend_from_slice(data);
+            while body.len() % 32 != 0 { body.push(0); }
+            n_tensors += 1;
+        };
+        let (n, du, rank) = (N as u64, DU as u64, RANK as u64);
+        add("token_embd.weight", &[n, 8], 0, &f32_data(&[n, 8], 0.02));
+        add("output.weight", &[n, 8], 0, &f32_data(&[n, 8], 0.02));
+        add("per_layer_token_embd.weight", &[32, 16], 0, &f32_data(&[32, 16], 0.02));
+        add("output_hc_norm.weight", &[du], 0, &f32_data(&[du], 0.0));
+        add("output_hc_down.weight", &[du, rank], 0, &f32_data(&[du, rank], 0.01));
+        add("output_hc_up.weight", &[rank, du], 0, &f32_data(&[rank, du], 0.01));
+        for il in 0..NLAY {
+            for half in ["hc_attn", "hc_ffn"] {
+                let p = format!("blk.{il}.{half}_");
+                add(&format!("{p}norm.weight"), &[du], 0, &f32_data(&[du], 0.0));
+                add(&format!("{p}down.weight"), &[du, rank], 0, &f32_data(&[du, rank], 0.01));
+                add(&format!("{p}up.weight"), &[rank, du], 0, &f32_data(&[rank, du], 0.01));
+                add(&format!("{p}inject.weight"), &[du, HC as u64], 0, &f32_data(&[du, HC as u64], 0.01));
+            }
+            if il == 1 || il == 2 {
+                add(&format!("blk.{il}.ple_key.weight"), &[n, du], 0, &f32_data(&[n, du], 0.01));
+                add(&format!("blk.{il}.ple_value.weight"), &[n, n], 0, &f32_data(&[n, n], 0.01));
+                for w in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
+                    add(&format!("blk.{il}.{w}.weight"), &[du], 0, &f32_data(&[du], 0.0));
+                }
+                add(&format!("blk.{il}.ple_conv1d.weight"), &[4, du], 0, &f32_data(&[4, du], 0.01));
+            }
+            if il % 2 == 0 {
+                add(&format!("blk.{il}.attn_qkv.weight"), &[n, channels as u64], 0, &f32_data(&[n, channels as u64], 0.01));
+                add(&format!("blk.{il}.attn_gate.weight"), &[n, ssm_inner], 0, &f32_data(&[n, ssm_inner], 0.01));
+                add(&format!("blk.{il}.ssm_beta.weight"), &[n, ssm_rank], 0, &f32_data(&[n, ssm_rank], 0.01));
+                add(&format!("blk.{il}.ssm_alpha.weight"), &[n, ssm_rank], 0, &f32_data(&[n, ssm_rank], 0.01));
+                add(&format!("blk.{il}.ssm_dt.bias"), &[ssm_rank], 0, &f32_data(&[ssm_rank], 0.01));
+                add(&format!("blk.{il}.ssm_a"), &[ssm_rank], 0, &f32_data(&[ssm_rank], 0.01));
+                add(&format!("blk.{il}.ssm_conv1d.weight"), &[ssm_conv, channels as u64], 0, &f32_data(&[ssm_conv, channels as u64], 0.01));
+                add(&format!("blk.{il}.ssm_norm.weight"), &[dv as u64], 0, &f32_data(&[dv as u64], 0.0));
+                add(&format!("blk.{il}.ssm_out.weight"), &[ssm_inner, n], 0, &f32_data(&[ssm_inner, n], 0.01));
+            } else {
+                add(&format!("blk.{il}.attn_q_norm.weight"), &[n], 0, &f32_data(&[n], 0.0));
+                add(&format!("blk.{il}.attn_k_norm.weight"), &[n], 0, &f32_data(&[n], 0.0));
+                add(&format!("blk.{il}.attn_q.weight"), &[n, 2 * n], 0, &f32_data(&[n, 2 * n], 0.01));
+                add(&format!("blk.{il}.attn_k.weight"), &[n, n], 0, &f32_data(&[n, n], 0.01));
+                add(&format!("blk.{il}.attn_v.weight"), &[n, n], 0, &f32_data(&[n, n], 0.01));
+                add(&format!("blk.{il}.attn_output.weight"), &[n, n], 0, &f32_data(&[n, n], 0.01));
+                add(&format!("blk.{il}.indexer.k_proj.weight"), &[n, 128], 0, &f32_data(&[n, 128], 0.01));
+                add(&format!("blk.{il}.indexer.q_proj.weight"), &[n, 512], 0, &f32_data(&[n, 512], 0.01));
+                add(&format!("blk.{il}.indexer.k_norm.weight"), &[128], 0, &f32_data(&[128], 0.0));
+                add(&format!("blk.{il}.indexer.q_norm.weight"), &[128], 0, &f32_data(&[128], 0.0));
+            }
+            add(&format!("blk.{il}.ffn_gate_inp.weight"), &[n, NE as u64], 0, &f32_data(&[n, NE as u64], 0.01));
+        }
+        let mut entries: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
+        for il in 0..NLAY {
+            for (mi, (suffix, seed)) in [
+                ("ffn_gate_exps.weight", 0x1111_2222u64),
+                ("ffn_up_exps.weight", 0x3333_4444u64),
+                ("ffn_down_exps.weight", 0x5555_6666u64),
+            ].iter().enumerate() {
+                let name = format!("blk.{il}.{suffix}");
+                let (q4, rec, idx) = synthetic_klsb_records(N * NE, N, seed.wrapping_add((il * 7 + mi) as u64), None);
+                add(&name, &[n, n, NE as u64], 2, &q4);
+                entries.push((name, rec, idx));
+            }
+        }
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(n_tensors.to_le_bytes());
+        gg.extend(kv_n.get().to_le_bytes());
+        gg.extend(kvs);
+        gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        gg.extend(body);
+
+        let dims = [n, n, NE as u64];
+        let entry_len = |name: &str| 4 + 8 + 8 * dims.len() + 48 + name.len();
+        let total_entry: usize = entries.iter().map(|(name, _, _)| entry_len(name)).sum();
+        let data_off = align_up(20 + total_entry, 256);
+        let mut placements = Vec::new();
+        let mut off = data_off;
+        for (_, rec, idx) in &entries {
+            off = align_up(off, 8);
+            let rec_off = off;
+            off += rec.len();
+            off = align_up(off, 8);
+            let idx_off = off;
+            off += idx.len();
+            placements.push((rec_off, idx_off));
+        }
+        let total = align_up(off, 8);
+        let mut file = Vec::new();
+        file.extend(b"KLSB");
+        file.extend(2u32.to_le_bytes());
+        file.extend((entries.len() as u32).to_le_bytes());
+        file.extend((data_off as u64).to_le_bytes());
+        for ((name, rec, _), (rec_off, idx_off)) in entries.iter().zip(&placements) {
+            file.extend((name.len() as u16).to_le_bytes());
+            file.extend([dims.len() as u8, 0]);
+            file.extend((n * n * NE as u64).to_le_bytes());
+            for &d in &dims { file.extend(d.to_le_bytes()); }
+            file.extend((*rec_off as u64).to_le_bytes());
+            file.extend((*idx_off as u64).to_le_bytes());
+            file.extend(0u64.to_le_bytes());
+            file.extend(0u64.to_le_bytes());
+            file.extend((rec.len() as u64).to_le_bytes());
+            file.extend(0u64.to_le_bytes());
+            file.extend(name.as_bytes());
+        }
+        assert!(file.len() <= data_off);
+        file.resize(data_off, 0);
+        for ((_, rec, idx), (rec_off, idx_off)) in entries.iter().zip(&placements) {
+            file.resize(*rec_off, 0);
+            file.extend_from_slice(rec);
+            file.resize(*idx_off, 0);
+            file.extend_from_slice(idx);
+        }
+        file.resize(total, 0);
+
+        let gguf = dir.join(format!("qwen4exp_klsb_{tag}_{}.gguf", std::process::id()));
+        let klsb = dir.join(format!("qwen4exp_klsb_{tag}_{}.klsb", std::process::id()));
+        std::fs::write(&gguf, &gg).unwrap();
+        std::fs::write(&klsb, &file).unwrap();
+        (gguf, klsb)
+    }
+
     /// Exact grouped KLSB prefill against the CPU exact reference (`cpu_moe::expert_rows`) on a synthetic KLSB MoE
     /// GGUF, multi-token and multi-expert, mixing resident cache slots with sidecar staging.
     #[test]
@@ -4011,6 +4305,84 @@ mod tests {
             }
         }
         assert_eq!(step_kv, forced_kv, "forced-chunked: KV bytes diverge from step prefill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave 9: qwen4exp-shaped HC/PLE/QSA/Delta/MoE with CPU-missed experts (`STRATA_EXPERT_MB=0`,
+    /// `STRATA_KLSB_PREFILL_CPU_FRAC=0.5`) takes the admitted chunked grouped path and bit-matches the
+    /// decode step on logits AND KV bytes: `short=1 == short=8`, chunk in {1, 4, 28}.
+    #[test]
+    fn qwen4exp_chunked_hc_ple_qsa_delta_matches_step_prefill() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_qwen4exp_chunked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_qwen4exp_klsb_gguf(&dir, "forced");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        assert!(m.cfg.hc_n > 0 && m.cfg.idx_top_k > 0 && m.cfg.mhc_streams == 0 && m.cfg.n_embd_ple > 0);
+        let prompt: Vec<u32> = (0..28).map(|i| (i % 7 + 1) as u32).collect();
+        let had_force = std::env::var_os("STRATA_FORCE_CHUNKED_PREFILL");
+        let had_expert = std::env::var_os("STRATA_EXPERT_MB");
+        let had_frac = std::env::var_os("STRATA_KLSB_PREFILL_CPU_FRAC");
+        // SAFETY: serialized by PREFILL_ENV_LOCK; all GpuModel::load calls below happen before restore.
+        unsafe {
+            std::env::set_var("STRATA_FORCE_CHUNKED_PREFILL", "1");
+            std::env::set_var("STRATA_EXPERT_MB", "0");
+            std::env::set_var("STRATA_KLSB_PREFILL_CPU_FRAC", "0.5");
+        }
+        let collect = |gm: &mut GpuModel, first: Vec<f32>| -> Option<(Vec<Vec<f32>>, Vec<Vec<u8>>)> {
+            let mut outs = vec![first];
+            let mut t = crate::ops::argmax(&outs[0]) as u32;
+            for _ in 0..4 {
+                let l = gm.step(t).ok()?;
+                t = crate::ops::argmax(&l) as u32;
+                outs.push(l);
+            }
+            let n = prompt.len() + 4;
+            let kv: Vec<Vec<u8>> = gm.kv_bufs().iter().map(|(b, r)| gm.gpu.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>().ok()?;
+            Some((outs, kv))
+        };
+        let step = (|| -> Option<(Vec<Vec<f32>>, Vec<Vec<u8>>)> {
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            let mut gm = GpuModel::load(&m, gpu, 64, 4, 0, 0).ok()?;
+            let first = gm.step_all(&prompt).ok()?;
+            collect(&mut gm, first)
+        })();
+        let run = |short: usize, chunk: usize| -> Option<(Vec<Vec<f32>>, Vec<Vec<u8>>)> {
+            let gpu = crate::backend::open(Some("cuda"), 0).ok()?;
+            let mut gm = GpuModel::load(&m, gpu, 64, chunk, 0, 0).ok()?;
+            gm.short = short;
+            let first = gm.prefill(&prompt).ok()?;
+            collect(&mut gm, first)
+        };
+        let cases = [(1usize, 1usize), (1, 4), (8, 4), (1, 28), (8, 28)];
+        let got: Vec<Option<(Vec<Vec<f32>>, Vec<Vec<u8>>)>> = cases.iter().map(|&(sh, ch)| run(sh, ch)).collect();
+        let restore = |had: Option<std::ffi::OsString>, key: &str| match had {
+            Some(v) => unsafe { std::env::set_var(key, v) },
+            None => unsafe { std::env::remove_var(key) },
+        };
+        restore(had_force, "STRATA_FORCE_CHUNKED_PREFILL");
+        restore(had_expert, "STRATA_EXPERT_MB");
+        restore(had_frac, "STRATA_KLSB_PREFILL_CPU_FRAC");
+        let Some((step_outs, step_kv)) = step else {
+            crate::say!("skipping qwen4exp chunked differential: no CUDA device");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        for (&(sh, ch), res) in cases.iter().zip(&got) {
+            let label = format!("short={sh} chunk={ch}");
+            let Some((outs, kv)) = res else { panic!("{label}: chunked prefill failed"); };
+            assert_eq!(step_outs.len(), outs.len(), "{label}: step count");
+            for (s, (a, b)) in step_outs.iter().zip(outs).enumerate() {
+                assert_eq!(a.len(), b.len(), "{label} decode step {s}: logit count");
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} decode step {s} logits[{i}]: step={x} chunked={y}");
+                }
+            }
+            assert_eq!(step_kv, *kv, "{label}: KV bytes diverge from step prefill");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

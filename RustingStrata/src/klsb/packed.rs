@@ -234,23 +234,34 @@ fn pin_enabled() -> bool {
 /// (MF = 0, budget non-binding) restoring the legacy cap.
 fn tier_cache_cap() -> u64 {
     if let Some(mib) = std::env::var("STRATA_TIER_CACHE_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        let cap = (mib.min(16 * 1024) << 20).clamp(64 << 20, 16 << 30);
         WS_PIN_CAP_CLAMPED_BYTES.store(0, Relaxed);
-        return (mib.min(16 * 1024) << 20).clamp(64 << 20, 16 << 30);
+        crate::memory::set_anon_commit(crate::memory::AnonCommit::Matrix, cap);
+        return cap;
     }
     let legacy = 2u64 << 30;
-    match crate::memory::available_ram() {
+    let cap = match crate::memory::available_ram() {
         None => legacy,
         Some(a) => {
-            let legacy_cap = (a / 3).min(a.saturating_sub(8u64 << 30)).min(6u64 << 30);
-            let floor_margin = (crate::memory::watchdog_floor_mb() << 20).saturating_add(1u64 << 30);
-            let exact_est = 384u64 << 20;
-            let fill_retained = (crate::weights::fill_projection_clean_bytes() / 8).min(11u64 << 30);
-            let budget = a.saturating_sub(floor_margin).saturating_sub(exact_est).saturating_sub(fill_retained);
-            let cap = legacy_cap.min(budget).min(6u64 << 30);
-            WS_PIN_CAP_CLAMPED_BYTES.store(legacy_cap.saturating_sub(cap), Relaxed);
-            cap
+            if crate::memory::util_caps_enabled()
+                && let Some(headroom) = crate::memory::reconciled_headroom_for(crate::memory::AnonCommit::Matrix)
+            {
+                // Wave 10: the single reconciled headroom replaces both the fixed
+                // 6 GiB ceiling and the ad-hoc fill/exact budget, so tier/pin/exact
+                // never size sequentially against raw available_ram().
+                (a / 3).min(a.saturating_sub(8u64 << 30)).min(headroom)
+            } else {
+                let legacy_cap = (a / 3).min(a.saturating_sub(8u64 << 30)).min(6u64 << 30);
+                let floor_margin = (crate::memory::watchdog_floor_mb() << 20).saturating_add(1u64 << 30);
+                let fill_retained = crate::memory::fill_retained_estimate();
+                let budget = a.saturating_sub(floor_margin).saturating_sub(fill_retained);
+                legacy_cap.min(budget)
+            }
         }
-    }
+    };
+    WS_PIN_CAP_CLAMPED_BYTES.store(((crate::memory::available_ram().unwrap_or(0) / 3).min(6u64 << 30)).saturating_sub(cap), Relaxed);
+    crate::memory::set_anon_commit(crate::memory::AnonCommit::Matrix, cap);
+    cap
 }
 
 /// Wave-4 projection getter: the packed-tier cache cap the prefill window
@@ -732,13 +743,12 @@ impl MatrixCache {
     fn promote(&mut self, key: (usize, u64)) {
         let Some(e) = self.map.get_mut(&key) else { return };
         if e.admitted { return; }
-        // Admission gate (governor wave): promote only while system avail sits
-        // above watchdog floor + 2 GiB; otherwise the entry stays probationary
-        // (still servable, just not part of the admitted resident set).
-        if !crate::memory::matrix_cache_admission_ok() { return; }
+        let sz = (e.arc.len() * 2) as u64;
+        // Wave 10 (RC4): book the remaining projection for promotions too, not
+        // just pins; a refused entry stays probationary (still servable).
+        if !crate::memory::matrix_insert_headroom_ok(sz) { return; }
         e.admitted = true;
         e.referenced = true;
-        let sz = (e.arc.len() * 2) as u64;
         self.prob_bytes = self.prob_bytes.saturating_sub(sz);
         self.adm_bytes += sz;
         drop(e);
@@ -869,6 +879,12 @@ impl MatrixCache {
         // unpinned (identical bytes, retention policy only), counted below;
         // no generation roll is triggered by a skipped pin, demand never
         // sleeps here, and pace/singleflight upstream are untouched.
+        // Wave 10 (RC4): unified projection booking for ALL matrix-cache inserts
+        // in PREFILL/DECODE, not just pins. A refused insert retains no anon
+        // (the caller still serves the loaded `Arc` from demand reads).
+        if !crate::memory::matrix_insert_headroom_ok(nbytes) {
+            return victims;
+        }
         let want_pin = pin && self.pin_cap > 0 && crate::memory::pin_admission_ok(nbytes);
         if pin && self.pin_cap > 0 && !want_pin {
             WS_PIN_SKIPPED_HEADROOM.fetch_add(1, Relaxed);
@@ -1171,6 +1187,11 @@ fn fnv(bytes: &[u8]) -> u64 {
 /// headroom alone did not prevent on a 32 GiB box (arena 9.5 GiB admitted at
 /// 21 GiB available left 11.8 GiB and spilled). Same avail/3 shape as `pin_cap`.
 fn arena_admissible_for(len: u64, avail: Option<u64>) -> bool {
+    if crate::memory::util_caps_enabled()
+        && let Some(headroom) = crate::memory::reconciled_headroom_for(crate::memory::AnonCommit::TierArena)
+    {
+        return len <= headroom;
+    }
     len <= (12u64 << 30)
         && avail.is_none_or(|a| len <= a / 3 && len + (8u64 << 30) <= a)
 }
@@ -1532,6 +1553,7 @@ impl PackedTier {
             eprintln!("packed tier: {} has a bad header, ignoring", path.display());
             return None;
         }
+        crate::memory::set_anon_commit(crate::memory::AnonCommit::TierArena, if ram { len } else { 0 });
         let rec_base = if ent { ENT_FIXED } else { HEADER_FIXED };
         let stored_hash = u64::from_le_bytes(b[16..24].try_into().unwrap());
         let n_entries = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
@@ -2659,29 +2681,39 @@ fn pin_slice_copy(
     Some((idx_copy, rec_s[base..span_end].to_vec()))
 }
 
-const PIN_CAP_MAX: u64 = 4 << 30;
+fn pin_cap_max() -> u64 {
+    if crate::memory::util_caps_enabled() { 8 << 30 } else { 4 << 30 }
+}
+
 /// RAM left untouched by an anonymous pin arena: OS, the mapped-file page-cache working set that
 /// serves the sidecar/Q4 tail, and the rest of the desktop. `STRATA_KLSB_PIN_HEADROOM_MB` overrides.
-const PIN_HEADROOM_DEFAULT: u64 = 10 << 30;
+fn pin_headroom_default() -> u64 {
+    if crate::memory::util_caps_enabled() { 4 << 30 } else { 10 << 30 }
+}
 
 fn pin_headroom() -> u64 {
     std::env::var("STRATA_KLSB_PIN_HEADROOM_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|mb| mb << 20)
-        .unwrap_or(PIN_HEADROOM_DEFAULT)
+        .unwrap_or_else(pin_headroom_default)
 }
 
 /// Pin arena size cap in bytes. File-backed pages are clean and evictable to the cache file, so
 /// they consume no anonymous commit and the tier arena is not subtracted; an anonymous copy must
 /// leave the tier arena plus `headroom` untouched, or the combined commit pages to `pagefile.sys`.
+/// Wave 10: the single reconciled headroom bounds the pin share after evict/matrix commitments.
 fn pin_cap(avail: Option<u64>, tier_bytes: u64, headroom: u64, file_backed: bool) -> u64 {
     let avail = avail.unwrap_or(1 << 30);
-    let by_ram = (avail / 3).min(PIN_CAP_MAX);
-    if file_backed {
+    let by_ram = (avail / 3).min(pin_cap_max());
+    let base = if file_backed {
         by_ram
     } else {
         by_ram.min(avail.saturating_sub(tier_bytes).saturating_sub(headroom))
+    };
+    match crate::memory::reconciled_headroom_for(crate::memory::AnonCommit::Pin) {
+        Some(h) if crate::memory::util_caps_enabled() => base.min(h),
+        _ => base,
     }
 }
 
@@ -2759,6 +2791,7 @@ pub(crate) fn pin_init(m: &Model) {
         .map(|(il, e, _)| (il, e))
         .collect();
     let cap: u64 = pin_cap(crate::memory::available_ram(), arena_bytes(), pin_headroom(), file_backed);
+    crate::memory::set_anon_commit(crate::memory::AnonCommit::Pin, cap);
     if cap == 0 {
         eprintln!("klsb pin: no commit budget for an anonymous arena (tier {} MiB + headroom), skipping", arena_bytes() >> 20);
         return;
@@ -2960,11 +2993,11 @@ mod tests {
     fn pin_cap_budgets_anonymous_against_tier_and_headroom() {
         let gib = 1u64 << 30;
         // File-backed: tier/headroom do not consume the cap (evictable clean pages, no anon commit).
-        assert_eq!(pin_cap(Some(24 * gib), 10 * gib, 10 * gib, true), 4 * gib);
+        assert_eq!(pin_cap(Some(24 * gib), 10 * gib, 10 * gib, true), 8 * gib);
         assert_eq!(pin_cap(Some(6 * gib), 10 * gib, 10 * gib, true), 2 * gib);
-        // Anonymous: avail/3, the 4 GiB ceiling, and avail - tier - headroom all bind.
-        assert_eq!(pin_cap(Some(48 * gib), 10 * gib, 10 * gib, false), 4 * gib);
-        assert_eq!(pin_cap(Some(24 * gib), 9 * gib, 10 * gib, false), 4 * gib); // min(24/3, 4, 24-9-10=5)
+        // Anonymous: avail/3, the 8 GiB ceiling, and avail - tier - headroom all bind.
+        assert_eq!(pin_cap(Some(48 * gib), 10 * gib, 10 * gib, false), 8 * gib);
+        assert_eq!(pin_cap(Some(24 * gib), 9 * gib, 10 * gib, false), 5 * gib); // min(24/3, 8, 24-9-10=5)
         assert_eq!(pin_cap(Some(20 * gib), 9 * gib, 10 * gib, false), 1 * gib);
         assert_eq!(pin_cap(Some(18 * gib), 9 * gib, 10 * gib, false), 0);
         assert_eq!(pin_cap(None, 0, 0, false), 1 * gib / 3);

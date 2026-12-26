@@ -435,7 +435,7 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
     let blocks = elems / 256;
     let b0 = e as u64 * blocks;
     anyhow::ensure!(e < n_expert && mat.side_blocks as u64 == blocks, "klsb: expert {e} geometry mismatch");
-    if ks.entry.version == crate::klsb::VERSION_V4 {
+    if crate::klsb::is_v4_family(ks.entry.version) {
         if let Some(hit) = crate::klsb::pin_lookup(ks.entry.entry_index, b0) {
             // Arena copies are byte-identical idx+rec spans checked (bounds + idx monotonicity)
             // at pin time; idx entries are already rebased to this span, matching the validated
@@ -1100,6 +1100,18 @@ pub(crate) static SETTLE_DTOD_ON: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("STRATA_SETTLE_DTOD").map_or(true, |v| v.trim() != "0")
 });
 
+/// Wave-4 retry kill-switch: `STRATA_CONSUME_DTOD_RETRY=0` restores the immediate host
+/// re-place on a consume dtod error even when the staged bytes are still live.
+static CONSUME_DTOD_RETRY_ON: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("STRATA_CONSUME_DTOD_RETRY").map_or(true, |v| v.trim() != "0")
+});
+
+/// Pin-arena Q4 reuse in host placement: `STRATA_SETTLE_PIN_Q4=0` restores the direct
+/// mmap/pread Q4 copy. Arena Q4 spans are verbatim, byte-identical to `t.data`.
+static PLACE_PIN_Q4_ON: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("STRATA_SETTLE_PIN_Q4").map_or(true, |v| v.trim() != "0")
+});
+
 /// Wave 4 (A) per-layer consumption kill-switch: `STRATA_PF_DTOD_CONSUME=0` restores wave-3
 /// behavior (settle-time-only dtod attempts). Default ON (shipping path embodies the fix).
 pub(crate) static PF_DTOD_CONSUME_ON: LazyLock<bool> = LazyLock::new(|| {
@@ -1491,13 +1503,32 @@ fn place_mat(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: 
         place_decoded_expert(m, gpu, il, name, &mat, e, n_expert, &pool.buf, base + mat.bf16_off)?;
     } else {
         let o = base + mat.off;
+        // A pinned expert holds a verbatim copy of its Q4 blocks in the pin arena; reuse those
+        // bytes on a host re-place instead of a second file/mmap read (identical to `t.data`).
+        // The same lookup materializes the rec/idx spans the upload below consumes, so it adds
+        // no extra first-touch fault. `STRATA_SETTLE_PIN_Q4=0` restores the direct copy.
+        let pin_q4 = if *PLACE_PIN_Q4_ON && !gpu.capturing() {
+            m.klsb_slice(&whole).and_then(|ks| {
+                let blocks = (mat.rows as u64 * mat.cols as u64) / 256;
+                let b0 = ks.elem_base / 256 + e as u64 * blocks;
+                if !crate::klsb::is_v4_family(ks.entry.version) {
+                    return None;
+                }
+                crate::klsb::pin_lookup(ks.entry.entry_index, b0)
+                    .filter(|hit| hit.q4_len == mat.bytes)
+                    .map(|hit| unsafe { std::slice::from_raw_parts(hit.q4p, hit.q4_len) })
+            })
+        } else { None };
         // Q4 bytes may be mmap-resident: pread through the bounce ring when a file span is
         // known (identical bytes); RAM/anon/built sources keep the direct copy unchanged.
-        match span {
-            Some((path, file_off)) => stage.copy_file(gpu, t.data, Some(path), *file_off, &pool.buf, o)?,
-            None => match gguf_span_file(m, t.data) {
-                Some((path, file_off)) => stage.copy_file(gpu, t.data, Some(&path), file_off, &pool.buf, o)?,
-                None => stage.copy(gpu, t.data, &pool.buf, o)?,
+        match pin_q4 {
+            Some(q4s) => stage.copy(gpu, q4s, &pool.buf, o)?,
+            None => match span {
+                Some((path, file_off)) => stage.copy_file(gpu, t.data, Some(path), *file_off, &pool.buf, o)?,
+                None => match gguf_span_file(m, t.data) {
+                    Some((path, file_off)) => stage.copy_file(gpu, t.data, Some(&path), file_off, &pool.buf, o)?,
+                    None => stage.copy(gpu, t.data, &pool.buf, o)?,
+                },
             },
         }
         if mat.has_klsb_side() {
@@ -1675,6 +1706,8 @@ pub struct ExpertCache {
     pub swaps: usize,
     /// Settle dtod gate: true only inside `settle`'s swap (see `place`).
     dtod_settle: bool,
+    /// Transient gate for a consume dtod error whose staged bytes are still live (see `apply_consumed`).
+    consume_dtod_retry: bool,
     /// Settle dtod counters (mirrored in `dtod_counters()`): hits / host
     /// fallbacks / device-to-device bytes during settle placements.
     pub dtod_hits: u64,
@@ -2465,7 +2498,7 @@ impl ExpertCache {
         // degenerates to slot order; the profile-seeded classes give victim choice signal from token 0 and decay
         // to observed routing over ~hundreds of tokens (128-token half-life). Placement-only.
         let crf_seed = counts.clone();
-        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped,
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, consume_dtod_retry: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped,
             arena: arena.is_some() && !mapped, prefetch_ids, dma: DmaStage::new(),
             perm: vec![false; ne_len], perm_hot, perm_refreshes: 0, crf: crf_seed, last_use: vec![0; ne_len], tick: 0, crf_on, seed_protect,
             seeded: vec![false; ne_len], seed_mark_tick: 0, crf_swaps: 0, dyn_note: String::new(),
@@ -2701,7 +2734,7 @@ impl ExpertCache {
                                 let r: anyhow::Result<()> = (|| -> anyhow::Result<()> {
                                     let whole = m.w.layer(vj.il, MATS[vj.mi])?;
                                     if let Some(ks) = m.klsb_slice(&whole) {
-                                        let pinned = ks.entry.version == crate::klsb::VERSION_V4
+                                        let pinned = crate::klsb::is_v4_family(ks.entry.version)
                                             && crate::klsb::pin_lookup(ks.entry.entry_index, vj.b0).is_some();
                                         if !pinned { klsb_validated_upload(&ks, vj.b0, vj.blocks)?; }
                                     }
@@ -3275,9 +3308,19 @@ impl ExpertCache {
                 ConsumeOutcome::Placed(copied) => { self.dtod_hits += 1; self.dtod_bytes += copied; }
                 ConsumeOutcome::Error => {
                     self.dtod_misses += 1;
-                    // Slot bytes may be torn by the partial dtod: rewrite every range from
-                    // host into the now-owned slot (the swap()+place() precedent).
-                    self.place(m, gpu, il, it.e, it.slot, false, Pages::Cold)?;
+                    // The staged entry survives a consume dtod error (queue_consume_dtod only
+                    // drops it after the copy loop succeeds): retry the device-to-device copy
+                    // from those live bytes before falling back to a host re-place of Q4+rec.
+                    if *CONSUME_DTOD_RETRY_ON && *SETTLE_DTOD_ON {
+                        self.consume_dtod_retry = true;
+                        let r = self.place(m, gpu, il, it.e, it.slot, false, Pages::Cold);
+                        self.consume_dtod_retry = false;
+                        r?;
+                    } else {
+                        // Slot bytes may be torn by the partial dtod: rewrite every range from
+                        // host into the now-owned slot (the swap()+place() precedent).
+                        self.place(m, gpu, il, it.e, it.slot, false, Pages::Cold)?;
+                    }
                 }
                 ConsumeOutcome::Skipped => {}
             }
@@ -3318,9 +3361,10 @@ impl ExpertCache {
                 return Ok(());
             }
         }
-        if self.dtod_settle && *SETTLE_DTOD_ON {
+        let dtod_active = self.dtod_settle || (self.consume_dtod_retry && *CONSUME_DTOD_RETRY_ON);
+        if dtod_active && *SETTLE_DTOD_ON {
             if self.try_place_dtod(gpu, il, e, slot, sync)? { return Ok(()); }
-        } else if self.dtod_settle {
+        } else if dtod_active {
             // Wave 3 (A): kill-switch off during a settle — counted, host place follows.
             dtod_bump_miss(DtodMiss::Disabled);
         }
@@ -4834,7 +4878,7 @@ fn assemble_slot_image(m: &Model, il: usize, e: usize, mats: &[Mat; 3], n_expert
                 let b0 = e as u64 * blocks;
                 anyhow::ensure!(e < n_expert && mat.side_blocks as u64 == blocks, "klsb: expert {e} geometry mismatch");
                 let mut side_done = false;
-                if ks.entry.version == crate::klsb::VERSION_V4
+                if crate::klsb::is_v4_family(ks.entry.version)
                     && let Some(hit) = crate::klsb::pin_lookup(ks.entry.entry_index, b0)
                 {
                     anyhow::ensure!(hit.rec_s.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds capacity {}", hit.rec_s.len(), mat.side_rec_cap);
@@ -5095,18 +5139,23 @@ mod tests {
         under: Vec<(usize, usize, u64)>,
         pinned: std::sync::Mutex<Vec<(usize, usize)>>,
         unpinned: std::sync::Mutex<usize>,
+        copies: std::sync::Mutex<Vec<(usize, Vec<u8>)>>,
     }
     impl StubPin {
         fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
-            StubPin { pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
+            StubPin { pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default(), copies: Default::default() }
         }
         fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
+        fn copies(&self) -> Vec<(usize, Vec<u8>)> { self.copies.lock().unwrap().clone() }
     }
     impl Backend for StubPin {
         fn name(&self) -> &'static str { "stub-pin" }
         fn device(&self) -> String { "stub pin".into() }
         fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(Buf::new(0x1000, bytes.max(1), ())) }
-        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn htod(&self, src: &[u8], _dst: &Buf, off: usize) -> anyhow::Result<()> {
+            self.copies.lock().unwrap().push((off, src.to_vec()));
+            Ok(())
+        }
         fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
         fn dtod(&self, _a: &Buf, _b: usize, _c: &Buf, _d: usize, _e: usize) -> anyhow::Result<()> { Ok(()) }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
@@ -5275,7 +5324,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, consume_dtod_retry: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped: false,             arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
             // Betelgeuse A2 fields, inert for these placement-flag tests: no permanent slots, CRF off, prefetch off.
             perm: vec![false; layers * n], perm_hot: 0, perm_refreshes: 0, crf: vec![0.0; layers * n], last_use: vec![0; layers * n], tick: 0, crf_on: false,
             seed_protect: false, seeded: vec![false; layers * n], seed_mark_tick: 0, crf_swaps: 0, dyn_note: String::new(),
@@ -5317,7 +5366,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, consume_dtod_retry: false, dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped: true, evict: None, arena: false, prefetch_ids: None, dma: DmaStage::disabled(),
             perm: vec![false; 8], perm_hot: 0, perm_refreshes: 0, crf: vec![0.0; 8], last_use: vec![0; 8], tick: 0, crf_on: false,
             seed_protect: false, seeded: vec![false; 8], seed_mark_tick: 0, crf_swaps: 0, dyn_note: String::new(),
             cooc: Vec::new(), prev_route: Vec::new(), pred_pending: Vec::new(), pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes: 0, pf_win_useful: 0, pf_win_total: 0, pf_cooldown: 0, pf_suspends: 0, pf_gated_steps: 0, oracle_on: false, last_trims_seen: 0, pf_thread: None,
@@ -5470,8 +5519,8 @@ mod tests {
             let (a0, a1, idx0) = klsb_validated_upload(&ks, 0, blocks).unwrap();
             let (b0, b1, idx1) = klsb_validated_upload(&ks, 0, blocks).unwrap();
             assert_eq!((a0, a1), (b0, b1));
-            assert!(Arc::ptr_eq(&idx0, &idx1), "second validation reuses the cached rebased index");
-            assert_eq!(KLSB_UPLOAD_CACHE.lock().unwrap().map.len(), 1, "range cached once per expert");
+            assert_eq!(idx0, idx1, "validated-bitmap fast path returns byte-identical rebased index");
+            assert_eq!(KLSB_UPLOAD_CACHE.lock().unwrap().map.len(), 0, "validated range bypasses the fingerprint upload cache");
         }
 
         let raw = std::fs::read(&kpath).unwrap();
@@ -5703,6 +5752,88 @@ mod tests {
             None => unsafe { std::env::remove_var("STRATA_ALLOW_LOSSY_KLSB_VULKAN") },
         }
         drop(gpus);
+        drop(m); drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v6 (idx_width=4) pin-arena upload is byte-identical to the validated-upload form at
+    /// the residency gates; kernel selection and math never consult the arena.
+    #[test]
+    fn v6_pin_upload_matches_validated_upload_and_no_gate_excludes_v6() {
+        assert!(crate::klsb::is_v4_family(crate::klsb::VERSION_V4));
+        assert!(crate::klsb::is_v4_family(crate::klsb::VERSION_V6));
+        assert!(!crate::klsb::is_v4_family(2));
+        let dir = std::env::temp_dir().join(format!("strata-ec-v6-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.gguf");
+        let kpath = dir.join("m.klsb");
+        crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, 256, 128, 2, GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+        let names = ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"];
+        crate::klsb::tests::write_v6_sidecar_for_q4(&kpath, &g, &names, 4);
+        g.attach_klsb(&kpath).unwrap();
+        let m = Model::load(&g).unwrap();
+        let name = MATS[0];
+        let whole = m.w.layer(0, name).unwrap();
+        let ks = m.klsb_slice(&whole).unwrap();
+        assert_eq!(ks.entry.version, crate::klsb::VERSION_V6);
+        assert_eq!(ks.entry.idx_width, 4);
+        assert!(crate::klsb::is_v4_family(ks.entry.version));
+        let t = whole.expert(1, 2);
+        let blocks = ((t.rows * t.cols) / 256) as u64;
+        let b0 = blocks;
+        let (rec_start, rec_end, idx) = klsb_validated_upload(&ks, b0, blocks).unwrap();
+        let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+        let rec = &rec_s[rec_start..rec_end];
+        assert_eq!(idx.len(), (blocks as usize + 1) * 4);
+
+        let idx_s = ks.klsb.idx_slice(ks.entry).unwrap();
+        let read = |b: u64| -> u64 {
+            u32::from_le_bytes(idx_s[b as usize * 4..b as usize * 4 + 4].try_into().unwrap()) as u64
+        };
+        let base = read(b0);
+        let span_end = if (b0 + blocks) * 4 < idx_s.len() as u64 { read(b0 + blocks) } else { ks.entry.rec_bytes };
+        let mut arena_bytes = vec![0xAAu8; 16];
+        let idx_off = arena_bytes.len() as u32;
+        arena_bytes.extend_from_slice(&[0u8; 4]);
+        for b in b0..(b0 + blocks) {
+            arena_bytes.extend_from_slice(&(read(b) - base).to_le_bytes()[..4]);
+        }
+        arena_bytes.extend_from_slice(&(span_end - base).to_le_bytes()[..4]);
+        let rec_off = arena_bytes.len() as u32;
+        let rec_len = (span_end - base) as usize;
+        arena_bytes.extend_from_slice(&vec![0u8; rec_len]);
+        let q4_off = arena_bytes.len() as u32;
+        let q4_span: &'static [u8] = Box::leak(whole.expert(1, 2).data.to_vec().into_boxed_slice());
+        let q4_len = q4_span.len();
+        arena_bytes.extend_from_slice(q4_span);
+        let rec_span: &'static [u8] = Box::leak(rec_s[base as usize..span_end as usize].to_vec().into_boxed_slice());
+        crate::klsb::set_pin_arena(crate::klsb::PinArena::new(
+            crate::klsb::PinStorage::Ram(arena_bytes),
+            std::collections::HashMap::from([(ks.entry.entry_index, vec![crate::klsb::PinRange {
+                blk_start: b0, blk_end: b0 + blocks, idx_off, rec_off, rec_len: rec_len as u32,
+                q4_off, q4_len: q4_len as u32, idx_width: 4,
+                rec_src: crate::klsb::SrcPtr(rec_span.as_ptr()), q4_src: crate::klsb::SrcPtr(q4_span.as_ptr()),
+            }])]),
+        ));
+        let hit = crate::klsb::pin_lookup(ks.entry.entry_index, b0).expect("v6 pin hit");
+        assert_eq!(hit.rec_s, rec, "v6 pin rec span == validated upload rec span");
+        assert_eq!(hit.idx_s, &*idx, "v6 pin idx span (incl. sentinel) == validated upload idx");
+        assert_eq!(hit.q4_len, q4_len);
+        assert_eq!(unsafe { std::slice::from_raw_parts(hit.q4p, hit.q4_len) }, q4_span);
+
+        let mut mat = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off: 0, bytes: t.data.len(), scale: t.scale, ..MAT_EMPTY };
+        mat.side_idx_bytes = idx.len();
+        mat.side_rec_cap = rec.len();
+        mat.side_blocks = blocks as usize;
+        let dst = Buf::new(0x10000, 1 << 16, ());
+        let stub = StubPin::new(|_| Ok(false), vec![]);
+        upload_klsb_expert_at(&m, &stub, 0, name, &mat, 1, 2, &dst, 0, idx.len()).unwrap();
+        let copies = stub.copies();
+        assert_eq!(copies.len(), 2, "pin-hit upload issues one rec copy and one idx copy");
+        assert_eq!((copies[0].0, &copies[0].1[..]), (idx.len(), rec));
+        assert_eq!((copies[1].0, &copies[1].1[..]), (0, &*idx));
         drop(m); drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -11,3 +11,12 @@ rustflags = ["-C", "target-cpu=native"]
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
+
+# Pagefile-thrash guard (wave 11): cap parallel rustc/lld memory and drop debug
+# info from optimized/test builds. A `cargo test --release --lib` with default
+# jobs + debug info pushed system pagefile peak 7866 -> 21529 MiB on this 32 GiB
+# box (SSD wear). These are defaults; an explicit env still overrides them.
+[env]
+CARGO_BUILD_JOBS = { value = "2", force = false }
+CARGO_PROFILE_RELEASE_DEBUG = { value = "0", force = false }
+CARGO_PROFILE_TEST_DEBUG = { value = "0", force = false }

@@ -236,7 +236,14 @@ pub fn set_ws_governor_extra(extra: u64) {
 }
 
 pub fn set_ws_governor_evict(bytes: u64) {
-    GOV_EVICT.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    let allowance = EVICT_ALLOWANCE.load(std::sync::atomic::Ordering::Relaxed);
+    let capped = if anon_reconcile_enabled() && allowance > 0 {
+        bytes.min(allowance)
+    } else {
+        bytes
+    };
+    GOV_EVICT.store(capped, std::sync::atomic::Ordering::Relaxed);
+    set_anon_commit(AnonCommit::Evict, capped);
 }
 
 /// Charge the zero-copy bus path's pinned host arena into the governor's working-set budget (Pass 66 item 5).
@@ -890,6 +897,137 @@ pub fn watchdog_floor_mb() -> u64 {
         .clamp(512, 16384)
 }
 
+/// Margin above the watchdog floor where the disk trips arm (`avail <
+/// floor + 512 MiB`). Discretionary anon budgets never book into that zone.
+pub const ANON_SATURATION_MARGIN: u64 = 512 << 20;
+
+/// Bisection kill-switches: each disables one wave-10 change without touching
+/// the watchdog floor. `=1` restores the prior behavior for that change.
+pub fn bisect_off(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim() == "1")
+}
+
+pub fn anon_reconcile_enabled() -> bool { !bisect_off("STRATA_NO_ANON_RECONCILE") }
+pub fn gov_recovery_enabled() -> bool { !bisect_off("STRATA_NO_GOV_RECOVERY") }
+pub fn unified_booking_enabled() -> bool { !bisect_off("STRATA_NO_UNIFIED_BOOKING") }
+pub fn wd_gating_enabled() -> bool { !bisect_off("STRATA_NO_WD_GATING") }
+pub fn util_caps_enabled() -> bool { !bisect_off("STRATA_NO_UTIL_CAPS") }
+
+/// The ONE fill-retained estimate shared by the reconciled anon budget
+/// (`memory.rs`), exact-cache sizing (`main.rs`) and tier/pin caps
+/// (`klsb/packed.rs`), replacing three inconsistent formulas (RC6): 1/8 of the
+/// registered projected clean fill touch, clamped to [3 GiB, 4 GiB] when a
+/// projection is registered (the clean fill/prefill burst that must coexist
+/// with discretionary anon; clean touch beyond that is sheddable governor file
+/// room). 0 when no projection is registered (kill-switch or pre-registration).
+pub fn fill_retained_estimate() -> u64 {
+    if !crate::weights::fill_projection_enabled() { return 0; }
+    let clean = crate::weights::fill_projection_clean_bytes();
+    if clean == 0 { return 0; }
+    (clean / 8).clamp(3 << 30, 4 << 30)
+}
+
+/// Fixed commitment order for the single reconciled anon budget: evict buffer
+/// first (predicted before `load_split_from`, reconciled via GOV_EVICT), then
+/// the tier's RAM arena and matrix cache, the anonymous pin arena, and the
+/// exact BF16 expert cache.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AnonCommit {
+    Evict,
+    TierArena,
+    Matrix,
+    Pin,
+    Exact,
+}
+
+static ANON_COMMIT_EVICT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ANON_COMMIT_TIER_ARENA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ANON_COMMIT_MATRIX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ANON_COMMIT_PIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ANON_COMMIT_EXACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Published remaining discretionary-anon headroom (u64::MAX until published,
+/// u64::MAX under the `STRATA_NO_ANON_RECONCILE=1` kill-switch).
+static ANON_HEADROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Reconciled evict share the existing GOV_EVICT path may claim (published
+/// before `load_split_from` so `expert_cache::keep_evicted` cannot overshoot).
+static EVICT_ALLOWANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn commit_atomic(slot: AnonCommit) -> &'static std::sync::atomic::AtomicU64 {
+    match slot {
+        AnonCommit::Evict => &ANON_COMMIT_EVICT,
+        AnonCommit::TierArena => &ANON_COMMIT_TIER_ARENA,
+        AnonCommit::Matrix => &ANON_COMMIT_MATRIX,
+        AnonCommit::Pin => &ANON_COMMIT_PIN,
+        AnonCommit::Exact => &ANON_COMMIT_EXACT,
+    }
+}
+
+pub fn set_anon_commit(slot: AnonCommit, bytes: u64) {
+    commit_atomic(slot).store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn anon_commit(slot: AnonCommit) -> u64 {
+    commit_atomic(slot).load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Pure reconciled-budget arithmetic: one avail snapshot minus floor, the
+/// saturation margin, the shared fill-retained estimate and prior commitments.
+/// Monotone in `avail`, anti-monotone in every commitment, saturating at 0.
+pub fn reconcile_anon_budget_pure(avail: u64, floor: u64, fill_retained: u64, commitments: &[u64]) -> u64 {
+    let reserve = floor.saturating_add(ANON_SATURATION_MARGIN).saturating_add(fill_retained);
+    let committed = commitments.iter().fold(0u64, |s, &c| s.saturating_add(c));
+    avail.saturating_sub(reserve).saturating_sub(committed)
+}
+
+/// Publish the ONE reconciled anon budget from a single avail snapshot.
+/// `baked` is the heap-owned baked/LoRA estimate; `evict_estimate` is the
+/// predicted `expert_cache::keep_evicted` allocation (computed in `main.rs`
+/// before tier/pin/exact sizing). Returns the remaining headroom, or
+/// `u64::MAX` under the kill-switch (callers fall back to legacy caps).
+pub fn reconcile_anon_budget(baked: u64, evict_estimate: u64) -> u64 {
+    if !anon_reconcile_enabled() { return u64::MAX; }
+    let avail = available_ram().unwrap_or(0);
+    let floor = watchdog_floor_mb() << 20;
+    let headroom = reconcile_anon_budget_pure(avail, floor, fill_retained_estimate(), &[baked, evict_estimate]);
+    EVICT_ALLOWANCE.store(evict_estimate, std::sync::atomic::Ordering::Relaxed);
+    set_anon_commit(AnonCommit::Evict, evict_estimate);
+    ANON_HEADROOM.store(headroom, std::sync::atomic::Ordering::Relaxed);
+    headroom
+}
+
+pub fn published_anon_headroom() -> Option<u64> {
+    if !anon_reconcile_enabled() { return None; }
+    match ANON_HEADROOM.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => None,
+        h => Some(h),
+    }
+}
+
+/// Remaining reconciled headroom for one commitment slot in fixed order
+/// (evict/baked -> tier arena/matrix -> pin -> exact). Each site subtracts
+/// commitments already published for other slots; later slots get a reserved
+/// share (`min(headroom/4, 1 GiB)` each) so the first site cannot consume the
+/// entire budget and starve pin/exact retention.
+pub fn reconciled_headroom_for(slot: AnonCommit) -> Option<u64> {
+    let h = published_anon_headroom()?;
+    let arena = anon_commit(AnonCommit::TierArena);
+    let matrix = anon_commit(AnonCommit::Matrix);
+    let pin = anon_commit(AnonCommit::Pin);
+    let exact = anon_commit(AnonCommit::Exact);
+    let reserve = (h / 4).min(1 << 30);
+    let mut room = h;
+    match slot {
+        AnonCommit::Evict | AnonCommit::TierArena => {}
+        AnonCommit::Matrix => room = room.saturating_sub(arena).saturating_sub(matrix)
+            .saturating_sub(pin).saturating_sub(exact).saturating_sub(reserve.saturating_mul(2)),
+        AnonCommit::Pin => room = room.saturating_sub(arena).saturating_sub(matrix)
+            .saturating_sub(exact).saturating_sub(reserve),
+        AnonCommit::Exact => room = room.saturating_sub(arena).saturating_sub(matrix)
+            .saturating_sub(pin),
+    }
+    Some(room)
+}
+
 /// Matrix-cache admission gate (wave 3): admit/stage tier matrices only while
 /// available RAM sits above watchdog floor + 512 MiB. Hint/policy only — a
 /// refused admission falls back to demand reads; the watchdog floor itself is
@@ -918,9 +1056,12 @@ pub fn matrix_cache_admission_ok() -> bool {
         // or above floor+512 MiB — the same booking `pin_admission_ok`
         // applies, so cumulative decode materialization is self-limiting
         // instead of crossing the emergency gate one insert at a time.
-        if fill_active_now() && mat_kind() == MAT_KIND_DECODE {
-            let growth = decode_pending_growth();
-            if growth > 0 && a.saturating_sub(growth) < floor.saturating_add(512 << 20) { return false; }
+        if unified_booking_enabled()
+            && fill_active_now()
+            && (mat_kind() == MAT_KIND_DECODE || mat_kind() == MAT_KIND_PREFILL)
+            && !window_projection_booking(a, floor, 0)
+        {
+            return false;
         }
         true
     })
@@ -958,8 +1099,45 @@ fn pin_headroom_ok(avail: u64, floor: u64, projected_total: u64, live: u64, nbyt
 /// pagefile spike), and at ~16.6 GiB free the sustainable working set is
 /// what lets a run COMPLETE instead of aborting at the floor.
 fn decode_booking_horizon(remainder: u64, avail: u64, floor: u64) -> u64 {
-    const CAP: u64 = 1 << 30;
-    if avail < floor.saturating_add(2u64 << 30) { remainder } else { remainder.min(CAP) }
+    if !unified_booking_enabled() {
+        const CAP: u64 = 1 << 30;
+        return if avail < floor.saturating_add(2u64 << 30) { remainder } else { remainder.min(CAP) };
+    }
+    let dynamic = avail.saturating_sub(floor).saturating_sub(1u64 << 30) / 2;
+    remainder.min(dynamic.max(1u64 << 30))
+}
+
+/// Unified projection booking over the remaining window growth (pin remainder
+/// plus exact idle capacity) for ALL matrix-cache admissions in PREFILL/DECODE,
+/// pins and non-pins alike. Booking the smoothed horizon against floor+512 MiB
+/// stops probationary/promotion retains from crossing the saturation zone
+/// (RC4). `nbytes` is this insert's own anon cost.
+fn window_projection_booking(avail: u64, floor: u64, nbytes: u64) -> bool {
+    let (exact_cap, exact_res) = exact_cache_live();
+    let projected_total = crate::weights::prefill_projection_pin_bytes().saturating_add(exact_cap);
+    let live = live_matrix_cache_bytes().saturating_add(exact_res);
+    let remainder = projected_total.saturating_sub(live);
+    let horizon = decode_booking_horizon(remainder, avail, floor);
+    pin_headroom_ok(avail, floor, live.saturating_add(horizon), live, nbytes)
+}
+
+/// Admission gate for ALL matrix-cache inserts and promotions. In PREFILL/
+/// DECODE this applies `pin_headroom_ok` over the remaining projection (not
+/// just pins); FILL and post-window use the legacy gate.
+pub fn matrix_insert_headroom_ok(nbytes: u64) -> bool {
+    if !unified_booking_enabled() {
+        return matrix_cache_admission_ok();
+    }
+    let floor = watchdog_floor_mb() << 20;
+    let Some(avail) = available_ram() else { return false };
+    note_window_avail(avail);
+    if fill_active_now()
+        && crate::weights::fill_projection_enabled()
+        && (mat_kind() == MAT_KIND_PREFILL || mat_kind() == MAT_KIND_DECODE)
+    {
+        return window_projection_booking(avail, floor, nbytes);
+    }
+    matrix_cache_admission_ok()
 }
 
 /// Pin-insert admission (wave 4): a first-touch matrix pins into the
@@ -1003,12 +1181,7 @@ pub fn pin_admission_ok(nbytes: u64) -> bool {
             // so low-avail materialization stops before anon growth can
             // drive avail to the floor; at/above floor+2 GiB the wave-6
             // 1 GiB cap is unchanged.
-            let (exact_cap, exact_res) = exact_cache_live();
-            let projected_total = crate::weights::prefill_projection_pin_bytes().saturating_add(exact_cap);
-            let live = live_matrix_cache_bytes().saturating_add(exact_res);
-            let horizon = decode_booking_horizon(projected_total.saturating_sub(live), avail, floor);
-            let booked_total = live.saturating_add(horizon);
-            return pin_headroom_ok(avail, floor, booked_total, live, nbytes);
+            return window_projection_booking(avail, floor, nbytes);
         }
         return pin_headroom_ok(avail, floor, crate::weights::prefill_projection_pin_bytes(), live_matrix_cache_bytes(), nbytes);
     }
@@ -1019,12 +1192,7 @@ pub fn pin_admission_ok(nbytes: u64) -> bool {
     if fill_active_now() && mat_kind() == MAT_KIND_DECODE {
         // Wave 6/7: same decode booking as the epoch branch above (1 GiB
         // horizon at healthy avail, whole remainder below floor+2 GiB).
-        let (exact_cap, exact_res) = exact_cache_live();
-        let projected_total = crate::weights::prefill_projection_pin_bytes().saturating_add(exact_cap);
-        let live = live_matrix_cache_bytes().saturating_add(exact_res);
-        let horizon = decode_booking_horizon(projected_total.saturating_sub(live), avail, floor);
-        let booked_total = live.saturating_add(horizon);
-        return pin_headroom_ok(avail, floor, booked_total, live, nbytes);
+        return window_projection_booking(avail, floor, nbytes);
     }
     pin_headroom_ok(avail, floor, 0, 0, nbytes)
 }
@@ -1058,7 +1226,8 @@ fn quota_step(excess: usize, under_pressure: bool) -> usize {
 /// cadence (repeated near-floor emergencies) can — which is the abort
 /// case, not a pacing artifact.
 fn trim_cooldown(step_bytes: usize, ineffective_streak: u32) -> std::time::Duration {
-    let secs = 6u64 + (step_bytes as u64 >> 30) + 2 * ineffective_streak as u64;
+    let base = if gov_recovery_enabled() { 2u64 } else { 6u64 };
+    let secs = base + (step_bytes as u64 >> 30) + 2 * ineffective_streak as u64;
     std::time::Duration::from_secs(secs.min(30))
 }
 
@@ -1096,6 +1265,22 @@ fn governor_accounting(arena: u64, extra: u64, evict: u64, host: u64, locked: u6
     let untrimmable = private_anon.saturating_add(locked_only);
     let target = private_anon.saturating_add(file_room).max(untrimmable);
     (target, untrimmable, private_anon)
+}
+
+/// Genuine un-trimmable anon/locked bytes for the hard-trim clean-excess test
+/// (wave 10, pure): the `governor_accounting` private floor WITHOUT `tl_upload`
+/// (TL stage arcs are `Arc` clones already counted in `arena` via
+/// `MATRIX_CACHE_BYTES`, memory.rs:859-861) and with the evict/locked overlap
+/// counted once. Never used as the trim target (which stays conservative);
+/// only gates whether genuine file-backed clean WS exists to reclaim.
+fn genuine_untrimmable(arena: u64, extra: u64, evict: u64, host: u64, locked: u64, klsb_idle_capacity: u64, pin_projected: u64) -> u64 {
+    let extra_eff = extra.saturating_sub(klsb_idle_capacity);
+    let locked_only = locked.saturating_sub(evict.min(locked));
+    arena.saturating_add(pin_projected)
+        .saturating_add(extra_eff)
+        .saturating_add(host)
+        .saturating_add(evict)
+        .saturating_add(locked_only)
 }
 
 /// File-page room for the governor target (pure, unit-tested; wave-3
@@ -1148,7 +1333,8 @@ fn sustainable_target_cap(target: u64, ws_now: u64, avail: Option<u64>, floor: u
     if !window_active { return target; }
     let Some(a) = avail else { return target; };
     if a >= floor.saturating_add(4u64 << 30) { return target; }
-    let headroom = a.saturating_sub(floor).saturating_sub(1u64 << 30);
+    let margin = if gov_recovery_enabled() { 256u64 << 20 } else { 1u64 << 30 };
+    let headroom = a.saturating_sub(floor).saturating_sub(margin);
     let cap = ws_now.saturating_add(headroom).max(untrimmable);
     target.min(cap)
 }
@@ -1161,6 +1347,7 @@ static WATCHDOG_TRIP_PAGEFILE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 static WATCHDOG_TRIP_THRASH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHDOG_TRIP_NO_MEASURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHDOG_TRIP_DISK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHDOG_SPILL_MITIGATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Minimum avail sampled by the watchdog across the whole run (`u64::MAX`
 /// before the first poll). Unlike the window-scoped `MAT_MIN_AVAIL` this is
 /// folded on EVERY poll, window or not.
@@ -1189,6 +1376,12 @@ pub fn watchdog_trip_counts() -> (u64, u64, u64, u64, u64) {
         WATCHDOG_TRIP_NO_MEASURE.load(std::sync::atomic::Ordering::Relaxed),
         WATCHDOG_TRIP_DISK.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// Number of proactive spill-mitigation `EmptyWorkingSet` surges fired by the
+/// watchdog before a hard trip (wave 11).
+pub fn watchdog_spill_mitigations() -> u64 {
+    WATCHDOG_SPILL_MITIGATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Minimum avail the watchdog has sampled (u64::MAX before any poll).
@@ -1240,31 +1433,73 @@ fn watchdog_avail() -> Option<u64> {
     None
 }
 
-/// System-wide current pagefile usage in bytes (Windows
-/// `ullTotalPageFile − ullAvailPageFile`; Linux swap used), or `None`
-/// where unmeasurable. The watchdog's spill-in-progress signal: it grows
-/// exactly when the memory manager writes pages out, whatever the avail
-/// point value.
+/// System-wide CURRENT pagefile-in-use bytes (the actual bytes paged out to
+/// disk — the SSD-wear signal), or `None` where unmeasurable.
+///
+/// Wave 11 (permanent pagefile-thrash fix): the previous implementation used
+/// `ullTotalPageFile − ullAvailPageFile`, which is the SYSTEM COMMIT CHARGE,
+/// not pagefile usage — it grows on every `VirtualAlloc`/fault-in (working-set
+/// establishment) with zero disk writes, which is why the growth trip false-
+/// tripped three times and had to be gated to the saturation zone (leaving
+/// genuine spill unobserved there). Windows `NtQuerySystemInformation` class 18
+/// (`SystemPageFileInformation`) reports `TotalInUse` (pages actually paged
+/// out to the pagefile) per pagefile — verified 6085 MiB vs WMI
+/// `Win32_PageFileUsage.CurrentUsage` 6092 MiB and PeakUsage 21529 MiB exact
+/// match on this box. That value ONLY grows when the memory manager WRITES to
+/// disk, so it is a direct, false-positive-free disk-wear signal.
 pub fn pagefile_current_bytes() -> Option<u64> {
     #[cfg(windows)]
     {
         #[repr(C)]
-        struct MemStatus {
-            len: u32,
-            load: u32,
-            total: u64,
-            avail: u64,
-            // ullTotalPageFile, ullAvailPageFile, ullTotalVirtual,
-            // ullAvailVirtual, ullAvailExtendedVirtual.
-            rest: [u64; 5],
+        struct SystemPagefileInformation {
+            next_entry_offset: u32,
+            total_size: u32,
+            total_in_use: u32,
+            peak_usage: u32,
+            page_file_name: [u8; 8],
         }
-        #[link(name = "kernel32")]
+        #[link(name = "ntdll")]
         unsafe extern "system" {
-            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+            fn NtQuerySystemInformation(
+                info_class: u32,
+                buf: *mut std::ffi::c_void,
+                len: u32,
+                out_len: *mut u32,
+            ) -> i32;
         }
-        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
-        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
-            return Some(m.rest[0].saturating_sub(m.rest[1]));
+        const SYSTEM_PAGEFILE_INFORMATION: u32 = 18;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
+        const STATUS_BUFFER_TOO_SMALL: i32 = 0xC0000023u32 as i32;
+        let mut cap: u32 = 4096;
+        let mut buf: Vec<u8> = vec![0u8; cap as usize];
+        loop {
+            let mut out = 0u32;
+            let st = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PAGEFILE_INFORMATION,
+                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    cap,
+                    &mut out,
+                )
+            };
+            if st == 0 {
+                let mut total_in_use_pages = 0u64;
+                let mut off = 0usize;
+                while off + size_of::<SystemPagefileInformation>() <= out as usize {
+                    let p = unsafe { &*(buf.as_ptr().add(off) as *const SystemPagefileInformation) };
+                    total_in_use_pages += p.total_in_use as u64;
+                    if p.next_entry_offset == 0 { break; }
+                    off += p.next_entry_offset as usize;
+                }
+                const PAGE_SIZE: u64 = 4096;
+                return Some(total_in_use_pages * PAGE_SIZE);
+            }
+            if st != STATUS_INFO_LENGTH_MISMATCH && st != STATUS_BUFFER_TOO_SMALL {
+                return None;
+            }
+            cap = if out > cap { out } else { cap.saturating_mul(2) };
+            if cap > 1 << 20 { return None; }
+            buf.resize(cap as usize, 0);
         }
     }
     #[cfg(target_os = "linux")]
@@ -1310,6 +1545,54 @@ fn wd_no_measure_trip(fail_streak: u32) -> bool {
 /// backstop at the floor itself.)
 fn wd_pagefile_trip(pf_now: u64, pf_then: u64, avail: u64, floor: u64) -> bool {
     avail < floor.saturating_add(512u64 << 20) && pf_now.saturating_sub(pf_then) > WD_PAGEFILE_GROWTH_MAX
+}
+
+/// Wave 11 (permanent pagefile-thrash fix): true spill-in-progress predicate
+/// over `pagefile_current_bytes()` (actual pagefile-in-use, NOT commit charge).
+/// Pagefile-in-use grows ONLY when the memory manager writes dirty pages out
+/// to disk. A 64 MiB growth over a 10 s window (>6 MB/s sustained SSD writes)
+/// while our process is under memory pressure (avail < floor+4 GiB or the
+/// governor trimmed in the window) means genuine spill attributable to this
+/// run — no avail-zone gate needed and no false trips from load-time commit
+/// establishment. The watchdog first MITIGATES with an `EmptyWorkingSet` surge
+/// (reclaim clean file-backed WS without ending the run) and hard-trips only
+/// if growth persists after mitigation.
+/// Wave 11b (user directive: "much stronger cap"): a 2 s short window
+/// (4 polls) with a 64 MiB threshold = 32 MiB/s of real pager write-out, plus
+/// an absolute 256 MiB cumulative ceiling above the run-start pagefile-in-use
+/// baseline. At the observed 330 MiB/s spill rate this caps total SSD writes
+/// to ~130–260 MiB before termination, versus ~9 GiB under the old 10 s
+/// multi-mitigation loop. At most ONE EmptyWorkingSet mitigation is allowed;
+/// any spill after that is an immediate hard trip.
+const WD_SPILL_WINDOW_POLLS: usize = 4;
+const WD_SPILL_GROWTH_MAX: u64 = 64 << 20;
+const WD_SPILL_CEILING: u64 = 256 << 20;
+
+fn wd_spill_trip(pf_now: u64, pf_then: u64, pressured: bool) -> bool {
+    pressured && pf_now.saturating_sub(pf_then) > WD_SPILL_GROWTH_MAX
+}
+
+fn wd_spill_ceiling_trip(pf_now: u64, pf_base: u64, pressured: bool) -> bool {
+    pressured && pf_now.saturating_sub(pf_base) > WD_SPILL_CEILING
+}
+
+/// Proactive spill mitigation: drop this process's clean file-backed working
+/// set before the memory manager writes anon pages out. Lock-free, touches
+/// only our own process handle, safe from the watchdog thread.
+fn wd_spill_mitigate() -> bool {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "psapi")]
+        unsafe extern "system" {
+            fn EmptyWorkingSet(proc: *mut std::ffi::c_void) -> i32;
+        }
+        return unsafe { EmptyWorkingSet(GetCurrentProcess()) != 0 };
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 /// Wave 9 (central, user directive, refined): the watchdog protects the DISK
@@ -1375,8 +1658,13 @@ fn process_io_bytes() -> Option<u64> {
 /// (soft+hard) inside 30 s while avail NEVER recovered above floor+2 GiB
 /// in the window — repeated trimming that buys nothing, disk saturated
 /// above the floor where the avail-only trip would never fire.
-fn wd_thrash_trip(trims_in_window: u64, avail_max_in_window: u64, floor: u64) -> bool {
-    trims_in_window >= WD_THRASH_TRIMS_MIN && avail_max_in_window < floor.saturating_add(2u64 << 30)
+fn wd_thrash_trip(trims_in_window: u64, avail_max_in_window: u64, shed_in_window: u64, floor: u64) -> bool {
+    if !wd_gating_enabled() {
+        return trims_in_window >= WD_THRASH_TRIMS_MIN && avail_max_in_window < floor.saturating_add(2u64 << 30);
+    }
+    trims_in_window >= WD_THRASH_TRIMS_MIN
+        && avail_max_in_window < floor.saturating_add(ANON_SATURATION_MARGIN)
+        && shed_in_window < trims_in_window.saturating_mul(64u64 << 20)
 }
 
 /// RAM watchdog (wave 2; made unconditional wave 7): a hard automated
@@ -1432,16 +1720,24 @@ pub fn spawn_ram_watchdog() {
         // on a measured at/above-floor reading.
         let mut unhealthy = 0u32;
         let mut fail = 0u32;
-        // Ring of (avail, pagefile, trim_total) per poll, thread-local:
-        // 10 s / 30 s windows for the pagefile-growth and thrash trips.
-        let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>)> = std::collections::VecDeque::new();
+        // Ring of (avail, pagefile, trim_total, io, shed_total) per poll,
+        // thread-local: 10 s / 30 s windows for the pagefile-growth and thrash
+        // trips (shed_total corroborates poor shed rate before tripping).
+        let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>, u64)> = std::collections::VecDeque::new();
+        // Wave 11b: at most ONE EmptyWorkingSet mitigation; any spill after
+        // that is an immediate hard trip. `pf_base` is the run-start
+        // pagefile-in-use baseline for the absolute write-out ceiling.
+        let mut spill_mitigations = 0u32;
+        let mut pf_base: Option<u64> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             WATCHDOG_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let avail = watchdog_avail();
             let pf = pagefile_current_bytes();
+            if pf_base.is_none() { pf_base = pf; }
             let io = process_io_bytes();
             let trims = ws_trim_count() + ws_hard_trim_count();
+            let shed = ws_shed_bytes();
             match avail {
                 Some(a) => {
                     fail = 0;
@@ -1453,18 +1749,41 @@ pub fn spawn_ram_watchdog() {
                     unhealthy += 1;
                 }
             }
-            hist.push_back((avail, pf, trims, io));
+            hist.push_back((avail, pf, trims, io, shed));
             if hist.len() > WD_THRASH_WINDOW_POLLS + 2 {
                 hist.pop_front();
             }
             // Trip evaluation, priority order: no-measure, below-floor,
-            // pagefile growth, thrash. Any trip is immediate exit(3).
+            // true-spill (mitigate then trip), pagefile growth, disk-activity,
+            // disk-io, thrash. Any trip is immediate exit(3).
             let mut reason: Option<&'static str> = None;
             if wd_no_measure_trip(fail) {
                 reason = Some("no-measure");
             } else if wd_below_floor_trip(unhealthy) {
                 reason = Some("below-floor");
             } else if let (Some(a), Some(pf_now)) = (avail, pf) {
+                // Wave 11b: TRUE spill signal (pagefile-in-use growth, NOT
+                // commit charge) on a 2 s short window + absolute cumulative
+                // ceiling, with pressure corroboration. One EmptyWorkingSet
+                // mitigation at most; any spill after that is an immediate
+                // hard trip so SSD writes stay bounded to ~hundreds of MiB.
+                if hist.len() > WD_SPILL_WINDOW_POLLS {
+                    let pf_then = hist[hist.len() - 1 - WD_SPILL_WINDOW_POLLS].1;
+                    let start = hist.len() - WD_SPILL_WINDOW_POLLS;
+                    let trims_in_window = trims.saturating_sub(hist[start].2);
+                    let pressure = a < floor_bytes.saturating_add(4u64 << 30) || trims_in_window > 0;
+                    let rate = pf_then.is_some_and(|t| wd_spill_trip(pf_now, t, pressure));
+                    let ceiling = pf_base.is_some_and(|b| wd_spill_ceiling_trip(pf_now, b, pressure));
+                    if rate || ceiling {
+                        if spill_mitigations == 0 && !ceiling && wd_spill_mitigate() {
+                            spill_mitigations += 1;
+                            WATCHDOG_SPILL_MITIGATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            eprintln!("*** RAM WATCHDOG SPILL MITIGATION #1 (EmptyWorkingSet): pagefile-in-use grew {} MiB over 2 s (ceiling {} MiB), avail {} MiB — one surge; any further spill aborts immediately", (pf_now - pf_then.unwrap_or(pf_now)) >> 20, pf_now.saturating_sub(pf_base.unwrap_or(pf_now)) >> 20, a >> 20);
+                        } else {
+                            reason = Some("spill-writeout");
+                        }
+                    }
+                }
                 // Wave 8→9 (central): pagefile-growth evaluation history —
                 // single-window at floor+2GiB/+1GiB gates false-tripped on
                 // load-phase commit growth (working-set establishment, zero
@@ -1479,12 +1798,10 @@ pub fn spawn_ram_watchdog() {
                 // write-out (the wave-8 trips at avail 2555–3028 MiB were this
                 // zone — disk spikes the user observed). Above the zone the
                 // same growth is legitimate working-set establishment.
-                if reason.is_none() && hist.len() > 2 * WD_PAGEFILE_WINDOW_POLLS {
-                    let pf_mid = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].1;
-                    let pf_old = hist[hist.len() - 1 - 2 * WD_PAGEFILE_WINDOW_POLLS].1;
-                    if let (Some(pf_mid), Some(pf_old)) = (pf_mid, pf_old)
-                        && wd_pagefile_trip(pf_now, pf_mid, a, floor_bytes)
-                        && wd_pagefile_trip(pf_mid, pf_old, a, floor_bytes)
+                if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
+                    let pf_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].1;
+                    if let Some(pf_then) = pf_then
+                        && wd_pagefile_trip(pf_now, pf_then, a, floor_bytes)
                     {
                         reason = Some("pagefile-growth");
                     }
@@ -1516,8 +1833,9 @@ pub fn spawn_ram_watchdog() {
                 if reason.is_none() && hist.len() > WD_THRASH_WINDOW_POLLS {
                     let start = hist.len() - 1 - WD_THRASH_WINDOW_POLLS;
                     let trims_in_window = trims.saturating_sub(hist[start].2);
+                    let shed_in_window = shed.saturating_sub(hist[start].4);
                     let avail_max = hist.iter().skip(start).filter_map(|s| s.0).max().unwrap_or(u64::MAX);
-                    if wd_thrash_trip(trims_in_window, avail_max, floor_bytes) {
+                    if wd_thrash_trip(trims_in_window, avail_max, shed_in_window, floor_bytes) {
                         reason = Some("thrash");
                     }
                 }
@@ -1525,7 +1843,7 @@ pub fn spawn_ram_watchdog() {
             if let Some(name) = reason {
                 let counter = match name {
                     "below-floor" => &WATCHDOG_TRIP_BELOW_FLOOR,
-                    "pagefile-growth" => &WATCHDOG_TRIP_PAGEFILE,
+                    "pagefile-growth" | "spill-writeout" => &WATCHDOG_TRIP_PAGEFILE,
                     "disk-activity" | "disk-io" => &WATCHDOG_TRIP_DISK,
                     "thrash" => &WATCHDOG_TRIP_THRASH,
                     _ => &WATCHDOG_TRIP_NO_MEASURE,
@@ -1537,7 +1855,7 @@ pub fn spawn_ram_watchdog() {
         }
     });
     match spawned {
-        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, pagefile-growth, disk-activity, disk-io, thrash, no-measure)", floor_mb),
+        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; spill mitigation + trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, thrash, no-measure)", floor_mb),
         Err(e) => {
             SPAWNED.store(false, std::sync::atomic::Ordering::Relaxed);
             eprintln!("*** RAM WATCHDOG SPAWN FAILED ({e}) — disk UNPROTECTED until armed; will retry on next runner entry");
@@ -1786,24 +2104,43 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             WS_SHED_BYTES.fetch_add((shed_baseline - c.ws) as u64, std::sync::atomic::Ordering::Relaxed);
                         }
                         shed_baseline = c.ws;
-                        // Sheddable clean excess: WS minus the private/locked estimate.
-                        // Hard trims gate on this (wave 3) so a dump is never spent
-                        // when the WS is mostly un-trimmable anon/locked pages.
-                        let mut clean_excess = c.ws.saturating_sub(untrimmable as usize);
-                        // Avail-emergency hard trim (root-cause fix 2026-12-25): soft
-                        // quota lowering sheds WS pages lazily and cannot recover
-                        // ullAvailPhys inside the watchdog's ~2 s grace when load fill
-                        // converts standby->WS faster than trims run. When system avail
-                        // approaches the watchdog floor, EmptyWorkingSet immediately
-                        // (5 s cooldown): the WS is overwhelmingly clean file pages
-                        // (GGUF/sidecar/tier), which return to standby at once; the
-                        // small dirty-anon share refaults once, bounded. The watchdog
-                        // floor itself is never overridden — sustained exhaustion
-                        // still aborts.
+                        // Sheddable clean excess: WS minus the GENUINE private/locked
+                        // estimate (wave 10 / RC2). The conservative trim `untrimmable`
+                        // double-counts TL stage arcs (Arc clones of matrix-cache bytes
+                        // already in `arena`) and locked/evict overlap, which pushed
+                        // clean_excess below HARD_CLEAN_EXCESS_MIN and disabled hard
+                        // recovery trims entirely at saturation.
+                        let genuine_anon = genuine_untrimmable(
+                            arena,
+                            GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed),
+                            GOV_EVICT.load(std::sync::atomic::Ordering::Relaxed),
+                            HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed),
+                            locked,
+                            klsb_idle,
+                            pin_projected,
+                        );
+                        let mut clean_excess = c.ws.saturating_sub(if gov_recovery_enabled() {
+                            genuine_anon as usize
+                        } else {
+                            untrimmable as usize
+                        });
+                        // Avail-emergency hard trim (wave 10 / RC2): engage
+                        // EmptyWorkingSet inside the saturation zone
+                        // (avail < floor + 512 MiB) so genuine file-backed clean WS
+                        // is reclaimed before the below-floor watchdog grace ends.
+                        // Cooldown 2 s (was 5 s); never suppressed by trim_cooldown.
+                        // The watchdog floor itself is never overridden — sustained
+                        // exhaustion still aborts.
+                        let emergency_gate = if gov_recovery_enabled() {
+                            (floor_mb << 20) + ANON_SATURATION_MARGIN
+                        } else {
+                            (floor_mb << 20) + (128u64 << 20)
+                        };
+                        let emergency_cooldown = if gov_recovery_enabled() { 2 } else { 5 };
                         if let Some(av) = avail_now
-                            && av < (floor_mb << 20) + (128u64 << 20)
+                            && av < emergency_gate
                             && clean_excess >= HARD_CLEAN_EXCESS_MIN
-                            && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                            && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(emergency_cooldown))
                             && EmptyWorkingSet(proc) != 0
                         {
                             hard_trims += 1;
@@ -1830,7 +2167,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 shed_baseline = c.ws;
                                 WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
                                 avail_now = available_ram();
-                                clean_excess = c.ws.saturating_sub(untrimmable as usize);
+                                clean_excess = c.ws.saturating_sub(if gov_recovery_enabled() { genuine_anon as usize } else { untrimmable as usize });
                             }
                         }
                         // Soft-trim gate (disk-spike fix 2026-12-25): only lower the quota
@@ -2161,6 +2498,13 @@ mod tests {
         let mib: u64 = 1 << 20;
         let gib: u64 = 1 << 30;
         let floor = 2048 * mib;
+        // (ii-wave11) true pagefile-in-use spill: >64 MiB/10 s while pressured.
+        assert!(wd_spill_trip(10 * gib + 65 * mib, 10 * gib, true));
+        assert!(!wd_spill_trip(10 * gib + 64 * mib, 10 * gib, true)); // strict >
+        assert!(!wd_spill_trip(10 * gib + 300 * mib, 10 * gib, false)); // no pressure
+        assert!(wd_spill_ceiling_trip(10 * gib + 257 * mib, 10 * gib, true));
+        assert!(!wd_spill_ceiling_trip(10 * gib + 256 * mib, 10 * gib, true)); // strict >
+        assert!(!wd_spill_ceiling_trip(10 * gib + 300 * mib, 10 * gib, false)); // no pressure
         // (i)/(iv) streaks: 3 polls hold, 4 trip (~2 s at 500 ms cadence).
         assert!(!wd_below_floor_trip(3));
         assert!(wd_below_floor_trip(4));
@@ -2183,12 +2527,44 @@ mod tests {
         assert!(!wd_disk_io_trip(20 * 512 * mib + 1, 20, floor + 512 * mib, floor)); // at gate: above
         assert!(!wd_disk_io_trip(0, 20, floor, floor));
         assert!(!wd_pagefile_trip(10 * gib, 10 * gib, floor, floor)); // no growth, at floor
-        // (iii) thrash: >=6 trims/30 s with avail never above floor+2 GiB.
-        assert!(wd_thrash_trip(6, floor + gib, floor));
-        assert!(!wd_thrash_trip(5, floor + gib, floor));
-        assert!(!wd_thrash_trip(10, floor + 2 * gib, floor)); // recovered to gate
-        assert!(!wd_thrash_trip(10, floor + 3 * gib, floor));
-        assert!(wd_thrash_trip(6, floor, floor));
+        // (iii) thrash: >=6 trims/30 s inside the saturation zone AND poor shed rate
+        // (<64 MiB/trim), never on healthy high utilization above the zone.
+        assert!(wd_thrash_trip(6, floor + 256 * mib, 0, floor));
+        assert!(!wd_thrash_trip(5, floor + 256 * mib, 0, floor));
+        assert!(!wd_thrash_trip(10, floor + 512 * mib, 0, floor)); // at gate: above zone
+        assert!(!wd_thrash_trip(10, floor + 2 * gib, 0, floor));
+        assert!(!wd_thrash_trip(10, floor + 3 * gib, 0, floor));
+        assert!(!wd_thrash_trip(6, floor + 256 * mib, 6 * 64 * mib, floor)); // healthy shedding
+        assert!(wd_thrash_trip(6, floor, 0, floor));
+    }
+
+    #[test]
+    fn wd_thrash_gating_never_trips_healthy_high_utilization() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 2048 * mib;
+        // Healthy high utilization: many trims, avail above saturation zone.
+        assert!(!wd_thrash_trip(60, floor + 30 * gib, 0, floor));
+    }
+
+    #[test]
+    fn reconcile_anon_budget_is_monotone() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 2 * gib;
+        let fill = 3 * gib;
+        let avail = 18 * gib + 512 * mib; // 18,944 MiB
+        let commitments = [1536 * mib, 6042 * mib];
+        let base = reconcile_anon_budget_pure(avail, floor, fill, &commitments);
+        let more_avail = reconcile_anon_budget_pure(21 * gib, floor, fill, &commitments);
+        assert!(more_avail > base);
+        assert_eq!(reconcile_anon_budget_pure(4 * gib, floor, fill, &[0, 0]), 0);
+        // Anti-monotone in every commitment, fill-retained and floor.
+        assert_eq!(base, 5734 * mib);
+        let more = [1536 * mib, 6042 * mib, gib];
+        assert_eq!(reconcile_anon_budget_pure(avail, floor, fill, &more), base - gib);
+        assert_eq!(reconcile_anon_budget_pure(avail, floor, fill + gib, &commitments), base - gib);
+        assert_eq!(reconcile_anon_budget_pure(avail, floor + gib, fill, &commitments), base - gib);
     }
 
     #[test]
@@ -2196,8 +2572,10 @@ mod tests {
         let mib: u64 = 1 << 20;
         let gib: u64 = 1 << 30;
         let floor = 2048 * mib;
-        // Window active, avail floor+2 GiB: headroom 1 GiB → target <= ws+1 GiB.
-        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 2 * gib), floor, 5 * gib, true), 9 * gib);
+        // Window active, avail floor+2 GiB: headroom 2 GiB - 256 MiB = 1.75 GiB.
+        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 2 * gib), floor, 5 * gib, true), 8 * gib + 7 * gib / 4);
+        // Window active, avail floor+1 GiB: headroom 1 GiB - 256 MiB = 768 MiB.
+        assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + gib), floor, 5 * gib, true), 8 * gib + 3 * gib / 4);
         // Healthy avail (>= floor+4 GiB): inert.
         assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 4 * gib), floor, 5 * gib, true), 12 * gib);
         assert_eq!(sustainable_target_cap(12 * gib, 8 * gib, Some(floor + 5 * gib), floor, 5 * gib, true), 12 * gib);
@@ -2211,17 +2589,17 @@ mod tests {
     }
 
     #[test]
-    fn decode_horizon_books_whole_below_floor_plus_2gib() {
+    fn decode_horizon_is_smooth_without_cliff() {
         let mib: u64 = 1 << 20;
         let gib: u64 = 1 << 30;
         let floor = 2048 * mib;
-        // Healthy avail: wave-6 1 GiB cap.
+        // Smooth min(remainder, max(1 GiB, (avail-floor-1 GiB)/2)): no cliff.
         assert_eq!(decode_booking_horizon(3 * gib, floor + 3 * gib, floor), gib);
         assert_eq!(decode_booking_horizon(3 * gib, floor + 2 * gib, floor), gib);
         assert_eq!(decode_booking_horizon(512 * mib, floor + 3 * gib, floor), 512 * mib);
-        // Below floor+2 GiB: whole remainder booked.
-        assert_eq!(decode_booking_horizon(3 * gib, floor + 2 * gib - 1, floor), 3 * gib);
-        assert_eq!(decode_booking_horizon(3 * gib, floor + gib, floor), 3 * gib);
+        assert_eq!(decode_booking_horizon(3 * gib, floor + 11 * gib, floor), 3 * gib);
+        assert_eq!(decode_booking_horizon(3 * gib, floor + 2 * gib - 1, floor), gib);
+        assert_eq!(decode_booking_horizon(3 * gib, floor + gib, floor), gib);
         assert_eq!(decode_booking_horizon(0, floor, floor), 0);
     }
 
@@ -2229,13 +2607,23 @@ mod tests {
     fn trim_cooldown_scales_and_caps() {
         let mib = 1usize << 20;
         let gib = 1usize << 30;
-        assert_eq!(trim_cooldown(256 * mib, 0), std::time::Duration::from_secs(6));
-        assert_eq!(trim_cooldown(gib, 0), std::time::Duration::from_secs(7));
-        assert_eq!(trim_cooldown(gib, 3), std::time::Duration::from_secs(13));
+        assert_eq!(trim_cooldown(256 * mib, 0), std::time::Duration::from_secs(2));
+        assert_eq!(trim_cooldown(gib, 0), std::time::Duration::from_secs(3));
+        assert_eq!(trim_cooldown(gib, 3), std::time::Duration::from_secs(9));
         assert_eq!(trim_cooldown(8 * gib, 20), std::time::Duration::from_secs(30));
         // Monotone in both inputs (escalation never sheds faster).
         assert!(trim_cooldown(gib, 1) > trim_cooldown(gib, 0));
         assert!(trim_cooldown(2 * gib, 0) > trim_cooldown(gib, 0));
+    }
+
+    #[test]
+    fn genuine_untrimmable_excludes_tl_arc_double_count() {
+        let gib: u64 = 1 << 30;
+        // 4 GiB arena + 6 GiB evict locked + 2 GiB TL arcs (clones of arena):
+        // genuine anon excludes the 2 GiB TL double-count and the evict/locked overlap.
+        assert_eq!(genuine_untrimmable(4 * gib, 0, 6 * gib, 0, 6 * gib, 0, 0), 10 * gib);
+        let (_, untrimmable, _) = governor_accounting(4 * gib, 0, 6 * gib, 0, 6 * gib, 0, 2 * gib, 0, 8 * gib);
+        assert_eq!(untrimmable, 12 * gib);
     }
 
     #[test]

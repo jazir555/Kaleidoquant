@@ -243,6 +243,14 @@ const MAGIC: &[u8; 4] = b"KLSB";
 const VERSION: u32 = 2;
 pub(crate) const VERSION_V4: u32 = 4;
 pub(crate) const VERSION_V6: u32 = 6;
+
+/// V4-family sidecar versions (`4` and `6`) share the 4/8-byte rebased index and record
+/// framing, so pin-arena placement and serving gates treat them identically. Residency
+/// never influences kernel selection or math (EXACTNESS §1, §2.1, §2.3).
+#[inline]
+pub(crate) fn is_v4_family(version: u32) -> bool {
+    version == VERSION_V4 || version == VERSION_V6
+}
 const HEADER_BYTES: usize = 20;
 const BLOCK_ELEMS: u64 = 256;
 const REC_FIXED: usize = 32 + 256;
@@ -3979,7 +3987,7 @@ impl Klsb {
             let len = out.len();
             let ng_full0 = len / 32;
             let blk_row = elem0 >> 8;
-            let arena_hit = if e.version == VERSION_V4 {
+            let arena_hit = if is_v4_family(e.version) {
                 pin_arena().and_then(|a| a.lookup(e.entry_index, blk_row))
             } else {
                 None
@@ -4251,7 +4259,7 @@ impl Klsb {
             )
         });
         let blk_row = elem0 >> 8;
-        let arena_hit = if allow_arena && e.version == VERSION_V4 {
+        let arena_hit = if allow_arena && is_v4_family(e.version) {
             pin_arena().and_then(|a| a.lookup(e.entry_index, blk_row))
         } else {
             None
@@ -6047,9 +6055,97 @@ impl Klsb {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Write a valid v6 sidecar for the named Q4_0 tensors of `g` (`idx_width` 4 or 8).
+    /// Non-escape elements carry target == anchor (delta 0 fits every qwidth); q0 nibbles
+    /// escape into the compact pool. Cross-module pin/serving tests use this fixture.
+    pub(crate) fn write_v6_sidecar_for_q4(
+        path: &std::path::Path,
+        g: &crate::gguf::Gguf,
+        names: &[&str],
+        idx_width: u8,
+    ) {
+        assert!(idx_width == 4 || idx_width == 8);
+        struct T {
+            name: String,
+            dims: Vec<u64>,
+            n_elems: u64,
+            recs: Vec<Vec<u8>>,
+            rec_off: u64,
+            idx_off: u64,
+            rec_bytes: u64,
+        }
+        let mut ts = Vec::new();
+        for &name in names {
+            let ti = g.tensors.get(name).expect("named tensor");
+            assert_eq!(crate::quant::GgmlType::from_u32(ti.ty).unwrap(), crate::quant::GgmlType::Q4_0);
+            let q4 = g.bytes(ti);
+            let dims = ti.dims.clone();
+            let n_elems: u64 = dims.iter().product();
+            let targets: Vec<u16> = (0..n_elems as usize).map(|global| {
+                let qb = &q4[(global / 32) * 18..(global / 32 + 1) * 18];
+                let p = global % 32;
+                let qn = if p < 16 { qb[2 + p] & 0x0f } else { qb[2 + p - 16] >> 4 };
+                if qn == 8 {
+                    0x3c00u16
+                } else {
+                    let d = half::f16::from_le_bytes([qb[0], qb[1]]).to_f32();
+                    bf16_ceil_bits(((qn as f32 - 8.0) - 0.5) * d)
+                }
+            }).collect();
+            let recs = v6_encode_records(q4, n_elems as usize, &targets);
+            let rec_bytes: u64 = recs.iter().map(|r| r.len() as u64).sum();
+            ts.push(T { name: name.to_string(), dims, n_elems, recs, rec_off: 0, idx_off: 0, rec_bytes });
+        }
+        let entry_bytes: usize = ts.iter().map(|t| 4 + 8 + 8 * t.dims.len() + 48 + t.name.len()).sum();
+        let data_off = align_up(HEADER_BYTES + entry_bytes, 256);
+        let mut cur = align_up(data_off, 8);
+        for t in &mut ts {
+            t.rec_off = cur as u64;
+            cur = align_up(cur + t.rec_bytes as usize, 8);
+        }
+        for t in &mut ts {
+            t.idx_off = cur as u64;
+            cur = align_up(cur + t.recs.len() * idx_width as usize, 8);
+        }
+        let total = align_up(cur, 8);
+        let mut file = vec![0u8; total];
+        {
+            let mut w = &mut file[..];
+            w.write_all(MAGIC).unwrap();
+            w.write_all(&VERSION_V6.to_le_bytes()).unwrap();
+            w.write_all(&(ts.len() as u32).to_le_bytes()).unwrap();
+            w.write_all(&(data_off as u64).to_le_bytes()).unwrap();
+            for t in &ts {
+                w.write_all(&(t.name.len() as u16).to_le_bytes()).unwrap();
+                w.write_all(&[t.dims.len() as u8, 0]).unwrap();
+                w.write_all(&t.n_elems.to_le_bytes()).unwrap();
+                for &d in &t.dims { w.write_all(&d.to_le_bytes()).unwrap(); }
+                w.write_all(&t.rec_off.to_le_bytes()).unwrap();
+                w.write_all(&t.idx_off.to_le_bytes()).unwrap();
+                w.write_all(&(idx_width as u64).to_le_bytes()).unwrap();
+                w.write_all(&(V4_FLAG_COMPACT_POOL | V6_FLAG_QWIDTH).to_le_bytes()).unwrap();
+                w.write_all(&t.rec_bytes.to_le_bytes()).unwrap();
+                w.write_all(&0u64.to_le_bytes()).unwrap();
+                w.write_all(t.name.as_bytes()).unwrap();
+            }
+        }
+        for t in &ts {
+            let ro = t.rec_off as usize;
+            let mut off = 0usize;
+            for (b, rec) in t.recs.iter().enumerate() {
+                file[ro + off..ro + off + rec.len()].copy_from_slice(rec);
+                let io = t.idx_off as usize + b * idx_width as usize;
+                if idx_width == 4 { file[io..io + 4].copy_from_slice(&(off as u32).to_le_bytes()); }
+                else { file[io..io + 8].copy_from_slice(&(off as u64).to_le_bytes()); }
+                off += rec.len();
+            }
+        }
+        std::fs::write(path, &file).unwrap();
+    }
 
     fn align_up(v: usize, a: usize) -> usize {
         v.div_ceil(a) * a
@@ -6362,6 +6458,70 @@ mod tests {
         assert!(arena.lookup(7, 4).is_none());
         assert!(arena.lookup(7, 1).is_none());
         assert!(arena.lookup(8, 2).is_none());
+    }
+
+    #[test]
+    fn v6_pin_arena_matches_validated_upload_and_gate_accepts_v6() {
+        assert!(is_v4_family(VERSION_V4) && is_v4_family(VERSION_V6));
+        assert!(!is_v4_family(VERSION));
+        let (q4, targets) = v4_make_q4_and_targets(&[256, 12], 0x2468);
+        let n_elems = targets.len();
+        let recs = v6_encode_records(&q4, n_elems, &targets);
+        let fx = write_v4_files("v6-pin-arena", "blk.0.test.weight", &[256, 12], q4, targets, recs,
+                                false, Some(4), true, VERSION_V6,
+                                V4_FLAG_COMPACT_POOL | V6_FLAG_QWIDTH);
+        let k = Klsb::open(&fx.klsb_path).unwrap();
+        let e = k.get(fx.name).unwrap();
+        assert_eq!(e.version, VERSION_V6);
+        assert_eq!(e.idx_width, 4);
+        assert!(is_v4_family(e.version));
+        let (blk_start, blk_end) = (4u64, 8u64);
+        let idx_s = k.idx_slice(e).unwrap();
+        let rec_s = k.rec_slice(e).unwrap();
+        let w = e.idx_width as usize;
+        let read = |b: u64| -> u64 {
+            u32::from_le_bytes(idx_s[b as usize * w..b as usize * w + 4].try_into().unwrap()) as u64
+        };
+        let base = read(blk_start);
+        let span_end = if blk_end * (w as u64) < idx_s.len() as u64 { read(blk_end) } else { e.rec_bytes };
+        let mut arena_bytes = vec![0xAAu8; 16];
+        let idx_off = arena_bytes.len() as u32;
+        arena_bytes.extend_from_slice(&vec![0u8; w]);
+        for b in blk_start..blk_end {
+            arena_bytes.extend_from_slice(&(read(b) - base).to_le_bytes()[..w]);
+        }
+        arena_bytes.extend_from_slice(&(span_end - base).to_le_bytes()[..w]);
+        let rec_off = arena_bytes.len() as u32;
+        let rec_len = (span_end - base) as usize;
+        arena_bytes.extend_from_slice(&vec![0u8; rec_len]);
+        let q4_off = arena_bytes.len() as u32;
+        let q4_len = (blk_end - blk_start) as usize * 144;
+        arena_bytes.extend_from_slice(&vec![0u8; q4_len]);
+        let rec_span: &'static [u8] = Box::leak(rec_s[base as usize..span_end as usize].to_vec().into_boxed_slice());
+        let q4_span: &'static [u8] = Box::leak(fx.q4[(blk_start as usize) * 144..(blk_end as usize) * 144].to_vec().into_boxed_slice());
+        let arena = PinArena::new(
+            PinStorage::Ram(arena_bytes),
+            std::collections::HashMap::from([(e.entry_index, vec![PinRange {
+                blk_start, blk_end, idx_off, rec_off, rec_len: rec_len as u32,
+                q4_off, q4_len: q4_len as u32, idx_width: e.idx_width,
+                rec_src: SrcPtr(rec_span.as_ptr()), q4_src: SrcPtr(q4_span.as_ptr()),
+            }])]),
+        );
+        let hit = arena.lookup(e.entry_index, blk_start).unwrap();
+        let range = k.validated_block_range_with(e, Some(fx.q4.as_slice()), blk_start, blk_end - blk_start, Some(e.idx_width)).unwrap();
+        assert_eq!(hit.rec_s, range.rec);
+        assert_eq!(hit.idx_s.len(), range.idx.len() + w);
+        assert_eq!(&hit.idx_s[..range.idx.len()], &range.idx[..]);
+        let sent = &hit.idx_s[range.idx.len()..];
+        assert_eq!(u32::from_le_bytes(sent.try_into().unwrap()) as u64, hit.rec_s.len() as u64);
+        assert_eq!(hit.q4_len, q4_len);
+        assert_eq!(unsafe { std::slice::from_raw_parts(hit.q4p, hit.q4_len) }, q4_span);
+        for blk in blk_start..blk_end {
+            assert_eq!(unsafe { read_raw_idx_width(hit.idxp, blk, e.idx_width) }, read(blk) - base, "blk {blk}");
+        }
+        assert_eq!(unsafe { read_raw_idx_width(hit.idxp, blk_end, e.idx_width) }, span_end - base);
+        assert!(arena.lookup(e.entry_index, blk_end).is_none());
+        assert!(arena.lookup(e.entry_index, blk_start - 1).is_none());
     }
 
     #[test]
@@ -7107,7 +7267,7 @@ mod tests {
         t_lex_to_u16(cand)
     }
 
-    fn v4_make_q4_and_targets(dims: &[u64], seed: u64) -> (Vec<u8>, Vec<u16>) {
+    pub(crate) fn v4_make_q4_and_targets(dims: &[u64], seed: u64) -> (Vec<u8>, Vec<u16>) {
         let n_elems = dims.iter().product::<u64>() as usize;
         assert_eq!(n_elems % 32, 0);
         let nq4 = n_elems / 32;
@@ -7231,7 +7391,7 @@ mod tests {
         out
     }
 
-    fn v4_encode_records(
+    pub(crate) fn v4_encode_records(
         q4: &[u8],
         n_elems: usize,
         targets: &[u16],
@@ -7334,16 +7494,16 @@ mod tests {
         recs
     }
 
-    struct V4Fixture {
-        klsb_path: PathBuf,
-        gguf_path: PathBuf,
-        name: &'static str,
-        q4: Vec<u8>,
-        targets: Vec<u16>,
-        recs: Vec<Vec<u8>>,
-        idx_width: u8,
-        bitmap_mode: bool,
-        compact_pool: bool,
+    pub(crate) struct V4Fixture {
+        pub(crate) klsb_path: PathBuf,
+        pub(crate) gguf_path: PathBuf,
+        pub(crate) name: &'static str,
+        pub(crate) q4: Vec<u8>,
+        pub(crate) targets: Vec<u16>,
+        pub(crate) recs: Vec<Vec<u8>>,
+        pub(crate) idx_width: u8,
+        pub(crate) bitmap_mode: bool,
+        pub(crate) compact_pool: bool,
     }
 
     fn build_v4_fixture(
@@ -7363,7 +7523,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_v4_files(
+    pub(crate) fn write_v4_files(
         tag: &str,
         name: &'static str,
         dims: &[u64],

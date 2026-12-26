@@ -53,6 +53,20 @@ fn auto_max_chunk() -> usize {
     std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
 }
 
+/// Predict the `expert_cache::keep_evicted` reservation (`gpu_model.rs:2020-2023`)
+/// BEFORE tier/pin/exact sizing so the single reconciled anon budget reserves
+/// its share first (RC1). Same slab formula; on VRAM chunk retries `want` only
+/// shrinks, so this is a safe upper bound.
+fn predict_evict_bytes(m: &Model, ctx: usize, chunk: usize, auto: bool) -> u64 {
+    let pf_min = chunk.min(ctx);
+    let pf_max = (if auto { auto_max_chunk().max(auto_min_chunk(ctx)).min(ctx) } else { ctx }).max(pf_min);
+    let want = rusting_strata::gpu_model::prefill::Scratch::slab_bytes(m, pf_max)
+        .saturating_sub(rusting_strata::gpu_model::prefill::Scratch::slab_bytes(m, pf_min)) as u64;
+    let ram = memory::available_ram().unwrap_or(0);
+    let share = memory::total_ram().unwrap_or(0) / 4;
+    want.min(ram.saturating_sub(2 << 30)).min(share)
+}
+
 /// KLSB exact runs rest at 256 tokens: long prompts stage routed experts once per chunk instead of once per
 /// 64 tokens, while the prefill scratch stays tens of MiB against the multi-GiB expert pool (Pass 30; was 64).
 const KLSB_DEFAULT_CHUNK: usize = 256;
@@ -65,7 +79,7 @@ const KLSB_CACHE_DEFAULT_MB: u64 = 0;
 // watchdog during the settle burst. This also caps the no-tier `default_klsb_cache_mb` path (was 1024) so no auto
 // default can exceed 384 MiB. Capacity is set once at load and bounded by `free` — there is no runtime ratchet.
 // An explicit `--klsb-cache-mb` / `STRATA_KLSB_CACHE_MB` still wins (override path, not a default).
-const KLSB_AUTO_CACHE_MAX_MB: u64 = 384;
+const KLSB_AUTO_CACHE_MAX_MB: u64 = 3 * 1024;
 const KLSB_AUTO_CACHE_DIVISOR: u64 = 8;
 const KLSB_AUTO_CACHE_MIN_AVAIL_MB: u64 = 4096;
 
@@ -99,7 +113,8 @@ fn default_klsb_cache_mb(available_bytes: u64, profile_exists: bool) -> u64 {
     if available_mb < KLSB_AUTO_CACHE_MIN_AVAIL_MB {
         return 0;
     }
-    (available_mb / KLSB_AUTO_CACHE_DIVISOR).min(KLSB_AUTO_CACHE_MAX_MB)
+    let max_mb = if memory::util_caps_enabled() { KLSB_AUTO_CACHE_MAX_MB } else { 384 };
+    (available_mb / KLSB_AUTO_CACHE_DIVISOR).min(max_mb)
 }
 
 fn resolve_klsb_cache_mb(
@@ -2314,6 +2329,16 @@ impl Engine {
         }
         let mut klsb_preload_enabled = false;
         if let Some(side) = m.w.g.klsb() {
+            // Wave 10 (RC1): ONE reconciled anon budget from a single avail
+            // snapshot, BEFORE tier/pin/exact/evict commit. Evict (the LAST
+            // allocation, inside `GpuModel::load_split_from`) is predicted and
+            // reserved first; its GOV_EVICT share is clamped to this allowance.
+            let evict_est = predict_evict_bytes(m, self.ctx, self.chunk(), self.chunk == Some(ChunkArg::Dynamic));
+            let headroom = memory::reconcile_anon_budget(m.ram_estimate() as u64, evict_est);
+            if headroom != u64::MAX {
+                say!("reconciled anon budget: {} MiB headroom after floor+512 MiB, fill-retained {} MiB, baked {} MiB and evict reserve {} MiB (STRATA_NO_ANON_RECONCILE=1 disables)",
+                    headroom >> 20, memory::fill_retained_estimate() >> 20, (m.ram_estimate() as u64) >> 20, evict_est >> 20);
+            }
             // Tier/pin arenas first (Pass 63 fix): admit and fill the RAM arena while
             // system RAM is freest — a first-run binding hash streams 80 GiB through
             // standby cache and must not be the thing competing with the arena fill.
@@ -2388,7 +2413,13 @@ impl Engine {
             let packed_active = rusting_strata::klsb::packed_active();
             let mb = if auto_budget && packed_active {
                 if profile_exists {
-                    ((available_now >> 20) / 32).min(384).min(room >> 20)
+                    let reconciled = memory::reconciled_headroom_for(memory::AnonCommit::Exact);
+                    let auto_max = if memory::util_caps_enabled() {
+                        ((available_now >> 20) / KLSB_AUTO_CACHE_DIVISOR).min(KLSB_AUTO_CACHE_MAX_MB)
+                    } else {
+                        ((available_now >> 20) / 32).min(384)
+                    };
+                    auto_max.min(room >> 20).min(reconciled.unwrap_or(u64::MAX) >> 20)
                 } else {
                     0
                 }
@@ -2458,9 +2489,11 @@ impl Engine {
                     let committed_anon = rusting_strata::klsb::arena_ram_bytes()
                         .saturating_add(m.ram_estimate() as u64);
                     let pin_proj = rusting_strata::weights::prefill_projection_pin_bytes();
-                    let fill_retained = (rusting_strata::weights::fill_projection_clean_bytes() / 8).min(2u64 << 30);
-                    let room = avail_now.saturating_sub(floor_b).saturating_sub(committed_anon)
-                        .saturating_sub(pin_proj).saturating_sub(fill_retained);
+                    let fill_retained = memory::fill_retained_estimate();
+                    let room = memory::reconciled_headroom_for(memory::AnonCommit::Exact).unwrap_or_else(|| {
+                        avail_now.saturating_sub(floor_b).saturating_sub(committed_anon)
+                            .saturating_sub(pin_proj).saturating_sub(fill_retained)
+                    });
                     let want = cache_bytes as u64;
                     const WORKING_MIN: u64 = 64 << 20;
                     let mut cap = want.min(room) & !((1u64 << 20) - 1);
@@ -2481,6 +2514,7 @@ impl Engine {
                         }
                     }
                 }
+                memory::set_anon_commit(memory::AnonCommit::Exact, cache_bytes as u64);
             }
             if available_now > 0 && side_bytes > available_now {
                 say!("warning: KLSB sidecar is {} MiB, larger than the {} MiB of available RAM: page-cache thrash is expected{}",
@@ -11019,7 +11053,7 @@ mod spec_cli_tests {
     fn klsb_cache_budget_defaults_off_and_accepts_overrides() {
         let avail = 32u64 << 30;
         assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, avail, false).unwrap(), 0);
-        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, avail, true).unwrap(), 1024);
+        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, avail, true).unwrap(), 3072);
         assert_eq!(super::resolve_klsb_cache_mb(None, None, 512 << 20, avail, true).unwrap(), 512);
         assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, 2 << 30, true).unwrap(), 0);
         assert_eq!(super::resolve_klsb_cache_mb(None, Some("0"), 8 << 30, avail, true).unwrap(), 0);
@@ -11028,8 +11062,8 @@ mod spec_cli_tests {
         assert_eq!(super::resolve_klsb_cache_mb(Some(4096), None, 1024 << 20, avail, true).unwrap(), 1024);
         assert_eq!(super::resolve_klsb_cache_mb(Some(0), None, 8 << 30, avail, true).unwrap(), 0);
         assert!(super::resolve_klsb_cache_mb(None, Some("lots"), 8 << 30, avail, true).is_err());
-        assert_eq!(super::default_klsb_cache_mb(64 << 30, true), 1024);
-        assert_eq!(super::default_klsb_cache_mb(16 << 30, true), 1024);
+        assert_eq!(super::default_klsb_cache_mb(64 << 30, true), 3072);
+        assert_eq!(super::default_klsb_cache_mb(16 << 30, true), 2048);
         assert_eq!(super::default_klsb_cache_mb(8 << 30, true), 1024);
         assert_eq!(super::default_klsb_cache_mb(4 << 30, true), 512);
         assert_eq!(parse_engine(&["--klsb-cache-mb", "0"]).klsb_cache_mb, Some(0));
