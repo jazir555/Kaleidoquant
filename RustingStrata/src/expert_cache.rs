@@ -1926,6 +1926,7 @@ struct AdaptSnapshot {
     perm: Vec<bool>,
     seeded: Vec<bool>,
     seed_protect: bool,
+    seed_mark_tick: u32,
     crf_on: bool,
     steady: f32,
     prompt: Vec<f32>,
@@ -1935,6 +1936,16 @@ struct AdaptSnapshot {
     tables: Vec<Option<Vec<i32>>>,
     layer_pool: Vec<Option<usize>>,
     pools: Vec<AdaptPoolSnap>,
+}
+
+impl AdaptSnapshot {
+    fn seed_window_live(&self) -> bool {
+        self.tick.saturating_sub(self.seed_mark_tick) <= ExpertCache::SEED_WINDOW_TOKENS
+    }
+
+    fn seed_live(&self, i: usize) -> bool {
+        self.seed_protect && self.seed_window_live() && self.seeded.get(i).copied().unwrap_or(false)
+    }
 }
 
 struct AdaptPoolSnap {
@@ -2058,7 +2069,7 @@ fn settle_chunk_byte_cap() -> u64 {
     match std::env::var("STRATA_SETTLE_CHUNK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(0) => u64::MAX,
         Some(mb) => mb << 20,
-        None => ADAPT_JOB_MAX_BYTES,
+        None => 96 << 20,
     }
 }
 
@@ -2132,6 +2143,17 @@ fn swap_thresholds(ease: bool) -> (f32, f32) {
     let rd = if ease { 1.05 } else { SWAP_RATIO_DEFAULT };
     let bd = if ease { 0.0 } else { SWAP_BIAS_DEFAULT };
     (get("STRATA_ADAPT_RATIO", rd, 1.0), get("STRATA_ADAPT_BIAS", bd, 0.0))
+}
+
+fn crf_victim_score(crf: f32, tick: u32, last_use: u32, seed_halved: bool) -> f32 {
+    let class = if crf > 1.0 { (crf.log2() as usize).min(7) } else { 0 };
+    let mut age = tick.saturating_sub(last_use) as f32;
+    if seed_halved { age /= 2.0; }
+    age / (1u32 << class) as f32
+}
+
+fn crf_victim_cmp(a: usize, b: usize, score: impl Fn(usize) -> f32, heat: impl Fn(usize) -> f32) -> std::cmp::Ordering {
+    score(b).total_cmp(&score(a)).then(heat(a).total_cmp(&heat(b)))
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -3589,12 +3611,9 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// `settle`'s blend: per layer, fold the prompt's routing into `counts` and scale the layer back
-    /// to steady-state size. Protect mode caps the prompt at 25% of steady state. Non-protect mode
-    /// (wave 3) NORMALIZES the prompt distribution to steady state with a 10% load-profile prior,
-    /// instead of adding raw counts (a 28-token prompt otherwise blends 15:85 against the profile
-    /// and cannot move placement; long prompts were already prompt-dominated, so this generalizes
-    /// the mechanism the cited 83% relied on).
+    /// `settle`'s blend: per layer, fold the decode-weighted prompt routing into `counts` and scale
+    /// the layer back to steady-state size. Protect mode caps the prompt at 25% of steady state;
+    /// non-protect mode caps it at steady state so a prompt never erases the decode-hot set.
     fn blend_prompt(&mut self, protect: bool) {
         blend_prompt_into(&mut self.counts, &mut self.crf, &self.prompt, self.steady, protect, self.layers.len(), self.n_expert);
     }
@@ -3636,13 +3655,6 @@ impl ExpertCache {
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
-        // Bounded mode (Pass 63, retuned Pass 65): cap staged bytes per adapt —
-        // each place() faults a whole slot across GGUF+sidecar (validation pass
-        // included), and 64 swaps/pool every few tokens is a multi-hundred-MB
-        // read burst. 192 MiB per adapt at the default 8-token cadence bounds
-        // sustained fault traffic to ~4.5 swaps/token while the pool cursor
-        // rotation in `swap` guarantees every pool is served within a few
-        // adapts. Settle passes u64::MAX (one-shot placement, exempt).
         let byte_budget = self.adapt_byte_budget();
         self.swap(m, gpu, max_swaps, byte_budget, pos < 64)
     }
@@ -3691,17 +3703,15 @@ impl ExpertCache {
                 let crf_score = |s: usize, me: &Self| -> f32 {
                     let (il, e) = me.pools[p].owner[s];
                     let i = il * n + e;
-                    let class = if me.crf[i] > 1.0 { (me.crf[i].log2() as usize).min(7) } else { 0 };
-                    let mut age = me.tick.saturating_sub(me.last_use[i]) as f32;
-                    if me.seed_live(i) { age /= 2.0; }
-                    age / (1u32 << class) as f32
+                    crf_victim_score(me.crf[i], me.tick, me.last_use[i], me.seed_live(i))
                 };
                 // Within one CRF class the score ties; break ties by the same blended heat the `swap_wins`
                 // gate uses (coldest first) instead of the arbitrary slot order — the class quantisation
                 // (8 buckets) would otherwise discard the baseline victim ordering's resolution (measured:
                 // 14 extra misses vs the heat path on the acceptance A/B before this tie-break).
-                smallest(&mut cold, max_swaps, |&a, &b| crf_score(b, self).total_cmp(&crf_score(a, self))
-                    .then(heat_slot(a, self).total_cmp(&heat_slot(b, self))));
+                smallest(&mut cold, max_swaps, |&a, &b| {
+                    crf_victim_cmp(a, b, |s| crf_score(s, self), |s| heat_slot(s, self))
+                });
             } else {
                 smallest(&mut cold, max_swaps, |&a, &b| heat_slot(a, self).total_cmp(&heat_slot(b, self)));
             }
@@ -3773,6 +3783,7 @@ impl ExpertCache {
             // directly; an expired window must arrive as all-false, exactly as `seed_live` reads locally).
             seeded: if self.seed_window_live() { self.seeded.clone() } else { vec![false; self.seeded.len()] },
             seed_protect: self.seed_protect,
+            seed_mark_tick: self.seed_mark_tick,
             crf_on: self.crf_on,
             steady: self.steady,
             prompt: if prompt { self.prompt.clone() } else { Vec::new() },
@@ -4738,6 +4749,10 @@ fn plan_selection(snap: &mut AdaptSnapshot, max_swaps: usize, byte_budget: u64, 
             .filter(|&i| snap.layer_pool[i / n] == Some(p) && snap.tables[i / n].as_ref().is_some_and(|t| t[i % n] < 0))
             .collect();
         smallest(&mut hot, max_swaps, |&a, &b| heat(b, snap).total_cmp(&heat(a, snap)));
+        let heat_slot = |s: usize, sn: &AdaptSnapshot| {
+            let (il, e) = sn.pools[p].owner[s];
+            heat(il * n + e, sn)
+        };
         let mut cold: Vec<usize> = (0..snap.pools[p].owner.len())
             .filter(|&s| {
                 let (il, e) = snap.pools[p].owner[s];
@@ -4745,30 +4760,21 @@ fn plan_selection(snap: &mut AdaptSnapshot, max_swaps: usize, byte_budget: u64, 
             })
             .collect();
         if snap.crf_on {
-            let rank = |s: usize, sn: &AdaptSnapshot| -> (usize, f32) {
+            let crf_score = |s: usize, sn: &AdaptSnapshot| -> f32 {
                 let (il, e) = sn.pools[p].owner[s];
                 let i = il * n + e;
-                let class = if sn.crf[i] > 1.0 { (sn.crf[i].log2() as usize).min(7) } else { 0 };
-                let mut age = sn.tick.saturating_sub(sn.last_use[i]) as f32;
-                if sn.seed_protect && sn.seeded[i] { age /= 2.0; }
-                (class, age / (1u32 << class) as f32)
+                crf_victim_score(sn.crf[i], sn.tick, sn.last_use[i], sn.seed_live(i))
             };
             smallest(&mut cold, max_swaps, |&a, &b| {
-                let (ca, ea) = rank(a, snap);
-                let (cb, eb) = rank(b, snap);
-                ca.cmp(&cb).then(ea.total_cmp(&eb))
+                crf_victim_cmp(a, b, |s| crf_score(s, snap), |s| heat_slot(s, snap))
             });
         } else {
-            smallest(&mut cold, max_swaps, |&a, &b| {
-                let (ia, ea) = snap.pools[p].owner[a];
-                let (ib, eb) = snap.pools[p].owner[b];
-                heat(ia * n + ea, snap).total_cmp(&heat(ib * n + eb, snap))
-            });
+            smallest(&mut cold, max_swaps, |&a, &b| heat_slot(a, snap).total_cmp(&heat_slot(b, snap)));
         }
         for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
             let hot_heat = heat(h, snap);
             let (oil, oe) = snap.pools[p].owner[slot];
-            let cold_heat = heat(oil * n + oe, snap);
+            let cold_heat = heat_slot(slot, snap);
             if !swap_wins(hot_heat, cold_heat, ratio, bias) {
                 if snap.crf_on { continue; }
                 break;
@@ -5838,4 +5844,141 @@ mod tests {
         drop(m); drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn parity_cache(m: &Model, resident: usize) -> ExpertCache {
+        let n = m.cfg.n_expert;
+        let mut off = 0;
+        let mut mats = [MAT_EMPTY; 3];
+        for (i, name) in MATS.iter().enumerate() {
+            let t = m.w.layer(0, name).unwrap().expert(0, n);
+            mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len(), scale: t.scale, ..MAT_EMPTY };
+            off = (off + t.data.len()).next_multiple_of(16);
+        }
+        let slot_bytes = off;
+        let pool = Pool { buf: Buf::new(0x1000, slot_bytes * n, ()), slot_bytes, owner: (0..resident).map(|e| (0, e)).collect() };
+        let ls = vec![Some(LayerExperts {
+            pool: 0,
+            mats,
+            table: (0..n).map(|e| if e < resident { e as i32 } else { -1 }).collect(),
+            table_dev: Buf::new(0x2000, 4 * n, ()),
+            host: None,
+        })];
+        ExpertCache {
+            pools: vec![pool], specs: vec![(slot_bytes, n)], margin: 0, full: (slot_bytes * n, n), layers: ls, n_expert: n,
+            evict: None, counts: vec![0.0; n], long: vec![0.0; n], prompt: vec![0.0; n], steady: 1.0, profile: None,
+            recorded: false, recorded_picks: 0, swaps: 0, dtod_settle: false, consume_dtod_retry: false,
+            dtod_hits: 0, dtod_misses: 0, dtod_bytes: 0, pool_cursor: 0, mapped: false, arena: false,
+            prefetch_ids: None, dma: DmaStage::disabled(),
+            perm: vec![false; n], perm_hot: 0, perm_refreshes: 0, crf: vec![0.0; n], last_use: vec![0; n],
+            tick: 0, crf_on: true, seed_protect: true, seeded: vec![false; n], seed_mark_tick: 0, crf_swaps: 0,
+            dyn_note: String::new(), cooc: Vec::new(), prev_route: Vec::new(), pred_pending: Vec::new(),
+            pf_useful: 0, pf_total: 0, pf_bytes: 0, pf_max_bytes: 0, pf_win_useful: 0, pf_win_total: 0,
+            pf_cooldown: 0, pf_suspends: 0, pf_gated_steps: 0, oracle_on: false, last_trims_seen: 0, pf_thread: None,
+            adapt_tx: None, adapt_shared: None, adapt_thread: None, adapt_inflight: false, adapt_bg_off: false,
+            placement_gen: 0, adapt_bg_jobs: 0, adapt_bg_published: 0, adapt_bg_lag_tokens: 0, adapt_bg_stale: 0,
+            adapt_bg_skipped: 0, adapt_sync_fallbacks: 0, settle_bg_dispatched: 0, settle_bg_published: 0,
+            adapt_pending: None, settle_queued: None, adapt_coalesced: 0, adapt_bg_lag_max: 0,
+            settle_bg_lag_tokens: 0, settle_bg_lag_max: 0, adapt_swaps_while_lagging: 0, adapt_event_dispatches: 0,
+            adapt_cadence_dispatches: 0, adapt_last_max_swaps: 0, event_seen_misses: 0, settle_chunk_byte_cap: 0,
+            settle_chunk_swap_cap: 0, settle_chunk_keep: false, settle_asm_ram_bytes: 0, settle_asm_disk_bytes: 0,
+            settle_asm_pace_ns: 0, settle_asm_wall_ns: 0, settle_swaps_total: 0, settle_swaps_before_t2: 0,
+            settle_asm_redecode_avoided: 0, settle_asm_redecode_avoided_bytes: 0, settle_asm_filled_hits: 0,
+            settle_asm_filled_misses: 0, settle_episode_pos: u64::MAX, settle_chunk_ord: 0,
+        }
+    }
+
+    /// The shipping async planner (`plan_selection`) and the proven sync `swap` must choose the same victim
+    /// set on identical placement state: CRF class/age score, heat tie-break, 2048-token seed window,
+    /// permanent-slot exclusions, and the `STRATA_CRF_LRU=0` heat-coldest fallback.
+    #[test]
+    fn plan_selection_matches_swap_victims() {
+        let dir = std::env::temp_dir().join(format!("strata-plan-parity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3moe(&path);
+        let g = crate::gguf::Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu = StubPin::new(|_| Ok(true), Vec::new());
+
+        struct Case {
+            counts: [f32; 4],
+            crf: [f32; 4],
+            last_use: [u32; 4],
+            perm: [bool; 4],
+            seeded: [bool; 4],
+            tick: u32,
+            seed_mark_tick: u32,
+            crf_on: bool,
+            max_swaps: usize,
+            expected: Vec<(usize, usize, usize)>,
+        }
+        let cases = [
+            Case {
+                counts: [1.0, 1.0, 5.0, 4.0], crf: [8.0, 2.0, 0.0, 0.0], last_use: [1000, 1000, 0, 0],
+                perm: [false; 4], seeded: [false; 4], tick: 5000, seed_mark_tick: 5000, crf_on: true,
+                max_swaps: 1, expected: vec![(0, 1, 1)],
+            },
+            Case {
+                counts: [3.0, 1.0, 5.0, 4.0], crf: [4.0, 4.0, 0.0, 0.0], last_use: [1000, 1000, 0, 0],
+                perm: [false; 4], seeded: [false; 4], tick: 5000, seed_mark_tick: 5000, crf_on: true,
+                max_swaps: 1, expected: vec![(0, 1, 1)],
+            },
+            Case {
+                counts: [1.0, 3.0, 5.0, 4.0], crf: [4.0, 4.0, 0.0, 0.0], last_use: [1000, 1000, 0, 0],
+                perm: [false; 4], seeded: [true, false, false, false], tick: 7049, seed_mark_tick: 5000,
+                crf_on: true, max_swaps: 1, expected: vec![(0, 0, 0)],
+            },
+            Case {
+                counts: [1.0, 3.0, 5.0, 4.0], crf: [4.0, 4.0, 0.0, 0.0], last_use: [1000, 1000, 0, 0],
+                perm: [false; 4], seeded: [true, false, false, false], tick: 5000, seed_mark_tick: 5000,
+                crf_on: true, max_swaps: 1, expected: vec![(0, 1, 1)],
+            },
+            Case {
+                counts: [3.0, 1.0, 5.0, 4.0], crf: [4.0, 4.0, 0.0, 0.0], last_use: [1000, 1000, 0, 0],
+                perm: [false; 4], seeded: [false; 4], tick: 5000, seed_mark_tick: 5000, crf_on: false,
+                max_swaps: 1, expected: vec![(0, 1, 1)],
+            },
+            Case {
+                counts: [1.0, 3.0, 5.0, 4.0], crf: [4.0, 4.0, 0.0, 0.0], last_use: [1000, 1000, 0, 0],
+                perm: [false, true, false, false], seeded: [false; 4], tick: 5000, seed_mark_tick: 5000,
+                crf_on: true, max_swaps: 2, expected: vec![(0, 0, 0)],
+            },
+        ];
+
+        for (ci, case) in cases.iter().enumerate() {
+            let mut c_sync = parity_cache(&m, 2);
+            let mut c_async = parity_cache(&m, 2);
+            for c in [&mut c_sync, &mut c_async] {
+                c.counts.copy_from_slice(&case.counts);
+                c.crf.copy_from_slice(&case.crf);
+                c.last_use.copy_from_slice(&case.last_use);
+                c.perm.copy_from_slice(&case.perm);
+                c.seeded.copy_from_slice(&case.seeded);
+                c.tick = case.tick;
+                c.seed_mark_tick = case.seed_mark_tick;
+                c.crf_on = case.crf_on;
+            }
+            let owner_before = c_sync.pools[0].owner.clone();
+            let mut snap = c_async.adapt_snapshot(false);
+            assert_eq!(snap.seed_mark_tick, case.seed_mark_tick, "snapshot carries seed window clock");
+            assert_eq!(snap.seed_window_live(), c_sync.seed_window_live(), "snapshot seed window gate matches");
+            let (swaps, next_cursor, crf_swaps) = plan_selection(&mut snap, case.max_swaps, u64::MAX, true, false);
+            c_sync.swap(&m, &gpu, case.max_swaps, u64::MAX, true).unwrap();
+
+            let victims_plan: Vec<(usize, usize, usize)> = swaps.iter().map(|s| (s.oil, s.oe, s.slot)).collect();
+            let victims_sync: Vec<(usize, usize, usize)> = c_sync.pools[0].owner.iter().enumerate()
+                .filter(|&(slot, &o)| o != owner_before[slot])
+                .map(|(slot, _)| { let (il, e) = owner_before[slot]; (il, e, slot) })
+                .collect();
+            assert_eq!(victims_plan, case.expected, "case {ci}: sync-crf victim expectation");
+            assert_eq!(victims_sync, victims_plan, "case {ci}: plan_selection victim set == swap victim set");
+            assert_eq!(c_sync.pools[0].owner, snap.pools[0].owner, "case {ci}: final pool owners match");
+            assert_eq!(&c_sync.layers[0].as_ref().unwrap().table, snap.tables[0].as_ref().unwrap(), "case {ci}: tables match");
+            assert_eq!(crf_swaps, c_sync.crf_swaps, "case {ci}: crf_swaps match");
+            assert_eq!(next_cursor, c_sync.pool_cursor, "case {ci}: pool cursor match");
+        }
+        drop(m); drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -385,6 +385,7 @@ struct EngramMatrix {
 
 struct EngramLayer {
     il: usize,
+    slot: usize,
     mats: [EngramMatrix; 3],
     slot_len: usize,
 }
@@ -485,7 +486,7 @@ fn engram_layer_desc(m: &Model, il: usize, table: &PfSpanTable) -> Option<Engram
             idx32: flags & crate::backend::KLSB_KERNEL_IDX32 != 0,
         });
     }
-    Some(EngramLayer { il, mats: mats.try_into().ok()?, slot_len: cursor.next_multiple_of(ENGRAM_ALIGN) })
+    Some(EngramLayer { il, slot: 0, mats: mats.try_into().ok()?, slot_len: cursor.next_multiple_of(ENGRAM_ALIGN) })
 }
 
 fn engram_arena_init(m: &Model, g: &dyn Backend) -> Option<EngramArena> {
@@ -508,14 +509,25 @@ fn engram_arena_init_budget(m: &Model, g: &dyn Backend, budget: u64) -> Option<E
         if let Some((k, a)) = guard.as_ref() && *k == key { return Some(a.clone()); }
     }
     let table = engram_span_table(m);
-    let layers: Vec<Option<EngramLayer>> = (0..m.cfg.n_layer)
+    let mut layers: Vec<Option<EngramLayer>> = (0..m.cfg.n_layer)
         .map(|il| engram_layer_desc(m, il, &table)).collect();
     let max_slot = layers.iter().flatten().map(|l| l.slot_len).max().unwrap_or(0);
-    if max_slot == 0 || budget < max_slot as u64 {
+    let n_ep_layers = layers.iter().flatten().count();
+    // Wave 12b: with fewer slots than layers, `populated` collapses on every
+    // chunk, so every chunk re-preads all GPU-missed experts
+    // (4× syscall amplification, ~35.3 GB vs ~29.2 GB unique). Only activate the
+    // pinned whole-tensor arena when it can hold ONE SLOT PER LAYER, so a layer's
+    // `populated` bitmap survives across chunks. Otherwise defer to the
+    // OS-page-cache-backed `DmaStage::copy_file` path, which dedups repeated chunk
+    // reads at ~1× physical with no dirty anon / pagefile spill.
+    let need_slots = n_ep_layers.max(1);
+    if max_slot == 0 || (max_slot as u64).checked_mul(need_slots as u64).is_none_or(|need| budget < need) {
         PF_ENGRAM_INIT_FAIL.fetch_add(1, Relaxed);
         return None;
     }
-    let nslots = ((budget / max_slot as u64) as usize).clamp(1, 2);
+    let nslots = need_slots;
+    let mut slot_of = 0usize;
+    for layer in layers.iter_mut().flatten() { layer.slot = slot_of; slot_of += 1; }
     let slot_len = max_slot.next_multiple_of(ENGRAM_ALIGN);
     let total = slot_len.checked_mul(nslots)?;
     let backing = vec![0u8; total.checked_add(ENGRAM_ALIGN)?];
@@ -560,7 +572,7 @@ impl EngramArena {
     fn fill(&self, layer: &EngramLayer, experts: &[usize]) -> anyhow::Result<u64> {
         use anyhow::Context as _;
         let mut slots = self.0.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let si = layer.il % slots.len();
+        let si = layer.slot;
         let slot = &mut slots[si];
         if slot.layer != Some(layer.il) {
             slot.layer = Some(layer.il);
@@ -629,7 +641,7 @@ impl EngramArena {
 
     fn bases(&self, layer: &EngramLayer, e: usize, mi: usize) -> (u64, u64, u64, u64, u64) {
         let slots = self.0.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = &slots[layer.il % slots.len()];
+        let slot = &slots[layer.slot];
         let mat = &layer.mats[mi];
         (slot.dev + mat.q4_off as u64, slot.dev + mat.rec_off as u64, slot.dev + mat.idx_off as u64,
          e as u64 * mat.elems_e, mat.n_elems)
@@ -638,7 +650,7 @@ impl EngramArena {
     #[cfg(test)]
     fn prepare_slot(&self, layer: &EngramLayer) {
         let mut slots = self.0.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let si = layer.il % slots.len();
+        let si = layer.slot;
         let slot = &mut slots[si];
         slot.layer = None;
         for w in &mut slot.populated { *w = 0; }

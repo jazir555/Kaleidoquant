@@ -1620,6 +1620,20 @@ fn wd_disk_io_trip(io_delta: u64, window_polls: usize, avail: u64, floor: u64) -
         && io_delta > (window_polls as u64) * (512u64 << 20)
 }
 
+/// Sustained faulty READ trip (2026-12-26, user directive): the watchdog fires on
+/// read storms as well as pagefile write-out. Gated to the saturation zone
+/// (`avail < floor+512 MiB`) so healthy high utilization and load-phase fill
+/// pread (~2 GiB/s at avail 10–20 GiB) never trip. Within that zone, a single
+/// on-demand pass over active experts cannot sustain >700 MiB/s for 10 s
+/// (`WD_READ_RATE_MAX`); sustained reads at that rate mean re-reads / a read
+/// amplification loop hammering the disk, so abort before SSD wear compounds.
+const WD_READ_RATE_PER_POLL: u64 = 350 << 20;
+
+fn wd_read_storm_trip(read_delta: u64, window_polls: usize, avail: u64, floor: u64) -> bool {
+    avail < floor.saturating_add(512u64 << 20)
+        && read_delta > (window_polls as u64) * WD_READ_RATE_PER_POLL
+}
+
 /// Process-attributable disk bytes (reads+writes) for the IO-rate trip.
 /// Windows: `GetProcessIoCounters`. Other platforms: no signal (None —
 /// the slope/below-floor/thrash trips remain armed there).
@@ -1646,6 +1660,39 @@ fn process_io_bytes() -> Option<u64> {
             None
         }
     }
+}
+
+/// Process-attributable disk READ bytes only (`GetProcessIoCounters.read_bytes`), for the
+/// read-storm trip. Separate from `process_io_bytes()` (read+write) so a faulty read loop
+/// is detected distinctly from pagefile write-out.
+#[cfg(windows)]
+fn process_read_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct IoCounters {
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+    unsafe extern "system" {
+        fn GetProcessIoCounters(process: *mut std::ffi::c_void, counters: *mut IoCounters) -> i32;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    }
+    let mut c = IoCounters { read_ops: 0, write_ops: 0, other_ops: 0, read_bytes: 0, write_bytes: 0, other_bytes: 0 };
+    unsafe {
+        if GetProcessIoCounters(GetCurrentProcess(), &mut c) != 0 {
+            Some(c.read_bytes)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn process_read_bytes() -> Option<u64> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -1719,10 +1766,10 @@ pub fn spawn_ram_watchdog() {
         // on a measured at/above-floor reading.
         let mut unhealthy = 0u32;
         let mut fail = 0u32;
-        // Ring of (avail, pagefile, trim_total, io, shed_total) per poll,
-        // thread-local: 10 s / 30 s windows for the pagefile-growth and thrash
-        // trips (shed_total corroborates poor shed rate before tripping).
-        let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>, u64)> = std::collections::VecDeque::new();
+        // Ring of (avail, pagefile, trim_total, io, shed_total, read_bytes) per poll,
+        // thread-local: 10 s / 30 s windows for the pagefile-growth, read-storm and
+        // thrash trips (shed_total corroborates poor shed rate before tripping).
+        let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>, u64, Option<u64>)> = std::collections::VecDeque::new();
         // Wave 11b: any spill is an immediate hard trip (no mitigation).
         // `pf_base` is the run-start pagefile-in-use baseline for the
         // absolute write-out ceiling.
@@ -1734,6 +1781,7 @@ pub fn spawn_ram_watchdog() {
             let pf = pagefile_current_bytes();
             if pf_base.is_none() { pf_base = pf; }
             let io = process_io_bytes();
+            let read = process_read_bytes();
             let trims = ws_trim_count() + ws_hard_trim_count();
             let shed = ws_shed_bytes();
             match avail {
@@ -1747,7 +1795,7 @@ pub fn spawn_ram_watchdog() {
                     unhealthy += 1;
                 }
             }
-            hist.push_back((avail, pf, trims, io, shed));
+            hist.push_back((avail, pf, trims, io, shed, read));
             if hist.len() > WD_THRASH_WINDOW_POLLS + 2 {
                 hist.pop_front();
             }
@@ -1827,6 +1875,18 @@ pub fn spawn_ram_watchdog() {
                         reason = Some("disk-io");
                     }
                 }
+                // Faulty-read trip (2026-12-26): sustained >700 MiB/s of process
+                // reads inside the saturation zone means re-reads / a read
+                // amplification loop, not a single on-demand pass. Catches the
+                // read storms that precede or accompany pagefile write-out.
+                if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
+                    let read_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].5;
+                    if let (Some(read_now), Some(read_then)) = (read, read_then)
+                        && wd_read_storm_trip(read_now.saturating_sub(read_then), WD_PAGEFILE_WINDOW_POLLS, a, floor_bytes)
+                    {
+                        reason = Some("read-storm");
+                    }
+                }
                 if reason.is_none() && hist.len() > WD_THRASH_WINDOW_POLLS {
                     let start = hist.len() - 1 - WD_THRASH_WINDOW_POLLS;
                     let trims_in_window = trims.saturating_sub(hist[start].2);
@@ -1841,7 +1901,7 @@ pub fn spawn_ram_watchdog() {
                 let counter = match name {
                     "below-floor" => &WATCHDOG_TRIP_BELOW_FLOOR,
                     "pagefile-growth" | "spill-writeout" => &WATCHDOG_TRIP_PAGEFILE,
-                    "disk-activity" | "disk-io" => &WATCHDOG_TRIP_DISK,
+                    "disk-activity" | "disk-io" | "read-storm" => &WATCHDOG_TRIP_DISK,
                     "thrash" => &WATCHDOG_TRIP_THRASH,
                     _ => &WATCHDOG_TRIP_NO_MEASURE,
                 };
@@ -1852,7 +1912,7 @@ pub fn spawn_ram_watchdog() {
         }
     });
     match spawned {
-        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, thrash, no-measure)", floor_mb),
+        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, read-storm, thrash, no-measure)", floor_mb),
         Err(e) => {
             SPAWNED.store(false, std::sync::atomic::Ordering::Relaxed);
             eprintln!("*** RAM WATCHDOG SPAWN FAILED ({e}) — disk UNPROTECTED until armed; will retry on next runner entry");
@@ -2575,6 +2635,11 @@ mod tests {
         assert!(!wd_disk_io_trip(20 * 512 * mib, 20, floor + 256 * mib, floor)); // strict >
         assert!(!wd_disk_io_trip(20 * 512 * mib + 1, 20, floor + 512 * mib, floor)); // at gate: above
         assert!(!wd_disk_io_trip(0, 20, floor, floor));
+        // (vii) read-storm: >700 MiB/s sustained (delta > polls*350 MiB at 500ms/poll) while avail < floor+512 MiB.
+        assert!(wd_read_storm_trip(20 * 350 * mib + 1, 20, floor + 256 * mib, floor));
+        assert!(!wd_read_storm_trip(20 * 350 * mib, 20, floor + 256 * mib, floor)); // strict >
+        assert!(!wd_read_storm_trip(20 * 350 * mib + 1, 20, floor + 512 * mib, floor)); // above zone: fill pread ok
+        assert!(!wd_read_storm_trip(0, 20, floor, floor));
         assert!(!wd_pagefile_trip(10 * gib, 10 * gib, floor, floor)); // no growth, at floor
         // (iii) thrash: >=6 trims/30 s inside the saturation zone AND poor shed rate
         // (<64 MiB/trim), never on healthy high utilization above the zone.
@@ -2679,10 +2744,16 @@ mod tests {
     fn watchdog_measurements_do_not_panic() {
         let _ = watchdog_avail();
         let _ = pagefile_current_bytes();
+        let _ = process_io_bytes();
+        let _ = process_read_bytes();
         #[cfg(windows)]
         {
             assert!(watchdog_avail().is_some());
             assert!(pagefile_current_bytes().is_some());
+            assert!(process_io_bytes().is_some());
+            assert!(process_read_bytes().is_some());
+            let r = process_read_bytes().unwrap();
+            assert!(process_io_bytes().unwrap() >= r);
         }
     }
 
