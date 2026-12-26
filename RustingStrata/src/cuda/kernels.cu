@@ -10359,6 +10359,100 @@ extern "C" __global__ void klsb_gemm_grouped(const u64* __restrict__ tiles, cons
     }
 }
 
+extern "C" __global__ void klsb_gemm_grouped_base(const u64* __restrict__ tiles, const float* __restrict__ x,
+                                                   int x_stride, const int* __restrict__ xrow,
+                                                   float* __restrict__ y, int y_stride,
+                                                   int rows, int cols, float scale, int act, u32 flags) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int t = (int)blockIdx.z;
+    u64 q4b = tiles[6 * t], reca = tiles[6 * t + 1], idxa = tiles[6 * t + 2], mc = tiles[6 * t + 3];
+    u64 elem_base = tiles[6 * t + 4], n_elems = tiles[6 * t + 5];
+    int m0 = (int)(u32)mc;
+    int cnt = (int)(u32)(mc >> 32);
+    int c0 = (int)blockIdx.y * KLSB_NTW;
+    if (c0 >= cnt) return;
+    int num = min(KLSB_NTW, cnt - c0);
+    int row = (int)blockIdx.x * KLSB_WPB + warp;
+    float acc[KLSB_NTW];
+#pragma unroll
+    for (int c = 0; c < KLSB_NTW; c++) acc[c] = 0.0f;
+    if (reca == 0 && idxa == 0) {
+        __shared__ float xsh[KLSB_NTW * KLSB_GROUP_TILE];
+        const u16* wb = (const u16*)q4b;
+        bool ok = row < rows;
+        const u16* wr = wb + (size_t)(ok ? row : 0) * (size_t)cols;
+        for (int e0 = 0; e0 < cols; e0 += KLSB_GROUP_TILE) {
+            int n = min(KLSB_GROUP_TILE, cols - e0);
+            for (int c = 0; c < num; c++) {
+                int p = m0 + c0 + c;
+                int xr = xrow ? xrow[p] : p;
+                const float* xp = x + (size_t)xr * (size_t)x_stride + e0;
+                float* dst = xsh + c * KLSB_GROUP_TILE;
+                for (int e = threadIdx.x; e < n; e += blockDim.x) dst[e] = klsb_round_f32_to_bf16(xp[e]);
+            }
+            __syncthreads();
+            if (ok) {
+                for (int cc = lane; cc < n; cc += 32) {
+                    float wv = __uint_as_float((u32)wr[e0 + cc] << 16);
+#pragma unroll
+                    for (int c = 0; c < KLSB_NTW; c++) {
+                        if (c < num) acc[c] = klsb_fadd(klsb_fmul(wv, xsh[c * KLSB_GROUP_TILE + cc]), acc[c]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (!ok) return;
+        for (int c = 0; c < num; c++) {
+            float res = klsb_reduce_tree(acc[c]);
+            if (lane == 0) {
+                float v = klsb_fmul(res, scale);
+                float* yp = y + (size_t)(m0 + c0 + c) * (size_t)y_stride + row;
+                if (act == 0) *yp = v;
+                else if (act == 1) *yp = klsb_fmul(silu(*yp), v);
+                else *yp = klsb_fadd(*yp, v);
+            }
+        }
+        return;
+    }
+    if (row >= rows) return;
+    const u8* q4mat = (const u8*)q4b + (size_t)(elem_base >> 8) * 144u;
+    const u8* q4row = q4mat + (size_t)row * (size_t)(cols >> 5) * 18;
+    const u8* rec = (const u8*)reca;
+    const u8* idx = (const u8*)idxa;
+    int ng = cols >> 5;
+    int prefix = 0;
+    KlsbV4Cache cache; cache.key = ~0ull;
+    for (int g = 0; g < ng; g++) {
+        const u8* qb = q4row + (size_t)g * 18;
+        u64 sflat = (u64)row * (u64)cols + (u64)g * 32;
+        u64 ge = elem_base + sflat;
+        u64 blk = ge >> 8;
+        (void)blk;
+        float wv = klsb_w_lane_ext(cache, qb, rec, idx, sflat, elem_base, 0, (const u8*)q4b, n_elems, flags, lane, g, prefix, lane);
+        size_t xo = (size_t)g * 32 + lane;
+#pragma unroll
+        for (int c = 0; c < KLSB_NTW; c++) {
+            if (c < num) {
+                int p = m0 + c0 + c;
+                int xr = xrow ? xrow[p] : p;
+                float xv = klsb_round_f32_to_bf16(x[(size_t)xr * (size_t)x_stride + xo]);
+                acc[c] = klsb_fadd(klsb_fmul(wv, xv), acc[c]);
+            }
+        }
+    }
+    for (int c = 0; c < num; c++) {
+        float res = klsb_reduce_tree(acc[c]);
+        if (lane == 0) {
+            float v = klsb_fmul(res, scale);
+            float* yp = y + (size_t)(m0 + c0 + c) * (size_t)y_stride + row;
+            if (act == 0) *yp = v;
+            else if (act == 1) *yp = klsb_fmul(silu(*yp), v);
+            else *yp = klsb_fadd(*yp, v);
+        }
+    }
+}
+
 // Exact shared + routed SwiGLU in one launch. Each element performs the same silu(g) * u as two `swiglu` launches
 // (bit for bit, the same order and operation), and independent sets keep their exact index order.
 extern "C" __global__ void swiglu2(float* __restrict__ g0, const float* __restrict__ u0, int n0,

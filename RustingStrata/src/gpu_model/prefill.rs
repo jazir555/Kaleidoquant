@@ -5,7 +5,7 @@
 use super::{Ffn, GpuModel, HcAt, Mixer};
 use anyhow::Context;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, GpuTensor, MOE_GATE_X, SAME_X};
-use crate::expert_cache::{ExpertCache, MATS, Mat};
+use crate::expert_cache::{DmaStage, ExpertCache, MATS, Mat};
 use crate::model::Model;
 use crate::weights::Prefetch;
 use super::pf_prof::{self, Pp};
@@ -39,15 +39,16 @@ static TEST_KLSB_PREFILL_GPU_LAYERS: std::sync::atomic::AtomicUsize = std::sync:
 /// Prefill fix kill-switches (all fixes default ON; these only restore the pre-fix behaviour for bisection):
 /// `STRATA_PF_ASYNC_READS=0` router-id/h-row fetches go back to synchronous `get`s; `STRATA_PF_EARLY=0` disables
 /// early (ahead-of-router) staging including the bounded-mode allowance; `STRATA_PF_EARLY_BUDGET_MB` caps the
-/// bytes one layer may stage early (furthermore capped by the physical staging buffer);
+/// bytes one layer may stage early (default 512 MiB, capped at 512 MiB unless `STRATA_PF_EARLY_BUDGET_UNCAP`,
+/// and furthermore capped by the physical staging buffer);
 /// `STRATA_PF_STAGE_GROUPS` sets the staging-section count (the copy/compute lag is groups-1 steps). The
 /// default keeps the established lag of 2: a deeper lag reorders the per-step accumulation into `ye` and can
 /// move low-order FP bits, so groups > 3 is an explicit opt-in, not the default.
 static PF_ASYNC_READS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_ASYNC_READS").is_none_or(|v| v != "0"));
 static PF_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_EARLY").is_none_or(|v| v != "0"));
 static PF_EARLY_BUDGET_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    let mb: u64 = std::env::var("STRATA_PF_EARLY_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
-    let mb = if std::env::var_os("STRATA_PF_EARLY_BUDGET_UNCAP").is_some() { mb } else { mb.min(64) };
+    let mb: u64 = std::env::var("STRATA_PF_EARLY_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512);
+    let mb = if std::env::var_os("STRATA_PF_EARLY_BUDGET_UNCAP").is_some() { mb } else { mb.min(512) };
     mb.saturating_mul(1 << 20)
 });
 
@@ -105,14 +106,243 @@ static PF_STAGE_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_ENQ: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_PACE_US: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_PACE_SLEEPS: AtomicU64 = AtomicU64::new(0);
+/// Prefill fix phase attribution (host wall in us; bytes on the clean file-backed pread path).
+/// Disjoint windows: `PF_PHASE_STAGE_WALL_US` = group uploads (early + beside, incl. prefetch wait),
+/// `PF_PHASE_GEMM_WALL_US` = grouped GEMM issue inside `beside`, `PF_PHASE_JOIN_WALL_US` = host
+/// blocking joins (`copy_join` + `beside` entry join + `beside_join`). Residency/timing only.
+static PF_PHASE_STAGE_WALL_US: AtomicU64 = AtomicU64::new(0);
+static PF_PHASE_GEMM_WALL_US: AtomicU64 = AtomicU64::new(0);
+static PF_PHASE_JOIN_COPY_US: AtomicU64 = AtomicU64::new(0);
+static PF_PHASE_JOIN_BESIDE_ENTRY_US: AtomicU64 = AtomicU64::new(0);
+static PF_PHASE_JOIN_BESIDE_US: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_PREFETCH_ENQ_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_PREFETCH_USED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_PREFETCH_AHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_PREFETCH_AHEAD_USED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_PREFETCH_DROP_BYTES: AtomicU64 = AtomicU64::new(0);
+static PF_STAGE_PREFETCH_TIMEOUT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// One-line `exact_chunk_covered` clause diagnostic (wave 6): prints cfg feature
 /// flags, per-layer mixer/FFN counts and which covered clauses fail, once per process.
 static CHUNK_COVERED_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Kill-switches for the wave-6 staging overlap (default ON): `STRATA_PF_STAGE_TOUCH=0`
-/// restores the serial fault-in-`htod` reads; `STRATA_PF_STAGE_PREFETCH=0` disables the
-/// plan-time tracked prefetch and its bounded wait.
-static PF_STAGE_TOUCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_STAGE_TOUCH").is_none_or(|v| v != "0"));
+/// Bounded layer-ahead prefetch is ON by default: it warms the OS page cache for the exact Q4/rec/idx bytes
+/// `DmaStage::copy_file` will pread via a background pread into a fixed small discard buffer, so no weight/sidecar
+/// mmap page enters this process's working set (no wave-11 ~50 GiB fault storm) and NVMe latency overlaps the
+/// grouped GEMMs. `STRATA_PF_STAGE_PREFETCH=0` is the disable kill-switch. `STRATA_PF_STAGE_TOUCH=1` and
+/// `STRATA_PF_STAGE_PACE=1` stay OFF by default (they caused the wave-11 fault storm / pace throttling);
+/// `STRATA_PF_STAGE_PACE=0` explicitly disables pacing. All counters stay defined and preserved.
+static PF_STAGE_TOUCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_STAGE_TOUCH").is_some_and(|v| v == "1"));
 static PF_STAGE_PREFETCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_STAGE_PREFETCH").is_none_or(|v| v != "0"));
+static PF_STAGE_PACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_STAGE_PACE").is_some_and(|v| v == "1"));
+const PF_STAGE_PACE_RATE: f64 = 512.0 * 1024.0 * 1024.0;
+const PF_STAGE_PACE_BURST: f64 = 256.0 * 1024.0 * 1024.0;
+const PF_STAGE_TOUCH_BATCH_BYTES: usize = 128 << 20;
+
+/// One persistent fill-style `DmaStage` for prefill's Q4+sidecar staging: its 16×8 MiB pinned
+/// bounce ring preads the GGUF/KLSB bytes so staging never faults mmap pages into the process
+/// working set. It resolves `Backend::dma_staging()` (the fill offload instance, disjoint from
+/// PLE offload's 4 slots); `mark`/`join` order its side-stream copies with the main queue's reads
+/// of `pf.staging`. Kept for the process lifetime so the bounce ring and its governor charge are
+/// allocated once, not per chunk.
+static PF_STAGE_DMA: std::sync::Mutex<Option<(usize, DmaStage)>> = std::sync::Mutex::new(None);
+
+/// Bounded, file-backed read-ahead for the shipping `DmaStage::copy_file` staging path. Staging preads
+/// Q4/rec bytes into the pinned bounce ring, so NVMe latency is hidden by warming the OS page cache for the
+/// exact bytes the next staged group will pread. The background thread performs those `pread`s into one fixed
+/// small discard buffer; only clean, evictable file-cache pages are touched and no weight/sidecar mmap page
+/// ever enters this process's working set (no `PrefetchVirtualMemory`, no page-touch, no wave-11 fault storm).
+/// Outstanding bytes are capped by `PF_PREAD_CAP_BYTES` and a completion token lets the staging thread wait
+/// briefly instead of blocking on NVMe inline.
+const PF_PREAD_CAP_BYTES: u64 = 256 << 20;
+const PF_PREAD_AHEAD_CAP_BYTES: u64 = 96 << 20;
+const PF_PREAD_SLOT_BYTES: usize = 1 << 20;
+const PF_PREAD_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+type PfPreadJob = (std::path::PathBuf, u64, usize);
+
+#[derive(Clone)]
+struct PfPreadToken(std::sync::Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>);
+
+impl PfPreadToken {
+    fn new() -> Self {
+        Self(std::sync::Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new())))
+    }
+    fn ready(&self) {
+        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        self.0 .1.notify_all();
+    }
+    fn wait(&self, max: std::time::Duration) -> bool {
+        let t0 = std::time::Instant::now();
+        let mut st = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        let ready = loop {
+            match *st { 1 => break true, 2 => break false, _ => {} }
+            let el = t0.elapsed();
+            if el >= max { break false; }
+            waited = true;
+            let (g, _) = self.0 .1.wait_timeout(st, max - el).unwrap_or_else(|e| e.into_inner());
+            st = g;
+        };
+        if waited {
+            PF_STAGE_WAIT_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+        }
+        ready
+    }
+}
+
+struct PfPreadBatch { jobs: Vec<PfPreadJob>, bytes: u64, token: PfPreadToken }
+struct PfPreadState { q: std::collections::VecDeque<PfPreadBatch> }
+static PF_PREAD_Q: std::sync::OnceLock<(std::sync::Arc<std::sync::Mutex<PfPreadState>>, std::sync::Arc<std::sync::Condvar>)> = std::sync::OnceLock::new();
+static PF_PREAD_PENDING: AtomicU64 = AtomicU64::new(0);
+static PF_AHEAD_RANGES: std::sync::Mutex<Option<(usize, Vec<(std::path::PathBuf, u64, u64)>)>> = std::sync::Mutex::new(None);
+
+fn pf_pread_into(f: &std::fs::File, mut off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = {
+            #[cfg(unix)]
+            { use std::os::unix::fs::FileExt; f.read_at(&mut buf[done..], off) }
+            #[cfg(windows)]
+            { use std::os::windows::fs::FileExt; f.seek_read(&mut buf[done..], off) }
+            #[cfg(not(any(unix, windows)))]
+            { let _ = off; Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "pread unsupported")) }
+        }?;
+        if n == 0 { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "pread read-ahead hit EOF")); }
+        done += n;
+        off += n as u64;
+    }
+    Ok(())
+}
+
+fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condvar) {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(thread: *mut core::ffi::c_void, level: i32) -> i32;
+        }
+        unsafe { SetThreadPriority(GetCurrentThread(), -1); }
+    }
+    let mut buf = vec![0u8; PF_PREAD_SLOT_BYTES];
+    let mut files: std::collections::HashMap<std::path::PathBuf, std::fs::File> = std::collections::HashMap::new();
+    loop {
+        let batch = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while st.q.is_empty() { st = cv.wait(st).unwrap_or_else(|e| e.into_inner()); }
+            st.q.pop_front().unwrap()
+        };
+        for (path, off, len) in &batch.jobs {
+            let f = match files.entry(path.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => match std::fs::File::open(path) {
+                    Ok(f) => e.insert(f), Err(_) => continue,
+                },
+            };
+            let mut done = 0usize;
+            while done < *len {
+                let n = (*len - done).min(PF_PREAD_SLOT_BYTES);
+                if pf_pread_into(f, *off + done as u64, &mut buf[..n]).is_err() { break; }
+                done += n;
+            }
+        }
+        PF_PREAD_PENDING.fetch_sub(batch.bytes, Relaxed);
+        batch.token.ready();
+    }
+}
+
+fn pf_pread_enqueue(jobs: Vec<PfPreadJob>) -> Option<(PfPreadToken, u64)> {
+    if jobs.is_empty() || !*PF_STAGE_PREFETCH { return None; }
+    let bytes: u64 = jobs.iter().map(|&(_, _, n)| n as u64).sum();
+    if bytes == 0 { return None; }
+    pace_stage_touch(bytes);
+    if PF_PREAD_PENDING.fetch_add(bytes, Relaxed) + bytes > PF_PREAD_CAP_BYTES {
+        PF_PREAD_PENDING.fetch_sub(bytes, Relaxed);
+        PF_STAGE_PREFETCH_DROP_BYTES.fetch_add(bytes, Relaxed);
+        return None;
+    }
+    let (lock, cv) = PF_PREAD_Q.get_or_init(|| {
+        let pair = (std::sync::Arc::new(std::sync::Mutex::new(PfPreadState { q: std::collections::VecDeque::new() })),
+                    std::sync::Arc::new(std::sync::Condvar::new()));
+        let (l, c) = (pair.0.clone(), pair.1.clone());
+        std::thread::Builder::new().name("pf-pread".into())
+            .spawn(move || pf_pread_worker(&l, &c)).expect("spawn pf-pread read-ahead thread");
+        pair
+    });
+    let token = PfPreadToken::new();
+    {
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.q.push_back(PfPreadBatch { jobs, bytes, token: token.clone() });
+    }
+    cv.notify_one();
+    PF_STAGE_PREFETCH_ENQ_BYTES.fetch_add(bytes, Relaxed);
+    PF_STAGE_ENQ.fetch_add(1, Relaxed);
+    Some((token, bytes))
+}
+
+fn pf_overlap_bytes(jobs: &[PfPreadJob], ahead: &[(std::path::PathBuf, u64, u64)]) -> u64 {
+    let mut used = 0u64;
+    for (p, o, n) in jobs {
+        if *n == 0 { continue; }
+        let (a, b) = (*o, *o + *n as u64);
+        for (q, c, d) in ahead {
+            if p == q {
+                let (lo, hi) = (a.max(*c), b.min(*c + *d));
+                if hi > lo { used += hi - lo; }
+            }
+        }
+    }
+    used
+}
+
+/// Map mmap byte ranges returned by `group_ranges` / `cold_ranges_for_next` to `(file, offset, len)` for the
+/// clean pread path, covering the layer's GGUF Q4 tensors and (when sidecar-backed) their idx/rec spans.
+struct PfSpan { start: usize, end: usize, path: std::path::PathBuf, file_off: u64 }
+struct PfSpanTable { spans: Vec<PfSpan> }
+
+fn pf_span_table(m: &Model, il: usize) -> PfSpanTable {
+    let anon = m.w.g.anon_spans();
+    let mut spans = Vec::new();
+    for info in m.w.g.tensors.values() {
+        let b = m.w.g.bytes(info);
+        let (s, l) = (b.as_ptr() as usize, b.len());
+        if l == 0 || anon.iter().any(|&(a, n)| s >= a && s + l <= a + n) { continue; }
+        let (p, off) = m.w.g.file_of(info);
+        spans.push(PfSpan { start: s, end: s + l, path: p.to_path_buf(), file_off: off });
+    }
+    if let Some(ks) = m.w.g.klsb() {
+        for name in MATS {
+            let Ok(w) = m.w.layer(il, name) else { continue };
+            let Some(s) = m.klsb_slice(&w) else { continue };
+            let (idx, rec) = ks.entry_slices_strict(s.entry);
+            let path = ks.file_path().to_path_buf();
+            if !idx.is_empty() {
+                spans.push(PfSpan { start: idx.as_ptr() as usize, end: idx.as_ptr() as usize + idx.len(),
+                                    path: path.clone(), file_off: s.entry.idx_off });
+            }
+            if !rec.is_empty() {
+                spans.push(PfSpan { start: rec.as_ptr() as usize, end: rec.as_ptr() as usize + rec.len(),
+                                    path, file_off: s.entry.rec_off });
+            }
+        }
+    }
+    spans.sort_unstable_by_key(|s| s.start);
+    PfSpanTable { spans }
+}
+
+impl PfSpanTable {
+    fn resolve(&self, ranges: &[(usize, usize)]) -> Vec<PfPreadJob> {
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(addr, len) in ranges {
+            if len == 0 { continue; }
+            let end = addr.saturating_add(len);
+            let k = self.spans.partition_point(|s| s.start <= addr);
+            if let Some(s) = k.checked_sub(1).and_then(|k| self.spans.get(k)) {
+                if end <= s.end {
+                    out.push((s.path.clone(), s.file_off + (addr - s.start) as u64, len));
+                }
+            }
+        }
+        out
+    }
+}
 
 /// Grouped exact dense-projection kill-switch (default ON): `STRATA_GROUPED_DENSE_PREFILL=0` restores the
 /// per-row `gemv` loops in every `exact_chunk` dense projection below. The grouped launch (`Backend::
@@ -254,6 +484,19 @@ pub struct PfFixCounters {
     pub stage_prefetch_enq: u64,
     pub stage_pace_us: u64,
     pub stage_pace_sleeps: u64,
+    /// Prefill fix phase attribution (host wall in us; file-backed read-ahead bytes).
+    pub pf_stage_wall_us: u64,
+    pub pf_gemm_wall_us: u64,
+    pub pf_join_wall_us: u64,
+    pub pf_join_beside_entry_us: u64,
+    pub pf_join_beside_us: u64,
+    pub pf_join_copy_us: u64,
+    pub pf_prefetch_enq_bytes: u64,
+    pub pf_prefetch_used_bytes: u64,
+    pub pf_prefetch_ahead_bytes: u64,
+    pub pf_prefetch_ahead_used_bytes: u64,
+    pub pf_prefetch_drop_bytes: u64,
+    pub pf_prefetch_timeout_bytes: u64,
     pub cpu_exact_us: u64,
     pub cpu_exact_calls: u64,
     pub ids_join_us: u64,
@@ -338,6 +581,18 @@ pub fn pf_fix_counters() -> PfFixCounters {
         stage_prefetch_enq: PF_STAGE_ENQ.load(Relaxed),
         stage_pace_us: PF_STAGE_PACE_US.load(Relaxed),
         stage_pace_sleeps: PF_STAGE_PACE_SLEEPS.load(Relaxed),
+        pf_stage_wall_us: PF_PHASE_STAGE_WALL_US.load(Relaxed),
+        pf_gemm_wall_us: PF_PHASE_GEMM_WALL_US.load(Relaxed),
+        pf_join_wall_us: PF_PHASE_JOIN_COPY_US.load(Relaxed) + PF_PHASE_JOIN_BESIDE_ENTRY_US.load(Relaxed) + PF_PHASE_JOIN_BESIDE_US.load(Relaxed),
+        pf_join_beside_entry_us: PF_PHASE_JOIN_BESIDE_ENTRY_US.load(Relaxed),
+        pf_join_beside_us: PF_PHASE_JOIN_BESIDE_US.load(Relaxed),
+        pf_join_copy_us: PF_PHASE_JOIN_COPY_US.load(Relaxed),
+        pf_prefetch_enq_bytes: PF_STAGE_PREFETCH_ENQ_BYTES.load(Relaxed),
+        pf_prefetch_used_bytes: PF_STAGE_PREFETCH_USED_BYTES.load(Relaxed),
+        pf_prefetch_ahead_bytes: PF_STAGE_PREFETCH_AHEAD_BYTES.load(Relaxed),
+        pf_prefetch_ahead_used_bytes: PF_STAGE_PREFETCH_AHEAD_USED_BYTES.load(Relaxed),
+        pf_prefetch_drop_bytes: PF_STAGE_PREFETCH_DROP_BYTES.load(Relaxed),
+        pf_prefetch_timeout_bytes: PF_STAGE_PREFETCH_TIMEOUT_BYTES.load(Relaxed),
         cpu_exact_us: PF_CPU_EXACT_US.load(Relaxed),
         cpu_exact_calls: PF_CPU_EXACT_CALLS.load(Relaxed),
         ids_join_us: PF_IDS_JOIN_US.load(Relaxed),
@@ -373,6 +628,22 @@ pub fn pf_fix_counters() -> PfFixCounters {
         tier_hit_distinct_mats: ds.tier_hit_distinct_mats,
         served_distinct_mats: ds.served_distinct_mats,
     }
+}
+
+/// One-line phase/prefetch summary central can print from `pf_fix_counters()` without editing this module.
+#[allow(dead_code)]
+pub fn pf_fix_counters_report() -> String {
+    let c = pf_fix_counters();
+    format!(
+        "prefill fix phases: stage {} us, grouped-gemm {} us, join {} us (beside-entry {} / beside {} / copy {}), \
+         prefetch enq {} B ({} batches), used {} B, ahead {} B (useful {} B), dropped {} B, timed-out {} B, wait {} us; \
+         early staged {} experts / {} B (used {})",
+        c.pf_stage_wall_us, c.pf_gemm_wall_us, c.pf_join_wall_us,
+        c.pf_join_beside_entry_us, c.pf_join_beside_us, c.pf_join_copy_us,
+        c.pf_prefetch_enq_bytes, c.stage_prefetch_enq, c.pf_prefetch_used_bytes,
+        c.pf_prefetch_ahead_bytes, c.pf_prefetch_ahead_used_bytes,
+        c.pf_prefetch_drop_bytes, c.pf_prefetch_timeout_bytes, c.stage_wait_us,
+        c.early_staged_experts, c.early_staged_bytes, c.early_used_experts)
 }
 
 /// Number of staging sections rotated by the copy and compute pipeline. The step loop runs grouped GEMMs `lag`
@@ -558,22 +829,10 @@ fn source_sides(m: &Model, il: usize) -> ([Option<(usize, usize, usize)>; 3], [O
     (needs, needs.map(|o| o.map(|(idx, cap, _)| (idx, cap))))
 }
 
-/// Queue read-ahead for exactly the ranges `stage_group_upload` is about to upload this chunk: each matrix's
-/// contiguous GGUF Q4 run covering the group's experts, plus the sidecar idx/rec span of that run. The faults
-/// then land on the bounded background prefetch thread (Pass 29/30) instead of synchronously in the staging
-/// thread's `htod`s; no bytes are read that the upload would not read anyway.
-fn prefetch_group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
-                         needs: &[Option<(usize, usize, usize)>; 3]) {
-    let ranges = group_ranges(m, il, mats, grp, needs);
-    if !ranges.is_empty() {
-        crate::klsb::experts::prefetch_ranges(ranges);
-    }
-}
-
 /// The exact byte ranges `stage_group_upload` reads for one group (Q4 runs + sidecar
-/// idx/rec spans, consecutive experts only): the single source for the untracked
-/// prefetch above, the wave-6 plan-time tracked prefetch, and the parallel page-touch
-/// in `stage_group_upload_inner` (which faults the same pages the upload reads).
+/// idx/rec spans, consecutive experts only): the single source for the bounded file-backed
+/// plan-time prefetch, and the parallel page-touch in `stage_group_upload_inner` (which
+/// faults the same pages the upload reads when explicitly opted in).
 fn group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
                 needs: &[Option<(usize, usize, usize)>; 3]) -> Vec<(usize, usize)> {
     if grp.is_empty() {
@@ -647,30 +906,101 @@ fn group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
 
 /// Pace a staged group's page-touch to the RAM governor's fill/quota cadence. A single prompt pass
 /// faults ~40 x distinct experts; without pacing the anon+clean fault-in outruns the governor's
-/// 256 MiB/tick quota step and drives avail into the floor. Rate scales with the bytes about to be
-/// touched and with `memory::available_ram()` against `memory::watchdog_floor_mb()` and
-/// `memory::ws_over_target()`; sleeps are residency-only (never change a logit bit).
-/// Kill-switch: `STRATA_PF_STAGE_PACE=0`.
-fn pace_stage_touch(ranges: &[(usize, usize)]) {
-    if std::env::var_os("STRATA_PF_STAGE_PACE").is_some_and(|v| v == "0") { return; }
-    let Some(avail) = crate::memory::available_ram() else { return; };
-    let floor = crate::memory::watchdog_floor_mb() << 20;
-    let (rate, min_us, max_us) = if avail < floor.saturating_add(512 << 20) {
-        (32u64 << 20, 40_000u64, 400_000u64)
-    } else if avail < floor.saturating_add(2u64 << 30) || crate::memory::ws_over_target() > (256 << 20) {
-        (128u64 << 20, 12_000u64, 160_000u64)
-    } else if avail < floor.saturating_add(4u64 << 30) {
-        (512u64 << 20, 0u64, 24_000u64)
+/// 256 MiB/tick quota step and drives avail into the floor. A lock-free token bucket starts with
+/// `PF_STAGE_PACE_BURST` and refills at `PF_STAGE_PACE_RATE`, charging every touched byte so a 2 s
+/// window can never fault more than burst + 2 s * rate. Active from high avail down to the floor;
+/// sleeps are residency-only (never change a logit bit). Kill-switch: `STRATA_PF_STAGE_PACE=0`.
+fn stage_pace_params(enabled: bool, avail: Option<u64>, floor: u64) -> (f64, f64) {
+    if !enabled { return (f64::INFINITY, 0.0); }
+    let headroom = avail.unwrap_or(u64::MAX).saturating_sub(floor);
+    if headroom >= (4u64 << 30) {
+        (PF_STAGE_PACE_RATE, PF_STAGE_PACE_BURST)
+    } else if headroom >= (2u64 << 30) {
+        (PF_STAGE_PACE_RATE / 2.0, PF_STAGE_PACE_BURST / 2.0)
+    } else if headroom >= (512u64 << 20) {
+        (PF_STAGE_PACE_RATE / 4.0, PF_STAGE_PACE_BURST / 4.0)
     } else {
-        return;
-    };
-    let bytes: u64 = ranges.iter().map(|&(_, n)| n as u64).sum();
-    let us = bytes.saturating_mul(1_000_000).checked_div(rate).unwrap_or(0).clamp(min_us, max_us);
-    if us == 0 { return; }
-    let d = std::time::Duration::from_micros(us);
-    std::thread::sleep(d);
-    PF_STAGE_PACE_US.fetch_add(us, Relaxed);
-    PF_STAGE_PACE_SLEEPS.fetch_add(1, Relaxed);
+        (PF_STAGE_PACE_RATE / 16.0, 32.0 * 1024.0 * 1024.0)
+    }
+}
+
+fn stage_pace_bucket(tokens: f64, finish_ms: u64, now_ms: u64, bytes: u64, rate: f64, cap: f64) -> (u64, f64, u64) {
+    if !(rate > 0.0) || !rate.is_finite() { return (0, tokens, finish_ms); }
+    let idle_ms = now_ms.saturating_sub(finish_ms);
+    let available = (tokens + (idle_ms as f64) * rate / 1000.0).min(cap);
+    let after = available - bytes as f64;
+    if after >= 0.0 {
+        (0, after, now_ms)
+    } else {
+        let debt_ms = ((-after / rate) * 1000.0).ceil() as u64;
+        let new_finish = finish_ms.max(now_ms).saturating_add(debt_ms);
+        (new_finish.saturating_sub(now_ms), 0.0, new_finish)
+    }
+}
+
+static PF_PACE_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static PF_PACE_STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn pace_stage_touch(bytes: u64) {
+    if bytes == 0 || !*PF_STAGE_PACE { return; }
+    let (rate, cap) = stage_pace_params(*PF_STAGE_PACE, crate::memory::available_ram(), crate::memory::watchdog_floor_mb() << 20);
+    if !rate.is_finite() || rate <= 0.0 { return; }
+    let now_ms = PF_PACE_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    loop {
+        let state = PF_PACE_STATE.load(std::sync::atomic::Ordering::Acquire);
+        let (finish_ms, tokens_f64) = if state == u64::MAX {
+            (now_ms, PF_STAGE_PACE_BURST)
+        } else {
+            ((state >> 32) as u32 as u64, (state as i32) as f64)
+        };
+        let (sleep_ms, new_tokens, new_finish) = stage_pace_bucket(tokens_f64, finish_ms, now_ms, bytes, rate, cap);
+        let next = (((new_finish as u32) as u64) << 32) | (new_tokens.min(cap) as i32 as u32 as u64);
+        if PF_PACE_STATE.compare_exchange_weak(state, next, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_ok() {
+            if sleep_ms > 0 {
+                let sleep_us = sleep_ms.saturating_mul(1000);
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                PF_STAGE_PACE_US.fetch_add(sleep_us, Relaxed);
+                PF_STAGE_PACE_SLEEPS.fetch_add(1, Relaxed);
+            }
+            return;
+        }
+    }
+}
+
+fn chunk_stage_ranges(ranges: &[(usize, usize)], max_bytes: usize) -> Vec<Vec<(usize, usize)>> {
+    let mut batches: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut cur: Vec<(usize, usize)> = Vec::new();
+    let mut cur_bytes = 0usize;
+    for &(p, n) in ranges {
+        let mut off = 0usize;
+        while off < n {
+            let room = max_bytes.saturating_sub(cur_bytes);
+            if room == 0 {
+                batches.push(std::mem::take(&mut cur));
+                cur_bytes = 0;
+                continue;
+            }
+            let take = (n - off).min(room);
+            cur.push((p + off, take));
+            cur_bytes += take;
+            off += take;
+            if cur_bytes == max_bytes {
+                batches.push(std::mem::take(&mut cur));
+                cur_bytes = 0;
+            }
+        }
+    }
+    if !cur.is_empty() { batches.push(cur); }
+    batches
+}
+
+fn pace_and_touch_ranges(ranges: &[(usize, usize)], paced: bool) {
+    if ranges.is_empty() { return; }
+    for batch in chunk_stage_ranges(ranges, PF_STAGE_TOUCH_BATCH_BYTES) {
+        let bytes: u64 = batch.iter().map(|&(_, n)| n as u64).sum();
+        if paced { pace_stage_touch(bytes); }
+        touch_ranges_parallel(&batch);
+    }
 }
 
 /// Fault every page of `ranges` in parallel (one volatile byte per 4 KiB page plus the
@@ -696,15 +1026,17 @@ fn touch_ranges_parallel(ranges: &[(usize, usize)]) {
     PF_STAGE_TOUCH_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
 }
 
-/// Copy one staged group `(expert, slot position)` into a staging section: Q4 runs stay one `htod` each, and each
-/// sidecar-backed matrix uploads the expert's record slice and rebased index at its slot position.
-/// Wave 5: this wrapper charges the whole upload (page-faulting reads + htod queue time on the
-/// copy stream) to `PF_STAGE_HTOD_US`; the copy/launch order inside is unchanged.
+/// Copy one staged group `(expert, slot position)` into a staging section: Q4 runs stay one copy each, and each
+/// sidecar-backed matrix uploads the expert's record slice and rebased index at its slot position. Q4 and rec
+/// bytes go through `stage.copy_file`'s pread bounce ring (identical bytes to the mmap slices, without faulting
+/// mmap pages into the working set); RAM sources (pin arena, rebased idx) use `stage.copy`. The caller brackets
+/// the window with `stage.mark` / `stage.join` so its side-stream copies are ordered with the main queue's reads
+/// of `staging`. Wave 5: this wrapper charges the whole upload to `PF_STAGE_HTOD_US`.
 #[allow(clippy::too_many_arguments)]
 fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)], section: usize,
-                      staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3]) -> anyhow::Result<()> {
+                      staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3], stage: &mut DmaStage) -> anyhow::Result<()> {
     let t0 = std::time::Instant::now();
-    let r = stage_group_upload_inner(g, m, il, mats, grp, section, staging, idx_off, rec_off);
+    let r = stage_group_upload_inner(g, m, il, mats, grp, section, staging, idx_off, rec_off, stage);
     PF_STAGE_HTOD_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
     PF_STAGE_CALLS.fetch_add(1, Relaxed);
     r
@@ -712,15 +1044,13 @@ fn stage_group_upload(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], gr
 
 #[allow(clippy::too_many_arguments)]
 fn stage_group_upload_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)], section: usize,
-                      staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3]) -> anyhow::Result<()> {
+                      staging: &Buf, idx_off: &[usize; 3], rec_off: &[usize; 3], stage: &mut DmaStage) -> anyhow::Result<()> {
     let (needs, _) = source_sides(m, il);
-    prefetch_group_ranges(m, il, mats, grp, &needs);
-    // Wave 6: fault this group's pages in parallel before the serial htod loop below
-    // (the 274 ms/call stage wall was cold-page faults serialized on the issue thread
-    // inside `beside`, draining the GEMM lag). Same ranges the upload reads.
-    let ranges = group_ranges(m, il, mats, grp, &needs);
-    pace_stage_touch(&ranges);
-    touch_ranges_parallel(&ranges);
+    if *PF_STAGE_TOUCH {
+        // Opt-in bisection only: parallel page-touch faults the same ranges the old direct-htod path read.
+        let ranges = group_ranges(m, il, mats, grp, &needs);
+        pace_and_touch_ranges(&ranges, *PF_STAGE_PACE);
+    }
     for (mi, (name, mat)) in MATS.iter().zip(mats).enumerate() {
         let w = m.w.layer(il, name)?;
         let pin_entry = m.klsb_slice(&w).map(|s| s.entry.entry_index);
@@ -728,11 +1058,12 @@ fn stage_group_upload_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 
         let mut k = 0usize;
         while k < grp.len() {
             let (e0, pos0) = grp[k];
+            let dst_off = section + STAGE * mat.off + pos0 * mat.bytes;
             if let Some(eidx) = pin_entry {
                 if let Some(hit) = crate::klsb::pin_lookup(eidx, e0 as u64 * blocks_per) {
-                    // SAFETY: arena Q4 span is the expert's verbatim Q4 blocks (pinned copy).
+                    // SAFETY: arena Q4 span is the expert's verbatim Q4 blocks (pinned copy, RAM-resident).
                     let q4s = unsafe { std::slice::from_raw_parts(hit.q4p, hit.q4_len) };
-                    g.htod(q4s, staging, section + STAGE * mat.off + pos0 * mat.bytes)?;
+                    stage.copy(g, q4s, staging, dst_off)?;
                     k += 1;
                     continue;
                 }
@@ -741,7 +1072,13 @@ fn stage_group_upload_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 
             while end < grp.len() && grp[end].0 == grp[end - 1].0 + 1 && grp[end].1 == grp[end - 1].1 + 1 { end += 1; }
             let len = end - k;
             let slice = &w.data[e0 * mat.bytes..(e0 + len) * mat.bytes];
-            g.htod(slice, staging, section + STAGE * mat.off + pos0 * mat.bytes)?;
+            // Same `(path, file_off)` resolution as fill's `place_mat`: `copy_file` preads the exact
+            // bytes from the GGUF file into the bounce ring instead of faulting mmap pages into the
+            // process working set. Anonymous/built RAM tensors keep the direct copy path.
+            match crate::expert_cache::gguf_span_file(m, slice) {
+                Some((path, file_off)) => stage.copy_file(g, slice, Some(&path), file_off, staging, dst_off)?,
+                None => stage.copy(g, slice, staging, dst_off)?,
+            }
             // No weights::cold() here (root-cause fix 2026-12-25): explicitly dropping
             // the just-staged pages forced a refault whenever a later chunk/token
             // re-staged or CPU-served the same expert; the WS governor owns the quota
@@ -754,9 +1091,9 @@ fn stage_group_upload_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 
             src.side_rec_cap = rec_cap;
             src.side_blocks = blocks;
             for &(e, pos) in grp {
-                crate::expert_cache::upload_klsb_expert_at(m, g, il, name, &src, e, m.cfg.n_expert, staging,
+                crate::expert_cache::upload_klsb_expert_at_staged(m, g, il, name, &src, e, m.cfg.n_expert, staging,
                     section + idx_off[mi] + pos * idx_bytes,
-                    section + rec_off[mi] + pos * rec_cap)?;
+                    section + rec_off[mi] + pos * rec_cap, stage)?;
             }
         }
     }
@@ -1679,6 +2016,15 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let pf = self.pf.as_ref().unwrap();
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
+        // Persistent pread-ring DmaStage for this chunk's Q4+sidecar staging (allocated once per
+        // process/backend). Its `mark`/`join` order the side-stream copies with `pf.staging` reads.
+        PF_AHEAD_RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut pf_dma_guard = PF_STAGE_DMA.lock().unwrap_or_else(|e| e.into_inner());
+        let pf_dma_key = &**g as *const dyn Backend as *const u8 as usize;
+        if pf_dma_guard.as_ref().map_or(true, |&(k, _)| k != pf_dma_key) {
+            *pf_dma_guard = Some((pf_dma_key, DmaStage::new()));
+        }
+        let stage = &mut pf_dma_guard.as_mut().unwrap().1;
         let d = c.hc_n.max(1) * ne;
         let tl2 = std::time::Instant::now();
         let mut pp = Pp::new(&**g)?;
@@ -1791,16 +2137,20 @@ impl GpuModel<'_> {
             cold.sort_unstable();
             cold
         };
-        let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<()> {
+        let stage_early = |cache: &ExpertCache, il, experts: &[usize], stage: &mut DmaStage| -> anyhow::Result<()> {
             let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
             let (_, sides) = source_sides(model, il);
             let (idx_off, rec_off) = stage_side_layout(&lx.mats, sides);
             let section_len = pf.staging.len() / stage_groups();
             g.copy_beside(&mut || {
+                let t0 = std::time::Instant::now();
+                stage.mark(&**g)?;
                 for (j, grp) in experts.chunks(STAGE).enumerate() {
                     let grp: Vec<(usize, usize)> = grp.iter().enumerate().map(|(i, &e)| (e, i)).collect();
-                    stage_group_upload(&**g, model, il, &lx.mats, &grp, j * section_len, &pf.staging, &idx_off, &rec_off)?;
+                    stage_group_upload(&**g, model, il, &lx.mats, &grp, j * section_len, &pf.staging, &idx_off, &rec_off, stage)?;
                 }
+                stage.join(&**g)?;
+                PF_PHASE_STAGE_WALL_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
                 Ok(())
             })
         };
@@ -1846,7 +2196,7 @@ impl GpuModel<'_> {
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
                 let early_frac = cpu_frac;
                 let experts = plan_early(cache, il, t, early_frac, early_utilization, false);
-                stage_early(cache, il, &experts)?;
+                stage_early(cache, il, &experts, stage)?;
                 experts
             } else {
                 Vec::new()
@@ -2666,24 +3016,55 @@ impl GpuModel<'_> {
                         .chain(missed.chunks(STAGE).enumerate()
                             .map(|(jj, grp)| run_at(ne0 + jj, &grp.iter().enumerate().map(|(i, &e)| (e, i)).collect::<Vec<_>>())))
                         .collect();
-                    // Wave 6: queue tracked read-ahead for every not-yet-staged group NOW
-                    // (at plan time), so the background prefetch thread faults the groups'
-                    // pages while the earlier steps' GEMMs run — instead of queueing the
-                    // hint inside each group's upload with zero lead time. Demand batches
-                    // are never dropped; `copy` below waits each batch bounded before its
-                    // upload (then faults inline as before on timeout). Residency only.
-                    let stage_tokens: Vec<Option<crate::klsb::experts::TrackedPrefetch>> = if *PF_STAGE_PREFETCH && npin.is_none() {
-                        staged.iter().enumerate().map(|(j, grp_slots)| {
+                    // Bounded file-backed read-ahead at plan time: enqueue the exact Q4/rec/idx pread jobs for
+                    // every not-yet-staged group NOW, so the background prefetch thread warms the OS page cache
+                    // while the earlier steps' grouped GEMMs run. `copy` below waits each batch bounded before
+                    // its upload (then preads inline as before on timeout). Only clean file-cache pages are
+                    // touched — no mmap fault storm; demand batches are bounded by `PF_PREAD_CAP_BYTES`.
+                    let pf_on = *PF_STAGE_PREFETCH && npin.is_none();
+                    let span_table = pf_on.then(|| pf_span_table(model, il));
+                    let mut ahead_prev = PF_AHEAD_RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let stage_tokens: Vec<Option<(PfPreadToken, u64)>> = if let Some(table) = &span_table {
+                        let mut demand_jobs: Vec<PfPreadJob> = Vec::new();
+                        let tokens = staged.iter().enumerate().map(|(j, grp_slots)| {
                             if j < ne0 || grp_slots.is_empty() { None } else {
                                 let grp: Vec<(usize, usize)> = grp_slots.iter().map(|s| (s.e, s.pos)).collect();
                                 let ranges = group_ranges(model, il, &lx.mats, &grp, &src_needs);
                                 if ranges.is_empty() { None } else {
-                                    PF_STAGE_ENQ.fetch_add(1, Relaxed);
-                                    Some(crate::klsb::experts::tracked_prefetch_enqueue(ranges, true))
+                                    let jobs = table.resolve(&ranges);
+                                    demand_jobs.extend(jobs.iter().cloned());
+                                    pf_pread_enqueue(jobs)
                                 }
                             }
-                        }).collect()
-                    } else { (0..staged.len()).map(|_| None).collect() };
+                        }).collect();
+                        if let Some((_, preds)) = ahead_prev.as_ref().filter(|(l, _)| *l == il) {
+                            PF_STAGE_PREFETCH_AHEAD_USED_BYTES.fetch_add(pf_overlap_bytes(&demand_jobs, preds), Relaxed);
+                        }
+                        ahead_prev = None;
+                        tokens
+                    } else {
+                        ahead_prev = None;
+                        (0..staged.len()).map(|_| None).collect()
+                    };
+                    // Bounded layer-ahead read-ahead: warm the next MoE layer's hottest predicted cold experts
+                    // behind this layer's GEMMs on the clean pread path (bounded to PF_PREAD_AHEAD_CAP_BYTES).
+                    // Useful overlap is measured at the next layer against its actual demand jobs.
+                    if pf_on {
+                        if let Some(next_il) = (il + 1..c.n_layer).find(|&j| cache.layer(j).is_some()) {
+                            let ahead_ranges = cache.cold_ranges_for_next(model, next_il, 16);
+                            let mut jobs = pf_span_table(model, next_il).resolve(&ahead_ranges);
+                            let mut bytes: u64 = jobs.iter().map(|&(_, _, n)| n as u64).sum();
+                            while bytes > PF_PREAD_AHEAD_CAP_BYTES {
+                                if let Some(last) = jobs.pop() { bytes -= last.2 as u64; } else { break; }
+                            }
+                            let preds: Vec<(std::path::PathBuf, u64, u64)> = jobs.iter()
+                                .map(|(p, o, n)| (p.clone(), *o, *n as u64)).collect();
+                            if let Some((_, enq)) = pf_pread_enqueue(jobs) {
+                                PF_STAGE_PREFETCH_AHEAD_BYTES.fetch_add(enq, Relaxed);
+                                *PF_AHEAD_RANGES.lock().unwrap_or_else(|e| e.into_inner()) = Some((next_il, preds));
+                            }
+                        }
+                    }
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - lag and chunk s beside the copy of group s
                     // (into the section group s - stage_groups() used, done by step s - 1), where lag = groups - 1
@@ -2827,19 +3208,31 @@ impl GpuModel<'_> {
                     // Groups the layer start staged already (`early`): their copies are not repeated.
                     let pre_staged = |j: usize| j < ne0;
                     // The routed GEMMs below read the early groups: wait for their copies (long done behind the mixer).
-                    if !early.is_empty() { g.copy_join()?; }
-                    let copy = |j: usize| -> anyhow::Result<()> {
+                    if !early.is_empty() {
+                        let tj = std::time::Instant::now();
+                        g.copy_join()?;
+                        PF_PHASE_JOIN_COPY_US.fetch_add(tj.elapsed().as_micros() as u64, Relaxed);
+                    }
+                    let copy = |j: usize, stage: &mut DmaStage| -> anyhow::Result<()> {
                         if npin.is_some() { return Ok(()); }
-                        // Wave 6: bounded wait for this group's plan-time tracked prefetch
-                        // (faults already issued in the background); on timeout the touch +
-                        // htod below fault inline exactly as before.
-                        if let Some(Some(tok)) = stage_tokens.get(j) {
-                            let tw = std::time::Instant::now();
-                            tok.wait_tracked(std::time::Duration::from_millis(120));
-                            PF_STAGE_WAIT_US.fetch_add(tw.elapsed().as_micros() as u64, Relaxed);
+                        let t0 = std::time::Instant::now();
+                        // Bounded wait for this group's plan-time file-backed read-ahead.
+                        if let Some(Some((tok, bytes))) = stage_tokens.get(j) {
+                            if tok.wait(PF_PREAD_WAIT) {
+                                PF_STAGE_PREFETCH_USED_BYTES.fetch_add(*bytes, Relaxed);
+                            } else {
+                                PF_STAGE_PREFETCH_TIMEOUT_BYTES.fetch_add(*bytes, Relaxed);
+                            }
                         }
                         let grp: Vec<(usize, usize)> = staged[j].iter().map(|s| (s.e, s.pos)).collect();
-                        stage_group_upload(&**g, model, il, &lx.mats, &grp, half(j), &pf.staging, &stage_idx_off, &stage_rec_off)
+                        // `mark` orders this window's side-stream copies after the main queue's reads of the
+                        // staging sections; `join` makes the main queue wait for them before any GEMM reads
+                        // this group's staged bytes (the following `lag` steps).
+                        stage.mark(&**g)?;
+                        stage_group_upload(&**g, model, il, &lx.mats, &grp, half(j), &pf.staging, &stage_idx_off, &stage_rec_off, stage)?;
+                        stage.join(&**g)?;
+                        PF_PHASE_STAGE_WALL_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                        Ok(())
                     };
                     // `beside` starts a step's copies after the GEMMs before it. They queue last, so the GEMMs need not
                     // wait for the host to stage them.
@@ -2857,7 +3250,10 @@ impl GpuModel<'_> {
                         }
                         let mut gate_flags = MOE_GATE_X;
                         for (step_i, ((_, cp), (gu, downs))) in steps.iter().zip(&spans).enumerate() {
+                            let bt0 = std::time::Instant::now();
                             g.beside(&mut || {
+                                PF_PHASE_JOIN_BESIDE_ENTRY_US.fetch_add(bt0.elapsed().as_micros() as u64, Relaxed);
+                                let gt0 = std::time::Instant::now();
                                 if gu[0].1 > 0 {
                                     if klsb_layer {
                                         g.klsb_gemm_grouped_mode(mg.rows, mg.cols, ktp(gu[0].0), &ktiles[4 * gu[0].0..4 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, mg.scale, gate_flags, mg.klsb_kernel_flags())?;
@@ -2878,7 +3274,8 @@ impl GpuModel<'_> {
                                         g.gemm_grouped(md.ty, md.rows, md.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
                                     }
                                 }
-                                if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; } }
+                                PF_PHASE_GEMM_WALL_US.fetch_add(gt0.elapsed().as_micros() as u64, Relaxed);
+                                if let Some(j) = *cp { if !pre_staged(j) { copy(j, stage)?; } }
                                 Ok(())
                             })?;
                             // Wave 4 (A) consumption point: staged group gj = step_i - lag just
@@ -2896,7 +3293,9 @@ impl GpuModel<'_> {
                                 }
                             }
                         }
+                        let tj = std::time::Instant::now();
                         g.beside_join()?;
+                        PF_PHASE_JOIN_BESIDE_US.fetch_add(tj.elapsed().as_micros() as u64, Relaxed);
                         let gpu_time = if let Some(timer) = timer.as_mut() {
                             timer.stop()?;
                             None
@@ -2951,7 +3350,7 @@ impl GpuModel<'_> {
                         && (next_klsb || MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data)))) {
                         let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
-                        stage_early(cache, il + 1, &experts)?;
+                        stage_early(cache, il + 1, &experts, stage)?;
                         ahead = Some(experts);
                     }
                     // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows
@@ -3229,13 +3628,93 @@ mod tests {
     use crate::quant::GgmlType;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[test]
+    fn bounded_file_prefetch_enqueues_and_completes_on_pread_path() {
+        assert!(*super::PF_STAGE_PREFETCH, "bounded file-backed prefetch must default ON");
+        let dir = std::env::temp_dir().join(format!("rs-pf-pread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("weights.bin");
+        std::fs::write(&path, vec![0x5au8; 256 * 1024]).unwrap();
+        let jobs: Vec<super::PfPreadJob> = vec![
+            (path.clone(), 0, 64 * 1024),
+            (path.clone(), 128 * 1024, 64 * 1024),
+        ];
+        let before = super::pf_fix_counters();
+        let (tok, enq) = super::pf_pread_enqueue(jobs.clone()).expect("default-on prefetch enqueues");
+        assert_eq!(enq, 128 * 1024);
+        assert!(tok.wait(std::time::Duration::from_secs(5)));
+        let after = super::pf_fix_counters();
+        assert!(after.pf_prefetch_enq_bytes >= before.pf_prefetch_enq_bytes + enq);
+        assert_eq!(after.stage_prefetch_enq, before.stage_prefetch_enq + 1);
+        let ahead: Vec<(std::path::PathBuf, u64, u64)> = vec![
+            (path.clone(), 0, 32 * 1024),
+            (path.clone(), 96 * 1024, 64 * 1024),
+        ];
+        assert_eq!(super::pf_overlap_bytes(&jobs, &ahead), 64 * 1024);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn stage_pace_bucket_bounds_burst_and_killswitch_inert() {
+        let rate = 512.0 * 1024.0 * 1024.0;
+        let cap = 256.0 * 1024.0 * 1024.0;
+        let batch = 128u64 << 20;
+        let total = 50u64 << 30;
+        let (hi_rate, hi_cap) = super::stage_pace_params(true, Some(22 << 30), 2048 << 20);
+        assert_eq!(hi_rate, rate);
+        assert_eq!(hi_cap, cap);
+
+        let mut tokens = cap;
+        let mut finish_ms = 0u64;
+        let mut now_ms = 0u64;
+        let mut cumulative = 0u64;
+        let mut touched: Vec<(u64, u64)> = Vec::new();
+        while cumulative < total {
+            let b = batch.min(total - cumulative);
+            let (sleep_ms, next_tokens, next_finish) =
+                super::stage_pace_bucket(tokens, finish_ms, now_ms, b, rate, cap);
+            now_ms += sleep_ms;
+            tokens = next_tokens;
+            finish_ms = next_finish;
+            cumulative += b;
+            touched.push((now_ms, cumulative));
+        }
+        let mut max_window = 0u64;
+        for i in 0..touched.len() {
+            let (t0, _) = touched[i];
+            let before = if i == 0 { 0 } else { touched[i - 1].1 };
+            let mut after = before;
+            for &(tj, cj) in &touched[i..] {
+                if tj <= t0 + 2000 { after = cj; } else { break; }
+            }
+            max_window = max_window.max(after - before);
+        }
+        assert!(max_window <= (2u64 << 30), "2 s burn {max_window} exceeds 2 GiB");
+        assert!(now_ms >= (total as f64 / rate * 1000.0) as u64 - 1000, "50 GiB finished too fast: {now_ms}ms");
+
+        let (k_rate, k_cap) = super::stage_pace_params(false, Some(22 << 30), 2048 << 20);
+        assert!(!k_rate.is_finite());
+        let (sleep_ms, after_tokens, after_finish) =
+            super::stage_pace_bucket(cap, 0, 0, batch, k_rate, k_cap);
+        assert_eq!(sleep_ms, 0);
+        assert_eq!(after_tokens, cap);
+        assert_eq!(after_finish, 0);
+        let (sleep_ms, _, _) = super::stage_pace_bucket(cap, 0, 0, total, 0.0, cap);
+        assert_eq!(sleep_ms, 0);
+    }
+
     struct StubBackend {
         next_addr: AtomicU64,
+        copies: std::sync::Mutex<Vec<(Vec<u8>, u64, usize)>>,
     }
 
     impl StubBackend {
+        fn new_concrete() -> Self {
+            StubBackend { next_addr: AtomicU64::new(0x1000), copies: std::sync::Mutex::new(Vec::new()) }
+        }
         fn new() -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000) })
+            Box::new(Self::new_concrete())
         }
     }
 
@@ -3247,7 +3726,10 @@ mod tests {
             let addr = self.next_addr.fetch_add((len as u64).next_multiple_of(256), Ordering::Relaxed);
             Ok(Buf::new(addr, len, ()))
         }
-        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            self.copies.lock().unwrap().push((src.to_vec(), dst.addr(), off));
+            Ok(())
+        }
         fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
         fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
             anyhow::ensure!(bytes > 0, "dtod: zero bytes");
@@ -3319,6 +3801,55 @@ mod tests {
         fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wts: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
         fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wts: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _step: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
         fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _cap: usize, _step: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    /// Prefill staged upload through the pread bounce ring must land byte-identical Q4 and KLSB
+    /// rec/idx bytes at the staging offsets, using the same `(path, file_off)` derivation as fill.
+    /// The capturing stub backend records every `htod`, so no CUDA device is needed.
+    #[test]
+    fn stage_group_upload_pread_ring_lands_exact_bytes() {
+        let dir = std::env::temp_dir().join(format!("strata_pf_stage_pread_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "pread");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let g = StubBackend::new_concrete();
+        let cache = crate::expert_cache::ExpertCache::new(&m, &g, 64 << 20, 0, 0..1).unwrap();
+        let lx = cache.layer(0).unwrap();
+        let mats = lx.mats;
+        let (needs, sides) = super::source_sides(&m, 0);
+        let (stage_idx, stage_rec) = super::stage_side_layout(&mats, sides);
+        let staging = g.alloc(super::stage_section_bytes(&mats.map(|m| m.bytes), sides) * super::stage_groups()).unwrap();
+        let mut stage = super::DmaStage::new();
+        stage.mark(&g).unwrap();
+        let grp = [(2usize, 0usize), (3, 1)];
+        super::stage_group_upload(&g, &m, 0, &mats, &grp, 0, &staging, &stage_idx, &stage_rec, &mut stage).unwrap();
+        stage.join(&g).unwrap();
+        let copies = g.copies.lock().unwrap();
+        let has = |off: usize, want: &[u8]| {
+            copies.iter().any(|(b, addr, o)| *addr == staging.addr() && *o == off && b.as_slice() == want)
+        };
+        for (mi, name) in super::MATS.iter().enumerate() {
+            let mat = mats[mi];
+            let whole = m.w.layer(0, name).unwrap();
+            let q4 = &whole.data[2 * mat.bytes..4 * mat.bytes];
+            assert!(has(super::STAGE * mat.off, q4), "Q4 run for {name} did not land byte-identically");
+            let Some((idx_bytes, rec_cap, _)) = needs[mi] else { continue };
+            let ks = m.klsb_slice(&whole).unwrap();
+            let blocks_per = (mat.rows as u64 * mat.cols as u64) / 256;
+            let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+            for &(e, pos) in &grp {
+                let (rec_start, rec_end, idx_buf) =
+                    crate::expert_cache::klsb_validated_upload(&ks, e as u64 * blocks_per, blocks_per).unwrap();
+                assert!(has(stage_rec[mi] + pos * rec_cap, &rec_s[rec_start..rec_end]),
+                    "KLSB rec for {name} expert {e} did not land byte-identically");
+                assert!(has(stage_idx[mi] + pos * idx_bytes, &idx_buf),
+                    "KLSB idx for {name} expert {e} did not land byte-identically");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct TempFile(std::path::PathBuf);
@@ -3887,7 +4418,10 @@ mod tests {
         let bytes = mats.map(|m| m.bytes);
         let staging_bytes = super::stage_section_bytes(&bytes, sides);
         let staging = g.zeros::<u8>(staging_bytes).unwrap();
-        super::stage_group_upload(g, &m, 0, &mats, &[(2, 0), (3, 1)], 0, &staging, &stage_idx, &stage_rec).unwrap();
+        let mut stage = super::DmaStage::new();
+        stage.mark(g).unwrap();
+        super::stage_group_upload(g, &m, 0, &mats, &[(2, 0), (3, 1)], 0, &staging, &stage_idx, &stage_rec, &mut stage).unwrap();
+        stage.join(g).unwrap();
         g.sync().unwrap();
 
         let c = &m.cfg;
@@ -4007,7 +4541,10 @@ mod tests {
             let bytes = mats.map(|m| m.bytes);
             let staging_bytes = super::stage_section_bytes(&bytes, sides);
             let staging = g.zeros::<u8>(staging_bytes).unwrap();
-            super::stage_group_upload(g, &m, 0, &mats, &[(2, 0), (3, 1)], 0, &staging, &stage_idx, &stage_rec).unwrap();
+            let mut stage = super::DmaStage::new();
+            stage.mark(g).unwrap();
+            super::stage_group_upload(g, &m, 0, &mats, &[(2, 0), (3, 1)], 0, &staging, &stage_idx, &stage_rec, &mut stage).unwrap();
+            stage.join(g).unwrap();
             g.sync().unwrap();
 
             let c = &m.cfg;

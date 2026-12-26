@@ -266,22 +266,23 @@ pub fn ws_trim_count() -> u64 {
     WS_TRIMS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Hard (EmptyWorkingSet) trims the governor escalated to after soft quota trims stopped shrinking the WS
+/// Emergency/escalation soft quota surges the governor fired after soft quota trims stopped shrinking the WS
 /// (R2, Pass 66). A nonzero count with the WS still over target means the excess is un-trimmable (locked pages
-/// or a re-fault hot set), not a quota mistake.
+/// or a re-fault hot set), not a quota mistake. Under `STRATA_GOV_HARD_TRIM=1` these are legacy `EmptyWorkingSet`
+/// dumps for bisection.
 static HARD_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The number of hard (EmptyWorkingSet) trims escalated to so far.
+/// The number of emergency/escalation soft surges (or legacy hard trims) escalated to so far.
 pub fn ws_hard_trim_count() -> u64 {
     HARD_TRIMS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Avail-emergency hard trims (avail < floor+128 MiB branch only — the
+/// Avail-emergency soft surges (saturation-zone branch only — the
 /// load-time trim wave 3 eliminates by construction; the escalation path
 /// above is a separate mechanism and keeps its own counter).
 static EMERGENCY_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Avail-emergency hard trims so far (target: 0 once projected fill
+/// Avail-emergency soft surges so far (target: 0 once projected fill
 /// accounting is registered — see `effective_file_room`).
 pub fn ws_emergency_trim_count() -> u64 {
     EMERGENCY_TRIMS.load(std::sync::atomic::Ordering::Relaxed)
@@ -318,8 +319,8 @@ pub fn ws_over_target() -> u64 {
 }
 
 /// Working-set bytes the governor's trims have measurably shed (pre/post trim WS
-/// deltas; soft trims are credited at the next tick's measurement, hard trims on
-/// the immediate re-measure). The trim-shed-rate signal for the [ts] report: a
+/// deltas; soft trims are credited at the next tick's measurement, emergency/escalation
+/// surges on the immediate re-measure). The trim-shed-rate signal for the [ts] report: a
 /// near-zero rate with many trims means fault-in is outrunning the quota step.
 static WS_SHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -480,11 +481,11 @@ pub struct FillCounters {
     pub actual_ws_at_fill_end: u64,
     /// System available RAM measured at the last epoch end.
     pub avail_at_fill_end: u64,
-    /// Emergency hard trims that fired during the last fill epoch (target 0).
+    /// Emergency soft surges that fired during the last fill epoch (target 0).
     pub emergency_trims_during_fill: u64,
     /// True between window start and its matching end (fill or prefill).
     pub fill_active: bool,
-    /// Emergency hard trims summed over all closed window epochs (target 0).
+    /// Emergency soft surges summed over all closed window epochs (target 0).
     pub emergency_trims_during_window: u64,
     /// Minimum system avail sampled during the last closed epoch (u64::MAX
     /// before any epoch ran).
@@ -500,7 +501,7 @@ pub struct FillCounters {
     pub pagefile_delta_during_window: u64,
     /// Wave 5: true while the extended decode epoch is open.
     pub decode_active: bool,
-    /// Emergency hard trims fired during the open/last decode epoch (target 0;
+    /// Emergency soft surges fired during the open/last decode epoch (target 0;
     /// live-folded while open, frozen at decode close).
     pub emergency_trims_during_decode: u64,
     /// Materialization-stock growth (matrix + exact resident + TL) since the
@@ -737,13 +738,13 @@ fn finalize_epoch(kind: u8) {
         _ => "prefill",
     };
     if fill_epoch {
-        eprintln!("fill accounting: projected resident {} MiB, actual ws {} MiB, avail at fill end {} MiB ({} MiB over the emergency threshold), emergency hard trims during fill: {}",
+        eprintln!("fill accounting: projected resident {} MiB, actual ws {} MiB, avail at fill end {} MiB ({} MiB over the emergency threshold), emergency soft surges during fill: {}",
             FILL_PROJECTED_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) >> 20, actual >> 20, avail >> 20, headroom >> 20, fired);
         if fired > 0 {
-            eprintln!("fill accounting: WARNING {} emergency hard trim(s) fired during fill — projection undercounted the touch (see counters: projected vs actual ws above)", fired);
+            eprintln!("fill accounting: WARNING {} emergency soft surge(s) fired during fill — projection undercounted the touch (see counters: projected vs actual ws above)", fired);
         }
     }
-    eprintln!("materialize accounting ({}): projected resident {} MiB, projected pin {} MiB, materialized {} MiB, actual ws {} MiB, min avail {} MiB, avail at end {} MiB ({} MiB over the emergency threshold), emergency hard trims during window epoch: {}, pagefile delta {} MiB",
+    eprintln!("materialize accounting ({}): projected resident {} MiB, projected pin {} MiB, materialized {} MiB, actual ws {} MiB, min avail {} MiB, avail at end {} MiB ({} MiB over the emergency threshold), emergency soft surges during window epoch: {}, pagefile delta {} MiB",
         label,
         FILL_PROJECTED_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) >> 20,
         crate::weights::prefill_projection_pin_bytes() >> 20, materialized >> 20, actual >> 20,
@@ -913,18 +914,33 @@ pub fn unified_booking_enabled() -> bool { !bisect_off("STRATA_NO_UNIFIED_BOOKIN
 pub fn wd_gating_enabled() -> bool { !bisect_off("STRATA_NO_WD_GATING") }
 pub fn util_caps_enabled() -> bool { !bisect_off("STRATA_NO_UTIL_CAPS") }
 
+/// `STRATA_GOV_HARD_TRIM=1` restores the legacy `EmptyWorkingSet` governor trims
+/// for bisection (default OFF: emergency/escalation surges use soft quota trim).
+pub fn gov_hard_trim_kill_switch() -> bool { bisect_off("STRATA_GOV_HARD_TRIM") }
+
 /// The ONE fill-retained estimate shared by the reconciled anon budget
 /// (`memory.rs`), exact-cache sizing (`main.rs`) and tier/pin caps
 /// (`klsb/packed.rs`), replacing three inconsistent formulas (RC6): 1/8 of the
-/// registered projected clean fill touch, clamped to [3 GiB, 4 GiB] when a
-/// projection is registered (the clean fill/prefill burst that must coexist
-/// with discretionary anon; clean touch beyond that is sheddable governor file
-/// room). 0 when no projection is registered (kill-switch or pre-registration).
+/// registered projected clean fill touch, clamped to [6 GiB, 8 GiB] when a
+/// projection is registered. The 8 GiB ceiling is benchmarked to the clean
+/// run's observed fill+prefill surge (`avail_at_fill_end 11668` vs
+/// `min_avail_during_prefill 3742` ≈ 7.9 GiB) plus the GPU staging/pread
+/// bounce-ring footprint; reserving only 4 GiB let the 9720 MiB anon tier
+/// arena be admitted and drove dirty anon pages to the pagefile at saturation.
+/// Scales with the projection so small models reserve less. 0 when no
+/// projection is registered (kill-switch or pre-registration).
+/// `STRATA_FILL_RETAINED_MB` overrides for bisection (0 disables the reserve).
 pub fn fill_retained_estimate() -> u64 {
+    if let Some(mb) = std::env::var("STRATA_FILL_RETAINED_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return mb.saturating_mul(1 << 20);
+    }
     if !crate::weights::fill_projection_enabled() { return 0; }
     let clean = crate::weights::fill_projection_clean_bytes();
     if clean == 0 { return 0; }
-    (clean / 8).clamp(3 << 30, 4 << 30)
+    (clean / 8).clamp(6 << 30, 8 << 30)
 }
 
 /// Fixed commitment order for the single reconciled anon budget: evict buffer
@@ -1006,16 +1022,21 @@ pub fn published_anon_headroom() -> Option<u64> {
 /// Remaining reconciled headroom for one commitment slot in fixed order
 /// (evict/baked -> tier arena/matrix -> pin -> exact). Each site subtracts
 /// commitments already published for other slots; later slots get a reserved
-/// share (`min(headroom/4, 1 GiB)` each) so the first site cannot consume the
-/// entire budget and starve pin/exact retention.
+/// share (`min(budget/4, 1 GiB)` each) so the first site cannot consume the
+/// entire budget and starve pin/exact retention. Only HALF the reconciled
+/// headroom is discretionary anon; the other half stays free as a surge
+/// cushion above `fill_retained_estimate` for GPU staging, the pinned pread
+/// bounce ring and clean-fill fluctuation, keeping total discretionary anon
+/// <= ~5 GiB at 20 GiB free instead of filling the entire headroom.
 pub fn reconciled_headroom_for(slot: AnonCommit) -> Option<u64> {
     let h = published_anon_headroom()?;
+    let budget = h / 2;
     let arena = anon_commit(AnonCommit::TierArena);
     let matrix = anon_commit(AnonCommit::Matrix);
     let pin = anon_commit(AnonCommit::Pin);
     let exact = anon_commit(AnonCommit::Exact);
-    let reserve = (h / 4).min(1 << 30);
-    let mut room = h;
+    let reserve = (budget / 4).min(1 << 30);
+    let mut room = budget;
     match slot {
         AnonCommit::Evict | AnonCommit::TierArena => {}
         AnonCommit::Matrix => room = room.saturating_sub(arena).saturating_sub(matrix)
@@ -1197,9 +1218,9 @@ pub fn pin_admission_ok(nbytes: u64) -> bool {
     pin_headroom_ok(avail, floor, 0, 0, nbytes)
 }
 
-/// Minimum sheddable clean excess (WS minus the private/locked estimate) for a
-/// hard `EmptyWorkingSet` trim to be worth its refault cost: below this the WS
-/// is mostly un-trimmable anon/locked pages and a full dump only thrashes.
+/// Minimum sheddable clean excess (WS minus the private/locked estimate) for an
+/// emergency/escalation soft quota surge to be worth its refault cost: below
+/// this the WS is mostly un-trimmable anon/locked pages and a surge only thrashes.
 const HARD_CLEAN_EXCESS_MIN: usize = 512 << 20;
 
 /// Governor quota step for one tick (wave 3): under avail pressure step by
@@ -1212,7 +1233,7 @@ fn quota_step(excess: usize, under_pressure: bool) -> usize {
     (excess / 2).clamp(256 << 20, 1usize << 30)
 }
 
-/// Anti-thrash post-trim cool-down (wave 7, pure): after a quota/hard trim,
+/// Anti-thrash post-trim cool-down (wave 7, pure): after a quota/surge trim,
 /// suppress further governor trims for this long — 6 s base + 1 s per GiB
 /// shed in one step + 2 s per consecutive ineffective trim (shed→refault
 /// rebound), capped at 30 s. Suppression ESCALATES on ineffectiveness and
@@ -1303,7 +1324,7 @@ fn genuine_untrimmable(arena: u64, extra: u64, evict: u64, host: u64, locked: u6
 /// the tightening branch engages soft shedding from floor+2 GiB avail —
 /// over a GiB above the emergency gate, at the 1 GiB/tick quota step), so
 /// avail never reaches floor+128 MiB while the window is governed:
-/// emergency hard trims during fill are 0 by arithmetic, conditioned only
+/// emergency soft surges during fill are 0 by arithmetic, conditioned only
 /// on the wave-3 fault-rate bound (fill fault-in <= ~1 quota step per
 /// governor tick, itself 1 s) already assumed by the pressure-scaled step.
 pub(crate) fn effective_file_room(projected_clean: u64, avail: Option<u64>, floor_bytes: u64) -> u64 {
@@ -1378,8 +1399,8 @@ pub fn watchdog_trip_counts() -> (u64, u64, u64, u64, u64) {
     )
 }
 
-/// Number of proactive spill-mitigation `EmptyWorkingSet` surges fired by the
-/// watchdog before a hard trip (wave 11).
+/// Number of proactive spill-mitigation surges fired by the watchdog before a
+/// hard trip (wave 11; always 0 — the watchdog hard-trips directly on spill).
 pub fn watchdog_spill_mitigations() -> u64 {
     WATCHDOG_SPILL_MITIGATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1550,20 +1571,17 @@ fn wd_pagefile_trip(pf_now: u64, pf_then: u64, avail: u64, floor: u64) -> bool {
 /// Wave 11 (permanent pagefile-thrash fix): true spill-in-progress predicate
 /// over `pagefile_current_bytes()` (actual pagefile-in-use, NOT commit charge).
 /// Pagefile-in-use grows ONLY when the memory manager writes dirty pages out
-/// to disk. A 64 MiB growth over a 10 s window (>6 MB/s sustained SSD writes)
-/// while our process is under memory pressure (avail < floor+4 GiB or the
-/// governor trimmed in the window) means genuine spill attributable to this
-/// run — no avail-zone gate needed and no false trips from load-time commit
-/// establishment. The watchdog first MITIGATES with an `EmptyWorkingSet` surge
-/// (reclaim clean file-backed WS without ending the run) and hard-trips only
-/// if growth persists after mitigation.
+/// to disk. A 64 MiB growth over a 2 s window (>32 MB/s sustained SSD writes)
+/// while our process is under memory pressure means genuine spill attributable
+/// to this run — no avail-zone gate needed and no false trips from load-time
+/// commit establishment. The watchdog does NOT mitigate with `EmptyWorkingSet`
+/// (which forces dirty anon pages into the pagefile); it hard-trips immediately.
 /// Wave 11b (user directive: "much stronger cap"): a 2 s short window
 /// (4 polls) with a 64 MiB threshold = 32 MiB/s of real pager write-out, plus
 /// an absolute 256 MiB cumulative ceiling above the run-start pagefile-in-use
 /// baseline. At the observed 330 MiB/s spill rate this caps total SSD writes
-/// to ~130–260 MiB before termination, versus ~9 GiB under the old 10 s
-/// multi-mitigation loop. At most ONE EmptyWorkingSet mitigation is allowed;
-/// any spill after that is an immediate hard trip.
+/// to ~130–260 MiB before termination. Any detected spill is an immediate
+/// hard `exit(3)`.
 const WD_SPILL_WINDOW_POLLS: usize = 4;
 const WD_SPILL_GROWTH_MAX: u64 = 64 << 20;
 const WD_SPILL_CEILING: u64 = 256 << 20;
@@ -1574,25 +1592,6 @@ fn wd_spill_trip(pf_now: u64, pf_then: u64, pressured: bool) -> bool {
 
 fn wd_spill_ceiling_trip(pf_now: u64, pf_base: u64, pressured: bool) -> bool {
     pressured && pf_now.saturating_sub(pf_base) > WD_SPILL_CEILING
-}
-
-/// Proactive spill mitigation: drop this process's clean file-backed working
-/// set before the memory manager writes anon pages out. Lock-free, touches
-/// only our own process handle, safe from the watchdog thread.
-fn wd_spill_mitigate() -> bool {
-    #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        }
-        #[link(name = "psapi")]
-        unsafe extern "system" {
-            fn EmptyWorkingSet(proc: *mut std::ffi::c_void) -> i32;
-        }
-        return unsafe { EmptyWorkingSet(GetCurrentProcess()) != 0 };
-    }
-    #[allow(unreachable_code)]
-    false
 }
 
 /// Wave 9 (central, user directive, refined): the watchdog protects the DISK
@@ -1724,10 +1723,9 @@ pub fn spawn_ram_watchdog() {
         // thread-local: 10 s / 30 s windows for the pagefile-growth and thrash
         // trips (shed_total corroborates poor shed rate before tripping).
         let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>, u64)> = std::collections::VecDeque::new();
-        // Wave 11b: at most ONE EmptyWorkingSet mitigation; any spill after
-        // that is an immediate hard trip. `pf_base` is the run-start
-        // pagefile-in-use baseline for the absolute write-out ceiling.
-        let mut spill_mitigations = 0u32;
+        // Wave 11b: any spill is an immediate hard trip (no mitigation).
+        // `pf_base` is the run-start pagefile-in-use baseline for the
+        // absolute write-out ceiling.
         let mut pf_base: Option<u64> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1764,24 +1762,23 @@ pub fn spawn_ram_watchdog() {
             } else if let (Some(a), Some(pf_now)) = (avail, pf) {
                 // Wave 11b: TRUE spill signal (pagefile-in-use growth, NOT
                 // commit charge) on a 2 s short window + absolute cumulative
-                // ceiling, with pressure corroboration. One EmptyWorkingSet
-                // mitigation at most; any spill after that is an immediate
-                // hard trip so SSD writes stay bounded to ~hundreds of MiB.
+                // ceiling, with pressure corroboration. Any spill is an
+                // immediate hard trip so SSD writes stay bounded to ~hundreds
+                // of MiB.
                 if hist.len() > WD_SPILL_WINDOW_POLLS {
                     let pf_then = hist[hist.len() - 1 - WD_SPILL_WINDOW_POLLS].1;
-                    let start = hist.len() - WD_SPILL_WINDOW_POLLS;
-                    let trims_in_window = trims.saturating_sub(hist[start].2);
-                    let pressure = a < floor_bytes.saturating_add(4u64 << 30) || trims_in_window > 0;
+                    // User directive: the watchdog protects the DISK at RAM
+                    // saturation only. High utilization (avail >= floor+512 MiB)
+                    // is the goal and must never trip — only genuine spill in
+                    // the saturation zone (avail < floor+512 MiB) kills the run.
+                    let pressure = a < floor_bytes.saturating_add(ANON_SATURATION_MARGIN);
                     let rate = pf_then.is_some_and(|t| wd_spill_trip(pf_now, t, pressure));
                     let ceiling = pf_base.is_some_and(|b| wd_spill_ceiling_trip(pf_now, b, pressure));
+                    // Spill in the saturation zone is immediate disk damage:
+                    // do NOT call EmptyWorkingSet (it writes dirty anon pages
+                    // to the pagefile), kill before further write-out.
                     if rate || ceiling {
-                        if spill_mitigations == 0 && !ceiling && wd_spill_mitigate() {
-                            spill_mitigations += 1;
-                            WATCHDOG_SPILL_MITIGATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!("*** RAM WATCHDOG SPILL MITIGATION #1 (EmptyWorkingSet): pagefile-in-use grew {} MiB over 2 s (ceiling {} MiB), avail {} MiB — one surge; any further spill aborts immediately", (pf_now - pf_then.unwrap_or(pf_now)) >> 20, pf_now.saturating_sub(pf_base.unwrap_or(pf_now)) >> 20, a >> 20);
-                        } else {
-                            reason = Some("spill-writeout");
-                        }
+                        reason = Some("spill-writeout");
                     }
                 }
                 // Wave 8→9 (central): pagefile-growth evaluation history —
@@ -1855,7 +1852,7 @@ pub fn spawn_ram_watchdog() {
         }
     });
     match spawned {
-        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; spill mitigation + trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, thrash, no-measure)", floor_mb),
+        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, thrash, no-measure)", floor_mb),
         Err(e) => {
             SPAWNED.store(false, std::sync::atomic::Ordering::Relaxed);
             eprintln!("*** RAM WATCHDOG SPAWN FAILED ({e}) — disk UNPROTECTED until armed; will retry on next runner entry");
@@ -1927,9 +1924,10 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                 fn K32GetProcessMemoryInfo(proc: *mut core::ffi::c_void, counters: *mut CountersEx, cb: u32) -> i32;
                 fn GetLastError() -> u32;
             }
-            // R2 (Pass 66): hard-trim escalation fallback. EmptyWorkingSet forcibly empties the working set; used
-            // only after the soft quota trims stop shrinking it (locked pages / re-fault hot set). It lives in
-            // psapi.lib (Psapi.dll), not kernel32, so it gets its own link block.
+            // `STRATA_GOV_HARD_TRIM=1` bisection kill-switch only: the legacy
+            // EmptyWorkingSet dump. Default OFF — emergency/escalation surges
+            // use soft quota trim (SetProcessWorkingSetSizeEx) instead, so
+            // dirty anon pages are never forced into the pagefile.
             #[link(name = "psapi")]
             unsafe extern "system" {
                 fn EmptyWorkingSet(proc: *mut core::ffi::c_void) -> i32;
@@ -1962,34 +1960,58 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                     }
                 }
             }
+            let hard_trim_kill_switch = gov_hard_trim_kill_switch();
+            // Soft quota trim (same primitive as the normal path): lower the
+            // max WS quota to `quota`, preserving the current minimum (or
+            // 204800 when absent/above quota). The OS sheds clean file-backed
+            // pages preferentially — zero dirty-anon pagefile write-out —
+            // unlike EmptyWorkingSet, which dumps all pages including anon.
+            let soft_quota_trim = |proc: *mut core::ffi::c_void, quota: usize| -> bool {
+                unsafe {
+                    let (mut cur_min, mut _cur_max) = (0usize, 0usize);
+                    if GetProcessWorkingSetSize(proc, &mut cur_min, &mut _cur_max) == 0 {
+                        cur_min = 0;
+                    }
+                    let qmin = if cur_min == usize::MAX || cur_min == 0 || cur_min > quota {
+                        204800usize.min(quota)
+                    } else {
+                        cur_min
+                    };
+                    SetProcessWorkingSetSizeEx(proc, qmin, quota, 0) != 0
+                }
+            };
             let mut logged_fail = false;
             let mut trims: u64 = 0;
             let mut variant: u8 = 0;
             let mut last_log: Option<std::time::Instant> = None;
-            // R2 (Pass 66): per-trim ws-delta + hard-trim escalation state. `last_trim_ws` is the WS measured at the
-            // last soft trim; `ineffective` counts consecutive trims that failed to shrink it; after 3, escalate to
-            // EmptyWorkingSet (a hard trim) and measure whether it reclaims anything.
+            // R2 (Pass 66): per-trim ws-delta + emergency/escalation surge state.
+            // `last_trim_ws` is the WS measured at the last soft trim;
+            // `ineffective` counts consecutive trims that failed to shrink it;
+            // after a sustained storm, surge the soft quota down to `target`
+            // and measure whether it reclaims anything.
             let mut last_trim_ws: usize = 0;
             let mut ineffective: u32 = 0;
             let mut hard_trims: u64 = 0;
-            // Cooldown between hard trims: EmptyWorkingSet evicts the file-backed pages decode is actively reading
-            // (tier/model), so firing it repeatedly would thrash (evict -> re-fault -> more pressure). At most one
-            // hard trim per 30 s, and only after a sustained storm (5 ineffective soft trims).
+            // Cooldown between emergency/escalation surges: firing repeatedly
+            // would thrash the file-backed pages decode is actively reading
+            // (evict -> re-fault -> more pressure). At most one surge per 30 s
+            // on the escalation path, and only after a sustained storm
+            // (5 ineffective soft trims).
             let mut last_hard: Option<std::time::Instant> = None;
             // Wave-7 anti-thrash cool-down (see `trim_cooldown`): after any
-            // soft/hard trim, further quota trims are suppressed until this
+            // soft/surge trim, further quota trims are suppressed until this
             // instant (released early only if avail recovers above
             // floor+3 GiB — engagement + 1 GiB hysteresis). The
-            // avail-emergency hard trim above is NOT suppressed: it is the
+            // avail-emergency soft surge above is NOT suppressed: it is the
             // last-resort recovery inside the watchdog grace, not quota shed.
             let mut suppress_until: Option<std::time::Instant> = None;
             // Current applied WS quota (gradual lowering state, disk-spike fix
-            // 2026-12-25): 0 = not yet set by a trim. Reset to 0 on ANY hard
-            // trim (wave 3): a quota carried across EmptyWorkingSet is stale
-            // against the re-measured WS and re-trims from a fiction.
+            // 2026-12-25): 0 = not yet set by a trim. Reset to 0 on ANY surge
+            // (wave 3): a quota carried across an emergency re-measure is stale
+            // against the fresh WS and re-trims from a fiction.
             let mut quota_cur: usize = 0;
             // Last tick-start WS measurement, for shed accounting (credited
-            // once per tick here, plus immediately on a hard-trim re-measure).
+            // once per tick here, plus immediately on a surge re-measure).
             let mut shed_baseline: usize = 0;
             loop {
                 unsafe {
@@ -2124,34 +2146,50 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         } else {
                             untrimmable as usize
                         });
-                        // Avail-emergency hard trim (wave 10 / RC2): engage
-                        // EmptyWorkingSet inside the saturation zone
-                        // (avail < floor + 512 MiB) so genuine file-backed clean WS
-                        // is reclaimed before the below-floor watchdog grace ends.
-                        // Cooldown 2 s (was 5 s); never suppressed by trim_cooldown.
-                        // The watchdog floor itself is never overridden — sustained
-                        // exhaustion still aborts.
+                        // Avail-emergency soft surge (wave 10 / RC2 + trim-mechanism fix):
+                        // inside the saturation zone (avail < floor + 512 MiB), lower
+                        // the WS quota by half the clean excess (floored at `target`)
+                        // so it steps rather than one-shot dumping. Soft quota trim lets
+                        // the OS shed clean file-backed pages preferentially; `target`
+                        // already reserves the genuine anon/locked floor, so dirty anon
+                        // is NOT forced to the pagefile (the SSD wear the watchdog
+                        // exists to prevent). Cooldown 2 s (was 5 s); never suppressed
+                        // by trim_cooldown. The watchdog floor itself is never
+                        // overridden — sustained exhaustion still aborts.
+                        // `STRATA_GOV_HARD_TRIM=1` restores the legacy EmptyWorkingSet
+                        // dump for bisection.
                         let emergency_gate = if gov_recovery_enabled() {
                             (floor_mb << 20) + ANON_SATURATION_MARGIN
                         } else {
                             (floor_mb << 20) + (128u64 << 20)
                         };
                         let emergency_cooldown = if gov_recovery_enabled() { 2 } else { 5 };
+                        let emergency_quota = c.ws.saturating_sub(clean_excess / 2).max(target);
                         if let Some(av) = avail_now
                             && av < emergency_gate
                             && clean_excess >= HARD_CLEAN_EXCESS_MIN
                             && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(emergency_cooldown))
-                            && EmptyWorkingSet(proc) != 0
+                            && (if hard_trim_kill_switch {
+                                EmptyWorkingSet(proc) != 0
+                            } else {
+                                soft_quota_trim(proc, emergency_quota)
+                            })
                         {
                             hard_trims += 1;
                             last_hard = Some(std::time::Instant::now());
                             HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             EMERGENCY_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!("working-set governor: avail-emergency hard trim #{} (EmptyWorkingSet); avail {} MiB, ws {} MiB, target {} MiB", hard_trims, av >> 20, c.ws >> 20, target >> 20);
-                            // Wave 3: quota state is stale across a hard trim — reset
-                            // it and re-measure NOW before any soft trim this tick
-                            // (the soft gate below reads the fresh c.ws/avail).
-                            quota_cur = 0;
+                            if hard_trim_kill_switch {
+                                eprintln!("working-set governor: avail-emergency hard trim #{} (EmptyWorkingSet, STRATA_GOV_HARD_TRIM=1); avail {} MiB, ws {} MiB, target {} MiB", hard_trims, av >> 20, c.ws >> 20, target >> 20);
+                            } else {
+                                eprintln!("working-set governor: avail-emergency soft trim #{} (quota lowered to {} MiB); avail {} MiB, ws {} MiB, target {} MiB", hard_trims, emergency_quota >> 20, av >> 20, c.ws >> 20, target >> 20);
+                            }
+                            // Quota state is stale across a surge — re-measure NOW
+                            // before any soft trim this tick (the soft gate below
+                            // reads the fresh c.ws/avail). Carry `emergency_quota`
+                            // forward so the normal step below can only lower the
+                            // quota further, never raise it back above the surge.
+                            quota_cur = if hard_trim_kill_switch { 0 } else { emergency_quota };
                             last_trim_ws = 0;
                             ineffective = 0;
                             let pre_ws = c.ws;
@@ -2217,12 +2255,13 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             || fill_quota_due)
                             && !trim_suppressed
                         {
-                            // R2 (Pass 66): per-trim ws-delta + hard-trim escalation. If the last soft trim did not
+                            // R2 (Pass 66): per-trim ws-delta + surge escalation. If the last soft trim did not
                             // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
-                            // (5 consecutive) AND a 30 s cooldown, escalate to EmptyWorkingSet (a hard trim) and
-                            // measure whether it reclaims anything. A hard trim that still leaves the WS over target
-                            // proves the excess is un-trimmable (locked pages or a re-fault hot set), not a quota
-                            // mistake. The cooldown keeps EmptyWorkingSet from thrashing the file pages decode reads.
+                            // (5 consecutive) AND a 30 s cooldown, lower the soft quota to `target` (or the legacy
+                            // EmptyWorkingSet dump under STRATA_GOV_HARD_TRIM=1) and measure whether it reclaims
+                            // anything. A surge that still leaves the WS over target proves the excess is
+                            // un-trimmable (locked pages or a re-fault hot set), not a quota mistake. The cooldown
+                            // keeps surges from thrashing the file pages decode reads.
                             if last_trim_ws > 0 && c.ws + target / 8 >= last_trim_ws {
                                 ineffective += 1;
                                 // Wave 7: shed→refault rebound — counted, and
@@ -2234,23 +2273,33 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             }
                             let hard_due = last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
                             // Wave 3: escalate only on LARGE clean excess (WS minus
-                            // the private/locked estimate) — a dump cannot reclaim
+                            // the private/locked estimate) — a surge cannot reclaim
                             // un-trimmable pages and only forces their refault.
                             if ineffective >= 5 && hard_due
                                 && clean_excess >= HARD_CLEAN_EXCESS_MIN
                                 && avail_now.is_some_and(|a| a < (floor_mb << 20) + (1u64 << 30))
                             {
                                 ineffective = 0;
-                                if EmptyWorkingSet(proc) != 0 {
+                                let escalation_ok = if hard_trim_kill_switch {
+                                    EmptyWorkingSet(proc) != 0
+                                } else {
+                                    soft_quota_trim(proc, target)
+                                };
+                                if escalation_ok {
                                     hard_trims += 1;
                                     last_hard = Some(std::time::Instant::now());
                                     HARD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     suppress_until = Some(std::time::Instant::now() + trim_cooldown(quota_step(c.ws.saturating_sub(target), true), ineffective));
-                                    eprintln!("working-set governor: hard trim #{} (EmptyWorkingSet) after ineffective soft trims; ws {} MiB, target {} MiB", hard_trims, c.ws >> 20, target >> 20);
-                                    // Wave 3: reset quota state and re-measure before
-                                    // the soft trim below, so it steps from the fresh
-                                    // WS instead of the pre-dump measurement.
-                                    quota_cur = 0;
+                                    if hard_trim_kill_switch {
+                                        eprintln!("working-set governor: hard trim #{} (EmptyWorkingSet, STRATA_GOV_HARD_TRIM=1) after ineffective soft trims; ws {} MiB, target {} MiB", hard_trims, c.ws >> 20, target >> 20);
+                                    } else {
+                                        eprintln!("working-set governor: soft surge #{} (quota lowered to {} MiB) after ineffective soft trims; ws {} MiB, target {} MiB", hard_trims, target >> 20, c.ws >> 20, target >> 20);
+                                    }
+                                    // Re-measure before the soft trim below, so it
+                                    // steps from the fresh WS. Carry `target` forward
+                                    // so the normal step cannot raise the quota back
+                                    // above the surge (legacy dump resets to 0).
+                                    quota_cur = if hard_trim_kill_switch { 0 } else { target };
                                     last_trim_ws = 0;
                                     let pre_ws = c.ws;
                                     let mut c2 = CountersEx {
@@ -2281,7 +2330,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             // clamp(excess/2, 256 MiB, 1 GiB) under avail pressure
                             // instead of a flat 256 MiB — fault-in runs >=768 MiB/s,
                             // so a flat step can never catch up and periodically
-                            // forces a full EmptyWorkingSet dump. Half-the-excess
+                            // forces a full quota surge. Half-the-excess
                             // (capped at 1 GiB) sheds faster than faults arrive
                             // while still avoiding a one-shot cut's write/read
                             // spike pair. Raises apply immediately.
@@ -2552,15 +2601,15 @@ mod tests {
         let mib: u64 = 1 << 20;
         let gib: u64 = 1 << 30;
         let floor = 2 * gib;
-        let fill = 3 * gib;
-        let avail = 18 * gib + 512 * mib; // 18,944 MiB
+        let fill = 8 * gib; // realistic fill-retained reserve (~7.9 GiB surge)
+        let avail = 21 * gib + 512 * mib; // 21,568 MiB
         let commitments = [1536 * mib, 6042 * mib];
         let base = reconcile_anon_budget_pure(avail, floor, fill, &commitments);
-        let more_avail = reconcile_anon_budget_pure(21 * gib, floor, fill, &commitments);
+        let more_avail = reconcile_anon_budget_pure(24 * gib, floor, fill, &commitments);
         assert!(more_avail > base);
         assert_eq!(reconcile_anon_budget_pure(4 * gib, floor, fill, &[0, 0]), 0);
         // Anti-monotone in every commitment, fill-retained and floor.
-        assert_eq!(base, 5734 * mib);
+        assert_eq!(base, 3686 * mib);
         let more = [1536 * mib, 6042 * mib, gib];
         assert_eq!(reconcile_anon_budget_pure(avail, floor, fill, &more), base - gib);
         assert_eq!(reconcile_anon_budget_pure(avail, floor, fill + gib, &commitments), base - gib);

@@ -74,13 +74,13 @@ const KLSB_DEFAULT_CHUNK: usize = 256;
 /// conservative (at most 384 MiB — R1, an eighth of available RAM, and only when at least 4 GiB is available), so
 /// the anonymous cache cannot starve the OS page cache that serves a Q4+KLSB pair larger than RAM.
 const KLSB_CACHE_DEFAULT_MB: u64 = 0;
-// R1 (regression review): every AUTO exact-cache default is capped at 384 MiB — the same ceiling the packed-tier
-// auto path already used (main.rs `((available>>20)/32).min(384)`), which 1536/768 MiB measured tripping the RAM
-// watchdog during the settle burst. This also caps the no-tier `default_klsb_cache_mb` path (was 1024) so no auto
-// default can exceed 384 MiB. Capacity is set once at load and bounded by `free` — there is no runtime ratchet.
+// Fill-surge protection: every AUTO exact-cache default is capped at 1024 MiB, a sixteenth of available RAM,
+// and further bounded by the reconciled discretionary-anon headroom (`AnonCommit::Exact`), so at ~20 GiB free
+// pin + exact + tier cache stay within the half-headroom surge cushion and cannot spill dirty anon to pagefile.
+// Capacity is set once at load and bounded by `free` — there is no runtime ratchet.
 // An explicit `--klsb-cache-mb` / `STRATA_KLSB_CACHE_MB` still wins (override path, not a default).
-const KLSB_AUTO_CACHE_MAX_MB: u64 = 3 * 1024;
-const KLSB_AUTO_CACHE_DIVISOR: u64 = 8;
+const KLSB_AUTO_CACHE_MAX_MB: u64 = 1024;
+const KLSB_AUTO_CACHE_DIVISOR: u64 = 16;
 const KLSB_AUTO_CACHE_MIN_AVAIL_MB: u64 = 4096;
 
 fn env_switch_on(v: &str) -> bool {
@@ -106,7 +106,12 @@ fn klsb_auto_ngram_enabled(
 }
 
 fn default_klsb_cache_mb(available_bytes: u64, profile_exists: bool) -> u64 {
-    if !profile_exists {
+    // Wave 11 (central): in bounded mode (models larger than RAM) the exact CPU
+    // cache is anonymous dirty BF16 that spills to the pagefile at saturation;
+    // the file-backed mmap tier + exact worker serve those rows from clean OS
+    // page cache instead. Default 0 in bounded mode; --klsb-cache-mb /
+    // STRATA_KLSB_CACHE_MB still opt in for high-RAM machines.
+    if !profile_exists || memory::bounded_mode(0) {
         return KLSB_CACHE_DEFAULT_MB;
     }
     let available_mb = available_bytes >> 20;
@@ -114,7 +119,10 @@ fn default_klsb_cache_mb(available_bytes: u64, profile_exists: bool) -> u64 {
         return 0;
     }
     let max_mb = if memory::util_caps_enabled() { KLSB_AUTO_CACHE_MAX_MB } else { 384 };
-    (available_mb / KLSB_AUTO_CACHE_DIVISOR).min(max_mb)
+    let want = (available_mb / KLSB_AUTO_CACHE_DIVISOR).min(max_mb);
+    let reconciled = memory::reconciled_headroom_for(memory::AnonCommit::Exact)
+        .unwrap_or(u64::MAX) >> 20;
+    want.min(reconciled)
 }
 
 fn resolve_klsb_cache_mb(
@@ -2412,7 +2420,13 @@ impl Engine {
             // Explicit flag/env still wins.
             let packed_active = rusting_strata::klsb::packed_active();
             let mb = if auto_budget && packed_active {
-                if profile_exists {
+                // Wave 11 (central): in bounded mode (model larger than RAM) the
+                // exact CPU cache is anonymous dirty BF16 that spills to the
+                // pagefile at saturation; the file-backed mmap tier + exact
+                // worker serve those rows from clean OS page cache. Default 0
+                // in bounded mode; explicit --klsb-cache-mb / STRATA_KLSB_CACHE_MB
+                // still opts in for high-RAM machines.
+                if profile_exists && !memory::bounded_mode(0) {
                     let reconciled = memory::reconciled_headroom_for(memory::AnonCommit::Exact);
                     let auto_max = if memory::util_caps_enabled() {
                         ((available_now >> 20) / KLSB_AUTO_CACHE_DIVISOR).min(KLSB_AUTO_CACHE_MAX_MB)
@@ -11053,7 +11067,7 @@ mod spec_cli_tests {
     fn klsb_cache_budget_defaults_off_and_accepts_overrides() {
         let avail = 32u64 << 30;
         assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, avail, false).unwrap(), 0);
-        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, avail, true).unwrap(), 3072);
+        assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, avail, true).unwrap(), 1024);
         assert_eq!(super::resolve_klsb_cache_mb(None, None, 512 << 20, avail, true).unwrap(), 512);
         assert_eq!(super::resolve_klsb_cache_mb(None, None, 8 << 30, 2 << 30, true).unwrap(), 0);
         assert_eq!(super::resolve_klsb_cache_mb(None, Some("0"), 8 << 30, avail, true).unwrap(), 0);
@@ -11062,10 +11076,10 @@ mod spec_cli_tests {
         assert_eq!(super::resolve_klsb_cache_mb(Some(4096), None, 1024 << 20, avail, true).unwrap(), 1024);
         assert_eq!(super::resolve_klsb_cache_mb(Some(0), None, 8 << 30, avail, true).unwrap(), 0);
         assert!(super::resolve_klsb_cache_mb(None, Some("lots"), 8 << 30, avail, true).is_err());
-        assert_eq!(super::default_klsb_cache_mb(64 << 30, true), 3072);
-        assert_eq!(super::default_klsb_cache_mb(16 << 30, true), 2048);
-        assert_eq!(super::default_klsb_cache_mb(8 << 30, true), 1024);
-        assert_eq!(super::default_klsb_cache_mb(4 << 30, true), 512);
+        assert_eq!(super::default_klsb_cache_mb(64 << 30, true), 1024);
+        assert_eq!(super::default_klsb_cache_mb(16 << 30, true), 1024);
+        assert_eq!(super::default_klsb_cache_mb(8 << 30, true), 512);
+        assert_eq!(super::default_klsb_cache_mb(4 << 30, true), 256);
         assert_eq!(parse_engine(&["--klsb-cache-mb", "0"]).klsb_cache_mb, Some(0));
         assert_eq!(parse_engine(&[]).klsb_cache_mb, None);
     }

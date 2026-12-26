@@ -20,7 +20,7 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 124] = [
+pub(crate) const KERNELS: [&str; 125] = [
     "solospec_topk_part", "solospec_topk_finish", "conv_silu_tree", "solospec_deltanet_tree", "ple_gather_rows",
     "solospec_lt_proj", "solospec_lt_parent_norm", "solospec_lt_hnorm", "solospec_lt_wh", "solospec_lt_ln",
     "solospec_lt_none_qcf", "solospec_lt_prep", "solospec_lt_slots",
@@ -30,7 +30,7 @@ pub(crate) const KERNELS: [&str; 124] = [
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
-    "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant", "klsb_gemm_grouped",
+    "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant", "klsb_gemm_grouped", "klsb_gemm_grouped_base",
     "swiglu2", "klsb_bf16_moe_gemv_multi", "klsb_moe_gemv_host", "klsb_bf16_down_combine", "klsb_moe_down_combine",
 ];
 
@@ -1974,6 +1974,42 @@ impl PleOffload for PleOffloadCuda {
     fn sync(&self) -> anyhow::Result<()> {
         self.main.synchronize()?;
         self.side.synchronize()?;
+        Ok(())
+    }
+}
+
+impl Gpu {
+    pub(crate) fn klsb_gemm_grouped_base_tile(
+        q4_blk_base: u64, rec: u64, idx: u64, m0: usize, cnt: usize, elem_base: u64, n_elems: u64,
+    ) -> [u64; 6] {
+        [q4_blk_base, rec, idx, (m0 as u64) | ((cnt as u64) << 32), elem_base, n_elems]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn klsb_gemm_grouped_base_mode(
+        &self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+        x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
+        scale: f32, act: i32, mode: u32,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(cols % 32 == 0, "klsb exact grouped base gemm: {cols} columns is not a multiple of 32");
+        anyhow::ensure!(tiles_host.len() % 6 == 0,
+            "klsb exact grouped base gemm: tile list of {} words is not a multiple of 6", tiles_host.len());
+        let n_tiles = tiles_host.len() / 6;
+        if n_tiles == 0 || rows == 0 || cols == 0 { return Ok(()); }
+        let max_cnt = tiles_host.chunks_exact(6).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
+        const WPB: usize = 8;
+        const NTW: usize = 8;
+        let chunks = max_cnt.div_ceil(NTW);
+        if chunks == 0 { return Ok(()); }
+        anyhow::ensure!(n_tiles <= 65535 && chunks <= 65535,
+            "klsb exact grouped base gemm: {} tiles / {} chunks", n_tiles, chunks);
+        let mut c = cfg((rows.div_ceil(WPB) as u32, chunks as u32), (32 * WPB) as u32, 0);
+        c.grid_dim.2 = n_tiles as u32;
+        launch!(self, "klsb_gemm_grouped_base", c,
+            tiles, x, x_stride as i32, xrow, y, y_stride as i32,
+            rows as i32, cols as i32, scale, act & 3, mode);
+        let positions: u64 = tiles_host.chunks_exact(6).map(|t| (t[3] >> 32) as u64).sum();
+        crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
     }
 }
@@ -4529,6 +4565,287 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "needs the real Qwen4 GGUF + engram.v4.klsb (RS_REAL_GGUF / RS_REAL_KLSB)"]
+    fn real_v4_gpu_grouped_base_matches_rebased() {
+        let gguf_path = std::env::var("RS_REAL_GGUF").unwrap_or_else(|_| "../Qwen4-35B-A3B-Q4_0.gguf".to_owned());
+        let klsb_path = std::env::var("RS_REAL_KLSB").unwrap_or_else(|_| "../Qwen4-35B-A3B-engram.v4.klsb".to_owned());
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let Ok(k) = crate::klsb::Klsb::open(std::path::Path::new(&klsb_path)) else { crate::say!("skipping: no klsb at {klsb_path}"); return; };
+        let Ok(g) = crate::gguf::Gguf::open(std::path::Path::new(&gguf_path)) else { crate::say!("skipping: no gguf at {gguf_path}"); return; };
+        if let Err(e) = k.validate_against(&g) { crate::say!("skipping: validate_against: {e:#}"); return; }
+        let mut checked = 0usize;
+        for (name, cols, rows_e) in [("blk.0.ffn_gate_exps.weight", 2048usize, 512usize), ("blk.0.ffn_down_exps.weight", 512, 2048)] {
+            let t = g.tensors.get(name).expect("expert tensor");
+            let bytes = g.bytes(t);
+            let ks = crate::klsb::KlsbSlice::resolve(&k, &g, bytes).expect("resolve expert slice");
+            let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width, ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+            let exp_bytes = rows_e * cols / 32 * 18;
+            let blocks_e = (rows_e * cols / 256) as u64;
+            let elems_e = (rows_e * cols) as u64;
+            let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+            let idx_s = ks.klsb.idx_slice(ks.entry).unwrap();
+            let mut idx_whole = idx_s.to_vec();
+            if mode & crate::backend::KLSB_KERNEL_IDX32 != 0 {
+                idx_whole.extend_from_slice(&(rec_s.len() as u32).to_le_bytes());
+            } else {
+                idx_whole.extend_from_slice(&(rec_s.len() as u64).to_le_bytes());
+            }
+            let q4_whole = b.alloc(bytes.len()).unwrap();
+            b.htod(bytes, &q4_whole, 0).unwrap();
+            let rec_whole = b.alloc(rec_s.len()).unwrap();
+            b.htod(rec_s, &rec_whole, 0).unwrap();
+            let idx_whole_dev = b.alloc(idx_whole.len()).unwrap();
+            b.htod(&idx_whole, &idx_whole_dev, 0).unwrap();
+            let whole_addrs = (q4_whole.addr(), rec_whole.addr(), idx_whole_dev.addr());
+            let mut tiles_rebased: Vec<u64> = Vec::new();
+            let mut tiles_base: Vec<u64> = Vec::new();
+            let mut keep: Vec<crate::backend::Buf> = vec![q4_whole, rec_whole, idx_whole_dev];
+            for (ti, &e) in [3usize, 17].iter().enumerate() {
+                let (rs, re, idx_buf) = crate::expert_cache::klsb_validated_upload(&ks, e as u64 * blocks_e, blocks_e).unwrap();
+                let q4_dev = b.alloc(exp_bytes).unwrap();
+                b.htod(&bytes[e * exp_bytes..(e + 1) * exp_bytes], &q4_dev, 0).unwrap();
+                let rec_dev = b.alloc(re - rs).unwrap();
+                b.htod(&rec_s[rs..re], &rec_dev, 0).unwrap();
+                let idx_dev = b.alloc(idx_buf.len()).unwrap();
+                b.htod(&idx_buf, &idx_dev, 0).unwrap();
+                let m0 = if ti == 0 { 0 } else { 9 };
+                let cnt = if ti == 0 { 9 } else { 5 };
+                tiles_rebased.extend_from_slice(&[q4_dev.addr(), rec_dev.addr(), idx_dev.addr(), (m0 as u64) | ((cnt as u64) << 32)]);
+                tiles_base.extend_from_slice(&Gpu::klsb_gemm_grouped_base_tile(
+                    whole_addrs.0, whole_addrs.1, whole_addrs.2, m0, cnt, e as u64 * elems_e, ks.entry.n_elems));
+                keep.push(q4_dev);
+                keep.push(rec_dev);
+                keep.push(idx_dev);
+            }
+            let xrows: Vec<i32> = vec![4, 0, 2, 1, 4, 3, 0, 2, 1, 3, 0, 4, 1, 2];
+            let tiles_rebased_dev = b.zeros::<u64>(tiles_rebased.len()).unwrap();
+            b.put(&tiles_rebased, &tiles_rebased_dev, 0).unwrap();
+            let tiles_base_dev = b.zeros::<u64>(tiles_base.len()).unwrap();
+            b.put(&tiles_base, &tiles_base_dev, 0).unwrap();
+            let xrow_dev = b.zeros::<i32>(xrows.len()).unwrap();
+            b.put(&xrows, &xrow_dev, 0).unwrap();
+            let mut seed = 0x2545_F491u32;
+            let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+            let xs: Vec<f32> = (0..5 * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+            let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+            b.put(&xs, &x_buf, 0).unwrap();
+            let y_rebased = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            let y_base = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            b.sync().unwrap();
+            b.klsb_gemm_grouped_mode(rows_e, cols, tiles_rebased_dev.addr(), &tiles_rebased,
+                x_buf.addr(), cols, 5, xrow_dev.addr(), y_rebased.addr(), rows_e, 1.0, 0, mode).unwrap();
+            gpu.klsb_gemm_grouped_base_mode(rows_e, cols, tiles_base_dev.addr(), &tiles_base,
+                x_buf.addr(), cols, 5, xrow_dev.addr(), y_base.addr(), rows_e, 1.0, 0, mode).unwrap();
+            b.sync().unwrap();
+            let yr: Vec<f32> = b.get(&y_rebased, 0, xrows.len() * rows_e).unwrap();
+            let yb: Vec<f32> = b.get(&y_base, 0, xrows.len() * rows_e).unwrap();
+            for p in 0..xrows.len() {
+                let e = if p < 9 { 3usize } else { 17 };
+                let xr = crate::klsb::bf16_round_vec(&xs[xrows[p] as usize * cols..xrows[p] as usize * cols + cols]);
+                for &r in &[0usize, 1, 5, 100, 255, 256, 511] {
+                    let row = p * rows_e + r;
+                    assert_eq!(yb[row].to_bits(), yr[row].to_bits(),
+                        "real v4 grouped base parity {name} p={p} e={e} r={r} base={:?} rebased={:?}", yb[row], yr[row]);
+                    let want = ks.exact_dot_row_bf16_fused(e * rows_e + r, cols, &xr, 1.0);
+                    assert_eq!(yb[row].to_bits(), want.to_bits(), "real v4 grouped base cpu {name} p={p} r={r}");
+                    checked += 1;
+                }
+            }
+            assert_eq!(yb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                       yr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "real v4 grouped base full {name}");
+            crate::say!("real v4 grouped base parity {name}: {checked} dots + full array bit-identical");
+        }
+    }
+
+    #[test]
+    fn klsb_gemm_grouped_base_matches_rebased_synthetic() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping grouped base parity: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let xrows: Vec<i32> = vec![4, 0, 2, 1, 4, 3, 0, 2, 1, 3, 0, 4, 1, 2];
+        let xrow_dev = b.zeros::<i32>(xrows.len()).unwrap();
+        b.put(&xrows, &xrow_dev, 0).unwrap();
+        let compare = |rows_e: usize, cols: usize, tiles_rebased: &[u64], tiles_base: &[u64],
+                       xs: &[f32], mode: u32, tag: &str| {
+            let tiles_rebased_dev = b.zeros::<u64>(tiles_rebased.len()).unwrap();
+            b.put(tiles_rebased, &tiles_rebased_dev, 0).unwrap();
+            let tiles_base_dev = b.zeros::<u64>(tiles_base.len()).unwrap();
+            b.put(tiles_base, &tiles_base_dev, 0).unwrap();
+            let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+            b.put(xs, &x_buf, 0).unwrap();
+            let nt = xs.len() / cols;
+            let y_rebased = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            let y_base = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            b.sync().unwrap();
+            b.klsb_gemm_grouped_mode(rows_e, cols, tiles_rebased_dev.addr(), tiles_rebased,
+                x_buf.addr(), cols, nt, xrow_dev.addr(), y_rebased.addr(), rows_e, 0.75, 0, mode).unwrap();
+            b.sync().unwrap();
+            gpu.klsb_gemm_grouped_base_mode(rows_e, cols, tiles_base_dev.addr(), tiles_base,
+                x_buf.addr(), cols, nt, xrow_dev.addr(), y_base.addr(), rows_e, 0.75, 0, mode).unwrap();
+            b.sync().unwrap();
+            let yr: Vec<f32> = b.get(&y_rebased, 0, xrows.len() * rows_e).unwrap();
+            let yb: Vec<f32> = b.get(&y_base, 0, xrows.len() * rows_e).unwrap();
+            assert_eq!(yb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                       yr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{tag} full output parity");
+            assert!(yb.iter().any(|v| *v != 0.0), "{tag} produced no nonzero output");
+            crate::say!("grouped base parity {tag}: {} outputs bit-identical", yb.len());
+        };
+        let mk_x = |cols: usize| -> Vec<f32> {
+            let mut seed = 0x2545_F491u32;
+            let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+            (0..5 * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect()
+        };
+        for (rows_e, cols) in [(64usize, 256usize), (64, 96), (32, 64), (64, 64)] {
+            let n_exp = 4usize;
+            let exp_bytes = rows_e * cols / 32 * 18;
+            let blocks_e = (rows_e * cols / 256) as u64;
+            let elems_e = (rows_e * cols) as u64;
+            let xs = mk_x(cols);
+            for (bitmap, compact, idx_width) in [(false, false, 4u8), (false, true, 4), (true, true, 8), (true, false, 8)] {
+                let dir = std::env::temp_dir().join(format!("strata-klsb-grouped-base-{}-{}-{}-{}-{}-{}",
+                    std::process::id(), rows_e, cols, bitmap as u8, compact as u8, idx_width));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("model.gguf");
+                let kpath = dir.join("model.klsb");
+                crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, cols, rows_e, n_exp,
+                    GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+                let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+                crate::expert_cache::klsb_v4_test::write_klsb_v4_for_q4(&kpath, &g,
+                    &["blk.0.ffn_gate_exps.weight"], bitmap, compact, Some(idx_width));
+                g.attach_klsb(&kpath).unwrap();
+                let t = g.tensors.get("blk.0.ffn_gate_exps.weight").unwrap();
+                let bytes = g.bytes(t);
+                let k = crate::klsb::Klsb::open(&kpath).unwrap();
+                k.validate_metadata_against(&g).unwrap();
+                let ks = crate::klsb::KlsbSlice::resolve(&k, &g, bytes).unwrap();
+                let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width,
+                    ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+                let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+                let idx_s = ks.klsb.idx_slice(ks.entry).unwrap();
+                let mut idx_whole = idx_s.to_vec();
+                if mode & crate::backend::KLSB_KERNEL_IDX32 != 0 {
+                    idx_whole.extend_from_slice(&(rec_s.len() as u32).to_le_bytes());
+                } else {
+                    idx_whole.extend_from_slice(&(rec_s.len() as u64).to_le_bytes());
+                }
+                let q4_whole = b.alloc(bytes.len()).unwrap();
+                b.htod(bytes, &q4_whole, 0).unwrap();
+                let rec_whole = b.alloc(rec_s.len()).unwrap();
+                b.htod(rec_s, &rec_whole, 0).unwrap();
+                let idx_whole_dev = b.alloc(idx_whole.len()).unwrap();
+                b.htod(&idx_whole, &idx_whole_dev, 0).unwrap();
+                let whole_addrs = (q4_whole.addr(), rec_whole.addr(), idx_whole_dev.addr());
+                let mut tiles_rebased: Vec<u64> = Vec::new();
+                let mut tiles_base: Vec<u64> = Vec::new();
+                let mut keep: Vec<crate::backend::Buf> = vec![q4_whole, rec_whole, idx_whole_dev];
+                for (ti, &e) in [1usize, 3].iter().enumerate() {
+                    let (rs, re, idx_buf) = crate::expert_cache::klsb_validated_upload(&ks, e as u64 * blocks_e, blocks_e).unwrap();
+                    let q4_dev = b.alloc(exp_bytes).unwrap();
+                    b.htod(&bytes[e * exp_bytes..(e + 1) * exp_bytes], &q4_dev, 0).unwrap();
+                    let rec_dev = b.alloc(re - rs).unwrap();
+                    b.htod(&rec_s[rs..re], &rec_dev, 0).unwrap();
+                    let idx_dev = b.alloc(idx_buf.len()).unwrap();
+                    b.htod(&idx_buf, &idx_dev, 0).unwrap();
+                    let m0 = if ti == 0 { 0 } else { 9 };
+                    let cnt = if ti == 0 { 9 } else { 5 };
+                    tiles_rebased.extend_from_slice(&[q4_dev.addr(), rec_dev.addr(), idx_dev.addr(), (m0 as u64) | ((cnt as u64) << 32)]);
+                    tiles_base.extend_from_slice(&Gpu::klsb_gemm_grouped_base_tile(
+                        whole_addrs.0, whole_addrs.1, whole_addrs.2, m0, cnt, e as u64 * elems_e, 0));
+                    keep.push(q4_dev);
+                    keep.push(rec_dev);
+                    keep.push(idx_dev);
+                }
+                let tag = format!("v4 {rows_e}x{cols} bitmap={bitmap} compact={compact} idx_width={idx_width}");
+                compare(rows_e, cols, &tiles_rebased, &tiles_base, &xs, mode, &tag);
+                drop(keep);
+                drop(g);
+                drop(k);
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+        for (rows_e, cols) in [(64usize, 256usize), (64, 96), (32, 64)] {
+            let n_exp = 4usize;
+            let exp_bytes = rows_e * cols / 32 * 18;
+            let blocks_e = (rows_e * cols / 256) as u64;
+            let elems_e = (rows_e * cols) as u64;
+            let xs = mk_x(cols);
+            let (q4_whole, rec_whole, idx_whole, weights) = synthetic_klsb(rows_e * n_exp, cols, 0xCAFE_BABE);
+            let q4_dev = b.alloc(q4_whole.len()).unwrap();
+            b.htod(&q4_whole, &q4_dev, 0).unwrap();
+            let rec_dev = b.alloc(rec_whole.len()).unwrap();
+            b.htod(&rec_whole, &rec_dev, 0).unwrap();
+            let idx_dev = b.alloc(idx_whole.len()).unwrap();
+            b.htod(&idx_whole, &idx_dev, 0).unwrap();
+            let whole_addrs = (q4_dev.addr(), rec_dev.addr(), idx_dev.addr());
+            let mut tiles_rebased: Vec<u64> = Vec::new();
+            let mut tiles_base: Vec<u64> = Vec::new();
+            let mut keep: Vec<crate::backend::Buf> = vec![q4_dev, rec_dev, idx_dev];
+            for (ti, &e) in [1usize, 3].iter().enumerate() {
+                let rs = u64::from_le_bytes(idx_whole[e * blocks_e as usize * 8..e * blocks_e as usize * 8 + 8].try_into().unwrap());
+                let re = if (e + 1) * blocks_e as usize * 8 < idx_whole.len() {
+                    u64::from_le_bytes(idx_whole[(e + 1) * blocks_e as usize * 8..(e + 1) * blocks_e as usize * 8 + 8].try_into().unwrap())
+                } else { rec_whole.len() as u64 };
+                let mut idx_slot = Vec::new();
+                for blk in e * blocks_e as usize..(e + 1) * blocks_e as usize {
+                    let off = u64::from_le_bytes(idx_whole[blk * 8..blk * 8 + 8].try_into().unwrap());
+                    idx_slot.extend_from_slice(&(off - rs).to_le_bytes());
+                }
+                let q4_slot = b.alloc(exp_bytes).unwrap();
+                b.htod(&q4_whole[e * exp_bytes..(e + 1) * exp_bytes], &q4_slot, 0).unwrap();
+                let rec_slot = b.alloc((re - rs) as usize).unwrap();
+                b.htod(&rec_whole[rs as usize..re as usize], &rec_slot, 0).unwrap();
+                let idx_slot_dev = b.alloc(idx_slot.len()).unwrap();
+                b.htod(&idx_slot, &idx_slot_dev, 0).unwrap();
+                let m0 = if ti == 0 { 0 } else { 9 };
+                let cnt = if ti == 0 { 9 } else { 5 };
+                tiles_rebased.extend_from_slice(&[q4_slot.addr(), rec_slot.addr(), idx_slot_dev.addr(), (m0 as u64) | ((cnt as u64) << 32)]);
+                tiles_base.extend_from_slice(&Gpu::klsb_gemm_grouped_base_tile(
+                    whole_addrs.0, whole_addrs.1, whole_addrs.2, m0, cnt, e as u64 * elems_e, 0));
+                keep.push(q4_slot);
+                keep.push(rec_slot);
+                keep.push(idx_slot_dev);
+            }
+            compare(rows_e, cols, &tiles_rebased, &tiles_base, &xs, 0, &format!("v2 {rows_e}x{cols}"));
+            let tiles_base_dev = b.zeros::<u64>(tiles_base.len()).unwrap();
+            b.put(&tiles_base, &tiles_base_dev, 0).unwrap();
+            let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+            b.put(&xs, &x_buf, 0).unwrap();
+            let y_buf = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            gpu.klsb_gemm_grouped_base_mode(rows_e, cols, tiles_base_dev.addr(), &tiles_base,
+                x_buf.addr(), cols, 5, xrow_dev.addr(), y_buf.addr(), rows_e, 0.75, 0, 0).unwrap();
+            b.sync().unwrap();
+            let got = b.get::<f32>(&y_buf, 0, xrows.len() * rows_e).unwrap();
+            for p in 0..xrows.len() {
+                let e = if p < 9 { 1usize } else { 3 };
+                let xr = crate::klsb::bf16_round_vec(&xs[xrows[p] as usize * cols..xrows[p] as usize * cols + cols]);
+                for &r in &[0usize, 1, rows_e / 2, rows_e - 1] {
+                    let want = crate::klsb::exact_dot_row(&weights[(e * rows_e + r) * cols..(e * rows_e + r + 1) * cols], &xr) * 0.75;
+                    assert_eq!(got[p * rows_e + r].to_bits(), want.to_bits(), "v2 cpu {rows_e}x{cols} p={p} r={r}");
+                }
+            }
+            drop(keep);
+        }
+        let (rows_e, cols, n_exp) = (32usize, 64usize, 4usize);
+        let mut wb = vec![0u16; n_exp * rows_e * cols];
+        for (i, v) in wb.iter_mut().enumerate() { *v = 0x3c00u16.wrapping_add((i * 37 % 900) as u16); }
+        let wb_dev = b.zeros::<u16>(wb.len()).unwrap();
+        b.put(&wb, &wb_dev, 0).unwrap();
+        let xs = mk_x(cols);
+        let mut tiles_rebased: Vec<u64> = Vec::new();
+        let mut tiles_base: Vec<u64> = Vec::new();
+        for (ti, &e) in [1usize, 3].iter().enumerate() {
+            let m0 = if ti == 0 { 0 } else { 9 };
+            let cnt = if ti == 0 { 9 } else { 5 };
+            let mc = (m0 as u64) | ((cnt as u64) << 32);
+            tiles_rebased.extend_from_slice(&[wb_dev.addr() + (e * rows_e * cols * 2) as u64, 0, 0, mc]);
+            tiles_base.extend_from_slice(&Gpu::klsb_gemm_grouped_base_tile(
+                wb_dev.addr() + (e * rows_e * cols * 2) as u64, 0, 0, m0, cnt, 0, 0));
+        }
+        compare(rows_e, cols, &tiles_rebased, &tiles_base, &xs, 0, "decoded BF16");
+    }
+
     /// Full-backend path: `Gpu::new` loads the new kernels and `gemm_dense`/`moe_gemv_klsb` dispatch through the
     /// real `GpuTensor` sidecar fields against the CPU exact reference.
     #[test]
@@ -5666,8 +5983,8 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 622);
-        assert_eq!(sm70.len(), 550);
+        assert_eq!(sm80.len(), 623);
+        assert_eq!(sm70.len(), 551);
         assert!(sm80.contains(&"klsb_moe_down_combine".to_string()));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
@@ -5682,7 +5999,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 598);
+        assert_eq!(tu11x.len(), 599);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

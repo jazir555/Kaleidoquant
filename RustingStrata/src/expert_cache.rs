@@ -1040,8 +1040,9 @@ fn pread_into(file: &std::fs::File, mut off: u64, buf: &mut [u8]) -> std::io::Re
 
 /// Resolve a GGUF-mmap slice to `(file, byte offset)` for pread sourcing, or `None` when the
 /// bytes are RAM-resident (anonymous arena copy, built/LoRA tensor) and must use the direct
-/// copy path. Pointer containment against each tensor's mapped span.
-fn gguf_span_file(m: &Model, data: &[u8]) -> Option<(PathBuf, u64)> {
+/// copy path. Pointer containment against each tensor's mapped span. Shared by fill's `place_mat`
+/// and prefill's `stage_group_upload_inner` so both pread the identical `(path, file_off, len)` bytes.
+pub(crate) fn gguf_span_file(m: &Model, data: &[u8]) -> Option<(PathBuf, u64)> {
     let start = data.as_ptr() as usize;
     let end = start.checked_add(data.len())?;
     if m.w.g.anon_spans().iter().any(|&(s, l)| start >= s && end <= s + l) {

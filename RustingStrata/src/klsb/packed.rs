@@ -208,30 +208,19 @@ fn pin_enabled() -> bool {
 /// `max(0, distinct_run_bytes - pin_cap)` per roll and counted in `WS_REREAD_*`.
 /// `STRATA_TIER_CACHE_MIB` overrides (bisect).
 ///
-/// Wave-7 unified budget (one accounting at every discretionary site in this
-/// wave): discretionary anon growth (pin cap + exact capacity) must satisfy
-/// `pin_cap + exact_cap + floor + 1 GiB + MF ≤ avail_at_booking`, where
-/// `MF = min(fill_projection_clean_bytes()/8, 11 GiB)` is the mandatory-fill
-/// retained estimate (1/8 of the projected clean touch; at tier open the
-/// register still holds the whole-universe upper bound from runner Phase A,
-/// so 1/8 ≈ the fitted retained WS the fill actually faults in — measured
-/// fill-end WS 10,764 MiB on the dev box). The cap therefore gains the budget
-/// term `avail − floor − 1 GiB − exact_est − MF` (exact_est = 384 MiB, the
-/// auto exact-cache maximum in `main.rs`): pin cap alone can no longer book
-/// against the floor, and the bytes the fill will consume are reserved before
-/// the watchdog is ever threatened. Floored at 0 (no legacy 512 MiB minimum
-/// when the budget binds); refused bytes are counted in
-/// `WS_PIN_CAP_CLAMPED_BYTES`. Equivalence at avail = 21 GiB: budget =
-/// 21504 − 3072 − 384 − MF ≥ 6784 MiB for every MF ≤ 11 GiB, above the 6 GiB
-/// ceiling, so the legacy term still binds and the cap is the iter2 6 GiB.
-/// At avail = 16,854 MiB with MF ≈ 10.5 GiB the budget term ≈ 2.9 GiB binds
-/// below avail/3 (5,618 MiB): the decode pin remainder still owed after
-/// prefill materialization shrinks by the clamped amount instead of arriving
-/// at the watchdog. Watchdog state is never read here beyond the read-only
-/// floor (`watchdog_floor_mb`); nothing bypasses, gates or starves it — a
-/// smaller cap only bounds retention, every serve falls back to identical
-/// bytes. Kill-switch `STRATA_NO_FILL_PROJECTION=1` zeroes both projections
-/// (MF = 0, budget non-binding) restoring the legacy cap.
+/// Wave-10 unified budget (one accounting at every discretionary site): the cap
+/// is `min(avail/3, avail − 8 GiB, reconciled_headroom_for(Matrix))`, where the
+/// reconciled headroom subtracts the floor, the 512 MiB saturation margin, the
+/// realistic fill+prefill surge reserve (`fill_retained_estimate`, ~8 GiB on a
+/// 71.9 GiB clean projection) and prior commitments, and exposes only half as
+/// discretionary anon (the other half is a staging/surge cushion). The hard
+/// `avail/3` and `avail − 8 GiB` bounds remain alongside it, so tier/pin/exact
+/// never size sequentially against raw `available_ram()` and never book into the
+/// saturation zone. Refused bytes are counted in `WS_PIN_CAP_CLAMPED_BYTES`.
+/// Watchdog state is never read here beyond the read-only floor
+/// (`watchdog_floor_mb`); a smaller cap only bounds retention, every serve falls
+/// back to identical bytes. `STRATA_NO_FILL_PROJECTION=1` / `STRATA_NO_ANON_RECONCILE=1`
+/// restore the legacy cap; `STRATA_FILL_RETAINED_MB` overrides the reserve.
 fn tier_cache_cap() -> u64 {
     if let Some(mib) = std::env::var("STRATA_TIER_CACHE_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         let cap = (mib.min(16 * 1024) << 20).clamp(64 << 20, 16 << 30);
@@ -248,7 +237,10 @@ fn tier_cache_cap() -> u64 {
             {
                 // Wave 10: the single reconciled headroom replaces both the fixed
                 // 6 GiB ceiling and the ad-hoc fill/exact budget, so tier/pin/exact
-                // never size sequentially against raw available_ram().
+                // never size sequentially against raw available_ram(). The hard
+                // `len <= a/3 && len + 8 GiB <= a` anti-spill bound stays alongside
+                // the headroom, and the headroom itself now reserves the realistic
+                // fill+prefill surge (~8 GiB) plus a half-headroom surge cushion.
                 (a / 3).min(a.saturating_sub(8u64 << 30)).min(headroom)
             } else {
                 let legacy_cap = (a / 3).min(a.saturating_sub(8u64 << 30)).min(6u64 << 30);
@@ -844,6 +836,10 @@ impl MatrixCache {
     /// A duplicate load racing a resident copy replaces bytes in place and
     /// keeps the existing segment (a resident pin stays pinned).
     fn insert(&mut self, key: (usize, u64), v: std::sync::Arc<Vec<u16>>, pin: bool) -> Vec<std::sync::Arc<Vec<u16>>> {
+        // Wave 11: a zero-cap cache (mmap-slice shipping path) must not retain
+        // dirty anonymous BF16 — callers hold the `Arc` directly; returning it
+        // as a victim frees it on drop and keeps MATRIX_CACHE_BYTES at 0.
+        if self.cap == 0 { return vec![v]; }
         let nbytes = (v.len() * 2) as u64;
         let mut victims: Vec<std::sync::Arc<Vec<u16>>> = Vec::new();
         if self.map.contains_key(&key) {
@@ -1179,30 +1175,37 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// Whether a tier file of `len` bytes is arena-admissible at `avail` available RAM:
-/// at most 12 GiB, at most a third of available RAM, with 8 GiB to spare (Pass 63).
+/// at most 12 GiB, at most a third of available RAM, with 8 GiB to spare (Pass 63),
+/// AND within the reconciled headroom after the realistic fill+prefill surge
+/// reserve (`fill_retained_estimate`, ~8 GiB) plus the half-headroom cushion.
 /// The fraction bound is the permanent anti-spill guarantee: anonymous arena pages
 /// are dirty and pageable, so when they (plus the file-cache working set of a
 /// 120 GiB mmap universe) squeeze available RAM, the OS trims them to the pagefile
 /// and every tier read re-faults them — the saturation/spill loop the 8 GiB
 /// headroom alone did not prevent on a 32 GiB box (arena 9.5 GiB admitted at
-/// 21 GiB available left 11.8 GiB and spilled). Same avail/3 shape as `pin_cap`.
+/// 21 GiB available left 11.8 GiB and spilled). Wave 10 had replaced this hard
+/// bound with the under-reserved reconciled headroom and re-admitted the 9.5 GiB
+/// arena at ~20 GiB free; both bounds now apply. Same avail/3 shape as `pin_cap`.
 fn arena_admissible_for(len: u64, avail: Option<u64>) -> bool {
+    if len > (12u64 << 30) { return false; }
+    if avail.is_some_and(|a| len > a / 3 || len + (8u64 << 30) > a) { return false; }
     if crate::memory::util_caps_enabled()
         && let Some(headroom) = crate::memory::reconciled_headroom_for(crate::memory::AnonCommit::TierArena)
     {
         return len <= headroom;
     }
-    len <= (12u64 << 30)
-        && avail.is_none_or(|a| len <= a / 3 && len + (8u64 << 30) <= a)
+    true
 }
 
 /// Whether a tier file of `len` bytes would be admitted to the RAM arena at open
-/// (`STRATA_PACKED_TIER_RAM=0` opts out; undetectable RAM admits, as before).
+/// (`STRATA_PACKED_TIER_RAM=0` opts out, `=1` is an explicit arena override for
+/// high-RAM machines; otherwise the tightened bounds apply).
 fn arena_admissible(len: u64) -> bool {
-    std::env::var_os("STRATA_PACKED_TIER_RAM")
-        .map(|v| v != "0")
-        .unwrap_or(true)
-        && arena_admissible_for(len, crate::memory::available_ram())
+    match std::env::var("STRATA_PACKED_TIER_RAM").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => arena_admissible_for(len, crate::memory::available_ram()),
+    }
 }
 
 /// Largest-first candidate index whose file length is arena-admissible, if any.
@@ -1673,13 +1676,17 @@ impl PackedTier {
         // loss was the loader pace bucket (then 1.5 GiB/s, 256 MiB burst), not pread
         // itself — the pace bucket now runs at NVMe-class rate. STRATA_TIER_PREAD=0
         // restores mmap-slice serving (environments where quota trimming is refused).
+        // Wave 11 (central): mmap-slice serving is the shipping default — it keeps
+        // tier rows in file-backed clean pages (evictable with zero pagefile write),
+        // whereas pread-into-matrix-cache materializes dirty anon that spills to SSD
+        // at saturation. `STRATA_TIER_PREAD=1` opts into pread serving for bisection.
         let pread_env = std::env::var("STRATA_TIER_PREAD").unwrap_or_default();
         let bounded_here = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + len);
-        let pread_ok = src.is_some() && bounded_here && pread_env != "0";
+        let pread_ok = src.is_some() && bounded_here && pread_env == "1";
         if pread_ok {
             eprintln!("packed tier: bounded mode — serving rows via pread (matrix cache + ring; STRATA_TIER_PREAD=0 forces mmap slices)");
         } else if src.is_some() && bounded_here {
-            eprintln!("packed tier: bounded mode — serving rows via mmap slices (STRATA_TIER_PREAD=0; governor-trimmed)");
+            eprintln!("packed tier: bounded mode — serving rows via mmap slices (file-backed clean pages; STRATA_TIER_PREAD=1 forces pread)");
         }
         // Pass 66 (O-CPUCACHE-002b): the matrix cache + staging ring are created for ANY file-backed tier
         // (`src.is_some()`), not only the pread mode. They are the accelerator the ring stager pre-warms and the
@@ -1696,6 +1703,12 @@ impl PackedTier {
             // `STRATA_TIER_PIN=0` zeroes the pin region (bisect). The cache is
             // dirty anon RAM charged via `MATRIX_CACHE_BYTES`; admission is
             // additionally gated per-insert by `matrix_cache_admission_ok`.
+            // Wave 11 (central): the bounded matrix cache is required to keep
+            // working-set re-reads at 0 (a 0-cap cache caused 6408 re-reads /
+            // 12.8 GiB). Its cap is bounded by the reconciled headroom and the
+            // 8 GiB fill reserve, so at ~20 GiB free it stays ~2.8 GiB — small
+            // enough to avoid dirty-anon spill with mmap-slice tier serving.
+            // STRATA_TIER_CACHE_MIB overrides; STRATA_TIER_PIN=0 zeroes pins.
             let cap = tier_cache_cap();
             let pin_cap = if pin_enabled() { cap * 3 / 4 } else { 0 };
             // Wave 4: register the full cache cap as the prefill-window
@@ -2702,7 +2715,8 @@ fn pin_headroom() -> u64 {
 /// Pin arena size cap in bytes. File-backed pages are clean and evictable to the cache file, so
 /// they consume no anonymous commit and the tier arena is not subtracted; an anonymous copy must
 /// leave the tier arena plus `headroom` untouched, or the combined commit pages to `pagefile.sys`.
-/// Wave 10: the single reconciled headroom bounds the pin share after evict/matrix commitments.
+/// Wave 10: the single reconciled headroom bounds the pin share after evict/matrix commitments
+/// (now reserving the realistic fill+prefill surge and a half-headroom cushion).
 fn pin_cap(avail: Option<u64>, tier_bytes: u64, headroom: u64, file_backed: bool) -> u64 {
     let avail = avail.unwrap_or(1 << 30);
     let by_ram = (avail / 3).min(pin_cap_max());
@@ -2735,15 +2749,16 @@ pub fn pin_stats() -> (u64, u64) {
 /// on first use (Pass 38 — the eager copy faulted ~3.9 GiB of scattered spans at startup and
 /// thrashed, Pass 36), so the OS evicts cold pinned experts under pressure instead of paging
 /// anonymous memory (the Pass 25 `pagefile.sys` freeze). Env:
-/// `STRATA_KLSB_PIN_RAM=<expert count>` (DEFAULT ON at 750 experts, wave 8; `=0` is the kill-switch;
-/// unparsable values fall back to the 750 default), `STRATA_KLSB_PIN_SKIP=<rank offset>`
+/// `STRATA_KLSB_PIN_RAM=<expert count>` (wave 11: DEFAULT OFF in bounded mode — the anonymous
+/// pin arena is dirty anon that spills to the pagefile at saturation; `=750` opts back in for
+/// high-RAM machines; `=0` is explicit off), `STRATA_KLSB_PIN_SKIP=<rank offset>`
 /// (default 2500 ≈ GPU pool + packed-tier coverage), `STRATA_KLSB_PIN_FILE=0` for the legacy
 /// anonymous arena (commit-budgeted against the packed tier, see `pin_cap`). Partial arena kept.
 pub(crate) fn pin_init(m: &Model) {
     let want: usize = std::env::var("STRATA_KLSB_PIN_RAM")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(750);
+        .unwrap_or(0);
     if want == 0 {
         return;
     }
@@ -2939,7 +2954,9 @@ mod tests {
     #[test]
     fn arena_admission_bounds_anonymous_share() {
         let gib = 1u64 << 30;
-        // 32 GiB box, ~21 GiB available: the 9.5 GiB small tier exceeds avail/3 -> mmap.
+        // 32 GiB box, ~20-21 GiB available: the 9720 MiB small tier exceeds
+        // avail/3 and len + 8 GiB headroom even when reconciled headroom is large -> mmap.
+        assert!(!arena_admissible_for(9720 << 20, Some(20 * gib)));
         assert!(!arena_admissible_for(9 * gib, Some(21 * gib)));
         // 64 GiB box, ~50 GiB available: small tier admitted, full tier never (12 GiB cap).
         assert!(arena_admissible_for(9 * gib, Some(50 * gib)));
