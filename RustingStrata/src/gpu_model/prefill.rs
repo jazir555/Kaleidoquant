@@ -36,16 +36,17 @@ static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| st
 #[cfg(test)]
 static TEST_KLSB_PREFILL_GPU_LAYERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Prefill fix kill-switches (all fixes default ON; these only restore the pre-fix behaviour for bisection):
-/// `STRATA_PF_ASYNC_READS=0` router-id/h-row fetches go back to synchronous `get`s; `STRATA_PF_EARLY=0` disables
+/// Prefill fix kill-switches (all fixes default ON except `STRATA_PF_EARLY` and `STRATA_PF_AHEAD`, which default
+/// OFF to avoid speculative waste; `STRATA_PF_EARLY=1` and `STRATA_PF_AHEAD=1` opt back in):
+/// `STRATA_PF_ASYNC_READS=0` router-id/h-row fetches go back to synchronous `get`s; `STRATA_PF_EARLY` enables
 /// early (ahead-of-router) staging including the bounded-mode allowance; `STRATA_PF_EARLY_BUDGET_MB` caps the
-/// bytes one layer may stage early (default 512 MiB, capped at 512 MiB unless `STRATA_PF_EARLY_BUDGET_UNCAP`,
+/// bytes one layer may stage early (default 64 MiB, capped at 512 MiB unless `STRATA_PF_EARLY_BUDGET_UNCAP`,
 /// and furthermore capped by the physical staging buffer);
 /// `STRATA_PF_STAGE_GROUPS` sets the staging-section count (the copy/compute lag is groups-1 steps). The
 /// default keeps the established lag of 2: a deeper lag reorders the per-step accumulation into `ye` and can
 /// move low-order FP bits, so groups > 3 is an explicit opt-in, not the default.
 static PF_ASYNC_READS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_ASYNC_READS").is_none_or(|v| v != "0"));
-static PF_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_EARLY").is_none_or(|v| v != "0"));
+static PF_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_EARLY").is_some_and(|v| v == "1"));
 static PF_EARLY_BUDGET_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
     let mb: u64 = std::env::var("STRATA_PF_EARLY_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
     let mb = if std::env::var_os("STRATA_PF_EARLY_BUDGET_UNCAP").is_some() { mb } else { mb.min(512) };
@@ -151,9 +152,11 @@ static PF_STAGE_DMA: std::sync::Mutex<Option<(usize, DmaStage)>> = std::sync::Mu
 /// small discard buffer; only clean, evictable file-cache pages are touched and no weight/sidecar mmap page
 /// ever enters this process's working set (no `PrefetchVirtualMemory`, no page-touch, no wave-11 fault storm).
 /// Outstanding bytes are capped by `PF_PREAD_CAP_BYTES` and a completion token lets the staging thread wait
-/// briefly instead of blocking on NVMe inline.
+/// briefly instead of blocking on NVMe inline. Next-layer speculation (`PF_PREAD_AHEAD_CAP_BYTES`) defaults OFF
+/// unless `STRATA_PF_AHEAD=1`, so the queue stays free for demand batches.
 const PF_PREAD_CAP_BYTES: u64 = 256 << 20;
 const PF_PREAD_AHEAD_CAP_BYTES: u64 = 96 << 20;
+static PF_AHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_AHEAD").is_some_and(|v| v == "1"));
 const PF_PREAD_SLOT_BYTES: usize = 1 << 20;
 const PF_PREAD_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 type PfPreadJob = (std::path::PathBuf, u64, usize);
@@ -1004,6 +1007,16 @@ fn stage_groups() -> usize {
         std::env::var("STRATA_PF_STAGE_GROUPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(3).clamp(2, max)
     });
     *GROUPS
+}
+
+fn pf_early_expert_cap(per_expert: u64, staging_bytes: usize, budget_bytes: u64, groups: usize) -> usize {
+    if per_expert == 0 || budget_bytes < per_expert || (staging_bytes as u64) < per_expert {
+        return 0;
+    }
+    let groups = groups.max(1);
+    let by_bytes = (budget_bytes.min(staging_bytes as u64) / per_expert) as usize;
+    let per_section = (staging_bytes / groups) / per_expert as usize;
+    by_bytes.min(per_section.min(STAGE) * groups)
 }
 
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
@@ -2446,7 +2459,7 @@ impl GpuModel<'_> {
         // Early staging is allowed in bounded mode too (Pass 63 banned it as pure fault waste): the window
         // below plus a hard per-layer byte budget cap it, the utilization feedback shrinks the window when
         // predictions miss, and in bounded mode only ranked predictions (hottest cold experts first) may
-        // spend the budget. Kill-switch: STRATA_PF_EARLY=0.
+        // spend the budget. Default OFF; opt in with STRATA_PF_EARLY=1.
         let bounded = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
         let early_enabled = *PF_EARLY && rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
@@ -2478,16 +2491,20 @@ impl GpuModel<'_> {
             // Hard byte budget (reuses the STAGE window accounting: at most stage_groups() sections exist):
             // never stage more bytes per layer than the smaller of the env budget and the physical staging
             // buffer, priced at this layer's per-expert bytes (matrices + sidecar streams).
-            let budget = (*PF_EARLY_BUDGET_BYTES).min(pf.staging.len() as u64);
-            let by_bytes = (budget / per_expert.max(1)) as usize;
-            cold.truncate(gpu_share.min(window.round() as usize).min(by_bytes));
+            let cap = pf_early_expert_cap(per_expert, pf.staging.len(), *PF_EARLY_BUDGET_BYTES, stage_groups());
+            cold.truncate(gpu_share.min(window.round() as usize).min(cap));
             PF_EARLY_STAGED_EXPERTS.fetch_add(cold.len() as u64, Relaxed);
             PF_EARLY_STAGED_BYTES.fetch_add(cold.len() as u64 * per_expert, Relaxed);
             cold.sort_unstable();
             cold
         };
         let stage_early = |cache: &ExpertCache, il, experts: &[usize], stage: &mut DmaStage| -> anyhow::Result<()> {
-            let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
+            let Some(lx) = cache.layer(il) else { return Ok(()); };
+            let per_expert = lx.mats.iter().map(|m| m.bytes as u64).sum::<u64>()
+                + source_sides(model, il).1.iter().flatten().map(|&(idx, cap)| (idx + cap) as u64).sum::<u64>();
+            let cap = pf_early_expert_cap(per_expert, pf.staging.len(), *PF_EARLY_BUDGET_BYTES, stage_groups());
+            let experts = &experts[..experts.len().min(cap)];
+            if experts.is_empty() { return Ok(()); }
             if let Some(al) = arena.as_ref().and_then(|a| a.layer(il)) {
                 let t0 = std::time::Instant::now();
                 arena.as_ref().unwrap().fill(al, experts)?;
@@ -3419,7 +3436,7 @@ impl GpuModel<'_> {
                     // Bounded layer-ahead read-ahead: warm the next MoE layer's hottest predicted cold experts
                     // behind this layer's GEMMs on the clean pread path (bounded to PF_PREAD_AHEAD_CAP_BYTES).
                     // Useful overlap is measured at the next layer against its actual demand jobs.
-                    if pf_on {
+                    if pf_on && *PF_AHEAD {
                         if let Some(next_il) = (il + 1..c.n_layer).find(|&j| cache.layer(j).is_some()) {
                             let ahead_ranges = cache.cold_ranges_for_next(model, next_il, 16);
                             let mut jobs = pf_span_table(model, next_il).resolve(&ahead_ranges);
@@ -4053,6 +4070,27 @@ mod tests {
         assert_eq!(super::pf_overlap_bytes(&jobs, &ahead), 64 * 1024);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn early_stage_budget_invariants() {
+        let groups = super::stage_groups();
+        let staging = groups * super::stage_section_bytes(&[1 << 20; 3], [None; 3]);
+        let budget = *super::PF_EARLY_BUDGET_BYTES;
+        assert!(budget <= 512 << 20);
+        assert!(!*super::PF_EARLY, "early staging must default OFF");
+        assert!(!*super::PF_AHEAD, "layer-ahead speculation must default OFF");
+        for per_expert in [0u64, 1, 1 << 20, 9 << 20, 64 << 20, 1 << 30] {
+            let cap = super::pf_early_expert_cap(per_expert, staging, budget, groups);
+            assert!(cap <= groups * super::STAGE);
+            assert!(cap as u64 * per_expert <= staging as u64);
+            assert!(cap as u64 * per_expert <= budget);
+            if per_expert == 0 || budget < per_expert {
+                assert_eq!(cap, 0, "budget below one expert must stage nothing");
+            }
+        }
+        assert_eq!(super::pf_early_expert_cap(8 << 20, staging, 4 << 20, groups), 0);
+        assert!(super::pf_early_expert_cap(8 << 20, staging, 64 << 20, groups) > 0);
     }
 
     #[test]

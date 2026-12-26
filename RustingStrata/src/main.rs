@@ -82,6 +82,8 @@ const KLSB_CACHE_DEFAULT_MB: u64 = 0;
 const KLSB_AUTO_CACHE_MAX_MB: u64 = 1024;
 const KLSB_AUTO_CACHE_DIVISOR: u64 = 16;
 const KLSB_AUTO_CACHE_MIN_AVAIL_MB: u64 = 4096;
+const KLSB_PACKED_DIVISOR: u64 = 32;
+const KLSB_PACKED_MIN_WORKING_SET_MB: u64 = 12 << 10;
 
 fn env_switch_on(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
@@ -123,6 +125,23 @@ fn default_klsb_cache_mb(available_bytes: u64, profile_exists: bool) -> u64 {
     let reconciled = memory::reconciled_headroom_for(memory::AnonCommit::Exact)
         .unwrap_or(u64::MAX) >> 20;
     want.min(reconciled)
+}
+
+fn default_packed_klsb_cache_mb(available_bytes: u64, room_bytes: u64) -> u64 {
+    if memory::bounded_mode(0) {
+        return 0;
+    }
+    let available_mb = available_bytes >> 20;
+    if available_mb < KLSB_AUTO_CACHE_MIN_AVAIL_MB {
+        return 0;
+    }
+    let reconciled = memory::reconciled_headroom_for(memory::AnonCommit::Exact)
+        .unwrap_or(u64::MAX) >> 20;
+    let cap = (available_mb / KLSB_PACKED_DIVISOR).min(reconciled).min(room_bytes >> 20);
+    if cap < KLSB_PACKED_MIN_WORKING_SET_MB {
+        return 0;
+    }
+    cap
 }
 
 fn resolve_klsb_cache_mb(
@@ -2411,33 +2430,9 @@ impl Engine {
             let profile_exists = !fixed && rusting_strata::model::klsb_profile_has_routing(m);
             let auto_budget = self.klsb_cache_mb.is_none()
                 && env_mb.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none();
-            // With a packed tier active the exact-cache auto default was 0 (Pass 17
-            // A/B: unbounded cache thrashed on top of the tier; tokens identical
-            // either way). Wave 3: a BOUNDED profile-pinned subset instead
-            // (avail/32, <=384 MiB, room-capped — 1536/768 MiB measured tripping
-            // the RAM watchdog during the settle burst in-sandbox) — its capacity
-            // counts in the governor `extra` and the RAM watchdog bounds
-            // available RAM, so the Pass-17 thrash loop cannot recur.
-            // Explicit flag/env still wins.
             let packed_active = rusting_strata::klsb::packed_active();
             let mb = if auto_budget && packed_active {
-                // Wave 11 (central): in bounded mode (model larger than RAM) the
-                // exact CPU cache is anonymous dirty BF16 that spills to the
-                // pagefile at saturation; the file-backed mmap tier + exact
-                // worker serve those rows from clean OS page cache. Default 0
-                // in bounded mode; explicit --klsb-cache-mb / STRATA_KLSB_CACHE_MB
-                // still opts in for high-RAM machines.
-                if profile_exists && !memory::bounded_mode(0) {
-                    let reconciled = memory::reconciled_headroom_for(memory::AnonCommit::Exact);
-                    let auto_max = if memory::util_caps_enabled() {
-                        ((available_now >> 20) / KLSB_AUTO_CACHE_DIVISOR).min(KLSB_AUTO_CACHE_MAX_MB)
-                    } else {
-                        ((available_now >> 20) / 32).min(384)
-                    };
-                    auto_max.min(room >> 20).min(reconciled.unwrap_or(u64::MAX) >> 20)
-                } else {
-                    0
-                }
+                default_packed_klsb_cache_mb(available_now, room)
             } else {
                 resolve_klsb_cache_mb(self.klsb_cache_mb, env_mb.as_deref(), room, available_now, profile_exists)?
             };
@@ -11083,6 +11078,17 @@ mod spec_cli_tests {
         assert_eq!(super::default_klsb_cache_mb(4 << 30, true), 256);
         assert_eq!(parse_engine(&["--klsb-cache-mb", "0"]).klsb_cache_mb, Some(0));
         assert_eq!(parse_engine(&[]).klsb_cache_mb, None);
+    }
+
+    #[test]
+    fn packed_klsb_cache_default_requires_full_working_set_headroom() {
+        assert_eq!(super::default_packed_klsb_cache_mb(23 << 30, 8 << 30), 0);
+        assert_eq!(super::default_packed_klsb_cache_mb(64 << 30, 8 << 30), 0);
+        assert_eq!(super::default_packed_klsb_cache_mb(512 << 30, 8 << 30), 0);
+        assert_eq!(super::default_packed_klsb_cache_mb((4096 - 1) << 20, 8 << 30), 0);
+        assert!(super::default_packed_klsb_cache_mb(512 << 30, 16 << 30) >= 12 << 10);
+        assert_eq!(super::resolve_klsb_cache_mb(None, Some("0"), 8 << 30, 23 << 30, true).unwrap(), 0);
+        assert_eq!(super::resolve_klsb_cache_mb(Some(768), None, 8 << 30, 23 << 30, true).unwrap(), 768);
     }
 
     #[test]

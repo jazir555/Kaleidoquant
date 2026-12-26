@@ -428,6 +428,7 @@ struct Entry {
 
 pub(super) struct Cache {
     capacity: usize,
+    max_capacity: usize,
     free: usize,
     slots: HashMap<Key, Entry>,
     clock: VecDeque<Key>,
@@ -449,6 +450,7 @@ impl Cache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            max_capacity: capacity,
             free: capacity,
             slots: HashMap::new(),
             clock: VecDeque::new(),
@@ -474,6 +476,7 @@ impl Cache {
     fn reconfigure(&mut self, capacity: usize) {
         self.clear_slots();
         self.capacity = capacity;
+        self.max_capacity = capacity;
         self.free = capacity;
         self.generation = 0;
         self.in_window = false;
@@ -486,6 +489,7 @@ impl Cache {
     fn disable(&mut self) {
         self.clear_slots();
         self.capacity = 0;
+        self.max_capacity = 0;
         self.free = 0;
         self.in_window = false;
         self.enabled = false;
@@ -634,10 +638,11 @@ impl Cache {
     /// this gate only shrinks admission to measured avail; a refusal falls
     /// back to identical bypass bytes.
     fn try_grow(&mut self, need: usize) -> bool {
-        if !*DECODE_ONCE_ON || !self.enabled {
+        if !*DECODE_ONCE_ON || !self.enabled || self.capacity >= self.max_capacity {
             return false;
         }
-        let want = need.saturating_sub(self.free).max(256 << 20);
+        let want = need.saturating_sub(self.free).max(256 << 20)
+            .min(self.max_capacity.saturating_sub(self.capacity));
         let refuse = |want: usize| {
             bump(&G_GROWTH_REFUSED, 1);
             bump(&G_GROWTH_REFUSED_BYTES, want as u64);
@@ -1853,6 +1858,59 @@ mod tests {
         assert_eq!(got2[1].to_bits(), want_pair[1].to_bits());
         assert_eq!(cache_stats().admission_deferred, 1);
         assert_eq!(cache_stats().hits, 2);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_exact_bits_serve_identical_v4_dot_chunks() {
+        let (dir, path, kpath, g) = test_model("cached-v4-parity");
+        let m = Model::load(&g).unwrap();
+        let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
+        let e = t.expert(2, 4);
+        let Some(ks) = m.klsb_slice(&e) else { panic!("no klsb gate slice") };
+        let cols = e.cols;
+        let len = e.rows * cols;
+        let (r0, r1) = (3, 9);
+        let tokens = [0usize, 2, 1];
+        let stride = cols;
+        let mut xs = vec![0f32; tokens.len() * stride];
+        for (i, v) in xs.iter_mut().enumerate() {
+            *v = crate::klsb::bf16_round_f32(((i * 13 + 7) % 71) as f32 / 35.0 - 1.0);
+        }
+        let mut expected_bits = vec![0u16; len];
+        ks.klsb.reconstruct_bf16_bits(ks.entry, ks.q4, ks.elem_base, &mut expected_bits);
+        let mut want = vec![0f32; (r1 - r0) * tokens.len()];
+        for (i, r) in (r0..r1).enumerate() {
+            ks.exact_dot_row_multi_bf16_indexed_stride(
+                r, cols, &xs, stride, &tokens, &mut want[i * tokens.len()..(i + 1) * tokens.len()], e.scale,
+            );
+        }
+
+        g.klsb().unwrap().set_expert_cache(0);
+        let cold = Matrix::new(ks, len);
+        assert!(!cold.admitted());
+        let mut got_v4 = vec![0f32; want.len()];
+        cold.dot_chunk(r0, r1, cols, &xs, stride, &tokens, &mut got_v4, e.scale);
+        for (a, b) in got_v4.iter().zip(&want) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        g.klsb().unwrap().set_expert_cache(len * 2);
+        let first = Matrix::new(ks, len);
+        assert!(!first.admitted());
+        let warm = Matrix::new(ks, len);
+        assert!(warm.admitted());
+        fill_missing(std::iter::once(&warm));
+        let bits = warm.slot.as_ref().and_then(|s| s.get()).expect("filled slot");
+        assert_eq!(&bits[..], &expected_bits[..]);
+        let mut got_cached = vec![0f32; want.len()];
+        warm.dot_chunk(r0, r1, cols, &xs, stride, &tokens, &mut got_cached, e.scale);
+        for (a, b) in got_cached.iter().zip(&got_v4) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_eq!(g.klsb().unwrap().experts.get().unwrap().lock().unwrap().max_capacity, len * 2);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&kpath);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1634,6 +1634,40 @@ fn wd_read_storm_trip(read_delta: u64, window_polls: usize, avail: u64, floor: u
         && read_delta > (window_polls as u64) * WD_READ_RATE_PER_POLL
 }
 
+/// Ungated read-storm detection (2026-12-26): a scattered 4 KiB fault/refault loop can hammer
+/// the SSD while `avail` is still 3-4 GiB above the saturation zone, so the zone-gated
+/// `wd_read_storm_trip` never fires. Two orthogonal signatures identify it:
+/// (a) sustained read ops >25k/s (a sequential 1 MiB pread stream is ~1.5k ops/s even at 1.5 GiB/s;
+///     random 4 KiB sidecar/Q4/tier/pagefile faults are ~375k ops/s at the same bandwidth);
+/// (b) sustained read bandwidth >1.2 GiB/s over 20 s (load-phase fill pread is a <10 s burst;
+///     a repeated read-amplification loop is 20+ GiB per short run).
+const WD_READ_OPS_STORM_PER_POLL: u64 = 12_500;
+const WD_READ_BW_STORM_PER_POLL: u64 = 600 << 20;
+const WD_READ_BW_STORM_POLLS: usize = 40;
+const WD_READ_STORM_WINDOW_POLLS: usize = 20;
+/// Cumulative read-amplification trip: >8 GiB of process reads inside the first 60 s of a
+/// run means the same active rows are being re-read many times over (healthy active-row
+/// streaming is ~20 MiB/token; a 64-token run should read well under 2 GiB, whereas the
+/// zero-reuse v4 decode path reads ~25 GiB). Identifies the storm before SSD wear compounds.
+const WD_READ_TOTAL_BUDGET: u64 = 8 << 30;
+const WD_READ_TOTAL_WINDOW_POLLS: usize = 120;
+
+fn wd_read_ops_storm_trip(ops_delta: u64, window_polls: usize) -> bool {
+    ops_delta > (window_polls as u64) * WD_READ_OPS_STORM_PER_POLL
+}
+
+fn wd_read_bw_storm_trip(read_delta: u64, window_polls: usize) -> bool {
+    read_delta > (window_polls as u64) * WD_READ_BW_STORM_PER_POLL
+}
+
+fn wd_read_total_storm_trip(read_delta: u64, window_polls: usize) -> bool {
+    window_polls <= WD_READ_TOTAL_WINDOW_POLLS && read_delta > WD_READ_TOTAL_BUDGET
+}
+
+fn wd_read_storm_kill_switch() -> bool {
+    std::env::var("STRATA_WD_READ_STORM").ok().as_deref().map(str::trim) == Some("0")
+}
+
 /// Process-attributable disk bytes (reads+writes) for the IO-rate trip.
 /// Windows: `GetProcessIoCounters`. Other platforms: no signal (None —
 /// the slope/below-floor/thrash trips remain armed there).
@@ -1662,11 +1696,12 @@ fn process_io_bytes() -> Option<u64> {
     }
 }
 
-/// Process-attributable disk READ bytes only (`GetProcessIoCounters.read_bytes`), for the
-/// read-storm trip. Separate from `process_io_bytes()` (read+write) so a faulty read loop
-/// is detected distinctly from pagefile write-out.
+/// Process-attributable disk READ bytes and ops (`GetProcessIoCounters`), for the
+/// read-storm trips. Separate from `process_io_bytes()` (read+write) so a faulty read loop
+/// is detected distinctly from pagefile write-out, and ops distinguish scattered 4 KiB
+/// refault storms from healthy sequential 1 MiB pread streams.
 #[cfg(windows)]
-fn process_read_bytes() -> Option<u64> {
+fn process_read_counters() -> Option<(u64, u64)> {
     #[repr(C)]
     struct IoCounters {
         read_ops: u64,
@@ -1683,15 +1718,19 @@ fn process_read_bytes() -> Option<u64> {
     let mut c = IoCounters { read_ops: 0, write_ops: 0, other_ops: 0, read_bytes: 0, write_bytes: 0, other_bytes: 0 };
     unsafe {
         if GetProcessIoCounters(GetCurrentProcess(), &mut c) != 0 {
-            Some(c.read_bytes)
+            Some((c.read_bytes, c.read_ops))
         } else {
             None
         }
     }
 }
 
-#[cfg(not(windows))]
 fn process_read_bytes() -> Option<u64> {
+    process_read_counters().map(|(b, _)| b)
+}
+
+#[cfg(not(windows))]
+fn process_read_counters() -> Option<(u64, u64)> {
     None
 }
 
@@ -1766,14 +1805,15 @@ pub fn spawn_ram_watchdog() {
         // on a measured at/above-floor reading.
         let mut unhealthy = 0u32;
         let mut fail = 0u32;
-        // Ring of (avail, pagefile, trim_total, io, shed_total, read_bytes) per poll,
+        // Ring of (avail, pagefile, trim_total, io, shed_total, read_bytes, read_ops) per poll,
         // thread-local: 10 s / 30 s windows for the pagefile-growth, read-storm and
         // thrash trips (shed_total corroborates poor shed rate before tripping).
-        let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>, u64, Option<u64>)> = std::collections::VecDeque::new();
+        let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>, u64, Option<u64>, Option<u64>)> = std::collections::VecDeque::new();
         // Wave 11b: any spill is an immediate hard trip (no mitigation).
         // `pf_base` is the run-start pagefile-in-use baseline for the
         // absolute write-out ceiling.
         let mut pf_base: Option<u64> = None;
+        let mut read_base: Option<u64> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             WATCHDOG_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1781,7 +1821,8 @@ pub fn spawn_ram_watchdog() {
             let pf = pagefile_current_bytes();
             if pf_base.is_none() { pf_base = pf; }
             let io = process_io_bytes();
-            let read = process_read_bytes();
+            let (read, read_ops) = process_read_counters().unzip();
+            if read_base.is_none() { read_base = read; }
             let trims = ws_trim_count() + ws_hard_trim_count();
             let shed = ws_shed_bytes();
             match avail {
@@ -1795,7 +1836,7 @@ pub fn spawn_ram_watchdog() {
                     unhealthy += 1;
                 }
             }
-            hist.push_back((avail, pf, trims, io, shed, read));
+            hist.push_back((avail, pf, trims, io, shed, read, read_ops));
             if hist.len() > WD_THRASH_WINDOW_POLLS + 2 {
                 hist.pop_front();
             }
@@ -1887,6 +1928,35 @@ pub fn spawn_ram_watchdog() {
                         reason = Some("read-storm");
                     }
                 }
+                // Ungated read-storm trips: scattered 4 KiB refault loops or sustained
+                // >1.2 GiB/s read amplification while avail is still above the saturation
+                // zone (where the gated trip above is blind). Identify the read pattern
+                // explicitly so it can be traced to the offending cache/tier path.
+                if reason.is_none() && !wd_read_storm_kill_switch() {
+                    if hist.len() > WD_READ_STORM_WINDOW_POLLS {
+                        let ops_then = hist[hist.len() - 1 - WD_READ_STORM_WINDOW_POLLS].6;
+                        if let (Some(ops_now), Some(ops_then)) = (read_ops, ops_then)
+                            && wd_read_ops_storm_trip(ops_now.saturating_sub(ops_then), WD_READ_STORM_WINDOW_POLLS)
+                        {
+                            reason = Some("read-storm-ops");
+                        }
+                    }
+                    if reason.is_none() && hist.len() > WD_READ_BW_STORM_POLLS {
+                        let read_then = hist[hist.len() - 1 - WD_READ_BW_STORM_POLLS].5;
+                        if let (Some(read_now), Some(read_then)) = (read, read_then)
+                            && wd_read_bw_storm_trip(read_now.saturating_sub(read_then), WD_READ_BW_STORM_POLLS)
+                        {
+                            reason = Some("read-storm-sustained");
+                        }
+                    }
+                    if reason.is_none() {
+                        if let (Some(read_now), Some(base)) = (read, read_base)
+                            && wd_read_total_storm_trip(read_now.saturating_sub(base), hist.len() - 1)
+                        {
+                            reason = Some("read-storm-amplification");
+                        }
+                    }
+                }
                 if reason.is_none() && hist.len() > WD_THRASH_WINDOW_POLLS {
                     let start = hist.len() - 1 - WD_THRASH_WINDOW_POLLS;
                     let trims_in_window = trims.saturating_sub(hist[start].2);
@@ -1901,18 +1971,41 @@ pub fn spawn_ram_watchdog() {
                 let counter = match name {
                     "below-floor" => &WATCHDOG_TRIP_BELOW_FLOOR,
                     "pagefile-growth" | "spill-writeout" => &WATCHDOG_TRIP_PAGEFILE,
-                    "disk-activity" | "disk-io" | "read-storm" => &WATCHDOG_TRIP_DISK,
+                    "disk-activity" | "disk-io" | "read-storm" | "read-storm-ops" | "read-storm-sustained" | "read-storm-amplification" => &WATCHDOG_TRIP_DISK,
                     "thrash" => &WATCHDOG_TRIP_THRASH,
                     _ => &WATCHDOG_TRIP_NO_MEASURE,
                 };
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("*** RAM WATCHDOG TRIP [{}]: avail {} MiB (floor {} MiB), system pagefile {} MiB, process pagefile {} MiB, governor trims {} — aborting before pagefile spill damages the disk (STRATA_RAM_FLOOR_MB={} to tolerate more pressure)", name, avail.map_or(0, |a| a >> 20), floor_mb, pf.map_or(0, |p| p >> 20), pagefile_bytes() >> 20, trims, floor_mb);
+                let read_detail = if name.starts_with("read-storm") {
+                    let polls = if name == "read-storm-sustained" { WD_READ_BW_STORM_POLLS } else if name == "read-storm-amplification" { hist.len().saturating_sub(1).min(WD_READ_TOTAL_WINDOW_POLLS) } else { WD_READ_STORM_WINDOW_POLLS };
+                    let start = hist.len().saturating_sub(1 + polls);
+                    let secs = (polls as f64) * 0.5;
+                    let bytes = match (read, hist.get(start).and_then(|s| s.5)) {
+                        (Some(now), Some(then)) => now.saturating_sub(then),
+                        _ => 0,
+                    };
+                    let ops = match (read_ops, hist.get(start).and_then(|s| s.6)) {
+                        (Some(now), Some(then)) => now.saturating_sub(then),
+                        _ => 0,
+                    };
+                    format!(
+                        " read storm identified: {:.0} MiB/s, {:.0} read ops/s over {:.1} s ({} MiB read, {} ops; 4 KiB random refaults vs sequential pread; check exact CPU cache thrash, packed tier loads, prefill prefetch, pagefile reads)",
+                        (bytes >> 20) as f64 / secs,
+                        ops as f64 / secs,
+                        secs,
+                        bytes >> 20,
+                        ops,
+                    )
+                } else {
+                    String::new()
+                };
+                eprintln!("*** RAM WATCHDOG TRIP [{}]: avail {} MiB (floor {} MiB), system pagefile {} MiB, process pagefile {} MiB, governor trims {}{} — aborting before pagefile spill damages the disk (STRATA_RAM_FLOOR_MB={} to tolerate more pressure, STRATA_WD_READ_STORM=0 to disable ungated read-storm trips)", name, avail.map_or(0, |a| a >> 20), floor_mb, pf.map_or(0, |p| p >> 20), pagefile_bytes() >> 20, trims, read_detail, floor_mb);
                 std::process::exit(3);
             }
         }
     });
     match spawned {
-        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, read-storm, thrash, no-measure)", floor_mb),
+        Ok(_) =>         eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, read-storm, read-storm-ops, read-storm-sustained, read-storm-amplification, thrash, no-measure)", floor_mb),
         Err(e) => {
             SPAWNED.store(false, std::sync::atomic::Ordering::Relaxed);
             eprintln!("*** RAM WATCHDOG SPAWN FAILED ({e}) — disk UNPROTECTED until armed; will retry on next runner entry");
@@ -2640,6 +2733,18 @@ mod tests {
         assert!(!wd_read_storm_trip(20 * 350 * mib, 20, floor + 256 * mib, floor)); // strict >
         assert!(!wd_read_storm_trip(20 * 350 * mib + 1, 20, floor + 512 * mib, floor)); // above zone: fill pread ok
         assert!(!wd_read_storm_trip(0, 20, floor, floor));
+        // (vii-b) ungated read-storm ops: >25k ops/s (4 KiB refault storm), while a
+        // sequential 1 MiB pread stream (~1.5k ops/s at 1.5 GiB/s) never trips.
+        assert!(wd_read_ops_storm_trip(20 * 12_500 + 1, 20));
+        assert!(!wd_read_ops_storm_trip(20 * 12_500, 20));
+        assert!(!wd_read_ops_storm_trip(20 * 2_000, 20));
+        // (vii-c) ungated sustained read bandwidth: >1.2 GiB/s over 20 s.
+        assert!(wd_read_bw_storm_trip(40 * 600 * mib + 1, 40));
+        assert!(!wd_read_bw_storm_trip(40 * 600 * mib, 40));
+        // (vii-d) cumulative read amplification: >8 GiB inside first 60 s (120 polls).
+        assert!(wd_read_total_storm_trip(8 * gib + 1, 120));
+        assert!(!wd_read_total_storm_trip(8 * gib, 120));
+        assert!(!wd_read_total_storm_trip(8 * gib + 1, 121)); // past the 60 s window
         assert!(!wd_pagefile_trip(10 * gib, 10 * gib, floor, floor)); // no growth, at floor
         // (iii) thrash: >=6 trims/30 s inside the saturation zone AND poor shed rate
         // (<64 MiB/trim), never on healthy high utilization above the zone.
@@ -2746,13 +2851,14 @@ mod tests {
         let _ = pagefile_current_bytes();
         let _ = process_io_bytes();
         let _ = process_read_bytes();
+        let _ = process_read_counters();
         #[cfg(windows)]
         {
             assert!(watchdog_avail().is_some());
             assert!(pagefile_current_bytes().is_some());
             assert!(process_io_bytes().is_some());
-            assert!(process_read_bytes().is_some());
-            let r = process_read_bytes().unwrap();
+            let (r, _ops) = process_read_counters().unwrap();
+            assert!(process_read_bytes().unwrap() == r);
             assert!(process_io_bytes().unwrap() >= r);
         }
     }

@@ -988,7 +988,7 @@ unsafe fn resolve_block_v4_span_raw(
 
 #[inline]
 fn prepare_v4_block_raw(
-    path: &Path,
+    k: &Klsb,
     e: &KlsbEntry,
     q4: &[u8],
     blk: u64,
@@ -996,16 +996,11 @@ fn prepare_v4_block_raw(
     rec_len: usize,
     pool_scratch: &mut [u16; 256],
     lo_scratch: &mut [u8; 256],
+    trusted: bool,
 ) -> V4BlockCtx {
     // SAFETY: callers resolved `rec_ptr..rec_ptr+rec_len` inside the mapped record slice.
     let rec = unsafe { std::slice::from_raw_parts(rec_ptr, rec_len) };
-    match validate_v4_record(
-        path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth,
-        rec, pool_scratch, lo_scratch,
-    ) {
-        Ok(ctx) => ctx,
-        Err(msg) => panic!("{msg}"),
-    }
+    k.decode_v4_block(e, q4, blk, rec, pool_scratch, lo_scratch, trusted)
 }
 
 #[inline]
@@ -1685,6 +1680,8 @@ pub struct Klsb {
     entries: Vec<KlsbEntry>,
     by_name: HashMap<String, usize>,
     path: PathBuf,
+    path_key: OnceLock<PathBuf>,
+    binding_ok: std::sync::atomic::AtomicBool,
     slices: std::sync::RwLock<Vec<SliceRange>>,
     validated: Vec<OnceLock<Box<[std::sync::atomic::AtomicU64]>>>,
     experts: OnceLock<std::sync::Mutex<experts::Cache>>,
@@ -2150,6 +2147,103 @@ fn validate_v6_record(
     })
 }
 
+#[inline]
+fn decode_v6_record_trusted(
+    path: &Path,
+    name: &str,
+    block: u64,
+    q4: &[u8],
+    mut esc_bmp: [u8; 32],
+    q0_count: usize,
+    real_in_block: usize,
+    rec: &[u8],
+    pool_scratch: &mut [u16; 256],
+    lo_scratch: &mut [u8; 256],
+) -> V4BlockCtx {
+    let exc_count = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+    for &p in &rec[2..2 + exc_count] {
+        let pl = p as usize;
+        esc_bmp[pl >> 3] |= 1u8 << (7 - (pl & 7));
+    }
+    let esc_count = q0_count + exc_count;
+    let packed = &rec[2 + exc_count..];
+    let qbase = block as usize * (8 * Q4_0_BLOCK_BYTES);
+    let qblk = if real_in_block > 0 {
+        &q4[qbase..qbase + (real_in_block / 32) * Q4_0_BLOCK_BYTES]
+    } else {
+        &[]
+    };
+    let mut esc_words = [0u32; 8];
+    for (i, w) in esc_words.iter_mut().enumerate() {
+        *w = u32::from_le_bytes(esc_bmp[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    let real_groups = real_in_block / 32;
+    let packed_ptr = packed.as_ptr();
+    let lo_ptr = lo_scratch.as_mut_ptr();
+    let mut acc: u64 = 0;
+    let mut acc_bits: u32 = 0;
+    let mut bytepos = 0usize;
+    let mut lo_off = 0usize;
+    let mut bitpos = 0usize;
+    for g in 0..8usize {
+        let (qlo, qhi) = if g < real_groups {
+            unsafe {
+                (
+                    (qblk.as_ptr().add(g * Q4_0_BLOCK_BYTES + 2) as *const u64).read_unaligned(),
+                    (qblk.as_ptr().add(g * Q4_0_BLOCK_BYTES + 10) as *const u64).read_unaligned(),
+                )
+            }
+        } else {
+            (0, 0)
+        };
+        let esc_word = esc_words[g];
+        for p in 0..32usize {
+            let esc = (esc_word >> (8 * (p >> 3) + (7 - (p & 7)))) & 1;
+            let w_full = if g < real_groups {
+                let nib = if p < 8 {
+                    (qlo >> (8 * p)) & 0xF
+                } else if p < 16 {
+                    (qhi >> (8 * (p - 8))) & 0xF
+                } else if p < 24 {
+                    (qlo >> (8 * (p - 16) + 4)) & 0xF
+                } else {
+                    (qhi >> (8 * (p - 24) + 4)) & 0xF
+                };
+                V6_QWIDTH[nib as usize] as u32
+            } else {
+                8
+            };
+            let w = w_full & !(0u32.wrapping_sub(esc));
+            while acc_bits < w {
+                acc |= (unsafe { *packed_ptr.add(bytepos) } as u64) << acc_bits;
+                bytepos += 1;
+                acc_bits += 8;
+            }
+            unsafe { *lo_ptr.add(lo_off) = (acc & ((1u64 << w) - 1)) as u8; }
+            lo_off += (1 - esc) as usize;
+            acc >>= w;
+            acc_bits -= w;
+            bitpos += w as usize;
+        }
+    }
+    let pool_start = 2 + exc_count + bitpos.div_ceil(8);
+    let base = rec.as_ptr();
+    let (pool_ptr, pool_len) = if esc_count == 0 {
+        (unsafe { base.add(pool_start) }, 0usize)
+    } else {
+        decode_compact_pool(&rec[pool_start..], Some(esc_count), pool_scratch).unwrap_or_else(|e| {
+            panic!("{}: KLSB tensor {name}: malformed record framing at block {block} (v6: {e})", path.display())
+        });
+        (pool_scratch.as_ptr() as *const u8, 2 * esc_count)
+    };
+    V4BlockCtx {
+        esc_bmp,
+        lo_ptr: lo_scratch.as_ptr(),
+        pool_ptr,
+        pool_len,
+    }
+}
+
 /// Validate one v4 record against its Q4 block and return a decode view.
 ///
 /// Layout (`n_q0` base escapes from Q4 q==0, `n_exc` sparse non-q0 exceptions):
@@ -2396,6 +2490,86 @@ fn validate_v4_record(
     })
 }
 
+#[inline]
+fn decode_v4_record_trusted(
+    path: &Path,
+    name: &str,
+    block: u64,
+    n_elems: u64,
+    q4: &[u8],
+    bitmap_mode: bool,
+    compact_pool: bool,
+    qwidth_pack: bool,
+    rec: &[u8],
+    pool_scratch: &mut [u16; 256],
+    lo_scratch: &mut [u8; 256],
+) -> V4BlockCtx {
+    if bitmap_mode {
+        let mut esc_bmp = [0u8; 32];
+        esc_bmp.copy_from_slice(&rec[..32]);
+        let esc_count: usize = esc_bmp.iter().map(|b| b.count_ones() as usize).sum();
+        let prefix = 32 + 256 - esc_count;
+        let base = rec.as_ptr();
+        let (pool_ptr, pool_len) = if compact_pool {
+            let pool_payload = &rec[prefix..];
+            if esc_count == 0 {
+                (unsafe { base.add(prefix) }, 0usize)
+            } else {
+                decode_compact_pool(pool_payload, Some(esc_count), pool_scratch).unwrap_or_else(|e| {
+                    panic!("{}: KLSB tensor {name}: malformed compact pool at block {block}: {e}", path.display())
+                });
+                (pool_scratch.as_ptr() as *const u8, 2 * esc_count)
+            }
+        } else {
+            (unsafe { base.add(prefix) }, 2 * esc_count)
+        };
+        return V4BlockCtx {
+            esc_bmp,
+            lo_ptr: unsafe { base.add(32) },
+            pool_ptr,
+            pool_len,
+        };
+    }
+    let (mut esc_bmp, q0_count, real_in_block) = v4_q0_mask_count(q4, n_elems, block)
+        .unwrap_or_else(|e| panic!("{}: KLSB tensor {name}: block {block}: {e}", path.display()));
+    if qwidth_pack {
+        return decode_v6_record_trusted(
+            path, name, block, q4, esc_bmp, q0_count, real_in_block, rec, pool_scratch, lo_scratch,
+        );
+    }
+    let base = rec.as_ptr();
+    let (exc_count, pool_ptr, pool_len) = if compact_pool {
+        let pool_start = V4_REC_FIXED - q0_count;
+        if q0_count == 0 && rec.len() == V4_REC_FIXED {
+            (0usize, unsafe { base.add(pool_start) }, 0usize)
+        } else {
+            let payload = &rec[pool_start..];
+            let hdr = [payload[0], payload[1], payload[2]];
+            let (n_esc, _width, _base_hi7) = parse_compact_pool_header(hdr).unwrap_or_else(|e| {
+                panic!("{}: KLSB tensor {name}: malformed compact pool at block {block}: {e}", path.display())
+            });
+            decode_compact_pool(payload, Some(n_esc), pool_scratch).unwrap_or_else(|e| {
+                panic!("{}: KLSB tensor {name}: malformed compact pool at block {block}: {e}", path.display())
+            });
+            (n_esc - q0_count, pool_scratch.as_ptr() as *const u8, 2 * n_esc)
+        }
+    } else {
+        let exc_count = (rec.len() - V4_REC_FIXED - q0_count) / 2;
+        let lo_len = 256 - q0_count - exc_count;
+        (exc_count, unsafe { base.add(exc_count + lo_len) }, (q0_count + exc_count) * 2)
+    };
+    for &p in &rec[..exc_count] {
+        let pl = p as usize;
+        esc_bmp[pl >> 3] |= 1u8 << (7 - (pl & 7));
+    }
+    V4BlockCtx {
+        esc_bmp,
+        lo_ptr: unsafe { base.add(exc_count) },
+        pool_ptr,
+        pool_len,
+    }
+}
+
 /// Complete streaming validation of one entry's index and record framing.
 ///
 /// v2 records are tightly packed from offset 0 to `rec_bytes` (no padding inside the stream),
@@ -2621,7 +2795,8 @@ impl Klsb {
         crate::weights::advise_sidecar_mapping(&mmap);
         crate::weights::sidecar_mapped_add(mmap.len());
         let validated = (0..entries.len()).map(|_| OnceLock::new()).collect();
-        Ok(Self { mmap, version: ver, entries, by_name, path: path.to_path_buf(), slices: std::sync::RwLock::new(Vec::new()),
+        Ok(Self { mmap, version: ver, entries, by_name, path: path.to_path_buf(), path_key: OnceLock::new(),
+            binding_ok: std::sync::atomic::AtomicBool::new(false), slices: std::sync::RwLock::new(Vec::new()),
             validated, experts: OnceLock::new() })
     }
 
@@ -2863,8 +3038,14 @@ impl Klsb {
         true
     }
 
+    #[inline]
+    fn binding_verified_cached(&self) -> bool {
+        let key = self.path_key.get_or_init(|| self.path.canonicalize().unwrap_or_else(|_| self.path.clone()));
+        BINDING_VERIFIED.get().is_some_and(|s| s.lock().map_or(false, |g| g.contains(key)))
+    }
+
     fn mark_entry_all_validated(&self, e: &KlsbEntry) -> Option<usize> {
-        if !binding_verified_for(&self.path) { return None; }
+        if !self.binding_verified_cached() { return None; }
         let Some(slot) = self.validated.get(e.entry_index) else { return None };
         let n = usize::try_from(e.nblocks).ok()?.div_ceil(64);
         let words = slot.get_or_init(|| {
@@ -2877,6 +3058,45 @@ impl Klsb {
             v.into_boxed_slice()
         });
         Some(words.len())
+    }
+
+    #[inline]
+    fn v4_range_trusted(&self, e: &KlsbEntry, elem0: u64, elems: u64) -> bool {
+        if elems == 0 { return false; }
+        if self.binding_ok.load(std::sync::atomic::Ordering::Relaxed) { return true; }
+        if self.binding_verified_cached() {
+            self.binding_ok.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        let lo = elem0 >> 8;
+        let hi = elem0.saturating_add(elems - 1) >> 8;
+        self.entry_range_validated(e, lo, hi - lo + 1)
+    }
+
+    #[inline]
+    fn decode_v4_block(
+        &self,
+        e: &KlsbEntry,
+        q4: &[u8],
+        blk: u64,
+        rec: &[u8],
+        pool_scratch: &mut [u16; 256],
+        lo_scratch: &mut [u8; 256],
+        trusted: bool,
+    ) -> V4BlockCtx {
+        if trusted {
+            return decode_v4_record_trusted(
+                &self.path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode,
+                e.v4_compact_pool, e.v6_qwidth, rec, pool_scratch, lo_scratch,
+            );
+        }
+        match validate_v4_record(
+            &self.path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode,
+            e.v4_compact_pool, e.v6_qwidth, rec, pool_scratch, lo_scratch,
+        ) {
+            Ok(ctx) => ctx,
+            Err(msg) => panic!("{msg}"),
+        }
     }
 
     fn mark_validated_range(&self, e: &KlsbEntry, start: u64, count: u64) {
@@ -3471,6 +3691,7 @@ impl Klsb {
 
     fn reconstruct_f32_cached_scalar_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [f32]) {
         let end = elem0 + out.len() as u64;
+        let trusted = self.v4_range_trusted(e, elem0, out.len() as u64);
         let mut cur = elem0;
         let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
         while cur < end {
@@ -3478,13 +3699,7 @@ impl Klsb {
             let blk_start = blk * BLOCK_ELEMS;
             let blk_end = (blk_start + BLOCK_ELEMS).min(end);
             let rec = self.block_offset_checked_neighbor(e, blk, cur == blk_start);
-            let ctx = match validate_v4_record(
-                &self.path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode,
-                e.v4_compact_pool, e.v6_qwidth, rec, &mut pool_scratch, &mut lo_scratch,
-            ) {
-                Ok(ctx) => ctx,
-                Err(msg) => panic!("{msg}"),
-            };
+            let ctx = self.decode_v4_block(e, q4, blk, rec, &mut pool_scratch, &mut lo_scratch, trusted);
             let ok = walk_v4_block_bits(q4, e.n_elems, blk, &ctx, |local, bits| {
                 let g = blk_start + local as u64;
                 if g >= cur && g < blk_end {
@@ -3503,6 +3718,7 @@ impl Klsb {
 
     fn reconstruct_bf16_cached_scalar_v4(&self, e: &KlsbEntry, q4: &[u8], elem0: u64, out: &mut [u16]) {
         let end = elem0 + out.len() as u64;
+        let trusted = self.v4_range_trusted(e, elem0, out.len() as u64);
         let mut cur = elem0;
         let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
         while cur < end {
@@ -3510,13 +3726,7 @@ impl Klsb {
             let blk_start = blk * BLOCK_ELEMS;
             let blk_end = (blk_start + BLOCK_ELEMS).min(end);
             let rec = self.block_offset_checked_neighbor(e, blk, cur == blk_start);
-            let ctx = match validate_v4_record(
-                &self.path, &e.name, blk, e.n_elems, q4, e.v4_bitmap_mode,
-                e.v4_compact_pool, e.v6_qwidth, rec, &mut pool_scratch, &mut lo_scratch,
-            ) {
-                Ok(ctx) => ctx,
-                Err(msg) => panic!("{msg}"),
-            };
+            let ctx = self.decode_v4_block(e, q4, blk, rec, &mut pool_scratch, &mut lo_scratch, trusted);
             let ok = walk_v4_block_bits(q4, e.n_elems, blk, &ctx, |local, bits| {
                 let g = blk_start + local as u64;
                 if g >= cur && g < blk_end {
@@ -3779,6 +3989,7 @@ impl Klsb {
             let msk = _mm_set1_epi8(0x0f);
             let mut i = 0usize;
             let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
+            let trusted = self.v4_range_trusted(e, elem0, (ng_full * 32) as u64);
             let aligned = elem0 % 256 == 0 && len % 256 == 0;
             if aligned {
                 let blocks = len / 256;
@@ -3788,7 +3999,7 @@ impl Klsb {
                     let (rp, rlen) = resolve_block_v4_span_raw(
                         &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
                     );
-                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
+                    let ctx = prepare_v4_block_raw(self, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch, trusted);
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -3843,7 +4054,7 @@ impl Klsb {
                         let (rp, rlen) = resolve_block_v4_span_raw(
                             &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
                         );
-                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
+                        let c = prepare_v4_block_raw(self, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch, trusted);
                         let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
                         rank = r;
                         lo_off = lo;
@@ -4119,6 +4330,7 @@ impl Klsb {
             let msk = _mm_set1_epi8(0x0f);
             let mut i = 0usize;
             let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
+            let trusted = self.v4_range_trusted(e, elem0, (ng_full * 32) as u64);
             let aligned = elem0 % 256 == 0 && len % 256 == 0;
             if aligned {
                 let blocks = len / 256;
@@ -4128,7 +4340,7 @@ impl Klsb {
                     let (rp, rlen) = resolve_block_v4_span_raw(
                         &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
                     );
-                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
+                    let ctx = prepare_v4_block_raw(self, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch, trusted);
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -4179,7 +4391,7 @@ impl Klsb {
                         let (rp, rlen) = resolve_block_v4_span_raw(
                             &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
                         );
-                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
+                        let c = prepare_v4_block_raw(self, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch, trusted);
                         let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
                         rank = r;
                         lo_off = lo;
@@ -4611,6 +4823,7 @@ impl Klsb {
             let mut c3 = _mm256_setzero_ps();
             let mut c4 = _mm256_setzero_ps();
             let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
+            let trusted = self.v4_range_trusted(e, elem0, cols as u64);
             if elem0 % 256 == 0 && cols % 256 == 0 {
                 let blocks = cols / 256;
                 let blk0 = elem0 >> 8;
@@ -4619,7 +4832,7 @@ impl Klsb {
                     let (rp, rlen) = resolve_block_v4_span_raw(
                         &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
                     );
-                    let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
+                    let ctx = prepare_v4_block_raw(self, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch, trusted);
                     if let Some(pb) = blk.checked_add(32) {
                         let qahead = qbase.saturating_add(
                             (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -4692,7 +4905,7 @@ impl Klsb {
                         let (rp, rlen) = resolve_block_v4_span_raw(
                             &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, !neighbor_checked,
                         );
-                        let c = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
+                        let c = prepare_v4_block_raw(self, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch, trusted);
                         let (r, lo) = if loc == 0 { (0usize, 0usize) } else { v4_rank_lo_before(&c, loc) };
                         rank = r;
                         lo_off = lo;
@@ -4787,6 +5000,7 @@ impl Klsb {
             let mut a0 = _mm512_setzero_ps();
             let mut a1 = _mm512_setzero_ps();
             let mut pool_scratch = [0u16; 256]; let mut lo_scratch = [0u8; 256];
+            let trusted = self.v4_range_trusted(e, elem0, cols as u64);
             let blocks = cols / 256;
             let blk0 = elem0 >> 8;
             for bi in 0..blocks {
@@ -4794,7 +5008,7 @@ impl Klsb {
                 let (rp, rlen) = resolve_block_v4_span_raw(
                     &self.path, e, idxp, rec_base, rec_len, rec_bytes, nblocks, blk, bi == 0,
                 );
-                let ctx = prepare_v4_block_raw(&self.path, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch);
+                let ctx = prepare_v4_block_raw(self, e, q4, blk, rp, rlen, &mut pool_scratch, &mut lo_scratch, trusted);
                 if let Some(pb) = blk.checked_add(32) {
                     let qahead = qbase.saturating_add(
                         (bi * 8 + 256).saturating_mul(Q4_0_BLOCK_BYTES),
@@ -9587,6 +9801,131 @@ pub(crate) mod tests {
             assert!(kb.validated_block_range_q4(eb, Some(&fx.q4), 0, 3, Some(8)).is_err());
             assert!(kb.validated_block_range_q4(eb, Some(&fx.q4), 1, 1, Some(8)).is_err());
             let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(&fx.klsb_path);
+            let _ = std::fs::remove_file(&fx.gguf_path);
+        }
+    }
+
+    #[test]
+    fn v4_trusted_fast_path_matches_full_validation_and_rejects_corrupt() {
+        for &(bitmap_mode, compact_pool) in &[(false, true), (false, false), (true, true), (true, false)] {
+            let tag = format!("trustedfast-{bitmap_mode}-{compact_pool}");
+            let fx = build_v4_fixture(&tag, &[256, 4], 0x1357, bitmap_mode, Some(4), compact_pool);
+            let k = Klsb::open(&fx.klsb_path).unwrap();
+            let e = k.get(fx.name).unwrap();
+            let n = fx.targets.len();
+            assert!(!k.v4_range_trusted(e, 0, n as u64));
+            let mut expected = vec![0u16; n];
+            k.reconstruct_bf16_into(e, &fx.q4, 0, &mut expected);
+            assert_eq!(expected, fx.targets);
+
+            note_binding_verified(&fx.klsb_path);
+            assert!(k.v4_range_trusted(e, 0, n as u64));
+            let mut got = vec![0u16; n];
+            k.reconstruct_bf16_into(e, &fx.q4, 0, &mut got);
+            assert_eq!(got, expected);
+
+            let mut pool_scratch = [0u16; 256];
+            let mut lo_scratch = [0u8; 256];
+            let mut bits_full = Vec::new();
+            {
+                let ctx = validate_v4_record(&k.path, &e.name, 0, e.n_elems, &fx.q4,
+                    e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth, &fx.recs[0],
+                    &mut pool_scratch, &mut lo_scratch).unwrap();
+                walk_v4_block_bits(&fx.q4, e.n_elems, 0, &ctx, |_, b| bits_full.push(b));
+            }
+            let mut bits_fast = Vec::new();
+            {
+                let ctx = decode_v4_record_trusted(&k.path, &e.name, 0, e.n_elems, &fx.q4,
+                    e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth, &fx.recs[0],
+                    &mut pool_scratch, &mut lo_scratch);
+                walk_v4_block_bits(&fx.q4, e.n_elems, 0, &ctx, |_, b| bits_fast.push(b));
+            }
+            assert_eq!(bits_fast, bits_full);
+
+            let mut corrupt = fx.recs[0].clone();
+            corrupt.truncate(corrupt.len() - 1);
+            assert!(validate_v4_record(&k.path, &e.name, 0, e.n_elems, &fx.q4,
+                e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth, &corrupt,
+                &mut pool_scratch, &mut lo_scratch).is_err());
+            let msg = catch_panic_message(|| k.decode_v4_block(e, &fx.q4, 0, &corrupt,
+                &mut pool_scratch, &mut lo_scratch, false));
+            assert!(msg.contains("malformed record framing") || msg.contains("compact pool"), "{msg}");
+
+            let _ = std::fs::remove_file(&fx.klsb_path);
+            let _ = std::fs::remove_file(&fx.gguf_path);
+        }
+    }
+
+    #[test]
+    fn v6_trusted_fast_path_matches_full_validation() {
+        for (tag, dims, seed, force_w) in [
+            ("v6-trusted-full", &[256u64, 12][..], 0x1234u64, None),
+            ("v6-trusted-partial", &[544u64][..], 0x5678u64, None),
+            ("v6-trusted-w8", &[256u64, 4][..], 0xfeedu64, Some(8)),
+        ] {
+            let (q4, targets) = v4_make_q4_and_targets(dims, seed);
+            let n = targets.len();
+            let recs = v6_encode_records(&q4, n, &targets);
+            let fx = write_v4_files(tag, "blk.0.test.weight", dims, q4, targets, recs,
+                                    false, force_w, true, VERSION_V6,
+                                    V4_FLAG_COMPACT_POOL | V6_FLAG_QWIDTH);
+            let k = Klsb::open(&fx.klsb_path).unwrap();
+            let e = k.get(fx.name).unwrap();
+            assert!(!k.v4_range_trusted(e, 0, n as u64));
+            let mut expected = vec![0u16; n];
+            k.reconstruct_bf16_into(e, &fx.q4, 0, &mut expected);
+            assert_eq!(expected, fx.targets);
+
+            note_binding_verified(&fx.klsb_path);
+            assert!(k.v4_range_trusted(e, 0, n as u64));
+            assert!(k.validated[e.entry_index].get().is_none());
+            let mut got = vec![0u16; n];
+            k.reconstruct_bf16_into(e, &fx.q4, 0, &mut got);
+            assert_eq!(got, expected);
+
+            let mut pool_full = [0u16; 256];
+            let mut lo_full = [0u8; 256];
+            let mut pool_fast = [0u16; 256];
+            let mut lo_fast = [0u8; 256];
+            for (blk, rec) in fx.recs.iter().enumerate() {
+                let blk = blk as u64;
+                let (bmp_full, pool_len_full, bits_full, pool_bytes_full, lo_len_full, lo_bytes_full) = {
+                    let ctx = validate_v4_record(&k.path, &e.name, blk, e.n_elems, &fx.q4,
+                        e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth, rec,
+                        &mut pool_full, &mut lo_full).unwrap();
+                    let mut bits = Vec::new();
+                    walk_v4_block_bits(&fx.q4, e.n_elems, blk, &ctx, |_, b| bits.push(b));
+                    let esc_count: usize = ctx.esc_bmp.iter().map(|b| b.count_ones() as usize).sum();
+                    let pool_bytes = unsafe { std::slice::from_raw_parts(ctx.pool_ptr, ctx.pool_len) }.to_vec();
+                    let lo_bytes = lo_full[..256 - esc_count].to_vec();
+                    (ctx.esc_bmp, ctx.pool_len, bits, pool_bytes, 256 - esc_count, lo_bytes)
+                };
+                let (bmp_fast, pool_len_fast, bits_fast, pool_bytes_fast, lo_len_fast, lo_bytes_fast) = {
+                    let ctx = decode_v4_record_trusted(&k.path, &e.name, blk, e.n_elems, &fx.q4,
+                        e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth, rec,
+                        &mut pool_fast, &mut lo_fast);
+                    let mut bits = Vec::new();
+                    walk_v4_block_bits(&fx.q4, e.n_elems, blk, &ctx, |_, b| bits.push(b));
+                    let esc_count: usize = ctx.esc_bmp.iter().map(|b| b.count_ones() as usize).sum();
+                    let pool_bytes = unsafe { std::slice::from_raw_parts(ctx.pool_ptr, ctx.pool_len) }.to_vec();
+                    let lo_bytes = lo_fast[..256 - esc_count].to_vec();
+                    (ctx.esc_bmp, ctx.pool_len, bits, pool_bytes, 256 - esc_count, lo_bytes)
+                };
+                assert_eq!(bmp_fast, bmp_full, "{tag} block {blk} esc_bmp");
+                assert_eq!(pool_len_fast, pool_len_full, "{tag} block {blk} pool_len");
+                assert_eq!(lo_len_fast, lo_len_full, "{tag} block {blk} lo_len");
+                assert_eq!(lo_bytes_fast, lo_bytes_full, "{tag} block {blk} lo");
+                assert_eq!(pool_bytes_fast, pool_bytes_full, "{tag} block {blk} pool");
+                assert_eq!(bits_fast, bits_full, "{tag} block {blk} bits");
+            }
+
+            let mut corrupt = fx.recs[0].clone();
+            corrupt.truncate(corrupt.len() - 1);
+            assert!(validate_v4_record(&k.path, &e.name, 0, e.n_elems, &fx.q4,
+                e.v4_bitmap_mode, e.v4_compact_pool, e.v6_qwidth, &corrupt,
+                &mut pool_full, &mut lo_full).is_err());
+
             let _ = std::fs::remove_file(&fx.klsb_path);
             let _ = std::fs::remove_file(&fx.gguf_path);
         }
