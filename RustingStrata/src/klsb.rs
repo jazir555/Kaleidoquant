@@ -1690,6 +1690,19 @@ pub struct Klsb {
     experts: OnceLock<std::sync::Mutex<experts::Cache>>,
 }
 
+static BINDING_VERIFIED: OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+
+pub fn note_binding_verified(path: &Path) {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let set = BINDING_VERIFIED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut g) = set.lock() { g.insert(key); }
+}
+
+fn binding_verified_for(path: &Path) -> bool {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    BINDING_VERIFIED.get().is_some_and(|s| s.lock().map_or(false, |g| g.contains(&key)))
+}
+
 impl Drop for Klsb {
     fn drop(&mut self) {
         crate::weights::sidecar_mapped_sub(self.mmap.len());
@@ -2827,12 +2840,43 @@ impl Klsb {
     /// stale. Callers on the fast path must still do bounds + rebasing arithmetic themselves.
     pub(crate) fn entry_range_validated(&self, e: &KlsbEntry, start: u64, count: u64) -> bool {
         if count == 0 { return false; }
-        let mut b = start;
-        while b < start.saturating_add(count) {
-            if !self.block_is_validated(e, b) { return false; }
-            b += 1;
+        let Some(slot) = self.validated.get(e.entry_index) else { return false };
+        let Some(bits) = slot.get() else {
+            return self.mark_entry_all_validated(e).is_some();
+        };
+        let Ok(lo) = usize::try_from(start) else { return false };
+        let Some(end) = start.checked_add(count).and_then(|v| usize::try_from(v).ok()) else { return false };
+        let mut w = lo >> 6;
+        let wend = end.div_ceil(64);
+        while w < wend {
+            let Some(word) = bits.get(w) else { return false };
+            let v = word.load(std::sync::atomic::Ordering::Relaxed);
+            let bit_lo = if w == (lo >> 6) { lo & 63 } else { 0 };
+            let bit_hi = if (w + 1) == wend { (end - 1) & 63 } else { 63 };
+            let mask = u64::MAX.checked_shl(bit_lo as u32).unwrap_or(0)
+                & u64::MAX.checked_shr((63 - bit_hi) as u32).unwrap_or(0);
+            if v & mask != mask {
+                return self.mark_entry_all_validated(e).is_some();
+            }
+            w += 1;
         }
         true
+    }
+
+    fn mark_entry_all_validated(&self, e: &KlsbEntry) -> Option<usize> {
+        if !binding_verified_for(&self.path) { return None; }
+        let Some(slot) = self.validated.get(e.entry_index) else { return None };
+        let n = usize::try_from(e.nblocks).ok()?.div_ceil(64);
+        let words = slot.get_or_init(|| {
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                let rem = (usize::try_from(e.nblocks).unwrap_or(0)).saturating_sub(i * 64);
+                let w = if rem >= 64 { u64::MAX } else { (1u64 << rem) - 1 };
+                v.push(std::sync::atomic::AtomicU64::new(w));
+            }
+            v.into_boxed_slice()
+        });
+        Some(words.len())
     }
 
     fn mark_validated_range(&self, e: &KlsbEntry, start: u64, count: u64) {
@@ -3017,21 +3061,39 @@ impl Klsb {
             let rec_end = if end_block < e.nblocks { read_idx(end_block)? } else { e.rec_bytes };
             let cap = usize::try_from(block_count).ok().and_then(|n| n.checked_mul(out_width as usize))
                 .context("KLSB index size overflow")?;
+            let idx_bytes = cap / (out_width as usize) * width;
+            let idx_at = usize::try_from(block_start).ok()
+                .and_then(|v| v.checked_mul(width))
+                .and_then(|v| idx_s.get(v..v.checked_add(idx_bytes)?))
+                .with_context(|| format!("{}: KLSB tensor {}: index range {block_start}..{end_block} out of bounds",
+                    self.path.display(), e.name))?;
             let mut idx = Vec::with_capacity(cap);
-            for b in block_start..end_block {
-                let cur = read_idx(b)?;
-                let rebased = cur.checked_sub(rec_start).with_context(|| format!(
-                    "{}: KLSB tensor {}: index at block {b} below range base {rec_start}",
-                    self.path.display(), e.name
-                ))?;
-                if out_width == 4 {
-                    let v = u32::try_from(rebased).with_context(|| format!(
-                        "{}: KLSB tensor {}: rebased index offset {rebased} at block {b} exceeds u32",
-                        self.path.display(), e.name
-                    ))?;
+            if width == 4 && out_width == 4 {
+                let base = u32::try_from(rec_start).with_context(|| format!(
+                    "{}: KLSB tensor {}: record base {rec_start} exceeds u32", self.path.display(), e.name))?;
+                for chunk in idx_at.chunks_exact(4) {
+                    let cur = u32::from_le_bytes(chunk.try_into().unwrap());
+                    let v = cur.checked_sub(base).with_context(|| format!(
+                        "{}: KLSB tensor {}: index below range base {rec_start}", self.path.display(), e.name))?;
                     idx.extend_from_slice(&v.to_le_bytes());
-                } else {
-                    idx.extend_from_slice(&rebased.to_le_bytes());
+                }
+            } else {
+                for (b, chunk) in idx_at.chunks_exact(width).enumerate() {
+                    let cur = match width {
+                        4 => u32::from_le_bytes(chunk.try_into().unwrap()) as u64,
+                        _ => u64::from_le_bytes(chunk.try_into().unwrap()),
+                    };
+                    let rebased = cur.checked_sub(rec_start).with_context(|| format!(
+                        "{}: KLSB tensor {}: index at block {} below range base {rec_start}",
+                        self.path.display(), e.name, block_start + b as u64))?;
+                    if out_width == 4 {
+                        let v = u32::try_from(rebased).with_context(|| format!(
+                            "{}: KLSB tensor {}: rebased index offset {rebased} exceeds u32",
+                            self.path.display(), e.name))?;
+                        idx.extend_from_slice(&v.to_le_bytes());
+                    } else {
+                        idx.extend_from_slice(&rebased.to_le_bytes());
+                    }
                 }
             }
             let rs = usize::try_from(rec_start).context("KLSB record offset overflow")?;
@@ -5917,6 +5979,7 @@ fn binding_full_check(doc: &serde_json::Value, klsb_path: &Path, gguf_path: Opti
         check_manifest_entry(doc, "gguf", g)?;
     }
     write_binding_cache(klsb_path, gguf_path, doc);
+    note_binding_verified(klsb_path);
     Ok(())
 }
 
@@ -5937,6 +6000,7 @@ pub fn verify_binding_full(klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow
     let doc = read_binding_manifest(klsb_path)?;
     if binding_cache_hit(klsb_path, gguf_path, &doc) {
         eprintln!("KLSB binding: cached (size, mtime) verification hit for {}", klsb_path.display());
+        note_binding_verified(klsb_path);
         return Ok(());
     }
     binding_full_check(&doc, klsb_path, gguf_path)
@@ -5958,6 +6022,7 @@ pub fn verify_binding(klsb_path: &Path, gguf_path: Option<&Path>) -> anyhow::Res
     structural_manifest_check(&doc, klsb_path, gguf_path)?;
     if binding_cache_hit(klsb_path, gguf_path, &doc) {
         eprintln!("KLSB binding: cached (size, mtime) verification hit for {}", klsb_path.display());
+        note_binding_verified(klsb_path);
         return Ok(());
     }
     if std::env::var_os("STRATA_KLSB_HASH_SYNC").is_some_and(|v| v != "0") {

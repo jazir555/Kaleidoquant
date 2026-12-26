@@ -2061,8 +2061,7 @@ impl<'a> GpuModel<'a> {
         let exact_seq_slab_skip = pf_arena.is_none() && auto.is_none()
             && std::env::var_os("STRATA_FORCE_CHUNKED_PREFILL").is_none_or(|v| v == "0")
             && (m.w.g.klsb().is_some() || crate::model::canonical_bf16_asked())
-            && !(m.w.g.klsb().is_some() && c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0
-                && layers.iter().all(|l| matches!(l.mixer, Mixer::Attn { .. }) && l.mhc.is_none()));
+            && !prefill::chunk_covered_arch(m, &layers);
         let pf = if chunk > 0 && !lora_host && !exact_seq_slab_skip {
             match &pf_arena {
                 Some(a) => {

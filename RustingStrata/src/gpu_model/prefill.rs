@@ -47,7 +47,7 @@ static TEST_KLSB_PREFILL_GPU_LAYERS: std::sync::atomic::AtomicUsize = std::sync:
 static PF_ASYNC_READS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_ASYNC_READS").is_none_or(|v| v != "0"));
 static PF_EARLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_EARLY").is_none_or(|v| v != "0"));
 static PF_EARLY_BUDGET_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    let mb: u64 = std::env::var("STRATA_PF_EARLY_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512);
+    let mb: u64 = std::env::var("STRATA_PF_EARLY_BUDGET_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
     let mb = if std::env::var_os("STRATA_PF_EARLY_BUDGET_UNCAP").is_some() { mb } else { mb.min(512) };
     mb.saturating_mul(1 << 20)
 });
@@ -1634,6 +1634,17 @@ impl Scratch {
     }
 }
 
+pub(super) fn chunk_covered_arch(m: &Model, layers: &[super::Layer]) -> bool {
+    let c = &m.cfg;
+    let attn_only = c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0
+        && layers.iter().all(|l| matches!(l.mixer, super::Mixer::Attn { .. }) && l.mhc.is_none());
+    let qwen4_combo = c.arch == "qwen4exp" && c.hc_n > 0 && c.idx_top_k > 0 && c.mhc_streams == 0
+        && layers.iter().all(|l| l.mhc.is_none()
+            && matches!(l.mixer, super::Mixer::Attn { qn: Some(_), kn: Some(_), .. } | super::Mixer::Delta { .. })
+            && matches!(l.ffn, super::Ffn::Moe { .. }));
+    m.w.g.klsb().is_some() && (attn_only || qwen4_combo)
+}
+
 impl GpuModel<'_> {
     /// Exact modes (sidecar or canonical BF16) run the decode-step tree sequentially wherever
     /// the chunked body does not yet bit-match it (§3.3, Pass 54–58; chunked conversions in
@@ -1667,14 +1678,7 @@ impl GpuModel<'_> {
     /// write+norm equivalence) and wave 9 budgeted the chunk-path staging
     /// footprint, so the combo is admitted by default (alongside `attn_only`).
     pub(crate) fn exact_chunk_covered(&self) -> bool {
-        let c = &self.m.cfg;
-        let attn_only = c.hc_n == 0 && c.mhc_streams == 0 && c.idx_top_k == 0
-            && self.layers.iter().all(|l| matches!(l.mixer, super::Mixer::Attn { .. }) && l.mhc.is_none());
-        let qwen4_combo = c.arch == "qwen4exp" && c.hc_n > 0 && c.idx_top_k > 0 && c.mhc_streams == 0
-            && self.layers.iter().all(|l| l.mhc.is_none()
-                && matches!(l.mixer, super::Mixer::Attn { qn: Some(_), kn: Some(_), .. } | super::Mixer::Delta { .. })
-                && matches!(l.ffn, super::Ffn::Moe { .. }));
-        let covered = self.m.w.g.klsb().is_some() && (attn_only || qwen4_combo);
+        let covered = chunk_covered_arch(self.m, &self.layers);
         // Wave 6 diagnostic (once per process): name every failing covered clause for
         // the loaded model, with cfg flags and per-layer feature counts. Purely
         // observational — it never changes the result above.
@@ -1702,7 +1706,7 @@ impl GpuModel<'_> {
                 c.hc_n, c.hc_rank, c.mhc_streams, c.idx_top_k, c.idx_n_head, c.n_embd_ple,
                 self.layers.len(), n_attn, n_delta, n_mhc, n_ple, n_hc, n_dense_ffn, n_moe_ffn,
                 self.m.w.g.klsb().is_some(), c.hc_n == 0, c.mhc_streams == 0, c.idx_top_k == 0,
-                all_attn, !any_mhc_layer, qwen4_combo, covered);
+                all_attn, !any_mhc_layer, c.arch == "qwen4exp" && c.hc_n > 0 && c.idx_top_k > 0 && c.mhc_streams == 0 && !any_mhc_layer, covered);
         }
         covered
     }
