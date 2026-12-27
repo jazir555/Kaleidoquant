@@ -2536,7 +2536,7 @@ impl Engine {
         // + exact CPU expert-cache capacity + PLE row-cache budget; published
         // live every load (the governor thread reads it per tick, never frozen).
         let gov_extra = |cr_bytes: u64| {
-            m.ram_estimate() as u64 + cr_bytes
+            m.ram_estimate() as u64 + cr_bytes.min(512 << 20)
                 + rusting_strata::model::klsb_cache_stats().capacity_bytes
                 + m.ple_cache_stats().budget_bytes as u64
         };
@@ -7552,6 +7552,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         stop
     }} }
+    memory::mark_decode_started();
     'outer: while out.len() < n {
         if let Some(d) = dump_logits_at() && out.len() == d { dump_top5(out.len(), &logits); }
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };

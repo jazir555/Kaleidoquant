@@ -99,7 +99,7 @@ static PF_ACTIVE_ROWS_GROUPS: AtomicU64 = AtomicU64::new(0);
 static PF_ACTIVE_ROWS_TILES: AtomicU64 = AtomicU64::new(0);
 static PF_ACTIVE_ROWS_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static PF_ACTIVE_ROWS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    std::env::var("STRATA_PF_ACTIVE_ROWS").map_or(true, |v| v.trim() != "0")
+    std::env::var("STRATA_PF_ACTIVE_ROWS").map_or(false, |v| v.trim() == "1")
 });
 static PF_ACTIVE_ROWS_STREAM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var("STRATA_PF_ACTIVE_ROWS_STREAM").map_or(false, |v| v.trim() == "1")
@@ -1535,12 +1535,15 @@ fn stage_active_rows_group_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[
     let needs = source_sides(m, il).0;
     let mut bytes = 0u64;
     for (mi, name) in MATS.iter().enumerate() {
-        let mat = &mats[mi];
-        let Some((idx_bytes, rec_cap, _)) = needs[mi] else { continue };
-        let rows: Vec<u32> = (0..mat.rows as u32).collect();
+        let Some((idx_bytes, rec_cap, blocks)) = needs[mi] else { continue };
+        let mut src = mats[mi];
+        src.side_idx_bytes = idx_bytes;
+        src.side_rec_cap = rec_cap;
+        src.side_blocks = blocks;
+        let rows: Vec<u32> = (0..src.rows as u32).collect();
         for &(e, pos) in grp {
-            let gather = crate::expert_cache::stage_active_rows_gather(m, g, il, name, mat, e, &rows, staging,
-                section + STAGE * mat.off + pos * mat.bytes,
+            let gather = crate::expert_cache::stage_active_rows_gather(m, g, il, name, &src, e, &rows, staging,
+                section + STAGE * src.off + pos * src.bytes,
                 section + rec_off[mi] + pos * rec_cap,
                 section + idx_off[mi] + pos * idx_bytes, stage)?;
             bytes += gather.bytes;
@@ -4399,6 +4402,70 @@ mod tests {
                     "KLSB rec for {name} expert {e} did not land byte-identically");
                 assert!(has(stage_idx[mi] + pos * idx_bytes, &idx_buf),
                     "KLSB idx for {name} expert {e} did not land byte-identically");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_active_rows_group_lands_exact_bytes() {
+        let dir = std::env::temp_dir().join(format!("strata_pf_active_rows_stage_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("model.gguf");
+        let klsb_path = dir.join("model.klsb");
+        crate::cpu_moe::klsb_test_util::make_moe_gguf(&gguf_path, 512, 256, 4,
+            GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        let names: Vec<String> = super::MATS.iter().map(|s| format!("blk.0.{s}")).collect();
+        let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        crate::expert_cache::klsb_v4_test::write_klsb_v4_for_q4(&klsb_path, &gg, &name_refs,
+            false, false, Some(4));
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let g = StubBackend::new_concrete();
+        let cache = crate::expert_cache::ExpertCache::new(&m, &g, 64 << 20, 0, 0..1).unwrap();
+        let lx = cache.layer(0).unwrap();
+        let mats = lx.mats;
+        let (needs, sides) = super::source_sides(&m, 0);
+        let (stage_idx, stage_rec) = super::stage_side_layout(&mats, sides);
+        let staging = g.alloc(super::stage_section_bytes(&mats.map(|m| m.bytes), sides) * super::stage_groups()).unwrap();
+        let mut stage = super::DmaStage::new();
+        stage.mark(&g).unwrap();
+        let grp = [(2usize, 0usize), (3, 1)];
+        super::stage_active_rows_group(&g, &m, 0, &mats, &grp, 0, &staging, &stage_idx, &stage_rec, &mut stage).unwrap();
+        stage.join(&g).unwrap();
+        let copies = g.copies.lock().unwrap();
+        let has = |off: usize, want: &[u8]| {
+            copies.iter().any(|(b, addr, o)| *addr == staging.addr() && *o == off && b.as_slice() == want)
+        };
+        for (mi, name) in super::MATS.iter().enumerate() {
+            let mat = mats[mi];
+            let whole = m.w.layer(0, name).unwrap();
+            let Some((idx_bytes, rec_cap, _)) = needs[mi] else { continue };
+            let ks = m.klsb_slice(&whole).unwrap();
+            let blocks_per = (mat.rows as u64 * mat.cols as u64) / 256;
+            let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+            let idx_s = ks.klsb.idx_slice(ks.entry).unwrap();
+            let wdt = ks.entry.idx_width as usize;
+            let read_idx = |b: u64| -> u64 {
+                let at = b as usize * wdt;
+                if wdt == 4 { u32::from_le_bytes(idx_s[at..at + 4].try_into().unwrap()) as u64 }
+                else { u64::from_le_bytes(idx_s[at..at + 8].try_into().unwrap()) }
+            };
+            for &(e, pos) in &grp {
+                let q4 = &whole.data[e * mat.bytes..(e + 1) * mat.bytes];
+                assert!(has(super::STAGE * mat.off + pos * mat.bytes, q4), "active Q4 for {name} e={e} did not land");
+                let b0 = e as u64 * blocks_per;
+                let b1 = b0 + blocks_per;
+                let start = read_idx(b0);
+                let end = if b1 == ks.entry.nblocks { rec_s.len() as u64 } else { read_idx(b1) };
+                assert!(end - start <= rec_cap as u64, "active rec exceeds layer cap");
+                assert!(has(stage_rec[mi] + pos * rec_cap, &rec_s[start as usize..end as usize]),
+                    "active KLSB rec for {name} e={e} did not land byte-identically");
+                let (_, _, idx_buf) = crate::expert_cache::klsb_validated_upload(&ks, b0, blocks_per).unwrap();
+                assert!(has(stage_idx[mi] + pos * idx_bytes, &idx_buf),
+                    "active KLSB idx for {name} e={e} did not land byte-identically");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

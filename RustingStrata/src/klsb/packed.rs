@@ -136,7 +136,7 @@ static WIN_STATE: std::sync::LazyLock<Mutex<WinState>> = std::sync::LazyLock::ne
     epochs: 0,
 }));
 
-fn note_resolve_window(key: (usize, u64), mat_bytes: u64) {
+fn note_resolve_window(key: (usize, u64), mat_bytes: u64) -> bool {
     let mut w = lock(&WIN_STATE);
     w.resolves_in_epoch += 1;
     if w.resolves_in_epoch >= WIN_EPOCH_RESOLVES {
@@ -149,6 +149,9 @@ fn note_resolve_window(key: (usize, u64), mat_bytes: u64) {
     }
     if w.set.insert(key) {
         w.bytes_in_epoch = w.bytes_in_epoch.saturating_add(mat_bytes);
+        true
+    } else {
+        false
     }
 }
 
@@ -475,7 +478,7 @@ struct Inflight {
 
 enum InflightState {
     Loading,
-    Ready(std::sync::Arc<Vec<u16>>),
+    Ready(std::sync::Arc<MatBuf>),
     /// Loader failure, no longer sticky forever: `calls` is the `TIER_CALLS`
     /// snapshot (per-token demand counter) at failure and `attempts` the retry
     /// count so far. The entry expires once demand has advanced
@@ -506,7 +509,7 @@ fn failed_state(attempts: u32) -> InflightState {
 const TL_ENTRIES: usize = 16;
 
 struct TlStage {
-    slots: [Option<((usize, (usize, u64)), std::sync::Arc<Vec<u16>>)>; TL_ENTRIES],
+    slots: [Option<((usize, (usize, u64)), std::sync::Arc<MatBuf>)>; TL_ENTRIES],
     next: usize,
     /// Live bytes in this thread's slots (governor accounting via TL_LIVE_BYTES).
     bytes: u64,
@@ -526,7 +529,7 @@ thread_local! {
     });
 }
 
-fn tl_stage_get(tier_id: usize, key: (usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+fn tl_stage_get(tier_id: usize, key: (usize, u64)) -> Option<std::sync::Arc<MatBuf>> {
     TL_STAGE.with(|c| {
         let c = c.borrow();
         c.slots.iter().flatten().find(|((id, k), _)| *id == tier_id && *k == key).map(|(_, a)| a.clone())
@@ -537,7 +540,7 @@ fn tl_stage_get(tier_id: usize, key: (usize, u64)) -> Option<std::sync::Arc<Vec<
 /// governor's private floor via `memory::set_tl_cache_bytes`.
 static TL_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
-fn tl_stage_set(tier_id: usize, key: (usize, u64), arc: std::sync::Arc<Vec<u16>>) {
+fn tl_stage_set(tier_id: usize, key: (usize, u64), arc: std::sync::Arc<MatBuf>) {
     let nsz = (arc.len() * 2) as u64;
     TL_STAGE.with(|c| {
         let mut c = c.borrow_mut();
@@ -593,6 +596,97 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+struct Scratch {
+    map: Arc<MmapMut>,
+    cap: usize,
+    free: Vec<(usize, usize)>,
+}
+
+static SCRATCH: OnceLock<std::sync::Mutex<Option<Scratch>>> = OnceLock::new();
+
+fn scratch() -> &'static std::sync::Mutex<Option<Scratch>> {
+    SCRATCH.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn scratch_ensure() -> Option<Arc<MmapMut>> {
+    let mut g = lock(scratch());
+    if let Some(s) = g.as_ref() { return Some(s.map.clone()); }
+    let cap = pin_projection_bytes().max(64 << 20) as usize;
+    let bytes = cap.next_multiple_of(4096);
+    let path = std::env::temp_dir().join(format!("strata-matrix-cache-{}.dat", std::process::id()));
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
+            .custom_flags(0x100 | 0x0400_0000).open(&path).ok()?
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
+        .open(&path).ok()?;
+    file.set_len(bytes as u64).ok()?;
+    let map = Arc::new(unsafe { MmapMut::map_mut(&file) }.ok()?);
+    *g = Some(Scratch { map: map.clone(), cap: bytes, free: vec![(0, bytes)] });
+    Some(map)
+}
+
+struct MatBuf {
+    map: Arc<MmapMut>,
+    off: usize,
+    len: usize,
+}
+
+impl MatBuf {
+    fn alloc(elems: usize) -> Option<MatBuf> {
+        let bytes = elems.checked_mul(2)?;
+        let map = scratch_ensure()?;
+        let mut g = lock(scratch());
+        let s = g.as_mut()?;
+        let idx = s.free.iter().enumerate()
+            .filter(|&(_, &(_, n))| n >= bytes)
+            .min_by_key(|&(_, &(_, n))| n)
+            .map(|(i, _)| i)?;
+        let (off, n) = s.free.remove(idx);
+        if n > bytes {
+            s.free.push((off + bytes, n - bytes));
+            s.free.sort_unstable();
+        }
+        Some(MatBuf { map, off, len: elems })
+    }
+
+    fn read_from(&mut self, src: &std::fs::File, off: u64, bytes: usize) -> std::io::Result<()> {
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(self.off) as *mut u8, bytes) };
+        crate::weights::read_span_until_required(src, off, dst, bytes)
+    }
+}
+
+impl std::ops::Deref for MatBuf {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(self.off) as *const u16, self.len) }
+    }
+}
+
+impl Drop for MatBuf {
+    fn drop(&mut self) {
+        let mut g = lock(scratch());
+        let Some(s) = g.as_mut() else { return };
+        let bytes = self.len * 2;
+        let idx = s.free.partition_point(|&(o, _)| o < self.off);
+        s.free.insert(idx, (self.off, bytes));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(s.free.len());
+        for (o, n) in s.free.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && last.0 + last.1 == o
+            {
+                last.1 += n;
+            } else {
+                merged.push((o, n));
+            }
+        }
+        s.free = merged;
+    }
+}
+
 /// RAII singleflight loader guard (wave 2): if the loader panics anywhere
 /// between registration and publication, drop publishes `Failed` (expiring
 /// after the retry window, like any loader failure) and notifies, so the key
@@ -627,7 +721,7 @@ impl Drop for LoaderGuard {
 /// victim `Arc`s are collected and dropped by the caller outside the lock —
 /// `get` never sweeps. `peek`/`contains` never mark referenced/promote.
 struct CacheEntry {
-    arc: std::sync::Arc<Vec<u16>>,
+    arc: std::sync::Arc<MatBuf>,
     referenced: bool,
     admitted: bool,
     /// Pin generation (wave 3): 0 = unpinned (CLOCK/probation); nonzero pins the
@@ -728,7 +822,7 @@ impl MatrixCache {
         self.map.contains_key(key)
     }
 
-    fn peek(&self, key: &(usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+    fn peek(&self, key: &(usize, u64)) -> Option<std::sync::Arc<MatBuf>> {
         self.map.get(key).map(|e| e.arc.clone())
     }
 
@@ -752,7 +846,7 @@ impl MatrixCache {
     /// hit is the second touch and promotes to admitted. Never evicts/sweeps.
     /// Returns `(arc, pinned_now)` — pinned_now is true only for a
     /// current-generation pin (the wave-3 zero-restream serve class).
-    fn get_ex(&mut self, key: &(usize, u64)) -> Option<(std::sync::Arc<Vec<u16>>, bool)> {
+    fn get_ex(&mut self, key: &(usize, u64)) -> Option<(std::sync::Arc<MatBuf>, bool)> {
         let (arc, admitted, pinned_now) = {
             let e = self.map.get_mut(key)?;
             e.referenced = true;
@@ -764,7 +858,7 @@ impl MatrixCache {
         Some((arc, pinned_now))
     }
 
-    fn get(&mut self, key: &(usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+    fn get(&mut self, key: &(usize, u64)) -> Option<std::sync::Arc<MatBuf>> {
         self.get_ex(key).map(|(a, _)| a)
     }
 
@@ -777,7 +871,7 @@ impl MatrixCache {
         }
     }
 
-    fn evict_probation(&mut self, victims: &mut Vec<std::sync::Arc<Vec<u16>>>) {
+    fn evict_probation(&mut self, victims: &mut Vec<std::sync::Arc<MatBuf>>) {
         while self.prob_bytes > self.prob_cap {
             let Some(front) = self.probation.pop_front() else { break };
             if !matches!(self.map.get(&front), Some(e) if !e.admitted) { continue; }
@@ -794,7 +888,7 @@ impl MatrixCache {
     /// Lazy CLOCK eviction, insert-time only, bounded to 128 steps per call so
     /// the cache lock is never held for a whole-cache sweep; referenced entries
     /// rotate once with the bit cleared. Soft-cap overshoot drains later.
-    fn evict_admitted_lazy(&mut self, victims: &mut Vec<std::sync::Arc<Vec<u16>>>) {
+    fn evict_admitted_lazy(&mut self, victims: &mut Vec<std::sync::Arc<MatBuf>>) {
         let adm_cap = self.cap.saturating_sub(self.prob_cap);
         let mut steps = 0usize;
         while self.adm_bytes > adm_cap && steps < 128 {
@@ -835,13 +929,13 @@ impl MatrixCache {
     /// touches keep the wave-1/2 path: probation unless ghost re-admission.
     /// A duplicate load racing a resident copy replaces bytes in place and
     /// keeps the existing segment (a resident pin stays pinned).
-    fn insert(&mut self, key: (usize, u64), v: std::sync::Arc<Vec<u16>>, pin: bool) -> Vec<std::sync::Arc<Vec<u16>>> {
+    fn insert(&mut self, key: (usize, u64), v: std::sync::Arc<MatBuf>, pin: bool) -> Vec<std::sync::Arc<MatBuf>> {
         // Wave 11: a zero-cap cache (mmap-slice shipping path) must not retain
         // dirty anonymous BF16 — callers hold the `Arc` directly; returning it
         // as a victim frees it on drop and keeps MATRIX_CACHE_BYTES at 0.
         if self.cap == 0 { return vec![v]; }
         let nbytes = (v.len() * 2) as u64;
-        let mut victims: Vec<std::sync::Arc<Vec<u16>>> = Vec::new();
+        let mut victims: Vec<std::sync::Arc<MatBuf>> = Vec::new();
         if self.map.contains_key(&key) {
             let (old_arc, was_admitted, was_pinned) = {
                 let e = self.map.get_mut(&key).expect("contains checked");
@@ -924,16 +1018,16 @@ impl MatrixCache {
 }
 
 /// Cache access helpers: victim freeing happens after the lock is released.
-fn cache_get(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+fn cache_get(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Option<std::sync::Arc<MatBuf>> {
     lock(cache).get(key)
 }
 
 /// Demand get reporting whether the hit was a current-generation pin.
-fn cache_get_ex(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Option<(std::sync::Arc<Vec<u16>>, bool)> {
+fn cache_get_ex(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Option<(std::sync::Arc<MatBuf>, bool)> {
     lock(cache).get_ex(key)
 }
 
-fn cache_peek(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+fn cache_peek(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> Option<std::sync::Arc<MatBuf>> {
     lock(cache).peek(key)
 }
 
@@ -941,7 +1035,7 @@ fn cache_contains(cache: &std::sync::Mutex<MatrixCache>, key: &(usize, u64)) -> 
     lock(cache).contains(key)
 }
 
-fn cache_insert(cache: &std::sync::Mutex<MatrixCache>, key: (usize, u64), v: std::sync::Arc<Vec<u16>>, pin: bool) {
+fn cache_insert(cache: &std::sync::Mutex<MatrixCache>, key: (usize, u64), v: std::sync::Arc<MatBuf>, pin: bool) {
     let victims = { lock(cache).insert(key, v, pin) };
     drop(victims);
 }
@@ -952,7 +1046,7 @@ fn cache_insert(cache: &std::sync::Mutex<MatrixCache>, key: (usize, u64), v: std
 struct RingSlot {
     state: AtomicU8,
     key: Mutex<Option<(usize, u64)>>,
-    buf: Mutex<Option<Arc<Vec<u16>>>>,
+    buf: Mutex<Option<Arc<MatBuf>>>,
     last_use: AtomicU64,
 }
 
@@ -1110,7 +1204,7 @@ impl TierRing {
             };
             let slot = &self.slots[i];
             let already_seen = tier.seen_before(key);
-            let published: Option<Arc<Vec<u16>>> = tier.stage_matrix(key, off, len, bytes, true);
+            let published: Option<Arc<MatBuf>> = tier.stage_matrix(key, off, len, bytes, true);
             match published {
                 Some(arc) => {
                     let nbytes = (arc.len() * 2) as u64;
@@ -1140,12 +1234,12 @@ impl TierRing {
     /// Consumer acquire (the `stage_matrix` demand fast path): a READY slot holding `key` moves READY->IN_USE, hands
     /// back the `Arc`, and the consumer's ack returns it to READY with the matrix retained (reuse). None when the ring
     /// holds no READY copy (the caller falls through to the matrix cache / singleflight pread).
-    fn acquire(&self, key: (usize, u64)) -> Option<Arc<Vec<u16>>> {
+    fn acquire(&self, key: (usize, u64)) -> Option<Arc<MatBuf>> {
         for s in self.slots.iter() {
             if s.state.load(Acquire) != RING_READY { continue; }
             if !lock(&s.key).as_ref().is_some_and(|k| *k == key) { continue; }
             if s.state.compare_exchange(RING_READY, RING_IN_USE, AcqRel, Acquire).is_ok() {
-                let arc: Option<Arc<Vec<u16>>> = lock(&s.buf).as_ref().cloned();
+                let arc: Option<Arc<MatBuf>> = lock(&s.buf).as_ref().cloned();
                 // Consumer ack: hand the slot back (matrix retained for the next token's reuse).
                 s.last_use.store(self.clock.fetch_add(1, Relaxed), Relaxed);
                 s.state.store(RING_READY, Release);
@@ -1688,11 +1782,7 @@ impl PackedTier {
         } else if src.is_some() && bounded_here {
             eprintln!("packed tier: bounded mode — serving rows via mmap slices (file-backed clean pages; STRATA_TIER_PREAD=1 forces pread)");
         }
-        // Pass 66 (O-CPUCACHE-002b): the matrix cache + staging ring are created for ANY file-backed tier
-        // (`src.is_some()`), not only the pread mode. They are the accelerator the ring stager pre-warms and the
-        // demand path (`row_with` -> `stage_lookup`) reads from RAM; the mmap-slice shipping path keeps serving
-        // cold matrices, so this adds a fast path without forcing the slower paced-pread serving mode.
-        let matrix_cache = src.is_some().then(|| {
+        let matrix_cache = pread_ok.then(|| {
             // Wave 3: cap sized to governor room (`tier_cache_cap`: avail/3 +
             // 8 GiB headroom, 6 GiB ceiling — the same fraction this file already
             // trusts for arena admission) instead of wave-2's avail/8-capped-2GiB,
@@ -1722,14 +1812,8 @@ impl PackedTier {
             crate::weights::register_prefill_projection_pin(cap);
             std::sync::Mutex::new(MatrixCache::new(cap, pin_cap))
         });
-        // O-CPUCACHE-002b: the staging ring is created for any file-backed tier when the ring is enabled (default
-        // on; `STRATA_RING_ENABLE=0` is the kill-switch). The ring stagers pread whole matrices from the file
-        // source into ring slots + the matrix cache ahead of demand, on every tier path (mmap-slice or pread), so
-        // the accelerator is active by default rather than only under `STRATA_TIER_PREAD=1`. Slot count is sized
-        // by the total ring byte budget (`STRATA_RING_MIB`, default 64 MiB) over the average matrix size, unless
-        // `STRATA_RING_SLOTS` explicitly overrides the count; claims enforce the byte budget.
         let ring_budget = ring_mib().saturating_mul(1 << 20);
-        let ring = (src.is_some() && ring_enable()).then(|| {
+        let ring = (pread_ok && ring_enable()).then(|| {
             let slots = ring_slots_override().unwrap_or_else(|| {
                 let avg = if entries.is_empty() {
                     2u64 << 20
@@ -1827,7 +1911,7 @@ impl PackedTier {
         // bumps `TIER_CALLS`/`TIER_ROWS` on a TL hit (the callers' `add_rows` still counts
         // token dots there). Bounds are validated against the staged matrix length, which
         // is exactly `rows * cols` of the entry.
-        if self.src.is_some()
+        if self.pread_ok
             && let Some(arc) = tl_stage_get(self as *const Self as usize, key)
             && r.checked_mul(cols).and_then(|a| a.checked_add(cols)).is_some_and(|e| e <= arc.len())
         {
@@ -1845,7 +1929,7 @@ impl PackedTier {
         // a miss falls through to pread (if enabled) or the mmap slice. The served row bytes are identical on every
         // path (the ring/cache hold the same matrix bytes the slice/pread would), so this is placement-only and
         // never changes a token (F-LAM-A4-4).
-        if self.src.is_some() {
+        if self.pread_ok {
             if let Some(arc) = self.stage_lookup(key) {
                 let at = r * cols;
                 return Some(f(&arc[at..at + cols]));
@@ -1873,7 +1957,7 @@ impl PackedTier {
     /// separately (`WS_PIN_HITS`). The ring remains the pre-warm staging buffer
     /// for matrices the stager filled but demand has not inserted yet; `None`
     /// means the caller falls through to pread (if enabled) or the mmap slice.
-    fn stage_lookup(&self, key: (usize, u64)) -> Option<std::sync::Arc<Vec<u16>>> {
+    fn stage_lookup(&self, key: (usize, u64)) -> Option<std::sync::Arc<MatBuf>> {
         let tier_id = self as *const Self as usize;
         if let Some(arc) = tl_stage_get(tier_id, key) {
             TIER_TL_HITS.fetch_add(1, Relaxed);
@@ -2014,7 +2098,7 @@ impl PackedTier {
     /// Warmers pass `from_warm` to skip the TL get (a TL hit would not reinsert
     /// into the shared cache, silently discarding the warming work) and to
     /// peek — never touch — the shared cache.
-    fn stage_matrix(&self, key: (usize, u64), off: u64, len_elems: u64, bytes: usize, from_warm: bool) -> Option<std::sync::Arc<Vec<u16>>> {
+    fn stage_matrix(&self, key: (usize, u64), off: u64, len_elems: u64, bytes: usize, from_warm: bool) -> Option<std::sync::Arc<MatBuf>> {
         debug_assert_eq!(bytes, (len_elems * 2) as usize);
         let tier_id = self as *const Self as usize;
         if !from_warm
@@ -2157,20 +2241,16 @@ impl PackedTier {
             std::thread::sleep(debt);
         }
         TIER_LOADS.fetch_add(1, Relaxed);
-        let staged: Option<Vec<u16>> = (|| {
-            let mut buf: Box<[std::mem::MaybeUninit<u16>]> = Box::new_uninit_slice(len_elems as usize);
-            let byte_buf: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, bytes)
-            };
-            crate::weights::read_span_until_required(src, off * 2, byte_buf, bytes).ok()?;
-            Some(Vec::from(unsafe { buf.assume_init() }))
+        let staged: Option<std::sync::Arc<MatBuf>> = (|| {
+            let mut buf = MatBuf::alloc(len_elems as usize)?;
+            buf.read_from(src, off * 2, bytes).ok()?;
+            Some(std::sync::Arc::new(buf))
         })();
         // Load timing includes the pace reservation (and any background pace
         // sleep above): `load_t0` predates both registration and the load.
         TIER_LOAD_US.fetch_add(load_t0.elapsed().as_micros() as u64, Relaxed);
         match staged {
-            Some(buf) => {
-                let arc = std::sync::Arc::new(buf);
+            Some(arc) => {
                 // Wave-3 restream accounting: classify this read first-touch vs
                 // re-read BEFORE insert. First touches pin into the current
                 // generation (never re-read while the window is active); a
@@ -2231,7 +2311,7 @@ pub(crate) fn tier_row_with<R>(slice: &KlsbSlice<'_>, r: usize, cols: usize, f: 
 /// metadata, the staging lookup (TL -> ring -> matrix cache -> singleflight pread), and the
 /// served-band counters all happen here, once, instead of per row. Rows of the chunk then
 /// slice the identical bytes through [`TierHandle::with_row`] with no HashMap, no lock and
-/// no atomics. `Staged` is the `(Arc<Vec<u16>>, off)` handle the audit asks for (`off` is
+/// no atomics. `Staged` is the `(Arc<MatBuf>, off)` handle the audit asks for (`off` is
 /// derived per row as `r * cols` into the matrix); `Slice` is the same matrix as a static
 /// mmap/arena sub-slice; `Ent` carries the resolved PKT2 segment coordinates (the row is
 /// decoded per row, but from the already-resolved segment, with identical bytes).
@@ -2242,7 +2322,7 @@ pub(crate) struct TierHandle {
 }
 
 enum TierKind {
-    Staged(std::sync::Arc<Vec<u16>>),
+    Staged(std::sync::Arc<MatBuf>),
     Slice(&'static [u16]),
     Ent { off: u64, seg_len: u64 },
 }
@@ -2294,24 +2374,21 @@ pub(crate) fn tier_resolve(slice: &KlsbSlice<'_>, cols: usize) -> Option<TierHan
     }
     TIER_RESOLVES.fetch_add(1, Relaxed);
     TIER_CALLS.fetch_add(1, Relaxed);
-    // Wave-3 active-window distinct tracking (once per chunk resolve).
-    note_resolve_window(key, (len * 2) as u64);
-    if tl_stage_get(t as *const PackedTier as usize, key).is_some() {
+    let fresh = note_resolve_window(key, (len * 2) as u64);
+    if t.pread_ok && tl_stage_get(t as *const PackedTier as usize, key).is_some() {
         TIER_RESOLVE_TL_HITS.fetch_add(1, Relaxed);
     }
-    // Bounded pread serving: stage the whole matrix once (singleflight; TL/ring/cache
-    // inside `stage_matrix`). Any other file-backed tier takes the lookup-only fast path
-    // (ring/matrix cache pre-warmed by the stager) and otherwise serves the mmap slice.
     if t.pread_ok {
         let bytes = (len * 2) as usize;
         if let Some(arc) = t.stage_matrix(key, off, len, bytes, false) {
             return Some(TierHandle { tier: t, rows: rows as usize, kind: TierKind::Staged(arc) });
         }
         TIER_FALLBACKS.fetch_add(1, Relaxed);
-    } else if t.src.is_some()
-        && let Some(arc) = t.stage_lookup(key)
-    {
-        return Some(TierHandle { tier: t, rows: rows as usize, kind: TierKind::Staged(arc) });
+    }
+    if !t.pread_ok && t.ent.is_none() && fresh && pvm_enabled() {
+        if let Some(bits) = t.bits.get(off as usize..(off + len) as usize) {
+            super::experts::prefetch_ranges(vec![(bits.as_ptr() as usize, bits.len() * 2)]);
+        }
     }
     if t.ent.is_some() {
         return Some(TierHandle { tier: t, rows: rows as usize, kind: TierKind::Ent { off, seg_len } });
@@ -2329,6 +2406,21 @@ pub(crate) fn tier_resolve(slice: &KlsbSlice<'_>, cols: usize) -> Option<TierHan
 pub(crate) fn tier_warm_enqueue(entry_index: usize, elem_base: u64) {
     let Some(t) = tier() else { return };
     let key = (entry_index, elem_base);
+    if !t.pread_ok && t.ent.is_none() && pvm_enabled() {
+        let mut w = lock(&t.warm);
+        if !w.1.insert(key) { return; }
+        if w.0.len() >= 4096
+            && let Some(old) = w.0.pop_front()
+        { w.1.remove(&old); }
+        w.0.push_back(key);
+        drop(w);
+        if let Some(&(off, len, _, _, _)) = t.entries.get(&key)
+            && let Some(bits) = t.bits.get(off as usize..(off + len) as usize)
+        {
+            super::experts::prefetch_ranges(vec![(bits.as_ptr() as usize, bits.len() * 2)]);
+        }
+        return;
+    }
     // Single dedup queue feeding the ring: whenever the ring exists it is the
     // ONLY consumer of warm enqueues (two stager threads drain it). The warm
     // queue is fallback-only, used solely when the ring is disabled
@@ -3088,5 +3180,20 @@ mod tests {
         buf[0] = 7;
         buf[buf.len() - 1] = 9;
         assert_eq!((buf[0], buf[buf.len() - 1]), (7, 9));
+    }
+
+    #[test]
+    fn mat_buf_scratch_alloc_and_reuse() {
+        let n = 1024;
+        let a = MatBuf::alloc(n).unwrap();
+        let b = MatBuf::alloc(n).unwrap();
+        assert!(a.off + a.len * 2 <= b.off || b.off + b.len * 2 <= a.off);
+        assert_eq!(a.len, n);
+        assert_eq!(b.len, n);
+        assert_eq!(a[0], 0);
+        drop(a);
+        drop(b);
+        let c = MatBuf::alloc(n).unwrap();
+        assert_eq!(c.len, n);
     }
 }

@@ -251,6 +251,10 @@ pub fn add_host_share_pinned(bytes: u64) {
     HOST_SHARE_PINNED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn sub_host_share_pinned(bytes: u64) {
+    HOST_SHARE_PINNED.fetch_sub(bytes.min(HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The pinned host bytes currently charged to the bus path.
 pub fn host_share_pinned() -> u64 {
     HOST_SHARE_PINNED.load(std::sync::atomic::Ordering::Relaxed)
@@ -1379,7 +1383,8 @@ pub(crate) fn effective_file_room(projected_clean: u64, avail: Option<u64>, floo
     const MARGIN: u64 = 512 << 20;
     let want = if projected_clean > 0 { projected_clean.max(MIN_ROOM) } else { LEGACY_ROOM };
     match avail {
-        Some(a) => want.min(a.saturating_sub(floor_bytes.saturating_add(MARGIN))),
+        Some(a) => want.min(a.saturating_sub(floor_bytes.saturating_add(MARGIN)))
+            .min((a / 3).max(MIN_ROOM)),
         None => want,
     }
 }
@@ -1432,6 +1437,18 @@ static WATCHDOG_SPILL_MITIGATIONS: std::sync::atomic::AtomicU64 = std::sync::ato
 /// before the first poll). Unlike the window-scoped `MAT_MIN_AVAIL` this is
 /// folded on EVERY poll, window or not.
 static WATCHDOG_AVAIL_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Set once the run enters the decode loop; the cumulative read-amplification trip
+/// starts its read baseline here so fill + prefill sequential pread is not counted as
+/// a decode read storm.
+static DECODE_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_decode_started() {
+    DECODE_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn decode_started() -> bool {
+    DECODE_STARTED.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Governor trims judged ineffective (WS did not fall within 1/8 of target
 /// by the next tick — shed pages refaulted): the shed→refault cycle count
 /// the anti-thrash cool-down escalates on (`trim_cooldown`).
@@ -1708,11 +1725,12 @@ const WD_READ_OPS_STORM_PER_POLL: u64 = 12_500;
 const WD_READ_BW_STORM_PER_POLL: u64 = 600 << 20;
 const WD_READ_BW_STORM_POLLS: usize = 40;
 const WD_READ_STORM_WINDOW_POLLS: usize = 20;
-/// Cumulative read-amplification trip: >20 GiB of process reads inside 60 s means the same
-/// active rows are being re-read many times over (healthy active-row streaming is ~20 MiB/token;
-/// a 64-token run should read well under 2 GiB, whereas the zero-reuse v4 decode path reads
-/// ~25 GiB). Fill pread is ~8.5 GiB/10 s, so 20 GiB/60 s never trips on healthy fill.
-const WD_READ_TOTAL_BUDGET: u64 = 20 << 30;
+/// Cumulative decode read-amplification trip: >12 GiB of process reads inside 60 s AFTER
+/// decode begins means the same active rows are being re-read many times over (healthy
+/// active-row streaming is ~20 MiB/token; a 64-token run should read well under 2 GiB,
+/// whereas the zero-reuse v4 decode path reads ~16-20 GiB). Starting at decode avoids
+/// counting legitimate fill + prefill sequential pread (~20 GiB).
+const WD_READ_TOTAL_BUDGET: u64 = 12 << 30;
 const WD_READ_TOTAL_WINDOW_POLLS: usize = 120;
 
 fn wd_read_ops_storm_trip(ops_delta: u64, window_polls: usize) -> bool {
@@ -1904,6 +1922,7 @@ pub fn spawn_ram_watchdog() {
         let mut hist: std::collections::VecDeque<WdSample> = std::collections::VecDeque::new();
         let mut pf_base: Option<u64> = None;
         let mut read_base: Option<u64> = None;
+        let mut read_start_polls: usize = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             WATCHDOG_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1912,7 +1931,10 @@ pub fn spawn_ram_watchdog() {
             if pf_base.is_none() { pf_base = pf; }
             let io = process_io_bytes();
             let (read, read_ops) = process_read_counters().unzip();
-            if read_base.is_none() { read_base = read; }
+            if read_base.is_none() && decode_started() {
+                read_base = read;
+                read_start_polls = WATCHDOG_POLLS.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            }
             let trims = ws_trim_count() + ws_hard_trim_count();
             let shed = ws_shed_bytes();
             let private_commit = process_private_commit_bytes();
@@ -2041,9 +2063,10 @@ pub fn spawn_ram_watchdog() {
                             reason = Some("read-storm-sustained");
                         }
                     }
-                    if reason.is_none() {
+                    if reason.is_none() && decode_started() {
+                        let decode_polls = WATCHDOG_POLLS.load(std::sync::atomic::Ordering::Relaxed) as usize - read_start_polls;
                         if let (Some(read_now), Some(base)) = (read, read_base)
-                            && wd_read_total_storm_trip(read_now.saturating_sub(base), hist.len() - 1)
+                            && wd_read_total_storm_trip(read_now.saturating_sub(base), decode_polls)
                         {
                             reason = Some("read-storm-amplification");
                         }
@@ -2081,7 +2104,7 @@ pub fn spawn_ram_watchdog() {
                 };
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let read_detail = if name.starts_with("read-storm") {
-                    let polls = if name == "read-storm-sustained" { WD_READ_BW_STORM_POLLS } else if name == "read-storm-amplification" { hist.len().saturating_sub(1).min(WD_READ_TOTAL_WINDOW_POLLS) } else { WD_READ_STORM_WINDOW_POLLS };
+                    let polls = if name == "read-storm-sustained" { WD_READ_BW_STORM_POLLS } else if name == "read-storm-amplification" { (WATCHDOG_POLLS.load(std::sync::atomic::Ordering::Relaxed) as usize).saturating_sub(read_start_polls).min(WD_READ_TOTAL_WINDOW_POLLS) } else { WD_READ_STORM_WINDOW_POLLS };
                     let start = hist.len().saturating_sub(1 + polls);
                     let secs = (polls as f64) * 0.5;
                     let bytes = match (read, hist.get(start).and_then(|s| s.read)) {
@@ -2788,15 +2811,15 @@ mod tests {
         // Registered projection sizes the room (floored at 2 GiB).
         assert_eq!(effective_file_room(5 * gib, None, floor), 5 * gib);
         assert_eq!(effective_file_room(100 << 20, None, floor), 2 * gib);
-        // Headroom clamp: avail 10 GiB over a 2 GiB floor leaves room for
-        // floor+512 MiB margin only — excess projection is cut to headroom.
+        // Headroom clamp: excess projection is cut to headroom and to a third of avail.
         let avail = floor + 10 * gib;
-        assert_eq!(effective_file_room(20 * gib, Some(avail), floor), (10 * gib) - (512 << 20));
+        assert_eq!(effective_file_room(20 * gib, Some(avail), floor), avail / 3);
+        assert_eq!(effective_file_room(20 * gib, Some(floor + gib), floor), gib - (512 << 20));
         // At/below floor+margin the room collapses to 0 (target = untrimmable):
         // maximum shedding exactly when avail approaches the emergency gate.
         assert_eq!(effective_file_room(5 * gib, Some(floor + (256 << 20)), floor), 0);
         // Legacy path clamps identically (no projection registered).
-        assert_eq!(effective_file_room(0, Some(floor + 3 * gib), floor), (3 * gib) - (512 << 20));
+        assert_eq!(effective_file_room(0, Some(floor + 3 * gib), floor), 2 * gib);
     }
 
     #[test]
@@ -2900,10 +2923,10 @@ mod tests {
         // (vii-c) ungated sustained read bandwidth: >1.2 GiB/s over 20 s.
         assert!(wd_read_bw_storm_trip(40 * 600 * mib + 1, 40));
         assert!(!wd_read_bw_storm_trip(40 * 600 * mib, 40));
-        // (vii-d) cumulative read amplification: >20 GiB inside 60 s (120 polls).
-        assert!(wd_read_total_storm_trip(20 * gib + 1, 120));
-        assert!(!wd_read_total_storm_trip(20 * gib, 120));
-        assert!(!wd_read_total_storm_trip(20 * gib + 1, 121)); // past the 60 s window
+        // (vii-d) cumulative decode read amplification: >12 GiB inside 60 s (120 polls).
+        assert!(wd_read_total_storm_trip(12 * gib + 1, 120));
+        assert!(!wd_read_total_storm_trip(12 * gib, 120));
+        assert!(!wd_read_total_storm_trip(12 * gib + 1, 121)); // past the 60 s window
         assert!(!wd_pagefile_trip(10 * gib, 10 * gib, floor, floor)); // no growth, at floor
         // (iii) thrash: >=6 trims/30 s inside the saturation zone AND poor shed rate
         // (<64 MiB/trim), never on healthy high utilization above the zone.

@@ -512,12 +512,13 @@ pub(crate) fn stage_active_rows_gather(
         let r0 = rows[r] as usize;
         let mut r1 = r + 1;
         while r1 < rows.len() && rows[r1] == rows[r1 - 1] + 1 { r1 += 1; }
-        let b0 = r0 as u64 * blocks_row as u64;
-        let b1 = rows[r1 - 1] as u64 * blocks_row as u64 + blocks_row as u64;
-        anyhow::ensure!(b1 <= blocks_e, "klsb active rows: row range {}..{} out of bounds", r0, rows[r1 - 1]);
+        let base_blk = e as u64 * blocks_e;
+        let b0 = base_blk + r0 as u64 * blocks_row as u64;
+        let b1 = base_blk + rows[r1 - 1] as u64 * blocks_row as u64 + blocks_row as u64;
+        anyhow::ensure!(b1 <= ks.entry.nblocks, "klsb active rows: row range {}..{} out of bounds", r0, rows[r1 - 1]);
         let q4_s = &whole.data[(b0 as usize) * 144..(b1 as usize) * 144];
         let start = read_idx(b0)?;
-        let end = if b1 == blocks_e { ks.entry.rec_bytes } else { read_idx(b1)? };
+        let end = if b1 == ks.entry.nblocks { ks.entry.rec_bytes } else { read_idx(b1)? };
         anyhow::ensure!(end >= start && (end as usize) <= rec_s.len(), "klsb active rows: rec range out of bounds");
         let rec_run = &rec_s[start as usize..end as usize];
         match gguf_span_file(m, q4_s) {
@@ -549,6 +550,11 @@ pub(crate) fn stage_active_rows_gather(
     anyhow::ensure!(q4_len <= mat.bytes && rec_len <= mat.side_rec_cap && idx_len <= mat.side_idx_bytes,
         "klsb active rows: gathered block overflow (q4 {}/{}, rec {}/{}, idx {}/{})",
         q4_len, mat.bytes, rec_len, mat.side_rec_cap, idx_len, mat.side_idx_bytes);
+    anyhow::ensure!(q4_off.checked_add(mat.bytes).is_some_and(|e| e <= staging.len())
+        && rec_off.checked_add(mat.side_rec_cap).is_some_and(|e| e <= staging.len())
+        && idx_off.checked_add(mat.side_idx_bytes).is_some_and(|e| e <= staging.len()),
+        "klsb active rows: staging slot out of bounds (q4 {}, rec {}, idx {}, len {})",
+        q4_off, rec_off, idx_off, staging.len());
     crate::backend::klsb_gpu_prof::add_sidecar_upload(rec_len + idx_len);
     Ok(ActiveRowGather { bytes: (q4_len + rec_len + idx_len) as u64 })
 }
@@ -624,9 +630,9 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
 /// per-copy global `fence_host_write` for bisect only; `STRATA_FILL_ASYNC_HTOD=0` additionally
 /// routes every ring/direct copy back through synchronous `htod` (wave 4).
 pub(crate) const FILL_RING_SLOTS: usize = 16;
-const FILL_RING_SLOT_BYTES: usize = 8 << 20;
-/// Grouped-fill in-flight window: staged DMA is joined at least every ~256 MiB of issued bytes.
-const FILL_WINDOW_BYTES: u64 = 256 << 20;
+const FILL_RING_SLOT_BYTES: usize = 4 << 20;
+/// Grouped-fill in-flight window: staged DMA is joined at least every ~128 MiB of issued bytes.
+const FILL_WINDOW_BYTES: u64 = 128 << 20;
 
 enum BounceSlot {
     Pinned(Box<dyn PinnedHost>),
@@ -656,6 +662,7 @@ impl BounceSlot {
 /// path. Placement decisions are untouched — staging changes only how bytes move.
 pub(crate) struct DmaStage {
     enabled: bool,
+    released: bool,
     offload: Option<Arc<dyn PleOffload>>,
     next: usize,
     /// Event slots with a queued side-stream copy consumers must wait: bits `0..PLE_OFFLOAD_SLOTS`
@@ -733,7 +740,7 @@ impl DmaStage {
     pub(crate) fn new() -> Self {
         Self {
             enabled: std::env::var_os("STRATA_DMA_STAGE").is_none_or(|v| v != "0"),
-            offload: None, next: 0, used: 0,
+            released: false, offload: None, next: 0, used: 0,
             pread_on: std::env::var_os("STRATA_FILL_PREAD").is_none_or(|v| v != "0"),
             per_slot_fences: std::env::var_os("STRATA_FILL_FENCES").is_none_or(|v| v != "0"),
             ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS], ring_queued: [false; FILL_RING_SLOTS],
@@ -751,7 +758,7 @@ impl DmaStage {
 
     pub(crate) fn disabled() -> Self {
         Self {
-            enabled: false, offload: None, next: 0, used: 0, pread_on: false, per_slot_fences: false,
+            enabled: false, released: false, offload: None, next: 0, used: 0, pread_on: false, per_slot_fences: false,
             ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS], ring_queued: [false; FILL_RING_SLOTS],
             files: HashMap::new(),
             pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0,
@@ -809,10 +816,22 @@ impl DmaStage {
     }
 
     fn resolve(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
-        if self.enabled && self.offload.is_none() && !gpu.capturing() {
+        if self.enabled && !self.released && self.offload.is_none() && !gpu.capturing() {
             self.offload = gpu.dma_staging()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn release_staging(&mut self) {
+        if let Some(slots) = self.ring.take() {
+            let bytes = (slots.len() * FILL_RING_SLOT_BYTES) as u64;
+            crate::memory::sub_host_share_pinned(bytes);
+        }
+        self.ring_used = [false; FILL_RING_SLOTS];
+        self.ring_queued = [false; FILL_RING_SLOTS];
+        self.used = 0;
+        self.offload = None;
+        self.released = true;
     }
 
     /// One async copy queued on the fill side stream: bump the enqueued count
@@ -846,7 +865,7 @@ impl DmaStage {
     }
 
     fn copy_direct(&mut self, gpu: &dyn Backend, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        if self.async_htod_on && self.enabled && !gpu.capturing() {
+        if self.async_htod_on && self.enabled && !self.released && !gpu.capturing() {
             self.resolve(gpu)?;
             if let Some(p) = self.offload.clone() {
                 let s = self.next % PLE_OFFLOAD_SLOTS;
@@ -871,7 +890,7 @@ impl DmaStage {
     pub(crate) fn copy_file(&mut self, gpu: &dyn Backend, src: &[u8], path: Option<&Path>, file_off: u64,
                             dst: &Buf, off: usize) -> anyhow::Result<()> {
         self.copied += src.len() as u64;
-        if self.pread_on && !gpu.capturing() && !src.is_empty() {
+        if self.pread_on && !self.released && !gpu.capturing() && !src.is_empty() {
             if let Some(path) = path {
                 let file = self.file_for(path)?;
                 return self.ring_copy(gpu, &file, path, file_off, src.len(), dst, off);
@@ -899,6 +918,7 @@ impl DmaStage {
         if self.ring.is_some() {
             return Ok(());
         }
+        self.released = false;
         self.resolve(gpu)?;
         let mut slots: Vec<BounceSlot> = Vec::with_capacity(FILL_RING_SLOTS);
         let mut pinned_ok = self.offload.is_some();
@@ -1057,7 +1077,7 @@ impl DmaStage {
     /// Record main-queue events on every event slot: staged fills wait them on the side stream, so a fill can
     /// never overwrite a pool slot the main queue is still reading.
     pub(crate) fn mark(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
-        if self.enabled && !gpu.capturing() {
+        if self.enabled && !self.released && !gpu.capturing() {
             self.resolve(gpu)?;
             if let Some(p) = &self.offload {
                 for s in 0..(PLE_OFFLOAD_SLOTS + FILL_RING_SLOTS) { p.mark_slot_read(s)?; }
@@ -1075,7 +1095,7 @@ impl DmaStage {
     /// the window is complete (main queue waits each slot event, enqueued after
     /// its copy) before placement is published.
     pub(crate) fn join(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
-        if self.used != 0 && !gpu.capturing() {
+        if self.used != 0 && !self.released && !gpu.capturing() {
             if let Some(p) = &self.offload {
                 for s in 0..(PLE_OFFLOAD_SLOTS + FILL_RING_SLOTS) {
                     if self.used & (1u64 << s) != 0 {
@@ -2906,6 +2926,7 @@ impl ExpertCache {
         })?;
         let t_sync = std::time::Instant::now();
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
+        self.dma.release_staging();
         let sync_table_ns = t_sync.elapsed().as_nanos();
         let wall_ns = t_fill.elapsed().as_nanos();
         let cuda1 = crate::cuda::fill_staging_counters();
