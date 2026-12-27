@@ -20,7 +20,7 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 125] = [
+pub(crate) const KERNELS: [&str; 126] = [
     "solospec_topk_part", "solospec_topk_finish", "conv_silu_tree", "solospec_deltanet_tree", "ple_gather_rows",
     "solospec_lt_proj", "solospec_lt_parent_norm", "solospec_lt_hnorm", "solospec_lt_wh", "solospec_lt_ln",
     "solospec_lt_none_qcf", "solospec_lt_prep", "solospec_lt_slots",
@@ -30,7 +30,7 @@ pub(crate) const KERNELS: [&str; 125] = [
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
-    "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant", "klsb_gemm_grouped", "klsb_gemm_grouped_base",
+    "klsb_matvec", "klsb_moe_gemv", "klsb_gemv_rows", "klsb_dequant", "klsb_gemm_grouped", "klsb_gemm_grouped_base", "klsb_gemm_grouped_active_rows",
     "swiglu2", "klsb_bf16_moe_gemv_multi", "klsb_moe_gemv_host", "klsb_bf16_down_combine", "klsb_moe_down_combine",
 ];
 
@@ -1985,6 +1985,44 @@ impl Gpu {
         [q4_blk_base, rec, idx, (m0 as u64) | ((cnt as u64) << 32), elem_base, n_elems]
     }
 
+    pub(crate) fn klsb_gemm_grouped_active_tile(
+        q4: u64, rec: u64, idx: u64, m0: usize, cnt: usize, r0: usize, nr: usize,
+        row_map: u64, blk_map: u64,
+    ) -> [u64; 8] {
+        [q4, rec, idx, (m0 as u64) | ((cnt as u64) << 32),
+         (r0 as u64) | ((nr as u64) << 32), row_map, blk_map, 0]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn klsb_gemm_grouped_active_mode(
+        &self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+        x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
+        scale: f32, act: i32, mode: u32,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(cols % 256 == 0, "klsb exact active-row grouped gemm: {cols} columns is not a multiple of 256");
+        anyhow::ensure!(tiles_host.len() % 8 == 0,
+            "klsb exact active-row grouped gemm: tile list of {} words is not a multiple of 8", tiles_host.len());
+        let n_tiles = tiles_host.len() / 8;
+        if n_tiles == 0 || rows == 0 || cols == 0 { return Ok(()); }
+        let max_cnt = tiles_host.chunks_exact(8).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
+        let max_nr = tiles_host.chunks_exact(8).map(|t| (t[4] >> 32) as usize).max().unwrap_or(0);
+        const WPB: usize = 8;
+        const NTW: usize = 8;
+        let chunks = max_cnt.div_ceil(NTW);
+        let row_blocks = max_nr.div_ceil(WPB);
+        if chunks == 0 || row_blocks == 0 { return Ok(()); }
+        anyhow::ensure!(n_tiles <= 65535 && chunks <= 65535 && row_blocks <= 65535,
+            "klsb exact active-row grouped gemm: {} tiles / {} chunks / {} row blocks", n_tiles, chunks, row_blocks);
+        let mut c = cfg((row_blocks as u32, chunks as u32), (32 * WPB) as u32, 0);
+        c.grid_dim.2 = n_tiles as u32;
+        launch!(self, "klsb_gemm_grouped_active_rows", c,
+            tiles, x, x_stride as i32, xrow, y, y_stride as i32,
+            rows as i32, cols as i32, scale, act & 3, mode);
+        let positions: u64 = tiles_host.chunks_exact(8).map(|t| (t[3] >> 32) as u64).sum();
+        crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn klsb_gemm_grouped_base_mode(
         &self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
@@ -2782,6 +2820,13 @@ impl Backend for Gpu {
                                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize,
                                    scale: f32, act: i32, mode: u32) -> anyhow::Result<()> {
         Gpu::klsb_gemm_grouped_base_mode(self, rows, cols, tiles, tiles_host, x, x_stride, n_x, xrow, y, y_stride, scale, act, mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn klsb_gemm_grouped_active_mode(&self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+                                     x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize,
+                                     scale: f32, act: i32, mode: u32) -> anyhow::Result<()> {
+        Gpu::klsb_gemm_grouped_active_mode(self, rows, cols, tiles, tiles_host, x, x_stride, n_x, xrow, y, y_stride, scale, act, mode)
     }
 
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
@@ -4853,6 +4898,182 @@ mod tests {
         compare(rows_e, cols, &tiles_rebased, &tiles_base, &xs, 0, "decoded BF16");
     }
 
+    #[test]
+    fn klsb_gemm_grouped_active_rows_matches_base() {
+        let gpu = Gpu::new(0).unwrap();
+        let b: &dyn Backend = &gpu;
+        let (rows_e, cols, n_exp) = (256usize, 512usize, 4usize);
+        let blocks_e = (rows_e * cols / 256) as u64;
+        let elems_e = (rows_e * cols) as u64;
+        let dir = std::env::temp_dir().join(format!("strata-klsb-active-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let kpath = dir.join("model.klsb");
+        crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, cols, rows_e, n_exp,
+            GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+        crate::expert_cache::klsb_v4_test::write_klsb_v4_for_q4(&kpath, &g,
+            &["blk.0.ffn_gate_exps.weight"], false, false, Some(4));
+        g.attach_klsb(&kpath).unwrap();
+        let t = g.tensors.get("blk.0.ffn_gate_exps.weight").unwrap();
+        let bytes = g.bytes(t);
+        let k = crate::klsb::Klsb::open(&kpath).unwrap();
+        k.validate_metadata_against(&g).unwrap();
+        let ks = crate::klsb::KlsbSlice::resolve(&k, &g, bytes).unwrap();
+        let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width,
+            ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+        let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+        let idx_s = ks.klsb.idx_slice(ks.entry).unwrap();
+        let wdt = ks.entry.idx_width as usize;
+        let read_idx = |blk: usize| -> u64 {
+            let at = blk * wdt;
+            if wdt == 4 { u32::from_le_bytes(idx_s[at..at + 4].try_into().unwrap()) as u64 }
+            else { u64::from_le_bytes(idx_s[at..at + 8].try_into().unwrap()) }
+        };
+        let q4_whole = b.alloc(bytes.len()).unwrap();
+        b.htod(bytes, &q4_whole, 0).unwrap();
+        let rec_whole = b.alloc(rec_s.len()).unwrap();
+        b.htod(rec_s, &rec_whole, 0).unwrap();
+        let mut idx_whole = idx_s.to_vec();
+        let sentinel = rec_s.len() as u64;
+        if wdt == 4 { idx_whole.extend_from_slice(&(sentinel as u32).to_le_bytes()); }
+        else { idx_whole.extend_from_slice(&sentinel.to_le_bytes()); }
+        let idx_whole_dev = b.alloc(idx_whole.len()).unwrap();
+        b.htod(&idx_whole, &idx_whole_dev, 0).unwrap();
+        let xrows: Vec<i32> = vec![0, 1, 2, 0, 1, 2];
+        let xrow_dev = b.zeros::<i32>(xrows.len()).unwrap();
+        b.put(&xrows, &xrow_dev, 0).unwrap();
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let xs: Vec<f32> = (0..3 * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+        let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+        b.put(&xs, &x_buf, 0).unwrap();
+        let gather = |e: usize, m0: usize, cnt: usize, rows: &[u32], affine: bool| -> ([u64; 8], Vec<crate::backend::Buf>) {
+            let eb = e as u64 * blocks_e;
+            let bp_row = (cols / 256) as u64;
+            let (mut q4, mut rec, mut idx) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut row_map, mut blk_map) = (Vec::new(), Vec::new());
+            for &r in rows {
+                let b0 = eb + r as u64 * bp_row;
+                let b1 = b0 + bp_row;
+                q4.extend_from_slice(&bytes[(b0 as usize) * 144..(b1 as usize) * 144]);
+                let start = read_idx(b0 as usize);
+                let end = if b1 == n_exp as u64 * blocks_e { rec_s.len() as u64 } else { read_idx(b1 as usize) };
+                blk_map.push((idx.len() / wdt) as u32);
+                let base = rec.len() as u64;
+                rec.extend_from_slice(&rec_s[start as usize..end as usize]);
+                for blk in b0..b1 {
+                    let v = base + read_idx(blk as usize) - start;
+                    if wdt == 4 { idx.extend_from_slice(&(v as u32).to_le_bytes()); }
+                    else { idx.extend_from_slice(&v.to_le_bytes()); }
+                }
+                if r == *rows.last().unwrap() {
+                    let v = base + (end - start);
+                    if wdt == 4 { idx.extend_from_slice(&(v as u32).to_le_bytes()); }
+                    else { idx.extend_from_slice(&v.to_le_bytes()); }
+                }
+                row_map.push(r);
+            }
+            let q4_dev = b.alloc(q4.len()).unwrap();
+            b.htod(&q4, &q4_dev, 0).unwrap();
+            let rec_dev = b.alloc(rec.len()).unwrap();
+            b.htod(&rec, &rec_dev, 0).unwrap();
+            let idx_dev = b.alloc(idx.len()).unwrap();
+            b.htod(&idx, &idx_dev, 0).unwrap();
+            let mut keep = vec![q4_dev.clone(), rec_dev.clone(), idx_dev.clone()];
+            let (rm, bm) = if affine { (0u64, 0u64) } else {
+                let rm_dev = b.zeros::<u32>(row_map.len()).unwrap();
+                b.put(&row_map, &rm_dev, 0).unwrap();
+                let bm_dev = b.zeros::<u32>(blk_map.len()).unwrap();
+                b.put(&blk_map, &bm_dev, 0).unwrap();
+                let a = (rm_dev.addr(), bm_dev.addr());
+                keep.push(rm_dev);
+                keep.push(bm_dev);
+                a
+            };
+            (Gpu::klsb_gemm_grouped_active_tile(q4_dev.addr(), rec_dev.addr(), idx_dev.addr(),
+                m0, cnt, 0, rows.len(), rm, bm), keep)
+        };
+        let mut tiles_base = Vec::new();
+        let mut tiles_affine = Vec::new();
+        let mut tiles_sparse = Vec::new();
+        let mut keep: Vec<crate::backend::Buf> = Vec::new();
+        let mut sparse_rows: Vec<u32> = vec![0, 1, 7, 63, 255];
+        sparse_rows.extend(200..232);
+        sparse_rows.sort_unstable();
+        sparse_rows.dedup();
+        let full_rows: Vec<u32> = (0..rows_e as u32).collect();
+        for (ti, &e) in [1usize, 3].iter().enumerate() {
+            let (m0, cnt) = (3 * ti, 3usize);
+            tiles_base.extend_from_slice(&Gpu::klsb_gemm_grouped_base_tile(
+                q4_whole.addr(), rec_whole.addr(), idx_whole_dev.addr(), m0, cnt, e as u64 * elems_e, ks.entry.n_elems));
+            let (ta, ka) = gather(e, m0, cnt, &full_rows, true);
+            tiles_affine.extend_from_slice(&ta);
+            keep.extend(ka);
+            let (ts, ks_buf) = gather(e, m0, cnt, &sparse_rows, false);
+            tiles_sparse.extend_from_slice(&ts);
+            keep.extend(ks_buf);
+        }
+        let base_dev = b.zeros::<u64>(tiles_base.len()).unwrap();
+        b.put(&tiles_base, &base_dev, 0).unwrap();
+        let affine_dev = b.zeros::<u64>(tiles_affine.len()).unwrap();
+        b.put(&tiles_affine, &affine_dev, 0).unwrap();
+        let sparse_dev = b.zeros::<u64>(tiles_sparse.len()).unwrap();
+        b.put(&tiles_sparse, &sparse_dev, 0).unwrap();
+        for act in [0i32, 1, 2] {
+            let y_base = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            let y_affine = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            let y_sparse = b.zeros::<f32>(xrows.len() * rows_e).unwrap();
+            if act != 0 {
+                let gate: Vec<f32> = (0..xrows.len() * rows_e).map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.01).collect();
+                b.put(&gate, &y_base, 0).unwrap();
+                b.put(&gate, &y_affine, 0).unwrap();
+                b.put(&gate, &y_sparse, 0).unwrap();
+            }
+            b.sync().unwrap();
+            gpu.klsb_gemm_grouped_base_mode(rows_e, cols, base_dev.addr(), &tiles_base,
+                x_buf.addr(), cols, 3, xrow_dev.addr(), y_base.addr(), rows_e, 0.75, act, mode).unwrap();
+            gpu.klsb_gemm_grouped_active_mode(rows_e, cols, affine_dev.addr(), &tiles_affine,
+                x_buf.addr(), cols, 3, xrow_dev.addr(), y_affine.addr(), rows_e, 0.75, act, mode).unwrap();
+            gpu.klsb_gemm_grouped_active_mode(rows_e, cols, sparse_dev.addr(), &tiles_sparse,
+                x_buf.addr(), cols, 3, xrow_dev.addr(), y_sparse.addr(), rows_e, 0.75, act, mode).unwrap();
+            b.sync().unwrap();
+            let yb: Vec<f32> = b.get(&y_base, 0, xrows.len() * rows_e).unwrap();
+            let ya: Vec<f32> = b.get(&y_affine, 0, xrows.len() * rows_e).unwrap();
+            let ys: Vec<f32> = b.get(&y_sparse, 0, xrows.len() * rows_e).unwrap();
+            assert!(yb.iter().any(|v| *v != 0.0), "active-row parity produced no nonzero output");
+            assert_eq!(yb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                       ya.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "affine active-row full parity act={act}");
+            let sparse_set: std::collections::HashSet<u32> = sparse_rows.iter().copied().collect();
+            for p in 0..xrows.len() {
+                let e = if p < 3 { 1usize } else { 3 };
+                let xr = crate::klsb::bf16_round_vec(&xs[xrows[p] as usize * cols..xrows[p] as usize * cols + cols]);
+                for &r in &sparse_rows {
+                    let o = p * rows_e + r as usize;
+                    assert_eq!(yb[o].to_bits(), ys[o].to_bits(), "sparse active-row parity e={e} p={p} r={r} act={act}");
+                    if act == 0 {
+                        let want = ks.exact_dot_row_bf16_fused(e * rows_e + r as usize, cols, &xr, 0.75);
+                        assert_eq!(yb[o].to_bits(), want.to_bits(), "active-row cpu parity e={e} p={p} r={r}");
+                    }
+                }
+                for r in 0..rows_e {
+                    if !sparse_set.contains(&(r as u32)) {
+                        let o = p * rows_e + r;
+                        let expect = if act == 0 { 0.0f32 } else { (((o * 37) % 101) as f32 - 50.0) * 0.01 };
+                        assert_eq!(ys[o].to_bits(), expect.to_bits(), "sparse active-row wrote inactive row r={r} act={act}");
+                    }
+                }
+            }
+            crate::say!("active-row parity {rows_e}x{cols} act={act}: {} affine + {} sparse rows bit-identical",
+                yb.len(), xrows.len() * sparse_rows.len());
+        }
+        drop(keep);
+        drop(g);
+        drop(k);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Full-backend path: `Gpu::new` loads the new kernels and `gemm_dense`/`moe_gemv_klsb` dispatch through the
     /// real `GpuTensor` sidecar fields against the CPU exact reference.
     #[test]
@@ -5990,9 +6211,10 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 623);
-        assert_eq!(sm70.len(), 551);
+        assert_eq!(sm80.len(), 624);
+        assert_eq!(sm70.len(), 552);
         assert!(sm80.contains(&"klsb_moe_down_combine".to_string()));
+        assert!(sm80.contains(&"klsb_gemm_grouped_active_rows".to_string()));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -6006,7 +6228,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 599);
+        assert_eq!(tu11x.len(), 600);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

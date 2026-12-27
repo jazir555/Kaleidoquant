@@ -10453,6 +10453,65 @@ extern "C" __global__ void klsb_gemm_grouped_base(const u64* __restrict__ tiles,
     }
 }
 
+extern "C" __global__ void klsb_gemm_grouped_active_rows(const u64* __restrict__ tiles, const float* __restrict__ x,
+                                                          int x_stride, const int* __restrict__ xrow,
+                                                          float* __restrict__ y, int y_stride,
+                                                          int rows, int cols, float scale, int act, u32 flags) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int t = (int)blockIdx.z;
+    u64 q4a = tiles[8 * t], reca = tiles[8 * t + 1], idxa = tiles[8 * t + 2], mc = tiles[8 * t + 3];
+    u64 rb = tiles[8 * t + 4];
+    const u32* row_map = (const u32*)(size_t)tiles[8 * t + 5];
+    const u32* blk_map = (const u32*)(size_t)tiles[8 * t + 6];
+    int m0 = (int)(u32)mc;
+    int cnt = (int)(u32)(mc >> 32);
+    int r0 = (int)(u32)rb;
+    int nr = (int)(u32)(rb >> 32);
+    int c0 = (int)blockIdx.y * KLSB_NTW;
+    if (c0 >= cnt) return;
+    int num = min(KLSB_NTW, cnt - c0);
+    int j = (int)blockIdx.x * KLSB_WPB + warp;
+    if (j >= nr) return;
+    int row = row_map ? (int)row_map[j] : r0 + j;
+    if (row >= rows) return;
+    int b0 = blk_map ? (int)blk_map[j] : row * (cols >> 8);
+    float acc[KLSB_NTW];
+#pragma unroll
+    for (int c = 0; c < KLSB_NTW; c++) acc[c] = 0.0f;
+    const u8* q4mat = (const u8*)q4a;
+    const u8* q4row = q4mat + (size_t)b0 * 144u;
+    const u8* rec = (const u8*)reca;
+    const u8* idx = (const u8*)idxa;
+    int ng = cols >> 5;
+    int prefix = 0;
+    KlsbV4Cache cache; cache.key = ~0ull;
+    for (int g = 0; g < ng; g++) {
+        const u8* qb = q4row + (size_t)g * 18u;
+        u64 sflat = (u64)(b0 * 8 + g) * 32u;
+        float wv = klsb_w_lane_ext(cache, qb, rec, idx, sflat, 0, 0, q4mat, 0, flags, lane, g, prefix, lane);
+        size_t xo = (size_t)g * 32 + lane;
+#pragma unroll
+        for (int c = 0; c < KLSB_NTW; c++) {
+            if (c < num) {
+                int p = m0 + c0 + c;
+                int xr = xrow ? xrow[p] : p;
+                float xv = klsb_round_f32_to_bf16(x[(size_t)xr * (size_t)x_stride + xo]);
+                acc[c] = klsb_fadd(klsb_fmul(wv, xv), acc[c]);
+            }
+        }
+    }
+    for (int c = 0; c < num; c++) {
+        float res = klsb_reduce_tree(acc[c]);
+        if (lane == 0) {
+            float v = klsb_fmul(res, scale);
+            float* yp = y + (size_t)(m0 + c0 + c) * (size_t)y_stride + row;
+            if (act == 0) *yp = v;
+            else if (act == 1) *yp = klsb_fmul(silu(*yp), v);
+            else *yp = klsb_fadd(*yp, v);
+        }
+    }
+}
+
 // Exact shared + routed SwiGLU in one launch. Each element performs the same silu(g) * u as two `swiglu` launches
 // (bit for bit, the same order and operation), and independent sets keep their exact index order.
 extern "C" __global__ void swiglu2(float* __restrict__ g0, const float* __restrict__ u0, int n0,

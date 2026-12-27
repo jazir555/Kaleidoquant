@@ -636,6 +636,48 @@ pub fn pagefile_bytes() -> u64 {
     0
 }
 
+fn process_private_commit_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCountersEx {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+            private_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, counters: *mut ProcessMemoryCountersEx, cb: u32) -> i32;
+        }
+        let mut c = ProcessMemoryCountersEx {
+            cb: size_of::<ProcessMemoryCountersEx>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+            private_usage: 0,
+        };
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
+            return c.private_usage as u64;
+        }
+    }
+    0
+}
+
 /// Open (or nest into) a materialization window epoch. On the outermost
 /// entry: snapshot the emergency-trim base, the projected resident total,
 /// the live matrix-cache baseline, the pagefile baseline, and the epoch
@@ -1028,9 +1070,13 @@ pub fn published_anon_headroom() -> Option<u64> {
 /// cushion above `fill_retained_estimate` for GPU staging, the pinned pread
 /// bounce ring and clean-fill fluctuation, keeping total discretionary anon
 /// <= ~5 GiB at 20 GiB free instead of filling the entire headroom.
+fn discretionary_anon_budget(headroom: u64) -> u64 {
+    (headroom / 12) * 5
+}
+
 pub fn reconciled_headroom_for(slot: AnonCommit) -> Option<u64> {
     let h = published_anon_headroom()?;
-    let budget = h / 2;
+    let budget = discretionary_anon_budget(h);
     let arena = anon_commit(AnonCommit::TierArena);
     let matrix = anon_commit(AnonCommit::Matrix);
     let pin = anon_commit(AnonCommit::Pin);
@@ -1360,6 +1406,18 @@ fn sustainable_target_cap(target: u64, ws_now: u64, avail: Option<u64>, floor: u
     target.min(cap)
 }
 
+const ANON_SAFE_CLEAN_ROOM: u64 = 512 << 20;
+const ANON_THRASH_REBOUND_LIMIT: u64 = 4;
+
+fn anon_safe_target(target: u64, private_commit: u64, clean_room: u64) -> u64 {
+    target.max(private_commit.saturating_add(clean_room))
+}
+
+fn anon_safe_shed_ok(ws: u64, private_commit: u64, clean_room: u64, rebounds: u64) -> bool {
+    rebounds < ANON_THRASH_REBOUND_LIMIT
+        && ws > private_commit.saturating_add(clean_room).saturating_add(HARD_CLEAN_EXCESS_MIN as u64)
+}
+
 /// Watchdog/governor wave-7 counters (atomic-only: the watchdog poll path
 /// reads trim counters, never locks; the governor increments these).
 static WATCHDOG_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1368,6 +1426,7 @@ static WATCHDOG_TRIP_PAGEFILE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 static WATCHDOG_TRIP_THRASH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHDOG_TRIP_NO_MEASURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHDOG_TRIP_DISK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHDOG_TRIP_ANON_THRASH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHDOG_SPILL_MITIGATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Minimum avail sampled by the watchdog across the whole run (`u64::MAX`
 /// before the first poll). Unlike the window-scoped `MAT_MIN_AVAIL` this is
@@ -1397,6 +1456,10 @@ pub fn watchdog_trip_counts() -> (u64, u64, u64, u64, u64) {
         WATCHDOG_TRIP_NO_MEASURE.load(std::sync::atomic::Ordering::Relaxed),
         WATCHDOG_TRIP_DISK.load(std::sync::atomic::Ordering::Relaxed),
     )
+}
+
+pub fn watchdog_anon_thrash_trips() -> u64 {
+    WATCHDOG_TRIP_ANON_THRASH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Number of proactive spill-mitigation surges fired by the watchdog before a
@@ -1645,11 +1708,11 @@ const WD_READ_OPS_STORM_PER_POLL: u64 = 12_500;
 const WD_READ_BW_STORM_PER_POLL: u64 = 600 << 20;
 const WD_READ_BW_STORM_POLLS: usize = 40;
 const WD_READ_STORM_WINDOW_POLLS: usize = 20;
-/// Cumulative read-amplification trip: >8 GiB of process reads inside the first 60 s of a
-/// run means the same active rows are being re-read many times over (healthy active-row
-/// streaming is ~20 MiB/token; a 64-token run should read well under 2 GiB, whereas the
-/// zero-reuse v4 decode path reads ~25 GiB). Identifies the storm before SSD wear compounds.
-const WD_READ_TOTAL_BUDGET: u64 = 8 << 30;
+/// Cumulative read-amplification trip: >20 GiB of process reads inside 60 s means the same
+/// active rows are being re-read many times over (healthy active-row streaming is ~20 MiB/token;
+/// a 64-token run should read well under 2 GiB, whereas the zero-reuse v4 decode path reads
+/// ~25 GiB). Fill pread is ~8.5 GiB/10 s, so 20 GiB/60 s never trips on healthy fill.
+const WD_READ_TOTAL_BUDGET: u64 = 20 << 30;
 const WD_READ_TOTAL_WINDOW_POLLS: usize = 120;
 
 fn wd_read_ops_storm_trip(ops_delta: u64, window_polls: usize) -> bool {
@@ -1666,6 +1729,27 @@ fn wd_read_total_storm_trip(read_delta: u64, window_polls: usize) -> bool {
 
 fn wd_read_storm_kill_switch() -> bool {
     std::env::var("STRATA_WD_READ_STORM").ok().as_deref().map(str::trim) == Some("0")
+}
+
+const WD_ANON_THRASH_WINDOW_POLLS: usize = 60;
+const WD_ANON_THRASH_TRIMS_MIN: u64 = 4;
+const WD_ANON_THRASH_REBOUNDS_MIN: u64 = 3;
+const WD_ANON_THRASH_PF_DELTA_MIN: u64 = 2 << 30;
+const WD_ANON_THRASH_COMMIT_MIN: u64 = 8 << 30;
+
+fn wd_anon_thrash_trip(
+    proc_pf_delta: u64,
+    dirty_anon: u64,
+    trims_in_window: u64,
+    rebounds_in_window: u64,
+    avail: u64,
+    floor: u64,
+) -> bool {
+    trims_in_window >= WD_ANON_THRASH_TRIMS_MIN
+        && rebounds_in_window >= WD_ANON_THRASH_REBOUNDS_MIN
+        && proc_pf_delta >= WD_ANON_THRASH_PF_DELTA_MIN
+        && dirty_anon >= WD_ANON_THRASH_COMMIT_MIN
+        && avail < floor.saturating_add(2u64 << 30)
 }
 
 /// Process-attributable disk bytes (reads+writes) for the IO-rate trip.
@@ -1805,13 +1889,19 @@ pub fn spawn_ram_watchdog() {
         // on a measured at/above-floor reading.
         let mut unhealthy = 0u32;
         let mut fail = 0u32;
-        // Ring of (avail, pagefile, trim_total, io, shed_total, read_bytes, read_ops) per poll,
-        // thread-local: 10 s / 30 s windows for the pagefile-growth, read-storm and
-        // thrash trips (shed_total corroborates poor shed rate before tripping).
-        let mut hist: std::collections::VecDeque<(Option<u64>, Option<u64>, u64, Option<u64>, u64, Option<u64>, Option<u64>)> = std::collections::VecDeque::new();
-        // Wave 11b: any spill is an immediate hard trip (no mitigation).
-        // `pf_base` is the run-start pagefile-in-use baseline for the
-        // absolute write-out ceiling.
+        #[derive(Clone, Copy)]
+        struct WdSample {
+            avail: Option<u64>,
+            pf: Option<u64>,
+            trims: u64,
+            io: Option<u64>,
+            shed: u64,
+            read: Option<u64>,
+            read_ops: Option<u64>,
+            private_commit: u64,
+            rebounds: u64,
+        }
+        let mut hist: std::collections::VecDeque<WdSample> = std::collections::VecDeque::new();
         let mut pf_base: Option<u64> = None;
         let mut read_base: Option<u64> = None;
         loop {
@@ -1825,6 +1915,8 @@ pub fn spawn_ram_watchdog() {
             if read_base.is_none() { read_base = read; }
             let trims = ws_trim_count() + ws_hard_trim_count();
             let shed = ws_shed_bytes();
+            let private_commit = process_private_commit_bytes();
+            let rebounds = ws_refault_rebound_count();
             match avail {
                 Some(a) => {
                     fail = 0;
@@ -1836,7 +1928,7 @@ pub fn spawn_ram_watchdog() {
                     unhealthy += 1;
                 }
             }
-            hist.push_back((avail, pf, trims, io, shed, read, read_ops));
+            hist.push_back(WdSample { avail, pf, trims, io, shed, read, read_ops, private_commit, rebounds });
             if hist.len() > WD_THRASH_WINDOW_POLLS + 2 {
                 hist.pop_front();
             }
@@ -1855,7 +1947,7 @@ pub fn spawn_ram_watchdog() {
                 // immediate hard trip so SSD writes stay bounded to ~hundreds
                 // of MiB.
                 if hist.len() > WD_SPILL_WINDOW_POLLS {
-                    let pf_then = hist[hist.len() - 1 - WD_SPILL_WINDOW_POLLS].1;
+                    let pf_then = hist[hist.len() - 1 - WD_SPILL_WINDOW_POLLS].pf;
                     // User directive: the watchdog protects the DISK at RAM
                     // saturation only. High utilization (avail >= floor+512 MiB)
                     // is the goal and must never trip — only genuine spill in
@@ -1885,7 +1977,7 @@ pub fn spawn_ram_watchdog() {
                 // zone — disk spikes the user observed). Above the zone the
                 // same growth is legitimate working-set establishment.
                 if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
-                    let pf_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].1;
+                    let pf_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].pf;
                     if let Some(pf_then) = pf_then
                         && wd_pagefile_trip(pf_now, pf_then, a, floor_bytes)
                     {
@@ -1899,8 +1991,8 @@ pub fn spawn_ram_watchdog() {
                 // the goal and never trips; these fire only when saturation
                 // turns utilization into disk spill/storm.
                 if reason.is_none() && hist.len() > 2 * WD_PAGEFILE_WINDOW_POLLS {
-                    let a_mid = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].0;
-                    let a_old = hist[hist.len() - 1 - 2 * WD_PAGEFILE_WINDOW_POLLS].0;
+                    let a_mid = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].avail;
+                    let a_old = hist[hist.len() - 1 - 2 * WD_PAGEFILE_WINDOW_POLLS].avail;
                     if let (Some(am), Some(ao)) = (a_mid, a_old)
                         && wd_avail_collapse_trip(a, am, floor_bytes)
                         && wd_avail_collapse_trip(am, ao, floor_bytes)
@@ -1909,7 +2001,7 @@ pub fn spawn_ram_watchdog() {
                     }
                 }
                 if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
-                    let io_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].3;
+                    let io_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].io;
                     if let (Some(io_now), Some(io_then)) = (io, io_then)
                         && wd_disk_io_trip(io_now.saturating_sub(io_then), WD_PAGEFILE_WINDOW_POLLS, a, floor_bytes)
                     {
@@ -1921,7 +2013,7 @@ pub fn spawn_ram_watchdog() {
                 // amplification loop, not a single on-demand pass. Catches the
                 // read storms that precede or accompany pagefile write-out.
                 if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
-                    let read_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].5;
+                    let read_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].read;
                     if let (Some(read_now), Some(read_then)) = (read, read_then)
                         && wd_read_storm_trip(read_now.saturating_sub(read_then), WD_PAGEFILE_WINDOW_POLLS, a, floor_bytes)
                     {
@@ -1934,7 +2026,7 @@ pub fn spawn_ram_watchdog() {
                 // explicitly so it can be traced to the offending cache/tier path.
                 if reason.is_none() && !wd_read_storm_kill_switch() {
                     if hist.len() > WD_READ_STORM_WINDOW_POLLS {
-                        let ops_then = hist[hist.len() - 1 - WD_READ_STORM_WINDOW_POLLS].6;
+                        let ops_then = hist[hist.len() - 1 - WD_READ_STORM_WINDOW_POLLS].read_ops;
                         if let (Some(ops_now), Some(ops_then)) = (read_ops, ops_then)
                             && wd_read_ops_storm_trip(ops_now.saturating_sub(ops_then), WD_READ_STORM_WINDOW_POLLS)
                         {
@@ -1942,7 +2034,7 @@ pub fn spawn_ram_watchdog() {
                         }
                     }
                     if reason.is_none() && hist.len() > WD_READ_BW_STORM_POLLS {
-                        let read_then = hist[hist.len() - 1 - WD_READ_BW_STORM_POLLS].5;
+                        let read_then = hist[hist.len() - 1 - WD_READ_BW_STORM_POLLS].read;
                         if let (Some(read_now), Some(read_then)) = (read, read_then)
                             && wd_read_bw_storm_trip(read_now.saturating_sub(read_then), WD_READ_BW_STORM_POLLS)
                         {
@@ -1959,11 +2051,22 @@ pub fn spawn_ram_watchdog() {
                 }
                 if reason.is_none() && hist.len() > WD_THRASH_WINDOW_POLLS {
                     let start = hist.len() - 1 - WD_THRASH_WINDOW_POLLS;
-                    let trims_in_window = trims.saturating_sub(hist[start].2);
-                    let shed_in_window = shed.saturating_sub(hist[start].4);
-                    let avail_max = hist.iter().skip(start).filter_map(|s| s.0).max().unwrap_or(u64::MAX);
+                    let trims_in_window = trims.saturating_sub(hist[start].trims);
+                    let shed_in_window = shed.saturating_sub(hist[start].shed);
+                    let avail_max = hist.iter().skip(start).filter_map(|s| s.avail).max().unwrap_or(u64::MAX);
                     if wd_thrash_trip(trims_in_window, avail_max, shed_in_window, floor_bytes) {
                         reason = Some("thrash");
+                    }
+                }
+                if reason.is_none() && hist.len() > WD_ANON_THRASH_WINDOW_POLLS {
+                    let start = hist.len() - 1 - WD_ANON_THRASH_WINDOW_POLLS;
+                    let trims_in_window = trims.saturating_sub(hist[start].trims);
+                    let rebounds_in_window = rebounds.saturating_sub(hist[start].rebounds);
+                    let proc_pf_delta = private_commit.saturating_sub(hist[start].private_commit);
+                    if let Some(a) = avail
+                        && wd_anon_thrash_trip(proc_pf_delta, private_commit, trims_in_window, rebounds_in_window, a, floor_bytes)
+                    {
+                        reason = Some("anon-thrash");
                     }
                 }
             }
@@ -1973,6 +2076,7 @@ pub fn spawn_ram_watchdog() {
                     "pagefile-growth" | "spill-writeout" => &WATCHDOG_TRIP_PAGEFILE,
                     "disk-activity" | "disk-io" | "read-storm" | "read-storm-ops" | "read-storm-sustained" | "read-storm-amplification" => &WATCHDOG_TRIP_DISK,
                     "thrash" => &WATCHDOG_TRIP_THRASH,
+                    "anon-thrash" => &WATCHDOG_TRIP_ANON_THRASH,
                     _ => &WATCHDOG_TRIP_NO_MEASURE,
                 };
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1980,21 +2084,39 @@ pub fn spawn_ram_watchdog() {
                     let polls = if name == "read-storm-sustained" { WD_READ_BW_STORM_POLLS } else if name == "read-storm-amplification" { hist.len().saturating_sub(1).min(WD_READ_TOTAL_WINDOW_POLLS) } else { WD_READ_STORM_WINDOW_POLLS };
                     let start = hist.len().saturating_sub(1 + polls);
                     let secs = (polls as f64) * 0.5;
-                    let bytes = match (read, hist.get(start).and_then(|s| s.5)) {
+                    let bytes = match (read, hist.get(start).and_then(|s| s.read)) {
                         (Some(now), Some(then)) => now.saturating_sub(then),
                         _ => 0,
                     };
-                    let ops = match (read_ops, hist.get(start).and_then(|s| s.6)) {
+                    let ops = match (read_ops, hist.get(start).and_then(|s| s.read_ops)) {
                         (Some(now), Some(then)) => now.saturating_sub(then),
                         _ => 0,
                     };
                     format!(
-                        " read storm identified: {:.0} MiB/s, {:.0} read ops/s over {:.1} s ({} MiB read, {} ops; 4 KiB random refaults vs sequential pread; check exact CPU cache thrash, packed tier loads, prefill prefetch, pagefile reads)",
+                        " read storm identified: {:.0} MiB/s, {:.0} read ops/s over {:.1} s ({} MiB read, {} ops; {}; check exact CPU cache thrash, packed tier loads, prefill prefetch, pagefile reads)",
                         (bytes >> 20) as f64 / secs,
                         ops as f64 / secs,
                         secs,
                         bytes >> 20,
                         ops,
+                        if secs > 0.0 && ops as f64 / secs > 25_000.0 {
+                            "scattered small-read/refault pattern"
+                        } else {
+                            "sequential high-volume re-read pattern (active rows re-read with zero reuse)"
+                        },
+                    )
+                } else if name == "anon-thrash" {
+                    let start = hist.len().saturating_sub(1 + WD_ANON_THRASH_WINDOW_POLLS);
+                    let proc_pf_delta = private_commit.saturating_sub(hist.get(start).map_or(private_commit, |s| s.private_commit));
+                    let rebounds_in_window = rebounds.saturating_sub(hist.get(start).map_or(rebounds, |s| s.rebounds));
+                    let trims_in_window = trims.saturating_sub(hist.get(start).map_or(trims, |s| s.trims));
+                    format!(
+                        " anon thrash identified: process pagefile delta {} MiB over {} s, dirty anon {} MiB, governor trims {}, refault rebounds {} (CPU anon write/refault cycle, not a read-storm)",
+                        proc_pf_delta >> 20,
+                        (WD_ANON_THRASH_WINDOW_POLLS as f64) * 0.5,
+                        private_commit >> 20,
+                        trims_in_window,
+                        rebounds_in_window,
                     )
                 } else {
                     String::new()
@@ -2005,7 +2127,7 @@ pub fn spawn_ram_watchdog() {
         }
     });
     match spawned {
-        Ok(_) =>         eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, read-storm, read-storm-ops, read-storm-sustained, read-storm-amplification, thrash, no-measure)", floor_mb),
+        Ok(_) =>         eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, read-storm, read-storm-ops, read-storm-sustained, read-storm-amplification, thrash, anon-thrash, no-measure)", floor_mb),
         Err(e) => {
             SPAWNED.store(false, std::sync::atomic::Ordering::Relaxed);
             eprintln!("*** RAM WATCHDOG SPAWN FAILED ({e}) — disk UNPROTECTED until armed; will retry on next runner entry");
@@ -2066,6 +2188,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
             quota_nonpaged: usize,
             pagefile_usage: usize,
             peak_pagefile: usize,
+            private_usage: usize,
         }
         let spawn = std::thread::Builder::new().name("strata-ws-governor".into()).spawn(move || {
             #[link(name = "kernel32")]
@@ -2173,7 +2296,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         cb: std::mem::size_of::<CountersEx>() as u32,
                         page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
                         quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
-                        pagefile_usage: 0, peak_pagefile: 0,
+                        pagefile_usage: 0, peak_pagefile: 0, private_usage: 0,
                     };
                     if K32GetProcessMemoryInfo(proc, &mut c, c.cb) != 0 {
                         let arena = crate::klsb::arena_ram_bytes();
@@ -2269,7 +2392,9 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         if target < target_before_cap {
                             WS_DEGRADED_SECS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        let target = target as usize;
+                        let private_commit = c.private_usage as u64;
+                        let rebounds = ws_refault_rebound_count();
+                        let target = anon_safe_target(target, private_commit, ANON_SAFE_CLEAN_ROOM) as usize;
                         // Trim-effectiveness signal (Pass 66 R2): the live working-set excess over target, published
                         // for the [ts] report. Large + many trims == the trim cannot reclaim the WS (locked pages or
                         // a re-fault hot set), which is the trim-storm diagnosis, not a quota mistake.
@@ -2295,9 +2420,9 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             pin_projected,
                         );
                         let mut clean_excess = c.ws.saturating_sub(if gov_recovery_enabled() {
-                            genuine_anon as usize
+                            genuine_anon.max(private_commit) as usize
                         } else {
-                            untrimmable as usize
+                            untrimmable.max(private_commit) as usize
                         });
                         // Avail-emergency soft surge (wave 10 / RC2 + trim-mechanism fix):
                         // inside the saturation zone (avail < floor + 512 MiB), lower
@@ -2321,6 +2446,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         if let Some(av) = avail_now
                             && av < emergency_gate
                             && clean_excess >= HARD_CLEAN_EXCESS_MIN
+                            && anon_safe_shed_ok(c.ws as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
                             && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(emergency_cooldown))
                             && (if hard_trim_kill_switch {
                                 EmptyWorkingSet(proc) != 0
@@ -2350,7 +2476,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 cb: std::mem::size_of::<CountersEx>() as u32,
                                 page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
                                 quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
-                                pagefile_usage: 0, peak_pagefile: 0,
+                                pagefile_usage: 0, peak_pagefile: 0, private_usage: 0,
                             };
                             if K32GetProcessMemoryInfo(proc, &mut c2, c2.cb) != 0 {
                                 WS_SHED_BYTES.fetch_add(pre_ws.saturating_sub(c2.ws) as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2358,7 +2484,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 shed_baseline = c.ws;
                                 WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
                                 avail_now = available_ram();
-                                clean_excess = c.ws.saturating_sub(if gov_recovery_enabled() { genuine_anon as usize } else { untrimmable as usize });
+                                clean_excess = c.ws.saturating_sub(if gov_recovery_enabled() { genuine_anon.max(c.private_usage as u64) as usize } else { untrimmable.max(c.private_usage as u64) as usize });
                             }
                         }
                         // Soft-trim gate (disk-spike fix 2026-12-25): only lower the quota
@@ -2407,6 +2533,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             && avail_now.is_some_and(|a| a < (floor_mb << 20) + (256u64 << 20)))
                             || fill_quota_due)
                             && !trim_suppressed
+                            && anon_safe_shed_ok(c.ws as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
                         {
                             // R2 (Pass 66): per-trim ws-delta + surge escalation. If the last soft trim did not
                             // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
@@ -2430,6 +2557,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             // un-trimmable pages and only forces their refault.
                             if ineffective >= 5 && hard_due
                                 && clean_excess >= HARD_CLEAN_EXCESS_MIN
+                                && anon_safe_shed_ok(c.ws as u64, c.private_usage as u64, ANON_SAFE_CLEAN_ROOM, rebounds)
                                 && avail_now.is_some_and(|a| a < (floor_mb << 20) + (1u64 << 30))
                             {
                                 ineffective = 0;
@@ -2459,7 +2587,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                         cb: std::mem::size_of::<CountersEx>() as u32,
                                         page_fault_count: 0, peak_ws: 0, ws: 0, quota_peak_paged: 0,
                                         quota_paged: 0, quota_peak_nonpaged: 0, quota_nonpaged: 0,
-                                        pagefile_usage: 0, peak_pagefile: 0,
+                                        pagefile_usage: 0, peak_pagefile: 0, private_usage: 0,
                                     };
                                     if K32GetProcessMemoryInfo(proc, &mut c2, c2.cb) != 0 {
                                         WS_SHED_BYTES.fetch_add(pre_ws.saturating_sub(c2.ws) as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2696,6 +2824,37 @@ mod tests {
     }
 
     #[test]
+    fn anon_safe_governor_bounds_never_shed_dirty_anon() {
+        let gib: u64 = 1 << 30;
+        assert_eq!(discretionary_anon_budget(12 * gib), 5 * gib);
+        assert_eq!(discretionary_anon_budget(u64::MAX), (u64::MAX / 12) * 5);
+        let mib: u64 = 1 << 20;
+        let room = 512 * mib;
+        let private_commit = 12 * gib;
+        assert_eq!(anon_safe_target(10 * gib, private_commit, room), private_commit + room);
+        assert_eq!(anon_safe_target(14 * gib, private_commit, room), 14 * gib);
+        assert_eq!(anon_safe_target(u64::MAX, u64::MAX, room), u64::MAX);
+        let ws = private_commit + room + HARD_CLEAN_EXCESS_MIN as u64;
+        assert!(!anon_safe_shed_ok(ws, private_commit, room, 0));
+        assert!(anon_safe_shed_ok(ws + 1, private_commit, room, 0));
+        assert!(!anon_safe_shed_ok(ws + gib, private_commit, room, ANON_THRASH_REBOUND_LIMIT));
+        assert!(anon_safe_shed_ok(ws + gib, private_commit, room, ANON_THRASH_REBOUND_LIMIT - 1));
+        assert!(!anon_safe_shed_ok(20 * gib, 19 * gib, room, 0));
+    }
+
+    #[test]
+    fn watchdog_anon_thrash_predicate_requires_commit_trims_and_rebounds() {
+        let gib: u64 = 1 << 30;
+        let floor = 2048 << 20;
+        assert!(wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 3, floor + gib, floor));
+        assert!(!wd_anon_thrash_trip(gib, 12 * gib, 6, 3, floor + gib, floor));
+        assert!(!wd_anon_thrash_trip(3 * gib, 4 * gib, 6, 3, floor + gib, floor));
+        assert!(!wd_anon_thrash_trip(3 * gib, 12 * gib, 3, 3, floor + gib, floor));
+        assert!(!wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 2, floor + gib, floor));
+        assert!(!wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 3, floor + 3 * gib, floor));
+    }
+
+    #[test]
     fn watchdog_trip_predicates_fire_and_hold() {
         let mib: u64 = 1 << 20;
         let gib: u64 = 1 << 30;
@@ -2741,10 +2900,10 @@ mod tests {
         // (vii-c) ungated sustained read bandwidth: >1.2 GiB/s over 20 s.
         assert!(wd_read_bw_storm_trip(40 * 600 * mib + 1, 40));
         assert!(!wd_read_bw_storm_trip(40 * 600 * mib, 40));
-        // (vii-d) cumulative read amplification: >8 GiB inside first 60 s (120 polls).
-        assert!(wd_read_total_storm_trip(8 * gib + 1, 120));
-        assert!(!wd_read_total_storm_trip(8 * gib, 120));
-        assert!(!wd_read_total_storm_trip(8 * gib + 1, 121)); // past the 60 s window
+        // (vii-d) cumulative read amplification: >20 GiB inside 60 s (120 polls).
+        assert!(wd_read_total_storm_trip(20 * gib + 1, 120));
+        assert!(!wd_read_total_storm_trip(20 * gib, 120));
+        assert!(!wd_read_total_storm_trip(20 * gib + 1, 121)); // past the 60 s window
         assert!(!wd_pagefile_trip(10 * gib, 10 * gib, floor, floor)); // no growth, at floor
         // (iii) thrash: >=6 trims/30 s inside the saturation zone AND poor shed rate
         // (<64 MiB/trim), never on healthy high utilization above the zone.

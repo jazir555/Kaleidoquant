@@ -468,6 +468,91 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
     Ok(())
 }
 
+pub(crate) struct ActiveRowGather {
+    pub bytes: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_active_rows_gather(
+    m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
+    rows: &[u32], staging: &Buf, q4_off: usize, rec_off: usize, idx_off: usize,
+    stage: &mut DmaStage,
+) -> anyhow::Result<ActiveRowGather> {
+    let whole = m.w.layer(il, name)?;
+    let ks = m.klsb_slice(&whole).with_context(|| format!("klsb active rows: sidecar slice missing for blk.{il}.{name}"))?;
+    let elems = (mat.rows as u64).checked_mul(mat.cols as u64).context("klsb active rows: matrix size overflow")?;
+    anyhow::ensure!(mat.cols % 256 == 0 && elems % 256 == 0 && ks.elem_base == 0,
+        "klsb active rows: matrix geometry mismatch {}x{}", mat.rows, mat.cols);
+    anyhow::ensure!(crate::klsb::is_v4_family(ks.entry.version), "klsb active rows: requires v4/v6 sidecar");
+    let wdt = ks.entry.idx_width as usize;
+    anyhow::ensure!(wdt == 4 || wdt == 8, "klsb active rows: unsupported idx width {wdt}");
+    let blocks_e = elems / 256;
+    let blocks_row = (mat.cols / 256) as u32;
+    anyhow::ensure!(e < m.cfg.n_expert && mat.side_blocks as u64 == blocks_e,
+        "klsb active rows: expert {e} geometry mismatch");
+    let idx_s = ks.klsb.idx_slice(ks.entry).context("klsb active rows: idx slice unavailable")?;
+    let rec_s = ks.klsb.rec_slice(ks.entry).context("klsb active rows: rec slice unavailable")?;
+    let rec_path = ks.klsb.file_path().to_path_buf();
+    let read_idx = |b: u64| -> anyhow::Result<u64> {
+        let at = (b as usize).checked_mul(wdt).context("klsb active rows: idx offset overflow")?;
+        let bytes = idx_s.get(at..at.checked_add(wdt).context("klsb active rows: idx end overflow")?)
+            .context("klsb active rows: idx out of bounds")?;
+        Ok(if wdt == 4 {
+            u32::from_le_bytes(bytes.try_into().map_err(|_| anyhow::anyhow!("klsb active rows: bad u32 idx"))?) as u64
+        } else {
+            u64::from_le_bytes(bytes.try_into().map_err(|_| anyhow::anyhow!("klsb active rows: bad u64 idx"))?)
+        })
+    };
+    let mut q4_cur = q4_off;
+    let mut rec_cur = rec_off;
+    let mut idx_cur = idx_off;
+    let mut rebased_idx: Vec<u8> = Vec::new();
+    let mut r = 0usize;
+    while r < rows.len() {
+        let r0 = rows[r] as usize;
+        let mut r1 = r + 1;
+        while r1 < rows.len() && rows[r1] == rows[r1 - 1] + 1 { r1 += 1; }
+        let b0 = r0 as u64 * blocks_row as u64;
+        let b1 = rows[r1 - 1] as u64 * blocks_row as u64 + blocks_row as u64;
+        anyhow::ensure!(b1 <= blocks_e, "klsb active rows: row range {}..{} out of bounds", r0, rows[r1 - 1]);
+        let q4_s = &whole.data[(b0 as usize) * 144..(b1 as usize) * 144];
+        let start = read_idx(b0)?;
+        let end = if b1 == blocks_e { ks.entry.rec_bytes } else { read_idx(b1)? };
+        anyhow::ensure!(end >= start && (end as usize) <= rec_s.len(), "klsb active rows: rec range out of bounds");
+        let rec_run = &rec_s[start as usize..end as usize];
+        match gguf_span_file(m, q4_s) {
+            Some((path, file_off)) => stage.copy_file(gpu, q4_s, Some(&path), file_off, staging, q4_cur)?,
+            None => stage.copy(gpu, q4_s, staging, q4_cur)?,
+        }
+        let rec_file_off = ks.entry.rec_off.checked_add(start).context("klsb active rows: rec file offset overflow")?;
+        stage.copy_file(gpu, rec_run, Some(&rec_path), rec_file_off, staging, rec_cur)?;
+        let local_base = (rec_cur - rec_off) as u64;
+        for b in b0..b1 {
+            let v = local_base + (read_idx(b)? - start);
+            if wdt == 4 { rebased_idx.extend_from_slice(&(v as u32).to_le_bytes()); }
+            else { rebased_idx.extend_from_slice(&v.to_le_bytes()); }
+        }
+        q4_cur += q4_s.len();
+        rec_cur += rec_run.len();
+        idx_cur += (b1 - b0) as usize * wdt;
+        r = r1;
+    }
+    let sentinel = (rec_cur - rec_off) as u64;
+    if wdt == 4 { rebased_idx.extend_from_slice(&(sentinel as u32).to_le_bytes()); }
+    else { rebased_idx.extend_from_slice(&sentinel.to_le_bytes()); }
+    idx_cur += wdt;
+    anyhow::ensure!(idx_cur == idx_off + rebased_idx.len(), "klsb active rows: idx length mismatch");
+    stage.copy(gpu, &rebased_idx, staging, idx_off)?;
+    let q4_len = q4_cur - q4_off;
+    let rec_len = rec_cur - rec_off;
+    let idx_len = idx_cur - idx_off;
+    anyhow::ensure!(q4_len <= mat.bytes && rec_len <= mat.side_rec_cap && idx_len <= mat.side_idx_bytes,
+        "klsb active rows: gathered block overflow (q4 {}/{}, rec {}/{}, idx {}/{})",
+        q4_len, mat.bytes, rec_len, mat.side_rec_cap, idx_len, mat.side_idx_bytes);
+    crate::backend::klsb_gpu_prof::add_sidecar_upload(rec_len + idx_len);
+    Ok(ActiveRowGather { bytes: (q4_len + rec_len + idx_len) as u64 })
+}
+
 /// Upload one expert's KLSB record slice and rebased index into the sidecar sections of its pool slot.
 fn upload_klsb_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat: &Mat, e: usize,
                       n_expert: usize, dst: &Buf, dst_off: usize, stage: &mut DmaStage) -> anyhow::Result<()> {

@@ -1081,6 +1081,17 @@ pub trait Backend: Send {
                                    _scale: f32, _act: i32, _mode: u32) -> anyhow::Result<()> {
         anyhow::bail!("{}: exact KLSB whole-tensor base grouped prefill GEMM not implemented", self.name())
     }
+    /// As `klsb_gemm_grouped_base_mode` with eight-u64 gathered active-row tiles
+    /// `[q4, rec, idx, m0 | cnt << 32, r0 | nr << 32, row_map, blk_map, 0]`, where `q4`/`rec`/`idx` are packed
+    /// contiguously for the `nr` gathered rows (`q4` 144 B per 256-elem block, `idx` rebased local record offsets
+    /// plus sentinel) and `row_map`/`blk_map` (device `u32*`, null for affine `r0 + j` / `j * (cols >> 8)`) map
+    /// gathered row `j` to its source row and packed block offset.
+    #[allow(clippy::too_many_arguments)]
+    fn klsb_gemm_grouped_active_mode(&self, _rows: usize, _cols: usize, _tiles: u64, _tiles_host: &[u64],
+                                     _x: u64, _x_stride: usize, _n_x: usize, _xrow: u64, _y: u64, _y_stride: usize,
+                                     _scale: f32, _act: i32, _mode: u32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: exact KLSB active-row grouped prefill GEMM not implemented", self.name())
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
