@@ -1440,7 +1440,8 @@ pub(crate) fn open_pread_file(path: &Path) -> std::io::Result<PreadFiles> {
     #[cfg(windows)]
     let unbuffered = {
         use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000 | 0x4000_0000).open(path).ok()
+        if std::env::var("STRATA_PREAD_UNBUFFERED").is_ok_and(|v| v == "0") { None }
+        else { std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000 | 0x4000_0000).open(path).ok() }
     };
     #[cfg(not(windows))]
     let unbuffered = None;

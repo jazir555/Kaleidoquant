@@ -926,7 +926,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string(), "klsb_v6_wb_decode".to_string(), "klsb_bf16_exact_gemm".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string(), "klsb_v6_wb_decode".to_string(), "klsb_bf16_exact_gemm".to_string(), "klsb_gemm_grouped_base_legacy".to_string(), "klsb_gemm_grouped_active_rows_legacy".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2003,8 +2003,30 @@ impl Gpu {
          (r0 as u64) | ((nr as u64) << 32), row_map, blk_map, 0]
     }
 
+    fn klsb_diag(s: &str) -> bool { std::env::var(s).is_ok_and(|v| v != "0") }
+
+    fn klsb_check_y(&self, y: u64, n: usize, tag: &str, geom: &str) -> anyhow::Result<()> {
+        static FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !Self::klsb_diag("STRATA_KLSB_DIAG_CHECK") || FOUND.load(Relaxed) { return Ok(()); }
+        self.sync()?;
+        let n = n.min(4096);
+        if n == 0 { return Ok(()); }
+        let buf = Buf::new(y, 4 * n, &());
+        let mut bytes = vec![0u8; 4 * n];
+        <Self as Backend>::dtoh(self, &buf, 0, &mut bytes)?;
+        if let Some((i, x)) = bytes.chunks_exact(4).enumerate()
+            .map(|(i, c)| (i, f32::from_le_bytes(c.try_into().unwrap())))
+            .find(|(_, x)| !x.is_finite())
+        {
+            FOUND.store(true, Relaxed);
+            crate::say!("DIAG NONFINITE {tag} geom={geom} idx={i} val={x}");
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn klsb_gemm_grouped_active_mode(
+
         &self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
         x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
         scale: f32, act: i32, mode: u32,
@@ -2017,17 +2039,29 @@ impl Gpu {
         let max_cnt = tiles_host.chunks_exact(8).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
         let max_nr = tiles_host.chunks_exact(8).map(|t| (t[4] >> 32) as usize).max().unwrap_or(0);
         const WPB: usize = 8;
-        const NTW: usize = 16;
+        const NTW: usize = 32;
         let chunks = max_cnt.div_ceil(NTW);
         let row_blocks = max_nr.div_ceil(WPB);
         if chunks == 0 || row_blocks == 0 { return Ok(()); }
         anyhow::ensure!(n_tiles <= 65535 && chunks <= 65535 && row_blocks <= 65535,
             "klsb exact active-row grouped gemm: {} tiles / {} chunks / {} row blocks", n_tiles, chunks, row_blocks);
-        let mut c = cfg((row_blocks as u32, chunks as u32), (32 * WPB) as u32, 0);
-        c.grid_dim.2 = n_tiles as u32;
-        launch!(self, "klsb_gemm_grouped_active_rows", c,
-            tiles, x, x_stride as i32, xrow, y, y_stride as i32,
-            rows as i32, cols as i32, scale, act & 3, mode);
+        if Self::klsb_diag("STRATA_KLSB_GEMM_OLD") || Self::klsb_diag("STRATA_KLSB_GEMM_OLD_ACTIVE") {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, Relaxed) { crate::say!("DIAG active legacy launch rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} max_nr={max_nr}"); }
+            let mut c = cfg((row_blocks as u32, max_cnt.div_ceil(8) as u32), (32 * WPB) as u32, 0);
+            c.grid_dim.2 = n_tiles as u32;
+            launch!(self, "klsb_gemm_grouped_active_rows_legacy", c,
+                tiles, x, x_stride as i32, xrow, y, y_stride as i32,
+                rows as i32, cols as i32, scale, act & 3, mode);
+        } else {
+            let mut c = cfg((row_blocks as u32, chunks as u32), (32 * WPB) as u32, 0);
+            c.grid_dim.2 = n_tiles as u32;
+            launch!(self, "klsb_gemm_grouped_active_rows", c,
+                tiles, x, x_stride as i32, xrow, y, y_stride as i32,
+                rows as i32, cols as i32, scale, act & 3, mode);
+        }
+        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} max_nr={max_nr} chunks={chunks} row_blocks={row_blocks}");
+        Self::klsb_check_y(y, max_cnt * rows, "active", &g)?;
         let positions: u64 = tiles_host.chunks_exact(8).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
@@ -2046,14 +2080,17 @@ impl Gpu {
         if n_tiles == 0 || rows == 0 || cols == 0 { return Ok(()); }
         let max_cnt = tiles_host.chunks_exact(6).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
         const WPB: usize = 8;
-        const NTW: usize = 16;
+        const NTW: usize = 32;
         let chunks = max_cnt.div_ceil(NTW);
         if chunks == 0 { return Ok(()); }
         anyhow::ensure!(n_tiles <= 65535 && chunks <= 65535,
             "klsb exact grouped base gemm: {} tiles / {} chunks", n_tiles, chunks);
         const STAGE_CAP: usize = 512usize << 20;
         let stage_bytes = n_tiles * rows * cols * 2;
-        let staged = if (mode & crate::backend::KLSB_KERNEL_V4) != 0 && cols % 256 == 0 && cols >= 256 && stage_bytes <= STAGE_CAP {
+        let staged = if !Self::klsb_diag("STRATA_KLSB_GEMM_FUSED")
+            && !Self::klsb_diag("STRATA_KLSB_GEMM_OLD")
+            && !Self::klsb_diag("STRATA_KLSB_GEMM_OLD_BASE")
+            && (mode & crate::backend::KLSB_KERNEL_V4) != 0 && cols % 256 == 0 && cols >= 256 && stage_bytes <= STAGE_CAP {
             let mut g = self.klsb_wb.lock().unwrap();
             let buf = match g.0.as_ref() {
                 Some(b) if b.len() >= stage_bytes => Some(b.addr()),
@@ -2075,6 +2112,14 @@ impl Gpu {
             launch!(self, "klsb_bf16_exact_gemm", c,
                 tiles, wb, x, x_stride as i32, xrow, y, y_stride as i32,
                 rows as i32, cols as i32, scale, act & 3);
+        } else if Self::klsb_diag("STRATA_KLSB_GEMM_OLD") || Self::klsb_diag("STRATA_KLSB_GEMM_OLD_BASE") {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, Relaxed) { crate::say!("DIAG base legacy launch rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt}"); }
+            let mut c = cfg((rows.div_ceil(WPB) as u32, max_cnt.div_ceil(8) as u32), (32 * WPB) as u32, 0);
+            c.grid_dim.2 = n_tiles as u32;
+            launch!(self, "klsb_gemm_grouped_base_legacy", c,
+                tiles, x, x_stride as i32, xrow, y, y_stride as i32,
+                rows as i32, cols as i32, scale, act & 3, mode);
         } else {
             let mut c = cfg((rows.div_ceil(WPB) as u32, chunks as u32), (32 * WPB) as u32, 0);
             c.grid_dim.2 = n_tiles as u32;
@@ -2082,6 +2127,8 @@ impl Gpu {
                 tiles, x, x_stride as i32, xrow, y, y_stride as i32,
                 rows as i32, cols as i32, scale, act & 3, mode);
         }
+        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} chunks={chunks} staged={}", staged.is_some());
+        Self::klsb_check_y(y, max_cnt * rows, "base", &g)?;
         let positions: u64 = tiles_host.chunks_exact(6).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())

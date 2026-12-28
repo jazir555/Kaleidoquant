@@ -1060,6 +1060,12 @@ fn stage_groups() -> usize {
     *GROUPS
 }
 
+fn pf_base_stage_tile_cap(rows: usize, cols: usize) -> usize {
+    const STAGE_CAP: usize = 512usize << 20;
+    let per_tile = rows.saturating_mul(cols).saturating_mul(2);
+    if per_tile == 0 { usize::MAX } else { (STAGE_CAP / per_tile).max(1) }
+}
+
 fn pf_early_expert_cap(per_expert: u64, staging_bytes: usize, budget_bytes: u64, groups: usize) -> usize {
     if per_expert == 0 || budget_bytes < per_expert || (staging_bytes as u64) < per_expert {
         return 0;
@@ -3728,30 +3734,30 @@ impl GpuModel<'_> {
                         let band = if *PF_ACTIVE_ROWS_STREAM { *PF_ACTIVE_ROWS_BAND } else { lx.mats[mi].rows.max(1) };
                         for slot in grp {
                             let e = slot.e;
-                            for m0 in row_ranges[e].clone().step_by(GEMM_BM) {
-                                let cnt = GEMM_BM.min(row_ranges[e].end - m0);
-                                let mc = (m0 - base) as u64 | (cnt as u64) << 32;
-                                if klsb_layer {
-                                    if slot.arena {
-                                        let al = arena_layer.unwrap();
-                                        let (q4, r, ix, elem_base, n_elems) = arena.as_ref().unwrap().bases(al, e, mi);
-                                        kbase.extend_from_slice(&crate::cuda::Gpu::klsb_gemm_grouped_base_tile(q4, r, ix, m0 - base, cnt, elem_base, n_elems));
-                                        PF_ENGRAM_BASE_TILES.fetch_add(1, Relaxed);
-                                    } else if active_on {
-                                        let nrows = lx.mats[mi].rows;
-                                        for r0 in (0..nrows).step_by(band) {
-                                            let nr = band.min(nrows - r0);
-                                            kactive.extend_from_slice(&crate::cuda::Gpu::klsb_gemm_grouped_active_tile(
-                                                slot.w[mi], slot.rec[mi], slot.idx[mi], m0 - base, cnt, r0, nr, 0, 0));
-                                            PF_ACTIVE_ROWS_TILES.fetch_add(1, Relaxed);
-                                        }
-                                    } else {
-                                        ktiles.extend([slot.w[mi], slot.rec[mi], slot.idx[mi], mc]);
-                                        PF_ENGRAM_REBASED_TILES.fetch_add(1, Relaxed);
+                            let r = &row_ranges[e];
+                            let (m0, cnt) = (r.start, r.end - r.start);
+                            if cnt == 0 { continue; }
+                            let mc = (m0 - base) as u64 | (cnt as u64) << 32;
+                            if klsb_layer {
+                                if slot.arena {
+                                    let al = arena_layer.unwrap();
+                                    let (q4, r, ix, elem_base, n_elems) = arena.as_ref().unwrap().bases(al, e, mi);
+                                    kbase.extend_from_slice(&crate::cuda::Gpu::klsb_gemm_grouped_base_tile(q4, r, ix, m0 - base, cnt, elem_base, n_elems));
+                                    PF_ENGRAM_BASE_TILES.fetch_add(1, Relaxed);
+                                } else if active_on {
+                                    let nrows = lx.mats[mi].rows;
+                                    for r0 in (0..nrows).step_by(band) {
+                                        let nr = band.min(nrows - r0);
+                                        kactive.extend_from_slice(&crate::cuda::Gpu::klsb_gemm_grouped_active_tile(
+                                            slot.w[mi], slot.rec[mi], slot.idx[mi], m0 - base, cnt, r0, nr, 0, 0));
+                                        PF_ACTIVE_ROWS_TILES.fetch_add(1, Relaxed);
                                     }
                                 } else {
-                                    tiles.extend([slot.w[mi], mc]);
+                                    ktiles.extend([slot.w[mi], slot.rec[mi], slot.idx[mi], mc]);
+                                    PF_ENGRAM_REBASED_TILES.fetch_add(1, Relaxed);
                                 }
+                            } else {
+                                tiles.extend([slot.w[mi], mc]);
                             }
                         }
                         let end = if klsb_layer { ktiles.len() / 4 } else { tiles.len() / 2 };
@@ -3846,8 +3852,15 @@ impl GpuModel<'_> {
                                     x, x_stride, n_x, xrow, y, y_stride, mat.scale, act, mat.klsb_kernel_flags())?;
                             }
                             if b.1 > 0 {
-                                g.klsb_gemm_grouped_base_mode(mat.rows, mat.cols, kbtp(b.0), &kbase[6 * b.0..6 * (b.0 + b.1)],
-                                    x, x_stride, n_x, xrow, y, y_stride, mat.scale, act, mat.klsb_kernel_flags())?;
+                                let cap = pf_base_stage_tile_cap(mat.rows, mat.cols);
+                                let mut off = 0;
+                                while off < b.1 {
+                                    let n = cap.min(b.1 - off);
+                                    g.klsb_gemm_grouped_base_mode(mat.rows, mat.cols, kbtp(b.0 + off),
+                                        &kbase[6 * (b.0 + off)..6 * (b.0 + off + n)],
+                                        x, x_stride, n_x, xrow, y, y_stride, mat.scale, act, mat.klsb_kernel_flags())?;
+                                    off += n;
+                                }
                             }
                             if a.1 > 0 {
                                 g.klsb_gemm_grouped_active_mode(mat.rows, mat.cols, aktp(a.0), &kactive[8 * a.0..8 * (a.0 + a.1)],
@@ -6844,5 +6857,141 @@ mod tests {
             drop(gg);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn pf_coalesced_tiles_match_m_subchunks() {
+        const GEMM_BM: usize = crate::backend::GEMM_BM;
+        let lens = [0usize, 7, 128, 300, 1025];
+        let mut off = vec![0usize; lens.len() + 1];
+        for (e, &n) in lens.iter().enumerate() { off[e + 1] = off[e] + n; }
+        let row_ranges: Vec<_> = off.windows(2).map(|p| p[0]..p[1]).collect();
+        let base = row_ranges[0].start;
+        let (q4, rec, idx, n_elems) = (0x7777u64, 0x8888u64, 0x9999u64, 0x5678u64);
+        let unop_tiles: Vec<u64> = (0..lens.len()).flat_map(|e| {
+            let r = &row_ranges[e];
+            r.clone().step_by(GEMM_BM).flat_map(move |m0| {
+                let cnt = GEMM_BM.min(r.end - m0);
+                crate::cuda::Gpu::klsb_gemm_grouped_base_tile(
+                    q4, rec, idx, m0 - base, cnt, e as u64 * 4096, n_elems).to_vec()
+            }).collect::<Vec<_>>()
+        }).collect();
+        let coal_tiles: Vec<u64> = (0..lens.len()).filter(|&e| !row_ranges[e].is_empty()).flat_map(|e| {
+            let r = &row_ranges[e];
+            crate::cuda::Gpu::klsb_gemm_grouped_base_tile(
+                q4, rec, idx, r.start - base, r.end - r.start, e as u64 * 4096, n_elems).to_vec()
+        }).collect();
+        let expand = |tiles: &[u64], ntw: usize| -> Vec<(usize, [u64; 5])> {
+            tiles.chunks_exact(6).flat_map(|t| {
+                let mc = t[3];
+                let m0 = mc as u32 as usize;
+                let cnt = (mc >> 32) as usize;
+                let key = [t[0], t[1], t[2], t[4], t[5]];
+                (0..cnt.div_ceil(ntw)).flat_map(move |c| {
+                    let c0 = c * ntw;
+                    let num = ntw.min(cnt - c0);
+                    (0..num).map(move |tok| (m0 + c0 + tok, key))
+                }).collect::<Vec<_>>()
+            }).collect()
+        };
+        assert_eq!(unop_tiles.len() / 6, lens.iter().map(|&n| n.div_ceil(GEMM_BM)).sum::<usize>());
+        assert_eq!(coal_tiles.len() / 6, lens.iter().filter(|&&n| n > 0).count());
+        assert!(coal_tiles.len() < unop_tiles.len());
+        assert_eq!(expand(&unop_tiles, 32), expand(&coal_tiles, 32));
+        let unop4: Vec<u64> = unop_tiles.chunks_exact(6).flat_map(|t| [t[0], t[1], t[2], t[3]]).collect();
+        let coal4: Vec<u64> = coal_tiles.chunks_exact(6).flat_map(|t| [t[0], t[1], t[2], t[3]]).collect();
+        assert_eq!(expand(&unop4, 8), expand(&coal4, 8));
+        let mut keys: Vec<_> = coal_tiles.chunks_exact(6).map(|t| [t[0], t[1], t[2], t[4]]).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), coal_tiles.len() / 6);
+
+        let (rows, cols) = (2048usize, 512usize);
+        let cap = super::pf_base_stage_tile_cap(rows, cols);
+        assert_eq!(cap * rows * cols * 2, 512usize << 20);
+        let n_tiles = cap * 3 + 7;
+        let mut seen = Vec::new();
+        let mut off = 0;
+        while off < n_tiles {
+            let n = cap.min(n_tiles - off);
+            assert!(n * rows * cols * 2 <= 512usize << 20);
+            seen.extend(off..off + n);
+            off += n;
+        }
+        assert_eq!(seen, (0..n_tiles).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pf_coalesced_base_tiles_bit_exact() {
+        let Ok(gpu) = crate::cuda::Gpu::new(0) else { crate::say!("skipping coalesced base tile parity: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (rows_e, cols, n_exp, t, k) = (64usize, 256usize, 4usize, 160usize, 8usize);
+        let elems_e = rows_e * cols;
+        let (q4, rec_s, mut idx_s) = synthetic_klsb_records(elems_e * n_exp, cols, 0x99, Some((false, true, 4)));
+        idx_s.extend_from_slice(&(rec_s.len() as u32).to_le_bytes());
+        let q4_dev = b.alloc(q4.len()).unwrap();
+        b.htod(&q4, &q4_dev, 0).unwrap();
+        let rec_dev = b.alloc(rec_s.len()).unwrap();
+        b.htod(&rec_s, &rec_dev, 0).unwrap();
+        let idx_dev = b.alloc(idx_s.len()).unwrap();
+        b.htod(&idx_s, &idx_dev, 0).unwrap();
+        let bases = (q4_dev.addr(), rec_dev.addr(), idx_dev.addr());
+        let ids: Vec<u32> = (0..t).flat_map(|ti| (0..k).map(move |j| ((ti + j) % n_exp) as u32)).collect();
+        let mut off = vec![0usize; n_exp + 1];
+        for &e in &ids { off[e as usize + 1] += 1; }
+        for e in 0..n_exp { off[e + 1] += off[e]; }
+        let row_ranges: Vec<_> = off.windows(2).map(|p| p[0]..p[1]).collect();
+        let mut fill: Vec<_> = row_ranges.iter().map(|r| r.start).collect();
+        let (mut xrow, mut inv) = (vec![0i32; t * k], vec![0i32; t * k]);
+        for (i, &e) in ids.iter().enumerate() {
+            let slot = &mut fill[e as usize];
+            xrow[*slot] = (i / k) as i32;
+            inv[i] = *slot as i32;
+            *slot += 1;
+        }
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let xs: Vec<f32> = (0..t * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+        let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+        b.put(&xs, &x_buf, 0).unwrap();
+        let xrow_dev = b.zeros::<i32>(xrow.len()).unwrap();
+        b.put(&xrow, &xrow_dev, 0).unwrap();
+        let build = |coalesced: bool| -> Vec<u64> {
+            (0..n_exp).flat_map(|e| {
+                let r = &row_ranges[e];
+                let ranges: Vec<(usize, usize)> = if coalesced {
+                    vec![(r.start, r.end - r.start)]
+                } else {
+                    r.clone().step_by(crate::backend::GEMM_BM)
+                        .map(|m0| (m0, crate::backend::GEMM_BM.min(r.end - m0))).collect()
+                };
+                ranges.into_iter().flat_map(move |(m0, cnt)| {
+                    crate::cuda::Gpu::klsb_gemm_grouped_base_tile(
+                        bases.0, bases.1, bases.2, m0, cnt, e as u64 * elems_e as u64, 0).to_vec()
+                }).collect::<Vec<_>>()
+            }).collect()
+        };
+        let unop = build(false);
+        let coal = build(true);
+        assert_eq!(coal.len(), 6 * n_exp);
+        assert!(unop.len() > coal.len(), "unoptimized tile list must have redundant M-subchunks");
+        let run = |tiles: &[u64]| -> Vec<f32> {
+            let tb = b.zeros::<u64>(tiles.len()).unwrap();
+            b.put(tiles, &tb, 0).unwrap();
+            let y = b.zeros::<f32>(t * k * rows_e).unwrap();
+            b.sync().unwrap();
+            gpu.klsb_gemm_grouped_base_mode(rows_e, cols, tb.addr(), tiles,
+                x_buf.addr(), cols, t, 0, y.addr(), rows_e, 0.75, 0,
+                crate::backend::klsb_kernel_flags(4, 4, false, true)).unwrap();
+            b.sync().unwrap();
+            b.get(&y, 0, t * k * rows_e).unwrap()
+        };
+        let yu = run(&unop);
+        let yc = run(&coal);
+        assert!(yc.iter().any(|v| *v != 0.0), "coalesced parity produced no nonzero output");
+        assert_eq!(yc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   yu.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   "coalesced base tiles must be bit-identical to M-subchunk tiles");
+        let _ = inv;
     }
 }

@@ -10467,8 +10467,8 @@ klsb_gemm_grouped_base(const u64* __restrict__ tiles, const float* __restrict__ 
     klsb_ws_gemm<KLSB_WS_T, KLSB_WS_G>(tiles, x, x_stride, xrow, y, y_stride, rows, cols, scale, act, flags, 0);
 }
 
-#if 0
-extern "C" __global__ void klsb_gemm_grouped_base_old(const u64* __restrict__ tiles, const float* __restrict__ x,
+#if 1
+extern "C" __global__ void klsb_gemm_grouped_base_legacy(const u64* __restrict__ tiles, const float* __restrict__ x,
                                                    int x_stride, const int* __restrict__ xrow,
                                                    float* __restrict__ y, int y_stride,
                                                    int rows, int cols, float scale, int act, u32 flags) {
@@ -10659,8 +10659,8 @@ klsb_gemm_grouped_active_rows(const u64* __restrict__ tiles, const float* __rest
     klsb_ws_gemm<KLSB_WS_T, KLSB_WS_G>(tiles, x, x_stride, xrow, y, y_stride, rows, cols, scale, act, flags, 1);
 }
 
-#if 0
-extern "C" __global__ void klsb_gemm_grouped_active_rows_old(const u64* __restrict__ tiles, const float* __restrict__ x,
+#if 1
+extern "C" __global__ void klsb_gemm_grouped_active_rows_legacy(const u64* __restrict__ tiles, const float* __restrict__ x,
                                                           int x_stride, const int* __restrict__ xrow,
                                                           float* __restrict__ y, int y_stride,
                                                           int rows, int cols, float scale, int act, u32 flags) {
