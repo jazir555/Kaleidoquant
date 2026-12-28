@@ -4936,6 +4936,71 @@ mod tests {
     }
 
     #[test]
+    fn klsb_gemm_grouped_base_v6_two_stage_matches_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping v6 two-stage parity: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (rows_e, cols, n_exp) = (128usize, 512usize, 4usize);
+        let dir = std::env::temp_dir().join(format!("strata-klsb-v6-twostage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let kpath = dir.join("model.klsb");
+        crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, cols, rows_e, n_exp,
+            GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+        crate::klsb::tests::write_v6_sidecar_for_q4(&kpath, &g, &["blk.0.ffn_gate_exps.weight"], 4);
+        g.attach_klsb(&kpath).unwrap();
+        let t = g.tensors.get("blk.0.ffn_gate_exps.weight").unwrap();
+        let bytes = g.bytes(t);
+        let k = crate::klsb::Klsb::open(&kpath).unwrap();
+        k.validate_metadata_against(&g).unwrap();
+        let ks = crate::klsb::KlsbSlice::resolve(&k, &g, bytes).unwrap();
+        let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width,
+            ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+        assert_eq!(mode & crate::backend::KLSB_KERNEL_QWIDTH, crate::backend::KLSB_KERNEL_QWIDTH);
+        let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+        let idx_s = ks.klsb.idx_slice(ks.entry).unwrap();
+        let mut idx_whole = idx_s.to_vec();
+        idx_whole.extend_from_slice(&(rec_s.len() as u32).to_le_bytes());
+        let q4_whole = b.alloc(bytes.len()).unwrap();
+        b.htod(bytes, &q4_whole, 0).unwrap();
+        let rec_whole = b.alloc(rec_s.len()).unwrap();
+        b.htod(rec_s, &rec_whole, 0).unwrap();
+        let idx_whole_dev = b.alloc(idx_whole.len()).unwrap();
+        b.htod(&idx_whole, &idx_whole_dev, 0).unwrap();
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let elems_e = (rows_e * cols) as u64;
+        let mut checked = 0usize;
+        for cnt in [16usize, 32, 64, 128] {
+            let xs: Vec<f32> = (0..cnt * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+            let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+            b.put(&xs, &x_buf, 0).unwrap();
+            let y_buf = b.zeros::<f32>(cnt * rows_e).unwrap();
+            let tiles = Gpu::klsb_gemm_grouped_base_tile(
+                q4_whole.addr(), rec_whole.addr(), idx_whole_dev.addr(), 0, cnt, 3 * elems_e, ks.entry.n_elems);
+            let tiles_dev = b.zeros::<u64>(6).unwrap();
+            b.put(&tiles[..], &tiles_dev, 0).unwrap();
+            b.sync().unwrap();
+            gpu.klsb_gemm_grouped_base_mode(rows_e, cols, tiles_dev.addr(), &tiles,
+                x_buf.addr(), cols, cnt, 0, y_buf.addr(), rows_e, 0.75, 0, mode).unwrap();
+            b.sync().unwrap();
+            let y: Vec<f32> = b.get(&y_buf, 0, cnt * rows_e).unwrap();
+            for p in 0..cnt {
+                let xr = crate::klsb::bf16_round_vec(&xs[p * cols..(p + 1) * cols]);
+                for &r in &[0usize, 1, 5, 63, 64, 127] {
+                    let want = ks.exact_dot_row_bf16_fused(3 * rows_e + r, cols, &xr, 0.75);
+                    assert_eq!(y[p * rows_e + r].to_bits(), want.to_bits(),
+                        "v6 two-stage parity cnt={cnt} p={p} r={r} got={} want={}", y[p * rows_e + r], want);
+                    checked += 1;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::say!("v6 two-stage parity: {checked} dots across M=16/32/64/128 bit-identical");
+    }
+
+    #[test]
     fn klsb_gemm_grouped_active_rows_matches_base() {
         let gpu = Gpu::new(0).unwrap();
         let b: &dyn Backend = &gpu;
@@ -6758,6 +6823,8 @@ impl Drop for Gpu {
         }
     }
 }
+
+
 
 
 
