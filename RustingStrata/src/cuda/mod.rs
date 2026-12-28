@@ -1736,11 +1736,11 @@ const PLE_GATHER_MAX_ROWS: usize = 8192;
 
 struct PleSlotState {
     main_done: Option<CudaEvent>,
-    copy_done: Option<CudaEvent>,
+    copy_done: Option<Arc<CudaEvent>>,
     main_used: bool,
     copy_pending: bool,
-    off_dev: CudaSlice<u64>,
-    off_pin: PinnedHostSlice<u64>,
+    off_dev: Option<CudaSlice<u64>>,
+    off_pin: Option<PinnedHostSlice<u64>>,
 }
 
 struct CudaPinnedHost {
@@ -1797,11 +1797,14 @@ impl PleOffloadCuda {
         let side = gpu.stream.fork()?;
         let gather_fn = gpu.fns.get("ple_gather_rows").context("kernel ple_gather_rows missing")?.clone();
         let mut slots = Vec::with_capacity(nslots);
-        for _ in 0..nslots {
+        for i in 0..nslots {
+            let (off_dev, off_pin) = if i < PLE_OFFLOAD_SLOTS {
+                (Some(gpu.stream.alloc_zeros::<u64>(PLE_GATHER_MAX_ROWS)?),
+                 Some(unsafe { gpu.ctx.alloc_pinned::<u64>(PLE_GATHER_MAX_ROWS)? }))
+            } else { (None, None) };
             slots.push(PleSlotState {
                 main_done: None, copy_done: None, main_used: false, copy_pending: false,
-                off_dev: gpu.stream.alloc_zeros::<u64>(PLE_GATHER_MAX_ROWS)?,
-                off_pin: unsafe { gpu.ctx.alloc_pinned::<u64>(PLE_GATHER_MAX_ROWS)? },
+                off_dev, off_pin,
             });
         }
         Ok(Self {
@@ -1821,7 +1824,8 @@ impl PleOffloadCuda {
         let mut st = self.slots.lock().unwrap();
         FILL_STAGE_ENQ_LOCK_NS.fetch_add(t_lock.elapsed().as_nanos() as u64, Relaxed);
         let t_drv = std::time::Instant::now();
-        let i = slot.min(st.len() - 1);
+        let i = st.get(slot).map(|_| slot)
+            .ok_or_else(|| anyhow::anyhow!("PLE enqueue_copy: slot {slot} out of {}", st.len()))?;
         if st[i].main_used {
             if let Some(ev) = &st[i].main_done { self.side.wait(ev)?; }
             st[i].main_used = false;
@@ -1830,7 +1834,7 @@ impl PleOffloadCuda {
             unsafe { result::memcpy_htod_async(dst.addr() + dst_off as u64, src, self.side.cu_stream()) }?;
         }
         let ev = self.side.record_event(None)?;
-        st[i].copy_done = Some(ev);
+        st[i].copy_done = Some(Arc::new(ev));
         st[i].copy_pending = true;
         FILL_STAGE_ENQ_DRIVER_NS.fetch_add(t_drv.elapsed().as_nanos() as u64, Relaxed);
         Ok(true)
@@ -1893,7 +1897,8 @@ impl PleOffload for PleOffloadCuda {
         self.ctx.bind_to_thread()?;
         self.note_gpu_read();
         let mut st = self.slots.lock().unwrap();
-        let i = slot.min(st.len() - 1);
+        let i = st.get(slot).map(|_| slot)
+            .ok_or_else(|| anyhow::anyhow!("PLE gather_pinned_to_slot: slot {slot} out of {}", st.len()))?;
         // Reusing the pinned offset staging: make sure the previous side copy/kernel no longer reads it.
         if st[i].copy_pending {
             if let Some(ev) = &st[i].copy_done { ev.synchronize()?; }
@@ -1903,10 +1908,10 @@ impl PleOffload for PleOffloadCuda {
             st[i].main_used = false;
         }
         let n = offsets.len();
-        let p = st[i].off_pin.as_mut_ptr()?;
+        let p = st[i].off_pin.as_mut().context("PLE gather pinned offsets absent")?.as_mut_ptr()?;
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr(), p, n); }
         let raw = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n * 8) };
-        let off_addr = st[i].off_dev.device_ptr(&self.side).0;
+        let off_addr = st[i].off_dev.as_ref().context("PLE gather device offsets absent")?.device_ptr(&self.side).0;
         unsafe { result::memcpy_htod_async(off_addr, raw, self.side.cu_stream()) }?;
         let dst_addr = dst.addr() + dst_off as u64;
         let (n_i32, rb_i32) = (n as i32, row_bytes as i32);
@@ -1919,34 +1924,36 @@ impl PleOffload for PleOffloadCuda {
                 .map_err(|e| anyhow::anyhow!("launch ple_gather_rows: {e}"))?;
         }
         let ev = self.side.record_event(None)?;
-        st[i].copy_done = Some(ev);
+        st[i].copy_done = Some(Arc::new(ev));
         st[i].copy_pending = true;
         Ok(true)
     }
 
     fn wait_slot(&self, slot: usize) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
-        let mut st = self.slots.lock().unwrap();
-        let i = slot.min(st.len() - 1);
-        if st[i].copy_pending {
-            if let Some(ev) = &st[i].copy_done {
+        let ev = {
+            let mut st = self.slots.lock().unwrap();
+            let i = st.get(slot).map(|_| slot)
+                .ok_or_else(|| anyhow::anyhow!("PLE wait_slot: slot {slot} out of {}", st.len()))?;
+            if !st[i].copy_pending { return Ok(()); }
+            let ev = st[i].copy_done.clone();
+            st[i].copy_pending = false;
+            if let Some(ev) = &ev {
                 let t_wait = std::time::Instant::now();
                 self.main.wait(ev)?;
                 FILL_STAGE_WAIT_MAIN_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Relaxed);
-                // Fill instance, ring slots only: the caller is about to rewrite this slot's
-                // pinned source buffer, so block the host until this slot's own DMA completes
-                // (the event was recorded on the side stream after its `memcpy_htod_async`, so
-                // completion means the DMA engine no longer reads the buffer). Other slots'
-                // copies keep running meanwhile; the PLE instance and direct slots keep the
-                // stream-wait-only contract above. Like the gather path, the host sync runs
-                // under the slots lock (fill callers are single-threaded per stage).
-                if self.host_fence_on_wait && i >= PLE_OFFLOAD_SLOTS {
-                    let t_sync = std::time::Instant::now();
-                    ev.synchronize()?;
-                    FILL_STAGE_WAIT_HOSTSYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, Relaxed);
-                }
             }
-            st[i].copy_pending = false;
+            (self.host_fence_on_wait && i >= PLE_OFFLOAD_SLOTS).then_some(ev)
+        };
+        if let Some(Some(ev)) = ev {
+            let t_sync = std::time::Instant::now();
+            let mut spins = 0u32;
+            while unsafe { result::event::query(ev.cu_event()) }.is_err() {
+                if spins >= 32 { ev.synchronize()?; break; }
+                spins += 1;
+                std::thread::yield_now();
+            }
+            FILL_STAGE_WAIT_HOSTSYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, Relaxed);
         }
         Ok(())
     }
@@ -1954,7 +1961,8 @@ impl PleOffload for PleOffloadCuda {
     fn mark_slot_read(&self, slot: usize) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
         let mut st = self.slots.lock().unwrap();
-        let i = slot.min(st.len() - 1);
+        let i = st.get(slot).map(|_| slot)
+            .ok_or_else(|| anyhow::anyhow!("PLE mark_slot_read: slot {slot} out of {}", st.len()))?;
         let ev = self.main.record_event(None)?;
         st[i].main_done = Some(ev);
         st[i].main_used = true;
@@ -2146,7 +2154,7 @@ impl Backend for Gpu {
             // Fill instance only: direct slots `0..PLE_OFFLOAD_SLOTS` plus the pread ring's
             // disjoint event slots, with per-slot host fences on ring-slot reuse (see
             // `PleOffloadCuda::host_fence_on_wait`); the PLE instance above stays 4-slot.
-            let nslots = PLE_OFFLOAD_SLOTS + crate::expert_cache::FILL_RING_SLOTS;
+            let nslots = crate::expert_cache::RING_EVENT_SLOTS;
             *g = Some(Arc::new(PleOffloadCuda::new_dma(self, nslots)?));
         }
         Ok(g.clone())

@@ -631,26 +631,179 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
 /// routes every ring/direct copy back through synchronous `htod` (wave 4).
 pub(crate) const FILL_RING_SLOTS: usize = 16;
 const FILL_RING_SLOT_BYTES: usize = 4 << 20;
+pub(crate) const PF_RING_SLOTS: usize = 32;
+pub(crate) const PF_RING_SLOT_BYTES: usize = 4 << 20;
+pub(crate) const RING_EVENT_SLOTS: usize = PLE_OFFLOAD_SLOTS + if PF_RING_SLOTS > FILL_RING_SLOTS { PF_RING_SLOTS } else { FILL_RING_SLOTS };
+const _: () = assert!(RING_EVENT_SLOTS <= 64);
 /// Grouped-fill in-flight window: staged DMA is joined at least every ~128 MiB of issued bytes.
 const FILL_WINDOW_BYTES: u64 = 128 << 20;
 
-enum BounceSlot {
+pub(crate) enum BounceSlot {
     Pinned(Box<dyn PinnedHost>),
     Ram(Vec<u8>),
 }
 
 impl BounceSlot {
-    fn as_mut_buf(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_buf(&mut self) -> &mut [u8] {
         match self {
             BounceSlot::Pinned(h) => h.as_mut_slice(),
             BounceSlot::Ram(v) => v.as_mut_slice(),
         }
     }
-    fn as_buf(&self) -> &[u8] {
+    pub(crate) fn as_buf(&self) -> &[u8] {
         match self {
             BounceSlot::Pinned(h) => h.as_slice(),
             BounceSlot::Ram(v) => v.as_slice(),
         }
+    }
+}
+
+type PfRingKey = (PathBuf, u64, usize);
+
+struct PfRingMeta {
+    next_seq: u64,
+    consumed_seq: u64,
+    ready: HashMap<u64, PfRingKey>,
+    order: VecDeque<u64>,
+    last_progress: std::time::Instant,
+}
+
+pub(crate) struct PfRing {
+    slots: Vec<Mutex<BounceSlot>>,
+    slot_bytes: usize,
+    queued: Vec<std::sync::atomic::AtomicBool>,
+    meta: Mutex<PfRingMeta>,
+    free_cv: Condvar,
+    offload: Option<Arc<dyn PleOffload>>,
+    fences: std::sync::atomic::AtomicU64,
+    fence_ns: std::sync::atomic::AtomicU64,
+}
+
+impl PfRing {
+    pub(crate) fn new(offload: Option<Arc<dyn PleOffload>>) -> anyhow::Result<Arc<Self>> {
+        Self::with_slots(offload, PF_RING_SLOTS, PF_RING_SLOT_BYTES)
+    }
+
+    pub(crate) fn with_slots(offload: Option<Arc<dyn PleOffload>>, slots: usize, slot_bytes: usize)
+        -> anyhow::Result<Arc<Self>> {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let mut bufs: Vec<BounceSlot> = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let mut v: Vec<u8> = Vec::new();
+            v.try_reserve_exact(slot_bytes)
+                .with_context(|| format!("allocate {} bytes prefill bounce buffer", slot_bytes))?;
+            v.resize(slot_bytes, 0);
+            bufs.push(BounceSlot::Ram(v));
+        }
+        crate::memory::add_host_share_pinned((slots * slot_bytes) as u64);
+        Ok(Arc::new(Self {
+            slots: bufs.into_iter().map(Mutex::new).collect(),
+            slot_bytes,
+            queued: (0..slots).map(|_| AtomicBool::new(false)).collect(),
+            meta: Mutex::new(PfRingMeta {
+                next_seq: 0, consumed_seq: 0, ready: HashMap::new(), order: VecDeque::new(),
+                last_progress: std::time::Instant::now(),
+            }),
+            free_cv: Condvar::new(),
+            offload,
+            fences: AtomicU64::new(0),
+            fence_ns: AtomicU64::new(0),
+        }))
+    }
+
+    pub(crate) fn slot_bytes(&self) -> usize { self.slot_bytes }
+
+    pub(crate) fn reserve(&self) -> u64 {
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = meta.next_seq;
+        meta.next_seq += 1;
+        seq
+    }
+
+    fn fence_slot(&self, idx: usize) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.queued[idx].swap(false, Acquire)
+            && let Some(p) = &self.offload {
+            use std::sync::atomic::Ordering::Relaxed;
+            let t0 = std::time::Instant::now();
+            p.wait_slot(PLE_OFFLOAD_SLOTS + idx)
+                .with_context(|| format!("prefill bounce ring slot {idx} fence"))?;
+            self.fence_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            self.fences.fetch_add(1, Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recycle(&self, idx: usize, queued: bool) {
+        use std::sync::atomic::Ordering::Release;
+        self.queued[idx].store(queued, Release);
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.last_progress = std::time::Instant::now();
+        self.free_cv.notify_all();
+    }
+
+    pub(crate) fn take_slot(&self, seq: u64) -> anyhow::Result<Option<(usize, std::sync::MutexGuard<'_, BounceSlot>)>> {
+        let slots = self.slots.len() as u64;
+        {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            while seq >= meta.consumed_seq && seq - meta.consumed_seq >= slots {
+                meta = self.free_cv.wait_timeout(meta, std::time::Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner()).0;
+            }
+            if seq < meta.consumed_seq { return Ok(None); }
+        }
+        let idx = (seq % slots) as usize;
+        self.fence_slot(idx)?;
+        let guard = self.slots[idx].lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Some((idx, guard)))
+    }
+
+    pub(crate) fn take_inline_slot(&self) -> anyhow::Result<(u64, usize, std::sync::MutexGuard<'_, BounceSlot>)> {
+        let slots = self.slots.len() as u64;
+        let seq = {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = meta.consumed_seq;
+            meta.ready.remove(&seq);
+            if let Some(pos) = meta.order.iter().position(|&s| s == seq) { meta.order.remove(pos); }
+            meta.consumed_seq += 1;
+            meta.last_progress = std::time::Instant::now();
+            self.free_cv.notify_all();
+            seq
+        };
+        let idx = (seq % slots) as usize;
+        self.fence_slot(idx)?;
+        let guard = self.slots[idx].lock().unwrap_or_else(|e| e.into_inner());
+        Ok((seq, idx, guard))
+    }
+
+    pub(crate) fn publish(&self, seq: u64, key: PfRingKey, idx: usize) {
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.ready.insert(seq, key);
+        meta.order.push_back(seq);
+        meta.last_progress = std::time::Instant::now();
+        self.free_cv.notify_all();
+    }
+
+    pub(crate) fn take_ready(&self, key: &PfRingKey) -> Option<(usize, std::sync::MutexGuard<'_, BounceSlot>)> {
+        let slots = self.slots.len() as u64;
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = meta.consumed_seq;
+        if meta.ready.get(&seq) != Some(key) { return None; }
+        meta.ready.remove(&seq);
+        if let Some(pos) = meta.order.iter().position(|&s| s == seq) { meta.order.remove(pos); }
+        meta.consumed_seq += 1;
+        meta.last_progress = std::time::Instant::now();
+        self.free_cv.notify_all();
+        let idx = (seq % slots) as usize;
+        let guard = self.slots[idx].lock().unwrap_or_else(|e| e.into_inner());
+        Some((idx, guard))
+    }
+
+}
+
+impl Drop for PfRing {
+    fn drop(&mut self) {
+        crate::memory::sub_host_share_pinned((self.slots.len() * self.slot_bytes) as u64);
     }
 }
 
@@ -685,6 +838,9 @@ pub(crate) struct DmaStage {
     pread_on: bool,
     /// Per-slot event fences on the default path (`STRATA_FILL_FENCES=0`: old global fence).
     per_slot_fences: bool,
+    pf_ring: Option<Arc<PfRing>>,
+    pf_ring_hits: u64,
+    pf_ring_misses: u64,
     ring: Option<Vec<BounceSlot>>,
     ring_next: usize,
     ring_used: [bool; FILL_RING_SLOTS],
@@ -743,6 +899,7 @@ impl DmaStage {
             released: false, offload: None, next: 0, used: 0,
             pread_on: std::env::var_os("STRATA_FILL_PREAD").is_none_or(|v| v != "0"),
             per_slot_fences: std::env::var_os("STRATA_FILL_FENCES").is_none_or(|v| v != "0"),
+            pf_ring: None, pf_ring_hits: 0, pf_ring_misses: 0,
             ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS], ring_queued: [false; FILL_RING_SLOTS],
             files: HashMap::new(),
             pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0,
@@ -759,6 +916,7 @@ impl DmaStage {
     pub(crate) fn disabled() -> Self {
         Self {
             enabled: false, released: false, offload: None, next: 0, used: 0, pread_on: false, per_slot_fences: false,
+            pf_ring: None, pf_ring_hits: 0, pf_ring_misses: 0,
             ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS], ring_queued: [false; FILL_RING_SLOTS],
             files: HashMap::new(),
             pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0,
@@ -829,9 +987,26 @@ impl DmaStage {
         }
         self.ring_used = [false; FILL_RING_SLOTS];
         self.ring_queued = [false; FILL_RING_SLOTS];
+        self.pf_ring = None;
         self.used = 0;
         self.offload = None;
         self.released = true;
+    }
+
+    pub(crate) fn enable_pf_ring(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if self.pf_ring.is_none() {
+            self.resolve(gpu)?;
+            self.pf_ring = Some(PfRing::new(self.offload.clone())?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attach_pf_ring(&mut self, ring: Arc<PfRing>) { self.pf_ring = Some(ring); }
+
+    pub(crate) fn pf_ring(&self) -> Option<&Arc<PfRing>> { self.pf_ring.as_ref() }
+
+    pub(crate) fn pf_ring_stats(&self) -> (u64, u64, u64, u64) {
+        (self.pf_ring_hits, self.pf_ring_misses, self.pread_bytes, self.pread_calls)
     }
 
     /// One async copy queued on the fill side stream: bump the enqueued count
@@ -990,8 +1165,53 @@ impl DmaStage {
     /// synchronous `htod` runs within a window, only a timed fallback when the backend
     /// queued nothing (or with `STRATA_FILL_ASYNC_HTOD=0`), so the enqueue of a whole
     /// window runs ahead of DMA completion at ring depth and `pread` overlaps DMA.
+    fn enqueue_bounce(&mut self, gpu: &dyn Backend, slot: &mut BounceSlot, chunk: usize,
+                      dst: &Buf, dst_off: usize, event_slot: usize) -> anyhow::Result<bool> {
+        let offload = self.offload.clone();
+        let async_on = self.async_htod_on;
+        match slot {
+            BounceSlot::Pinned(h) => {
+                if async_on && let Some(p) = offload.as_ref() {
+                    let t0 = std::time::Instant::now();
+                    if p.copy_pinned_to_slot(h.as_ref(), 0, chunk, dst, dst_off, event_slot)? {
+                        self.async_enqueue_ns += t0.elapsed().as_nanos();
+                        return Ok(true);
+                    }
+                    let t0 = std::time::Instant::now();
+                    if p.copy_host_to_slot(h.as_slice(), dst, dst_off, event_slot)? {
+                        self.async_enqueue_ns += t0.elapsed().as_nanos();
+                        return Ok(true);
+                    }
+                }
+                let t0 = std::time::Instant::now();
+                gpu.htod(h.as_slice(), dst, dst_off)?;
+                self.htod_sync_ns += t0.elapsed().as_nanos();
+                self.htod_sync_calls += 1;
+                Ok(false)
+            }
+            BounceSlot::Ram(v) => {
+                if async_on && let Some(p) = offload.as_ref() {
+                    p.note_gpu_read();
+                    let t0 = std::time::Instant::now();
+                    if p.copy_host_to_slot(&v[..chunk], dst, dst_off, event_slot)? {
+                        self.async_enqueue_ns += t0.elapsed().as_nanos();
+                        return Ok(true);
+                    }
+                }
+                let t0 = std::time::Instant::now();
+                gpu.htod(&v[..chunk], dst, dst_off)?;
+                self.htod_sync_ns += t0.elapsed().as_nanos();
+                self.htod_sync_calls += 1;
+                Ok(false)
+            }
+        }
+    }
+
     fn ring_copy(&mut self, gpu: &dyn Backend, file: &Arc<std::fs::File>, path: &Path, file_off: u64,
                  len: usize, dst: &Buf, off: usize) -> anyhow::Result<()> {
+        if let Some(ring) = self.pf_ring.clone() {
+            return self.pf_ring_copy(gpu, &ring, file, path, file_off, len, dst, off);
+        }
         self.ensure_ring(gpu)?;
         let mut done = 0usize;
         while done < len {
@@ -1012,59 +1232,47 @@ impl DmaStage {
             self.pread_bytes += chunk as u64;
             self.pread_calls += 1;
             self.ring_used[idx] = true;
-            let offload = self.offload.clone();
-            let async_on = self.async_htod_on;
-            let mut enq_ns: u128 = 0;
-            let mut sync_ns: u128 = 0;
-            let mut sync_calls: u64 = 0;
             let queued = {
-                let ring = self.ring.as_mut().unwrap();
-                match &mut ring[idx] {
-                    BounceSlot::Pinned(h) => {
-                        let mut queued = false;
-                        if async_on && let Some(p) = offload.as_ref() {
-                            let t0 = std::time::Instant::now();
-                            queued = p.copy_pinned_to_slot(h.as_ref(), 0, chunk, dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
-                            enq_ns += t0.elapsed().as_nanos();
-                            if !queued {
-                                let t0 = std::time::Instant::now();
-                                queued = p.copy_host_to_slot(h.as_slice(), dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
-                                enq_ns += t0.elapsed().as_nanos();
-                            }
-                        }
-                        if !queued {
-                            let t0 = std::time::Instant::now();
-                            gpu.htod(h.as_slice(), dst, off + done)?;
-                            sync_ns += t0.elapsed().as_nanos();
-                            sync_calls += 1;
-                        }
-                        queued
-                    }
-                    BounceSlot::Ram(v) => {
-                        let mut queued = false;
-                        if async_on && let Some(p) = offload.as_ref() {
-                            // The slot event gates the next pread overwrite (fence_ring_slot);
-                            // note the outstanding GPU read so the global-fence bisect path
-                            // (STRATA_FILL_FENCES=0) syncs the side stream too.
-                            p.note_gpu_read();
-                            let t0 = std::time::Instant::now();
-                            queued = p.copy_host_to_slot(&v[..chunk], dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
-                            enq_ns += t0.elapsed().as_nanos();
-                        }
-                        if !queued {
-                            let t0 = std::time::Instant::now();
-                            gpu.htod(&v[..chunk], dst, off + done)?;
-                            sync_ns += t0.elapsed().as_nanos();
-                            sync_calls += 1;
-                        }
-                        queued
-                    }
+                let mut ring = self.ring.take().unwrap();
+                let queued = self.enqueue_bounce(gpu, &mut ring[idx], chunk, dst, off + done, PLE_OFFLOAD_SLOTS + idx);
+                self.ring = Some(ring);
+                queued?
+            };
+            self.ring_queued[idx] = queued;
+            if queued {
+                self.used |= 1u64 << (PLE_OFFLOAD_SLOTS + idx);
+                self.note_queued();
+            }
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    fn pf_ring_copy(&mut self, gpu: &dyn Backend, ring: &Arc<PfRing>, file: &Arc<std::fs::File>,
+                    path: &Path, file_off: u64, len: usize, dst: &Buf, off: usize) -> anyhow::Result<()> {
+        let slot_bytes = ring.slot_bytes();
+        let mut done = 0usize;
+        while done < len {
+            let chunk = (len - done).min(slot_bytes);
+            let key = (path.to_path_buf(), file_off + done as u64, chunk);
+            let (idx, mut guard) = match ring.take_ready(&key) {
+                Some(hit) => { self.pf_ring_hits += chunk as u64; hit }
+                None => {
+                    let (_, idx, mut guard) = ring.take_inline_slot()?;
+                    let t0 = std::time::Instant::now();
+                    pread_into(file, file_off + done as u64, &mut guard.as_mut_buf()[..chunk])
+                        .with_context(|| format!(
+                            "pread fill: read {} bytes at {}+{} from {} failed", chunk, file_off, done, path.display()))?;
+                    self.pread_ns += t0.elapsed().as_nanos();
+                    self.pread_bytes += chunk as u64;
+                    self.pread_calls += 1;
+                    self.pf_ring_misses += chunk as u64;
+                    (idx, guard)
                 }
             };
-            self.async_enqueue_ns += enq_ns;
-            self.htod_sync_ns += sync_ns;
-            self.htod_sync_calls += sync_calls;
-            self.ring_queued[idx] = queued;
+            let queued = self.enqueue_bounce(gpu, &mut guard, chunk, dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
+            drop(guard);
+            ring.recycle(idx, queued);
             if queued {
                 self.used |= 1u64 << (PLE_OFFLOAD_SLOTS + idx);
                 self.note_queued();
@@ -1080,7 +1288,7 @@ impl DmaStage {
         if self.enabled && !self.released && !gpu.capturing() {
             self.resolve(gpu)?;
             if let Some(p) = &self.offload {
-                for s in 0..(PLE_OFFLOAD_SLOTS + FILL_RING_SLOTS) { p.mark_slot_read(s)?; }
+                for s in 0..RING_EVENT_SLOTS { p.mark_slot_read(s)?; }
             }
         }
         Ok(())
@@ -1097,7 +1305,7 @@ impl DmaStage {
     pub(crate) fn join(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
         if self.used != 0 && !self.released && !gpu.capturing() {
             if let Some(p) = &self.offload {
-                for s in 0..(PLE_OFFLOAD_SLOTS + FILL_RING_SLOTS) {
+                for s in 0..RING_EVENT_SLOTS {
                     if self.used & (1u64 << s) != 0 {
                         let t0 = std::time::Instant::now();
                         p.wait_slot(s)?;

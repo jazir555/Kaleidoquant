@@ -138,9 +138,9 @@ static PF_STAGE_PREFETCH_TIMEOUT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// One-line `exact_chunk_covered` clause diagnostic (wave 6): prints cfg feature
 /// flags, per-layer mixer/FFN counts and which covered clauses fail, once per process.
 static CHUNK_COVERED_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Bounded layer-ahead prefetch is ON by default: it warms the OS page cache for the exact Q4/rec/idx bytes
-/// `DmaStage::copy_file` will pread via a background pread into a fixed small discard buffer, so no weight/sidecar
-/// mmap page enters this process's working set (no wave-11 ~50 GiB fault storm) and NVMe latency overlaps the
+/// Bounded layer-ahead prefetch is ON by default: parallel workers pread the exact Q4/rec/idx bytes
+/// directly into the pinned bounce ring, so no weight/sidecar mmap page enters this process's working
+/// set (no wave-11 ~50 GiB fault storm), every staged byte is read once, and NVMe latency overlaps the
 /// grouped GEMMs. `STRATA_PF_STAGE_PREFETCH=0` is the disable kill-switch. `STRATA_PF_STAGE_TOUCH=1` and
 /// `STRATA_PF_STAGE_PACE=1` stay OFF by default (they caused the wave-11 fault storm / pace throttling);
 /// `STRATA_PF_STAGE_PACE=0` explicitly disables pacing. All counters stay defined and preserved.
@@ -159,42 +159,50 @@ const PF_STAGE_TOUCH_BATCH_BYTES: usize = 128 << 20;
 /// allocated once, not per chunk.
 static PF_STAGE_DMA: std::sync::Mutex<Option<(usize, DmaStage)>> = std::sync::Mutex::new(None);
 
-/// Bounded, file-backed read-ahead for the shipping `DmaStage::copy_file` staging path. Staging preads
-/// Q4/rec bytes into the pinned bounce ring, so NVMe latency is hidden by warming the OS page cache for the
-/// exact bytes the next staged group will pread. The background thread performs those `pread`s into one fixed
-/// small discard buffer; only clean, evictable file-cache pages are touched and no weight/sidecar mmap page
-/// ever enters this process's working set (no `PrefetchVirtualMemory`, no page-touch, no wave-11 fault storm).
-/// Outstanding bytes are capped by `PF_PREAD_CAP_BYTES` and a completion token lets the staging thread wait
-/// briefly instead of blocking on NVMe inline. Next-layer speculation (`PF_PREAD_AHEAD_CAP_BYTES`) defaults OFF
-/// unless `STRATA_PF_AHEAD=1`, so the queue stays free for demand batches.
-const PF_PREAD_CAP_BYTES: u64 = 256 << 20;
 const PF_PREAD_AHEAD_CAP_BYTES: u64 = 96 << 20;
 static PF_AHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_AHEAD").is_some_and(|v| v == "1"));
-const PF_PREAD_SLOT_BYTES: usize = 1 << 20;
+static PF_PREAD_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("STRATA_PF_PREAD_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).clamp(1, 4)
+});
 const PF_PREAD_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 type PfPreadJob = (std::path::PathBuf, u64, usize);
 
+static PF_RING: std::sync::RwLock<Option<std::sync::Arc<crate::expert_cache::PfRing>>> = std::sync::RwLock::new(None);
+
+fn pf_current_ring() -> std::sync::Arc<crate::expert_cache::PfRing> {
+    if let Some(r) = PF_RING.read().unwrap_or_else(|e| e.into_inner()).clone() { return r; }
+    let mut w = PF_RING.write().unwrap_or_else(|e| e.into_inner());
+    w.get_or_insert_with(|| crate::expert_cache::PfRing::new(None).expect("allocate prefill bounce ring")).clone()
+}
+
+#[derive(Default)]
+struct PfBatchState { remaining: usize, failed: bool }
+
 #[derive(Clone)]
-struct PfPreadToken(std::sync::Arc<(std::sync::Mutex<u8>, std::sync::Condvar)>);
+struct PfPreadToken(std::sync::Arc<(std::sync::Mutex<PfBatchState>, std::sync::Condvar)>);
 
 impl PfPreadToken {
-    fn new() -> Self {
-        Self(std::sync::Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new())))
+    fn new(chunks: usize) -> Self {
+        Self(std::sync::Arc::new((std::sync::Mutex::new(PfBatchState { remaining: chunks, failed: false }), std::sync::Condvar::new())))
     }
-    fn ready(&self) {
-        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) = 1;
-        self.0 .1.notify_all();
+    fn done(&self, ok: bool) {
+        let (lock, cv) = &*self.0;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.remaining = st.remaining.saturating_sub(1);
+        st.failed |= !ok;
+        if st.remaining == 0 { cv.notify_all(); }
     }
     fn wait(&self, max: std::time::Duration) -> bool {
         let t0 = std::time::Instant::now();
-        let mut st = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cv) = &*self.0;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut waited = false;
         let ready = loop {
-            match *st { 1 => break true, 2 => break false, _ => {} }
+            if st.remaining == 0 { break !st.failed; }
             let el = t0.elapsed();
             if el >= max { break false; }
             waited = true;
-            let (g, _) = self.0 .1.wait_timeout(st, max - el).unwrap_or_else(|e| e.into_inner());
+            let (g, _) = cv.wait_timeout(st, max - el).unwrap_or_else(|e| e.into_inner());
             st = g;
         };
         if waited {
@@ -204,10 +212,9 @@ impl PfPreadToken {
     }
 }
 
-struct PfPreadBatch { jobs: Vec<PfPreadJob>, bytes: u64, token: PfPreadToken }
-struct PfPreadState { q: std::collections::VecDeque<PfPreadBatch> }
+struct PfPreadChunk { seq: u64, key: (std::path::PathBuf, u64, usize), token: PfPreadToken }
+struct PfPreadState { q: std::collections::VecDeque<PfPreadChunk> }
 static PF_PREAD_Q: std::sync::OnceLock<(std::sync::Arc<std::sync::Mutex<PfPreadState>>, std::sync::Arc<std::sync::Condvar>)> = std::sync::OnceLock::new();
-static PF_PREAD_PENDING: AtomicU64 = AtomicU64::new(0);
 static PF_AHEAD_RANGES: std::sync::Mutex<Option<(usize, Vec<(std::path::PathBuf, u64, u64)>)>> = std::sync::Mutex::new(None);
 
 fn pf_pread_into(f: &std::fs::File, mut off: u64, buf: &mut [u8]) -> std::io::Result<()> {
@@ -237,30 +244,31 @@ fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condva
         }
         unsafe { SetThreadPriority(GetCurrentThread(), -1); }
     }
-    let mut buf = vec![0u8; PF_PREAD_SLOT_BYTES];
     let mut files: std::collections::HashMap<std::path::PathBuf, std::fs::File> = std::collections::HashMap::new();
     loop {
-        let batch = {
+        let chunk = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.q.is_empty() { st = cv.wait(st).unwrap_or_else(|e| e.into_inner()); }
             st.q.pop_front().unwrap()
         };
-        for (path, off, len) in &batch.jobs {
-            let f = match files.entry(path.clone()) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => match std::fs::File::open(path) {
-                    Ok(f) => e.insert(f), Err(_) => continue,
-                },
-            };
-            let mut done = 0usize;
-            while done < *len {
-                let n = (*len - done).min(PF_PREAD_SLOT_BYTES);
-                if pf_pread_into(f, *off + done as u64, &mut buf[..n]).is_err() { break; }
-                done += n;
+        let ring = pf_current_ring();
+        let (path, off, n) = &chunk.key;
+        let mut ok = false;
+        let f = match files.entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+            std::collections::hash_map::Entry::Vacant(e) => std::fs::File::open(path).ok().map(|f| e.insert(f)),
+        };
+        match ring.take_slot(chunk.seq) {
+            Ok(Some((idx, mut guard))) => {
+                ok = f.is_some_and(|f| pf_pread_into(f, *off, &mut guard.as_mut_buf()[..*n]).is_ok());
+                drop(guard);
+                if ok { ring.publish(chunk.seq, chunk.key.clone(), idx); }
+                else { ring.recycle(idx, false); }
             }
+            Ok(None) => { ok = true; }
+            Err(_) => { ok = false; }
         }
-        PF_PREAD_PENDING.fetch_sub(batch.bytes, Relaxed);
-        batch.token.ready();
+        chunk.token.done(ok);
     }
 }
 
@@ -269,25 +277,33 @@ fn pf_pread_enqueue(jobs: Vec<PfPreadJob>) -> Option<(PfPreadToken, u64)> {
     let bytes: u64 = jobs.iter().map(|&(_, _, n)| n as u64).sum();
     if bytes == 0 { return None; }
     pace_stage_touch(bytes);
-    if PF_PREAD_PENDING.fetch_add(bytes, Relaxed) + bytes > PF_PREAD_CAP_BYTES {
-        PF_PREAD_PENDING.fetch_sub(bytes, Relaxed);
-        PF_STAGE_PREFETCH_DROP_BYTES.fetch_add(bytes, Relaxed);
-        return None;
-    }
+    let slot_bytes = crate::expert_cache::PF_RING_SLOT_BYTES.min(pf_current_ring().slot_bytes());
+    let chunks: usize = jobs.iter().map(|&(_, _, n)| n.div_ceil(slot_bytes)).sum();
     let (lock, cv) = PF_PREAD_Q.get_or_init(|| {
         let pair = (std::sync::Arc::new(std::sync::Mutex::new(PfPreadState { q: std::collections::VecDeque::new() })),
                     std::sync::Arc::new(std::sync::Condvar::new()));
-        let (l, c) = (pair.0.clone(), pair.1.clone());
-        std::thread::Builder::new().name("pf-pread".into())
-            .spawn(move || pf_pread_worker(&l, &c)).expect("spawn pf-pread read-ahead thread");
+        for w in 0..*PF_PREAD_WORKERS {
+            let (l, c) = (pair.0.clone(), pair.1.clone());
+            std::thread::Builder::new().name(format!("pf-pread-{w}"))
+                .spawn(move || pf_pread_worker(&l, &c)).expect("spawn pf-pread read-ahead thread");
+        }
         pair
     });
-    let token = PfPreadToken::new();
+    let token = PfPreadToken::new(chunks);
+    let ring = pf_current_ring();
     {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.q.push_back(PfPreadBatch { jobs, bytes, token: token.clone() });
+        for (path, off, len) in jobs {
+            let mut done = 0usize;
+            while done < len {
+                let n = (len - done).min(slot_bytes);
+                let seq = ring.reserve();
+                st.q.push_back(PfPreadChunk { seq, key: (path.clone(), off + done as u64, n), token: token.clone() });
+                done += n;
+            }
+        }
     }
-    cv.notify_one();
+    cv.notify_all();
     PF_STAGE_PREFETCH_ENQ_BYTES.fetch_add(bytes, Relaxed);
     PF_STAGE_ENQ.fetch_add(1, Relaxed);
     Some((token, bytes))
@@ -2477,6 +2493,10 @@ impl GpuModel<'_> {
             *pf_dma_guard = Some((pf_dma_key, DmaStage::new()));
         }
         let stage = &mut pf_dma_guard.as_mut().unwrap().1;
+        if *PF_STAGE_PREFETCH {
+            stage.enable_pf_ring(&**g)?;
+            *PF_RING.write().unwrap_or_else(|e| e.into_inner()) = Some(stage.pf_ring().unwrap().clone());
+        }
         let d = c.hc_n.max(1) * ne;
         let tl2 = std::time::Instant::now();
         let mut pp = Pp::new(&**g)?;
@@ -3500,10 +3520,9 @@ impl GpuModel<'_> {
                             .map(|(jj, grp)| run_at(ne0 + jj, &grp.iter().enumerate().map(|(i, &e)| (e, i)).collect::<Vec<_>>())))
                         .collect();
                     // Bounded file-backed read-ahead at plan time: enqueue the exact Q4/rec/idx pread jobs for
-                    // every not-yet-staged group NOW, so the background prefetch thread warms the OS page cache
-                    // while the earlier steps' grouped GEMMs run. `copy` below waits each batch bounded before
-                    // its upload (then preads inline as before on timeout). Only clean file-cache pages are
-                    // touched — no mmap fault storm; demand batches are bounded by `PF_PREAD_CAP_BYTES`.
+                    // every not-yet-staged group NOW, so parallel workers fill the pinned bounce ring directly
+                    // while the earlier steps' grouped GEMMs run. `copy` below waits each batch bounded; ring
+                    // occupancy bounds outstanding bytes, no demand batch is dropped.
                     let pf_on = *PF_STAGE_PREFETCH && npin.is_none() && !arena_on;
                     let span_table = pf_on.then(|| pf_span_table(model, il));
                     let mut ahead_prev = PF_AHEAD_RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -4180,6 +4199,7 @@ mod tests {
         let after = super::pf_fix_counters();
         assert!(after.pf_prefetch_enq_bytes >= before.pf_prefetch_enq_bytes + enq);
         assert_eq!(after.stage_prefetch_enq, before.stage_prefetch_enq + 1);
+        assert_eq!(after.pf_prefetch_drop_bytes, before.pf_prefetch_drop_bytes);
         let ahead: Vec<(std::path::PathBuf, u64, u64)> = vec![
             (path.clone(), 0, 32 * 1024),
             (path.clone(), 96 * 1024, 64 * 1024),
@@ -4187,6 +4207,120 @@ mod tests {
         assert_eq!(super::pf_overlap_bytes(&jobs, &ahead), 64 * 1024);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn prefill_direct_ring_is_bounded_and_avoids_double_read() {
+        let dir = std::env::temp_dir().join(format!("rs-pf-ring-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ring.bin");
+        let slot_bytes = 64 * 1024;
+        let slots = 4;
+        let data: Vec<u8> = (0..(slots * slot_bytes)).map(|i| (i as u8).wrapping_mul(37)).collect();
+        std::fs::write(&path, &data).unwrap();
+        let ring = crate::expert_cache::PfRing::with_slots(None, slots, slot_bytes).unwrap();
+        let seqs: Vec<_> = (0..slots).map(|_| ring.reserve()).collect();
+        let held: Vec<_> = seqs.iter().map(|&s| ring.take_slot(s).unwrap().unwrap()).collect();
+        let probe_ring = ring.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let s = probe_ring.reserve();
+            let got = probe_ring.take_slot(s).map(|slot| {
+                if let Some((idx, guard)) = slot { drop(guard); probe_ring.recycle(idx, false); }
+            }).is_ok();
+            let _ = tx.send(got);
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(), "ring must bound outstanding slots");
+        for (idx, guard) in held { drop(guard); ring.recycle(idx, false); }
+        for _ in 0..slots {
+            let (_, idx, guard) = ring.take_inline_slot().unwrap();
+            drop(guard);
+            ring.recycle(idx, false);
+        }
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false));
+        waiter.join().unwrap();
+        let (_, idx, guard) = ring.take_inline_slot().unwrap();
+        drop(guard);
+        ring.recycle(idx, false);
+        let f = std::fs::File::open(&path).unwrap();
+        for i in 0..slots {
+            let seq = ring.reserve();
+            let (idx, mut guard) = ring.take_slot(seq).unwrap().unwrap();
+            let off = (i * slot_bytes) as u64;
+            super::pf_pread_into(&f, off, &mut guard.as_mut_buf()[..slot_bytes]).unwrap();
+            drop(guard);
+            ring.publish(seq, (path.clone(), off, slot_bytes), idx);
+        }
+        let g = StubBackend::new_concrete();
+        let staging = g.alloc(data.len()).unwrap();
+        let mut stage = super::DmaStage::new();
+        stage.attach_pf_ring(ring);
+        stage.copy_file(&g, &data, Some(&path), 0, &staging, 0).unwrap();
+        stage.join(&g).unwrap();
+        let (hits, misses, pread_bytes, pread_calls) = stage.pf_ring_stats();
+        assert_eq!(hits, data.len() as u64);
+        assert_eq!(misses, 0);
+        assert_eq!(pread_bytes, 0);
+        assert_eq!(pread_calls, 0);
+        let copies = g.copies.lock().unwrap();
+        for i in 0..slots {
+            let want = &data[i * slot_bytes..(i + 1) * slot_bytes];
+            assert!(copies.iter().any(|(b, a, o)| *a == staging.addr() && *o == i * slot_bytes && b.as_slice() == want));
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn prefill_ring_worker_consumer_terminates_under_backpressure() {
+        let ring = crate::expert_cache::PfRing::with_slots(None, 2, 4096).unwrap();
+        let path = std::path::PathBuf::from("backpressure.bin");
+        let total = 48u64;
+        let queue: std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<u64>>, std::sync::Condvar)> =
+            std::sync::Arc::new((std::sync::Mutex::new((0..total).collect()), std::sync::Condvar::new()));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let producers: Vec<_> = (0..3).map(|_| {
+            let (r, p, q, d) = (ring.clone(), path.clone(), queue.clone(), done.clone());
+            std::thread::spawn(move || loop {
+                let (i, seq) = {
+                    let (lock, cv) = &*q;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.is_empty() && !d.load(std::sync::atomic::Ordering::Acquire) {
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let Some(i) = st.pop_front() else { break; };
+                    if st.is_empty() { d.store(true, std::sync::atomic::Ordering::Release); }
+                    cv.notify_all();
+                    (i, r.reserve())
+                };
+                let off = i * 4096;
+                let (idx, mut guard) = r.take_slot(seq).unwrap().unwrap();
+                guard.as_mut_buf()[..4096].fill((off & 0xff) as u8);
+                drop(guard);
+                r.publish(seq, (p.clone(), off, 4096), idx);
+            })
+        }).collect();
+        let r = ring.clone();
+        let consumer = std::thread::spawn(move || {
+            for i in 0..total {
+                let off = i * 4096;
+                let (idx, guard) = loop {
+                    if let Some(hit) = r.take_ready(&(path.clone(), off, 4096)) { break hit; }
+                    std::thread::yield_now();
+                };
+                assert_eq!(guard.as_buf()[0], (off & 0xff) as u8);
+                drop(guard);
+                r.recycle(idx, false);
+            }
+        });
+        let done = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            for p in producers { p.join().unwrap(); }
+            consumer.join().unwrap();
+            let _ = done.0.send(());
+        });
+        assert!(done.1.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "ring producer/consumer deadlocked");
+        waiter.join().unwrap();
     }
 
     #[test]

@@ -426,6 +426,9 @@ struct Engine {
     /// directory path must end with `/`.
     #[arg(long, value_name = "PATH")]
     prompt_cache: Option<PathBuf>,
+    /// Disable the default persistent KV/state prefix cache (Warm Start); `STRATA_PROMPT_CACHE=0` also disables it.
+    #[arg(long, conflicts_with = "prompt_cache")]
+    no_prompt_cache: bool,
     /// Sampling temperature; 0 is greedy [default: the GGUF's `general.sampling.temp`, else 0].
     #[arg(long, value_parser = range(0.0, f32::MAX, false))]
     temp: Option<f32>,
@@ -2042,6 +2045,16 @@ impl Engine {
         Ok((interval, self.pretty, self.graph))
     }
 
+    fn effective_prompt_cache(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.prompt_cache { return Some(p.clone()); }
+        if self.no_prompt_cache || !self.rpc.is_empty()
+            || std::env::var("STRATA_PROMPT_CACHE").ok().as_deref().is_some_and(env_switch_off)
+        { return None; }
+        let mut dir = rusting_strata::expert_cache::cache_dir().join("prompt-cache").into_os_string();
+        dir.push(std::path::MAIN_SEPARATOR.to_string());
+        Some(PathBuf::from(dir))
+    }
+
     fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
         self.open_model_with_defer(path, false)
     }
@@ -2912,13 +2925,14 @@ impl Engine {
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
-        if let Some(p) = &self.prompt_cache {
+        if let Some(p) = self.effective_prompt_cache() {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
                 // Wave 2: the bumped parked-state budget joins the governor extra.
                 rusting_strata::memory::set_ws_governor_extra(gov_extra(g.cache_ram as u64));
             }
-            let path = prompt_cache_path(p, model);
+            let path = prompt_cache_path(&p, model);
+            g.prompt_cache_identity = prompt_cache_identity(model, self.klsb.as_deref());
             if let Err(e) = g.load_prompt_cache(&path) {
                 say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
@@ -3835,6 +3849,30 @@ fn sanitize_cache_stem(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn prompt_cache_identity(model: &Path, klsb: Option<&Path>) -> u64 {
+    use rusting_strata::gpu_model::{prompt_cache_fnv_bytes, prompt_cache_fnv_u64};
+    let feed = |h: &mut u64, p: &Path| {
+        let id = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        prompt_cache_fnv_bytes(h, id.as_os_str().as_encoded_bytes());
+        prompt_cache_fnv_u64(h, 0);
+        if let Ok(md) = std::fs::metadata(p) {
+            prompt_cache_fnv_u64(h, md.len());
+            prompt_cache_fnv_u64(h, md.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as u64));
+        }
+    };
+    let mut h = 0xcbf29ce484222325;
+    feed(&mut h, model);
+    prompt_cache_fnv_u64(&mut h, 0);
+    let env_klsb = std::env::var_os("KALEIDOSCOPE_KLSB").filter(|v| !v.is_empty());
+    if let Some(k) = klsb.or_else(|| env_klsb.as_deref().map(Path::new)) {
+        prompt_cache_fnv_u64(&mut h, 1);
+        feed(&mut h, k);
+    }
+    h
 }
 
 /// Resolve `--prompt-cache PATH` for `model`: an existing directory or a path ending in a directory separator holds one
@@ -11438,7 +11476,7 @@ mod effort_levels_tests {
 
 #[cfg(test)]
 mod prompt_cache_path_tests {
-    use super::{Cli, Cmd, prompt_cache_path};
+    use super::{Cli, Cmd, prompt_cache_identity, prompt_cache_path};
     use clap::Parser;
     use std::path::{Path, PathBuf};
 
@@ -11498,6 +11536,47 @@ mod prompt_cache_path_tests {
         let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
         assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
+    }
+
+    #[test]
+    fn prompt_cache_defaults_on_with_kill_switches() {
+        let cli = Cli::try_parse_from(["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi"]).unwrap();
+        let Some(Cmd::Generate { engine, .. }) = cli.cmd else { panic!("expected generate") };
+        let dir = engine.effective_prompt_cache().unwrap();
+        assert_hashed_stratapc(&prompt_cache_path(&dir, Path::new("/models/Qwen.gguf")), &dir, "Qwen");
+
+        let cli = Cli::try_parse_from(["rustingstrata", "generate", "--model", "m.gguf", "--no-prompt-cache", "--prompt", "hi"]).unwrap();
+        let Some(Cmd::Generate { engine, .. }) = cli.cmd else { panic!("expected generate") };
+        assert!(engine.effective_prompt_cache().is_none());
+        assert!(Cli::try_parse_from(["rustingstrata", "generate", "--prompt-cache", "/tmp/pc", "--no-prompt-cache", "--prompt", "hi"]).is_err());
+
+        let cli = Cli::try_parse_from(["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi"]).unwrap();
+        let Some(Cmd::Generate { engine, .. }) = cli.cmd else { panic!("expected generate") };
+        let prev = std::env::var_os("STRATA_PROMPT_CACHE");
+        unsafe { std::env::set_var("STRATA_PROMPT_CACHE", "0"); }
+        assert!(engine.effective_prompt_cache().is_none());
+        unsafe { match prev { Some(v) => std::env::set_var("STRATA_PROMPT_CACHE", v), None => std::env::remove_var("STRATA_PROMPT_CACHE") } }
+        assert!(engine.effective_prompt_cache().is_some());
+    }
+
+    #[test]
+    fn prompt_cache_identity_binds_model_and_sidecar() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_id_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.gguf");
+        let b = dir.join("b.gguf");
+        let side = dir.join("a.klsb");
+        std::fs::write(&a, b"weights-a").unwrap();
+        std::fs::write(&b, b"weights-b").unwrap();
+        std::fs::write(&side, b"sidecar").unwrap();
+        let id_a = prompt_cache_identity(&a, None);
+        assert_eq!(id_a, prompt_cache_identity(&a, None));
+        assert_ne!(id_a, prompt_cache_identity(&b, None));
+        assert_ne!(id_a, prompt_cache_identity(&a, Some(&side)));
+        std::fs::write(&a, b"weights-a-changed").unwrap();
+        assert_ne!(id_a, prompt_cache_identity(&a, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

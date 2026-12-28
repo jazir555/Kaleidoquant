@@ -1071,6 +1071,7 @@ pub struct GpuModel<'a> {
     pub cache_ram: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
+    pub prompt_cache_identity: u64,
     ctx: usize,
     pub pos: usize,
     pub cache: Option<ExpertCache>,
@@ -1297,6 +1298,153 @@ fn after_cache_shrink<T>(ready: anyhow::Result<()>, run: impl FnOnce() -> anyhow
 fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
     if draft_head { return &[]; }
     &tokens[..keep.min(tokens.len().saturating_sub(1))]
+}
+
+pub fn prompt_cache_fnv_bytes(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+pub fn prompt_cache_fnv_u64(h: &mut u64, v: u64) {
+    prompt_cache_fnv_bytes(h, &v.to_le_bytes());
+}
+
+fn prompt_cache_fnv_str(h: &mut u64, s: &str) {
+    prompt_cache_fnv_bytes(h, s.as_bytes());
+    prompt_cache_fnv_u64(h, 0);
+}
+
+fn prompt_cache_fingerprint_from(
+    identity: u64, ctx: usize, kv_k: &str, kv_v: &str, dims: &[u64], widths: &[usize],
+    model_digest: u64, sidecar_digest: u64,
+) -> u64 {
+    let mut h = 0xcbf29ce484222325;
+    prompt_cache_fnv_u64(&mut h, 2);
+    prompt_cache_fnv_u64(&mut h, identity);
+    prompt_cache_fnv_u64(&mut h, ctx as u64);
+    prompt_cache_fnv_str(&mut h, kv_k);
+    prompt_cache_fnv_str(&mut h, kv_v);
+    prompt_cache_fnv_u64(&mut h, model_digest);
+    prompt_cache_fnv_u64(&mut h, sidecar_digest);
+    for &d in dims { prompt_cache_fnv_u64(&mut h, d); }
+    for &w in widths { prompt_cache_fnv_u64(&mut h, w as u64); }
+    h
+}
+
+fn prompt_cache_gguf_digest(g: &crate::gguf::Gguf) -> u64 {
+    let mut h = 0xcbf29ce484222325;
+    prompt_cache_fnv_u64(&mut h, g.tensors.len() as u64);
+    for (name, t) in &g.tensors {
+        prompt_cache_fnv_str(&mut h, name);
+        prompt_cache_fnv_u64(&mut h, t.ty as u64);
+        prompt_cache_fnv_u64(&mut h, t.offset);
+        prompt_cache_fnv_u64(&mut h, t.file as u64);
+        prompt_cache_fnv_u64(&mut h, t.dims.len() as u64);
+        for &d in &t.dims { prompt_cache_fnv_u64(&mut h, d); }
+    }
+    prompt_cache_fnv_u64(&mut h, g.meta.len() as u64);
+    for (k, v) in &g.meta {
+        prompt_cache_fnv_str(&mut h, k);
+        prompt_cache_fnv_str(&mut h, &format!("{v:?}"));
+    }
+    h
+}
+
+fn prompt_cache_sidecar_digest(g: &crate::gguf::Gguf) -> u64 {
+    let Some(k) = g.klsb() else { return 0 };
+    let path = k.file_path();
+    let mut h = 0xcbf29ce484222325;
+    prompt_cache_fnv_bytes(&mut h, path.as_os_str().as_encoded_bytes());
+    prompt_cache_fnv_u64(&mut h, 0);
+    if let Ok(md) = std::fs::metadata(path) {
+        prompt_cache_fnv_u64(&mut h, md.len());
+        prompt_cache_fnv_u64(&mut h, md.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64));
+    }
+    h
+}
+
+fn prompt_cache_write_entries<W: std::io::Write>(w: &mut W, entries: &[&Parked]) -> anyhow::Result<()> {
+    for pk in entries {
+        w.write_all(&pk.owner.to_le_bytes())?;
+        w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
+        for &id in &pk.ids {
+            w.write_all(&id.to_le_bytes())?;
+        }
+        w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
+        for part in &pk.parts {
+            w.write_all(&part.ple_prev[0].to_le_bytes())?;
+            w.write_all(&part.ple_prev[1].to_le_bytes())?;
+            w.write_all(&(part.slot.len() as u32).to_le_bytes())?;
+            for s in &part.slot {
+                w.write_all(&(s.len() as u64).to_le_bytes())?;
+                w.write_all(s)?;
+            }
+            w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
+            for k in &part.kv {
+                w.write_all(&(k.len() as u64).to_le_bytes())?;
+                w.write_all(k)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prompt_cache_read_entries<R: std::io::Read>(r: &mut R, n_entries: usize, file_len: usize, n_parts_expected: usize, ctx: usize) -> anyhow::Result<Vec<Parked>> {
+    use anyhow::ensure;
+    let mut u4 = [0u8; 4];
+    let mut u8b = [0u8; 8];
+    let mut loaded = Vec::with_capacity(n_entries);
+    for _ in 0..n_entries {
+        r.read_exact(&mut u8b)?;
+        let owner = u64::from_le_bytes(u8b);
+        r.read_exact(&mut u4)?;
+        let n_ids = u32::from_le_bytes(u4) as usize;
+        ensure!(n_ids > 0 && n_ids <= ctx, "cached sequence length {n_ids} is not in 1..={ctx} (--ctx)");
+        let mut ids = Vec::with_capacity(n_ids);
+        for _ in 0..n_ids {
+            r.read_exact(&mut u4)?;
+            ids.push(u32::from_le_bytes(u4));
+        }
+        r.read_exact(&mut u4)?;
+        let n_parts = u32::from_le_bytes(u4) as usize;
+        ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
+        let mut parts = Vec::with_capacity(n_parts);
+        for _ in 0..n_parts {
+            r.read_exact(&mut u8b)?;
+            let p0 = i64::from_le_bytes(u8b);
+            r.read_exact(&mut u8b)?;
+            let p1 = i64::from_le_bytes(u8b);
+            r.read_exact(&mut u4)?;
+            let n_slot = u32::from_le_bytes(u4) as usize;
+            let mut slot = Vec::with_capacity(n_slot);
+            for _ in 0..n_slot {
+                r.read_exact(&mut u8b)?;
+                let len = u64::from_le_bytes(u8b) as usize;
+                ensure!(len <= file_len, "truncated or corrupt");
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf)?;
+                slot.push(buf);
+            }
+            r.read_exact(&mut u4)?;
+            let n_kv = u32::from_le_bytes(u4) as usize;
+            let mut kv = Vec::with_capacity(n_kv);
+            for _ in 0..n_kv {
+                r.read_exact(&mut u8b)?;
+                let len = u64::from_le_bytes(u8b) as usize;
+                ensure!(len <= file_len, "truncated or corrupt");
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf)?;
+                kv.push(buf);
+            }
+            parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
+        }
+        loaded.push(Parked { ids, owner, parts, sys: false });
+    }
+    Ok(loaded)
 }
 
 impl<'a> GpuModel<'a> {
@@ -2335,7 +2483,7 @@ impl<'a> GpuModel<'a> {
             crate::weights::trim_working_set();
         }
         let nlay = layers.len();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, hit_ready: 0, hit_late: 0, bus_picks: 0, argmax_device: 0, argmax_host: 0, route_snap_hits: 0, route_snap_misses: 0, last_misses: vec![0; nlay], mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, hit_ready: 0, hit_late: 0, bus_picks: 0, argmax_device: 0, argmax_host: 0, route_snap_hits: 0, route_snap_misses: 0, last_misses: vec![0; nlay], mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, prompt_cache_identity: 0, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, rows_kvt: None,
@@ -4699,24 +4847,28 @@ impl<'a> GpuModel<'a> {
     }
 
     fn prompt_cache_fingerprint(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.m.cfg.n_layer.hash(&mut h);
-        self.m.cfg.n_embd.hash(&mut h);
-        self.m.cfg.n_vocab.hash(&mut h);
-        self.m.cfg.n_head.hash(&mut h);
-        self.m.cfg.n_head_kv.hash(&mut h);
-        self.m.cfg.head_dim.hash(&mut h);
-        self.m.cfg.ssm_d_inner.hash(&mut h);
-        self.m.cfg.ssm_d_state.hash(&mut h);
-        if let Some(q) = &self.qsa { q.ring[0].len().hash(&mut h); }
+        let mut dims = vec![
+            self.m.cfg.n_layer as u64, self.m.cfg.n_embd as u64, self.m.cfg.n_vocab as u64,
+            self.m.cfg.n_head as u64, self.m.cfg.n_head_kv as u64, self.m.cfg.head_dim as u64,
+            self.m.cfg.ssm_d_inner as u64, self.m.cfg.ssm_d_state as u64,
+        ];
+        if let Some(q) = &self.qsa { dims.push(q.ring[0].len() as u64); }
+        let mut widths = Vec::new();
         let mut p = Some(self);
         while let Some(q) = p {
-            q.layers.len().hash(&mut h);
-            q.kv_bufs().len().hash(&mut h);
-            for (b, r) in q.kv_bufs() { (b.len() / r).hash(&mut h); }
+            dims.push(q.layers.len() as u64);
+            let kv = q.kv_bufs();
+            widths.push(kv.len());
+            for (b, r) in kv { widths.push(b.len() / r); }
             p = q.next.as_deref();
         }
-        h.finish()
+        let g = &self.m.w.g;
+        let kv_k = std::env::var("STRATA_KV_K").unwrap_or_else(|_| std::env::var("STRATA_KV").unwrap_or_default());
+        let kv_v = std::env::var("STRATA_KV_V").unwrap_or_else(|_| std::env::var("STRATA_KV").unwrap_or_default());
+        prompt_cache_fingerprint_from(
+            self.prompt_cache_identity, self.ctx, &kv_k, &kv_v, &dims, &widths,
+            prompt_cache_gguf_digest(g), prompt_cache_sidecar_digest(g),
+        )
     }
 
     /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
@@ -4738,31 +4890,10 @@ impl<'a> GpuModel<'a> {
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
         w.write_all(b"STRATAPC")?;
-        w.write_all(&1u32.to_le_bytes())?;
+        w.write_all(&2u32.to_le_bytes())?;
         w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
-        for pk in entries {
-            w.write_all(&pk.owner.to_le_bytes())?;
-            w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
-            for &id in &pk.ids {
-                w.write_all(&id.to_le_bytes())?;
-            }
-            w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
-            for part in &pk.parts {
-                w.write_all(&part.ple_prev[0].to_le_bytes())?;
-                w.write_all(&part.ple_prev[1].to_le_bytes())?;
-                w.write_all(&(part.slot.len() as u32).to_le_bytes())?;
-                for s in &part.slot {
-                    w.write_all(&(s.len() as u64).to_le_bytes())?;
-                    w.write_all(s)?;
-                }
-                w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
-                for k in &part.kv {
-                    w.write_all(&(k.len() as u64).to_le_bytes())?;
-                    w.write_all(k)?;
-                }
-            }
-        }
+        prompt_cache_write_entries(&mut w, entries)?;
         w.flush()?;
         drop(w);
         std::fs::rename(&tmp, path)?;
@@ -4822,64 +4953,15 @@ impl<'a> GpuModel<'a> {
         let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
         let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1, "unsupported prompt cache version {ver}");
+        ensure!(ver == 2, "unsupported prompt cache version {ver}");
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
-        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model or --kv changed)");
+        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model, sidecar, --kv or --ctx changed)");
         r.read_exact(&mut u4)?;
         let n_entries = u32::from_le_bytes(u4) as usize;
         let n_parts_expected = self.parts().count();
-        let mut loaded = Vec::new();
-        for _ in 0..n_entries {
-            r.read_exact(&mut u8b)?;
-            let owner = u64::from_le_bytes(u8b);
-            r.read_exact(&mut u4)?;
-            let n_ids = u32::from_le_bytes(u4) as usize;
-            if n_ids == 0 || n_ids > self.ctx {
-                bail!("cached sequence length {n_ids} is not in 1..={} (--ctx)", self.ctx);
-            }
-            let mut ids = Vec::with_capacity(n_ids);
-            for _ in 0..n_ids {
-                r.read_exact(&mut u4)?;
-                ids.push(u32::from_le_bytes(u4));
-            }
-            r.read_exact(&mut u4)?;
-            let n_parts = u32::from_le_bytes(u4) as usize;
-            ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
-            let mut parts = Vec::with_capacity(n_parts);
-            for _ in 0..n_parts {
-                r.read_exact(&mut u8b)?;
-                let p0 = i64::from_le_bytes(u8b);
-                r.read_exact(&mut u8b)?;
-                let p1 = i64::from_le_bytes(u8b);
-                r.read_exact(&mut u4)?;
-                let n_slot = u32::from_le_bytes(u4) as usize;
-                let mut slot = Vec::with_capacity(n_slot);
-                for _ in 0..n_slot {
-                    r.read_exact(&mut u8b)?;
-                    let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "truncated or corrupt");
-                    let mut buf = vec![0u8; len];
-                    r.read_exact(&mut buf)?;
-                    slot.push(buf);
-                }
-                r.read_exact(&mut u4)?;
-                let n_kv = u32::from_le_bytes(u4) as usize;
-                let mut kv = Vec::with_capacity(n_kv);
-                for _ in 0..n_kv {
-                    r.read_exact(&mut u8b)?;
-                    let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "truncated or corrupt");
-                    let mut buf = vec![0u8; len];
-                    r.read_exact(&mut buf)?;
-                    kv.push(buf);
-                }
-                parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
-            }
-            loaded.push(Parked { ids, owner, parts, sys: false });
-        }
-        Ok(loaded)
+        prompt_cache_read_entries(&mut r, n_entries, file_len, n_parts_expected, self.ctx)
     }
 
     /// The stash that `pk` (a snapshot of the saved state) continues, the history before a kept reply, as a parked
@@ -7998,6 +8080,49 @@ mod tests {
         // The widths are compared by dividing, so no product of two lengths can wrap into a false equality. Both
         // lengths are real allocations, so a wrap would need an allocation no machine has; the division is what keeps
         // that from being the reason the check holds.
+    }
+
+    #[test]
+    fn prompt_cache_fingerprint_binds_identity_ctx_and_kv() {
+        use super::prompt_cache_fingerprint_from;
+        let dims = [8u64, 256, 1000, 8, 2, 64, 0, 0];
+        let widths = [16usize, 64, 64];
+        let base = prompt_cache_fingerprint_from(7, 4096, "q8", "q8", &dims, &widths, 111, 222);
+        assert_eq!(base, prompt_cache_fingerprint_from(7, 4096, "q8", "q8", &dims, &widths, 111, 222));
+        assert_ne!(base, prompt_cache_fingerprint_from(8, 4096, "q8", "q8", &dims, &widths, 111, 222));
+        assert_ne!(base, prompt_cache_fingerprint_from(7, 8192, "q8", "q8", &dims, &widths, 111, 222));
+        assert_ne!(base, prompt_cache_fingerprint_from(7, 4096, "f16", "q8", &dims, &widths, 111, 222));
+        assert_ne!(base, prompt_cache_fingerprint_from(7, 4096, "q8", "f16", &dims, &widths, 111, 222));
+        assert_ne!(base, prompt_cache_fingerprint_from(7, 4096, "q8", "q8", &dims, &widths, 112, 222));
+        assert_ne!(base, prompt_cache_fingerprint_from(7, 4096, "q8", "q8", &dims, &widths, 111, 223));
+        assert_ne!(base, prompt_cache_fingerprint_from(7, 4096, "q8", "q8", &[9, 256, 1000, 8, 2, 64, 0, 0], &widths, 111, 222));
+        assert_ne!(base, prompt_cache_fingerprint_from(7, 4096, "q8", "q8", &dims, &[16, 128, 128], 111, 222));
+    }
+
+    #[test]
+    fn prompt_cache_round_trip_binds_prefix_and_identity() {
+        use super::{Parked, PartCopy, prompt_cache_fingerprint_from, prompt_cache_read_entries, prompt_cache_write_entries};
+        let pk = Parked {
+            ids: vec![10, 20, 30, 40], owner: 0, sys: false,
+            parts: vec![PartCopy { ple_prev: [-1, -1], slot: vec![vec![1, 2, 3, 4]], kv: vec![vec![5, 6, 7, 8]] }],
+        };
+        let fp = prompt_cache_fingerprint_from(1, 64, "q8", "q8", &[2], &[4], 9, 0);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"STRATAPC");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&fp.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        prompt_cache_write_entries(&mut buf, &[&pk]).unwrap();
+        let mut cur = std::io::Cursor::new(&buf[24..]);
+        let read = prompt_cache_read_entries(&mut cur, 1, buf.len(), 1, 64).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].ids, pk.ids);
+        assert_eq!(read[0].parts[0].kv, pk.parts[0].kv);
+        assert!(![10, 20, 31, 40].starts_with(&read[0].ids), "a different prefix must not match");
+        assert_ne!(fp, prompt_cache_fingerprint_from(2, 64, "q8", "q8", &[2], &[4], 9, 0));
+        assert_ne!(fp, prompt_cache_fingerprint_from(1, 64, "q8", "q8", &[2], &[4], 10, 0));
+        assert!(prompt_cache_read_entries(&mut std::io::Cursor::new(&buf[24..]), 1, buf.len(), 1, 2).is_err(),
+            "a shorter --ctx must reject the cached prefix");
     }
 
     #[test]
