@@ -64,3 +64,51 @@ revisit with a fixed-prompt token-parity check (native vs sccache build).
 - `sccache --show-stats` / `--zero-stats` / `--stop-server`.
 - ccache 4.14.4 also installed but unused (sccache covers cl + would-cover-nvcc;
   one tool, one cache).
+
+## RustingStrata (cargo) — measured 2026-12-28
+
+Crate: 92 files / 7.7 MB lib (53 modules) + 740 KB `main.rs` bin, opt-level 3 /
+256 CGUs, rustc 1.95.0 (rustup override), rust-lld, sccache 0.22.0 wrapper. Any
+content edit fully recompiles BOTH lib and bin (the bin `--crate-type bin` unit is
+non-cacheable in sccache — measured: 2 rustc invocations, ~250 s each, 510 s wall).
+
+### Measured (`cargo build --release`, no target-lock contention)
+
+| Scenario | Before | After |
+|---|---|---|
+| True content edit | 510 s | **99 s (5.1x)** |
+| Touch / mtime noise (content identical) | 34 s | ~35-50 s (session replay + relink) |
+| No-op (nothing changed) | ~7 s | ~7-10 s |
+| First build with incremental (session write) | n/a | 296 s |
+| Dev touch, warm target (`cargo build`) | n/a | 20 s |
+
+### Changes (landed in commit 70451f1 "sortremoved")
+
+1. `[profile.release] incremental = true` — the 5x lever: only dirty codegen units
+   recompile per edit instead of the whole 8.4 MB lib + bin. Trade-offs accepted
+   deliberately: first-party release units bypass sccache (true edits missed it
+   anyway; reverts replay from the session), and a wiped `target/` pays the full
+   compile once more. Session cost: ~1.0 GB in `target/release/incremental`,
+   one-time per content version; per-edit rewrites are dirty CGUs only.
+2. `CARGO_BUILD_JOBS` 2 -> 8 (`.cargo/config.toml`) — jobs=2 (wave-11 pagefile
+   guard, written while debug info was still on) serialized ~20 opt-level-3 dep
+   crates on Cargo.lock / toolchain / cache-eviction rebuilds. The DEBUG=0 lines
+   remain the real pagefile guard; revert jobs to 2 if the pagefile peaks high again.
+3. sccache max cache 10 GiB -> 20 GiB — `setx SCCACHE_CACHE_SIZE 20G` (user env) +
+   `sccache --stop-server` (next build restarts the server). Cargo `[env]` does NOT
+   reach the sccache server process (verified 2026-12-28: server stayed at 10 GiB
+   through cargo-spawned builds). opt-level-3 dep artifacts filled 5 GiB within
+   days; eviction = dep recompile.
+
+### Notes
+
+- Codegen semantics unchanged: same flags, same 256-CGU split; incremental only
+  changes WHAT recompiles, not how. Smoke-checked `rustingstrata --version` after
+  the switch; run the parity suite once before trusting the first release binary
+  built this way for a measured/perf run.
+- `cargo test --lib` (test profile) untouched — the Pass 45 design (non-incremental,
+  sccache-cached) stands; release and test now intentionally differ.
+- Concurrent cargo invocations serialize on the target lock; a locked no-op can
+  appear as 80+ s. All timings above were measured without contention.
+- `cargo check` remains the fastest type-check-only loop; `cargo build --release`
+  after an edit is now the fast path for runnable binaries.
