@@ -631,7 +631,7 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
 /// routes every ring/direct copy back through synchronous `htod` (wave 4).
 pub(crate) const FILL_RING_SLOTS: usize = 16;
 const FILL_RING_SLOT_BYTES: usize = 4 << 20;
-pub(crate) const PF_RING_SLOTS: usize = 32;
+pub(crate) const PF_RING_SLOTS: usize = 16;
 pub(crate) const PF_RING_SLOT_BYTES: usize = 4 << 20;
 pub(crate) const RING_EVENT_SLOTS: usize = PLE_OFFLOAD_SLOTS + if PF_RING_SLOTS > FILL_RING_SLOTS { PF_RING_SLOTS } else { FILL_RING_SLOTS };
 const _: () = assert!(RING_EVENT_SLOTS <= 64);
@@ -784,19 +784,34 @@ impl PfRing {
         self.free_cv.notify_all();
     }
 
-    pub(crate) fn take_ready(&self, key: &PfRingKey) -> Option<(usize, std::sync::MutexGuard<'_, BounceSlot>)> {
+    pub(crate) fn take_ready(&self, key: &PfRingKey, max: std::time::Duration)
+        -> Option<(usize, std::sync::MutexGuard<'_, BounceSlot>)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t0 = std::time::Instant::now();
         let slots = self.slots.len() as u64;
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = meta.consumed_seq;
-        if meta.ready.get(&seq) != Some(key) { return None; }
-        meta.ready.remove(&seq);
-        if let Some(pos) = meta.order.iter().position(|&s| s == seq) { meta.order.remove(pos); }
-        meta.consumed_seq += 1;
-        meta.last_progress = std::time::Instant::now();
-        self.free_cv.notify_all();
-        let idx = (seq % slots) as usize;
-        let guard = self.slots[idx].lock().unwrap_or_else(|e| e.into_inner());
-        Some((idx, guard))
+        loop {
+            let start = meta.consumed_seq;
+            let seq = (start..start.saturating_add(8)).find(|&s| meta.ready.get(&s) == Some(key));
+            if let Some(seq) = seq {
+                for s in start..=seq {
+                    meta.ready.remove(&s);
+                    if let Some(pos) = meta.order.iter().position(|&x| x == s) { meta.order.remove(pos); }
+                }
+                meta.consumed_seq = seq + 1;
+                meta.last_progress = std::time::Instant::now();
+                self.free_cv.notify_all();
+                let waited_us = t0.elapsed().as_micros() as u64;
+                if waited_us > 0 { crate::gpu_model::prefill::PF_STAGE_WAIT_US.fetch_add(waited_us, Relaxed); }
+                let idx = (seq % slots) as usize;
+                let guard = self.slots[idx].lock().unwrap_or_else(|e| e.into_inner());
+                return Some((idx, guard));
+            }
+            let el = t0.elapsed();
+            if el >= max { return None; }
+            meta = self.free_cv.wait_timeout(meta, max - el)
+                .unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
 
 }
@@ -841,6 +856,8 @@ pub(crate) struct DmaStage {
     pf_ring: Option<Arc<PfRing>>,
     pf_ring_hits: u64,
     pf_ring_misses: u64,
+    pf_deadline: Option<std::time::Instant>,
+    pub(crate) read_log: Option<Arc<Mutex<Vec<(PathBuf, u64, usize)>>>>,
     ring: Option<Vec<BounceSlot>>,
     ring_next: usize,
     ring_used: [bool; FILL_RING_SLOTS],
@@ -899,7 +916,7 @@ impl DmaStage {
             released: false, offload: None, next: 0, used: 0,
             pread_on: std::env::var_os("STRATA_FILL_PREAD").is_none_or(|v| v != "0"),
             per_slot_fences: std::env::var_os("STRATA_FILL_FENCES").is_none_or(|v| v != "0"),
-            pf_ring: None, pf_ring_hits: 0, pf_ring_misses: 0,
+            pf_ring: None, pf_ring_hits: 0, pf_ring_misses: 0, pf_deadline: None, read_log: None,
             ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS], ring_queued: [false; FILL_RING_SLOTS],
             files: HashMap::new(),
             pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0,
@@ -916,7 +933,7 @@ impl DmaStage {
     pub(crate) fn disabled() -> Self {
         Self {
             enabled: false, released: false, offload: None, next: 0, used: 0, pread_on: false, per_slot_fences: false,
-            pf_ring: None, pf_ring_hits: 0, pf_ring_misses: 0,
+            pf_ring: None, pf_ring_hits: 0, pf_ring_misses: 0, pf_deadline: None, read_log: None,
             ring: None, ring_next: 0, ring_used: [false; FILL_RING_SLOTS], ring_queued: [false; FILL_RING_SLOTS],
             files: HashMap::new(),
             pread_bytes: 0, pread_calls: 0, pread_ns: 0, direct_bytes: 0, ring_fences: 0,
@@ -1009,6 +1026,10 @@ impl DmaStage {
         (self.pf_ring_hits, self.pf_ring_misses, self.pread_bytes, self.pread_calls)
     }
 
+    pub(crate) fn set_pf_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.pf_deadline = deadline;
+    }
+
     /// One async copy queued on the fill side stream: bump the enqueued count
     /// and the in-window outstanding high-water mark (cleared by `join`).
     fn note_queued(&mut self) {
@@ -1064,6 +1085,9 @@ impl DmaStage {
     /// exactly [`Self::copy`] (kill-switch / unresolved span / graph capture).
     pub(crate) fn copy_file(&mut self, gpu: &dyn Backend, src: &[u8], path: Option<&Path>, file_off: u64,
                             dst: &Buf, off: usize) -> anyhow::Result<()> {
+        if let (Some(path), Some(log)) = (path, &self.read_log) {
+            log.lock().unwrap_or_else(|e| e.into_inner()).push((path.to_path_buf(), file_off, src.len()));
+        }
         self.copied += src.len() as u64;
         if self.pread_on && !self.released && !gpu.capturing() && !src.is_empty() {
             if let Some(path) = path {
@@ -1251,13 +1275,20 @@ impl DmaStage {
     fn pf_ring_copy(&mut self, gpu: &dyn Backend, ring: &Arc<PfRing>, file: &Arc<std::fs::File>,
                     path: &Path, file_off: u64, len: usize, dst: &Buf, off: usize) -> anyhow::Result<()> {
         let slot_bytes = ring.slot_bytes();
+        let deadline = self.pf_deadline.unwrap_or_else(|| std::time::Instant::now() + crate::gpu_model::prefill::PF_PREAD_WAIT);
         let mut done = 0usize;
         while done < len {
             let chunk = (len - done).min(slot_bytes);
             let key = (path.to_path_buf(), file_off + done as u64, chunk);
-            let (idx, mut guard) = match ring.take_ready(&key) {
-                Some(hit) => { self.pf_ring_hits += chunk as u64; hit }
+            let max_wait = deadline.saturating_duration_since(std::time::Instant::now());
+            let (idx, mut guard) = match ring.take_ready(&key, max_wait) {
+                Some(hit) => {
+                    self.pf_ring_hits += chunk as u64;
+                    crate::gpu_model::prefill::PF_STAGE_PREFETCH_USED_BYTES.fetch_add(chunk as u64, std::sync::atomic::Ordering::Relaxed);
+                    hit
+                }
                 None => {
+                    crate::gpu_model::prefill::PF_STAGE_PREFETCH_TIMEOUT_BYTES.fetch_add(chunk as u64, std::sync::atomic::Ordering::Relaxed);
                     let (_, idx, mut guard) = ring.take_inline_slot()?;
                     let t0 = std::time::Instant::now();
                     pread_into(file, file_off + done as u64, &mut guard.as_mut_buf()[..chunk])

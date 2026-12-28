@@ -116,7 +116,7 @@ static PF_HROWS_JOIN_US: AtomicU64 = AtomicU64::new(0);
 /// tracked-prefetch wait before a group's upload, and tracked batches enqueued at
 /// plan time. Timing/residency only — no logit moves.
 static PF_STAGE_TOUCH_US: AtomicU64 = AtomicU64::new(0);
-static PF_STAGE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PF_STAGE_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_ENQ: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_PACE_US: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_PACE_SLEEPS: AtomicU64 = AtomicU64::new(0);
@@ -130,11 +130,11 @@ static PF_PHASE_JOIN_COPY_US: AtomicU64 = AtomicU64::new(0);
 static PF_PHASE_JOIN_BESIDE_ENTRY_US: AtomicU64 = AtomicU64::new(0);
 static PF_PHASE_JOIN_BESIDE_US: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_PREFETCH_ENQ_BYTES: AtomicU64 = AtomicU64::new(0);
-static PF_STAGE_PREFETCH_USED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PF_STAGE_PREFETCH_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_PREFETCH_AHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_PREFETCH_AHEAD_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 static PF_STAGE_PREFETCH_DROP_BYTES: AtomicU64 = AtomicU64::new(0);
-static PF_STAGE_PREFETCH_TIMEOUT_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PF_STAGE_PREFETCH_TIMEOUT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// One-line `exact_chunk_covered` clause diagnostic (wave 6): prints cfg feature
 /// flags, per-layer mixer/FFN counts and which covered clauses fail, once per process.
 static CHUNK_COVERED_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -164,7 +164,7 @@ static PF_AHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::en
 static PF_PREAD_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
     std::env::var("STRATA_PF_PREAD_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).clamp(1, 4)
 });
-const PF_PREAD_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+pub(crate) const PF_PREAD_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 type PfPreadJob = (std::path::PathBuf, u64, usize);
 
 static PF_RING: std::sync::RwLock<Option<std::sync::Arc<crate::expert_cache::PfRing>>> = std::sync::RwLock::new(None);
@@ -1298,6 +1298,54 @@ fn group_ranges(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
         }
     }
     ranges
+}
+
+fn group_copy_file_jobs(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, usize)],
+                        needs: &[Option<(usize, usize, usize)>; 3]) -> Vec<PfPreadJob> {
+    let mut jobs: Vec<PfPreadJob> = Vec::new();
+    if grp.is_empty() { return jobs; }
+    for (mi, name) in MATS.iter().enumerate() {
+        let Ok(w) = m.w.layer(il, name) else { continue };
+        let mat = &mats[mi];
+        let pin_entry = m.klsb_slice(&w).map(|s| s.entry.entry_index);
+        let blocks_per = (mat.rows as u64 * mat.cols as u64) / 256;
+        let mut k = 0usize;
+        while k < grp.len() {
+            let (e0, _) = grp[k];
+            if pin_entry.is_some_and(|eidx| crate::klsb::pin_lookup(eidx, e0 as u64 * blocks_per).is_some()) {
+                k += 1;
+                continue;
+            }
+            let mut end = k + 1;
+            while end < grp.len() && grp[end].0 == grp[end - 1].0 + 1 && grp[end].1 == grp[end - 1].1 + 1 { end += 1; }
+            let len = end - k;
+            let slice = &w.data[e0 * mat.bytes..(e0 + len) * mat.bytes];
+            if let Some((path, file_off)) = crate::expert_cache::gguf_span_file(m, slice) {
+                jobs.push((path, file_off, slice.len()));
+            }
+            k = end;
+        }
+        if needs[mi].is_some() {
+            if let (Some(ks), Some(s)) = (m.w.g.klsb(), m.klsb_slice(&w)) {
+                let blocks = blocks_per;
+                for &(e, _) in grp {
+                    let b0 = e as u64 * blocks;
+                    if crate::klsb::is_v4_family(s.entry.version)
+                        && crate::klsb::pin_lookup(s.entry.entry_index, b0).is_some() { continue; }
+                    if let Ok((rec_start, rec_end, _)) = crate::expert_cache::klsb_validated_upload(&s, b0, blocks) {
+                        let rec_s = ks.rec_slice(s.entry);
+                        if let (Some(rec_s), Some(rec_file_off)) = (rec_s, s.entry.rec_off.checked_add(rec_start as u64)) {
+                            let rec = &rec_s[rec_start..rec_end];
+                            if !rec.is_empty() {
+                                jobs.push((ks.file_path().to_path_buf(), rec_file_off, rec.len()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jobs
 }
 
 /// Pace a staged group's page-touch to the RAM governor's fill/quota cadence. A single prompt pass
@@ -3523,17 +3571,16 @@ impl GpuModel<'_> {
                     // every not-yet-staged group NOW, so parallel workers fill the pinned bounce ring directly
                     // while the earlier steps' grouped GEMMs run. `copy` below waits each batch bounded; ring
                     // occupancy bounds outstanding bytes, no demand batch is dropped.
-                    let pf_on = *PF_STAGE_PREFETCH && npin.is_none() && !arena_on;
+                    let pf_on = *PF_STAGE_PREFETCH && npin.is_none() && !arena_on && !active_on;
                     let span_table = pf_on.then(|| pf_span_table(model, il));
                     let mut ahead_prev = PF_AHEAD_RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    let stage_tokens: Vec<Option<(PfPreadToken, u64)>> = if let Some(table) = &span_table {
+                    let _stage_tokens: Vec<Option<(PfPreadToken, u64)>> = if span_table.is_some() {
                         let mut demand_jobs: Vec<PfPreadJob> = Vec::new();
                         let tokens = staged.iter().enumerate().map(|(j, grp_slots)| {
                             if j < ne0 || grp_slots.is_empty() { None } else {
                                 let grp: Vec<(usize, usize)> = grp_slots.iter().map(|s| (s.e, s.pos)).collect();
-                                let ranges = group_ranges(model, il, &lx.mats, &grp, &src_needs);
-                                if ranges.is_empty() { None } else {
-                                    let jobs = table.resolve(&ranges);
+                                let jobs = group_copy_file_jobs(model, il, &lx.mats, &grp, &src_needs);
+                                if jobs.is_empty() { None } else {
                                     demand_jobs.extend(jobs.iter().cloned());
                                     pf_pread_enqueue(jobs)
                                 }
@@ -3747,24 +3794,18 @@ impl GpuModel<'_> {
                     let copy = |j: usize, stage: &mut DmaStage| -> anyhow::Result<()> {
                         if npin.is_some() || arena_on { return Ok(()); }
                         let t0 = std::time::Instant::now();
-                        // Bounded wait for this group's plan-time file-backed read-ahead.
-                        if let Some(Some((tok, bytes))) = stage_tokens.get(j) {
-                            if tok.wait(PF_PREAD_WAIT) {
-                                PF_STAGE_PREFETCH_USED_BYTES.fetch_add(*bytes, Relaxed);
-                            } else {
-                                PF_STAGE_PREFETCH_TIMEOUT_BYTES.fetch_add(*bytes, Relaxed);
-                            }
-                        }
                         let grp: Vec<(usize, usize)> = staged[j].iter().map(|s| (s.e, s.pos)).collect();
                         // `mark` orders this window's side-stream copies after the main queue's reads of the
                         // staging sections; `join` makes the main queue wait for them before any GEMM reads
                         // this group's staged bytes (the following `lag` steps).
                         stage.mark(&**g)?;
+                        stage.set_pf_deadline(Some(std::time::Instant::now() + PF_PREAD_WAIT));
                         if active_on {
                             stage_active_rows_group(&**g, model, il, &lx.mats, &grp, half(j), &pf.staging, &stage_idx_off, &stage_rec_off, stage)?;
                         } else {
                             stage_group_upload(&**g, model, il, &lx.mats, &grp, half(j), &pf.staging, &stage_idx_off, &stage_rec_off, stage)?;
                         }
+                        stage.set_pf_deadline(None);
                         stage.join(&**g)?;
                         PF_PHASE_STAGE_WALL_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
                         Ok(())
@@ -4305,7 +4346,7 @@ mod tests {
             for i in 0..total {
                 let off = i * 4096;
                 let (idx, guard) = loop {
-                    if let Some(hit) = r.take_ready(&(path.clone(), off, 4096)) { break hit; }
+                    if let Some(hit) = r.take_ready(&(path.clone(), off, 4096), std::time::Duration::from_millis(200)) { break hit; }
                     std::thread::yield_now();
                 };
                 assert_eq!(guard.as_buf()[0], (off & 0xff) as u8);
@@ -4321,6 +4362,86 @@ mod tests {
         });
         assert!(done.1.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "ring producer/consumer deadlocked");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn prefill_workers_and_consumer_drain_multigroup_under_backpressure() {
+        let dir = std::env::temp_dir().join(format!("rs-pf-multigroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("groups.bin");
+        let slot = 4096usize;
+        let groups = 6usize;
+        let chunks_per_group = 5usize;
+        let total = groups * chunks_per_group * slot;
+        let data: Vec<u8> = (0..total).map(|i| (i as u8).wrapping_mul(31)).collect();
+        std::fs::write(&path, &data).unwrap();
+        let ring = crate::expert_cache::PfRing::with_slots(None, 4, slot).unwrap();
+        *super::PF_RING.write().unwrap_or_else(|e| e.into_inner()) = Some(ring.clone());
+        let used0 = super::PF_STAGE_PREFETCH_USED_BYTES.load(Ordering::Relaxed);
+        let timeout0 = super::PF_STAGE_PREFETCH_TIMEOUT_BYTES.load(Ordering::Relaxed);
+        let mut stage = super::DmaStage::new();
+        stage.attach_pf_ring(ring);
+        let g = StubBackend::new_concrete();
+        for gi in 0..groups {
+            let off0 = (gi * chunks_per_group * slot) as u64;
+            let len = chunks_per_group * slot;
+            let (tok, enq) = super::pf_pread_enqueue(vec![(path.clone(), off0, len)]).unwrap();
+            assert_eq!(enq, len as u64);
+            let want = &data[off0 as usize..off0 as usize + len];
+            let dst = g.alloc(len).unwrap();
+            stage.copy_file(&g, want, Some(&path), off0, &dst, 0).unwrap();
+            stage.join(&g).unwrap();
+            let copies = g.copies.lock().unwrap();
+            for c in 0..chunks_per_group {
+                let w = &want[c * slot..(c + 1) * slot];
+                assert!(copies.iter().any(|(b, a, o)| *a == dst.addr() && *o == c * slot && b.as_slice() == w));
+            }
+            drop(tok);
+        }
+        let (hits, misses, pread_bytes, pread_calls) = stage.pf_ring_stats();
+        assert_eq!(hits, total as u64);
+        assert_eq!(misses, 0);
+        assert_eq!(pread_bytes, 0);
+        assert_eq!(pread_calls, 0);
+        assert_eq!(super::PF_STAGE_PREFETCH_USED_BYTES.load(Ordering::Relaxed) - used0, hits);
+        assert_eq!(super::PF_STAGE_PREFETCH_TIMEOUT_BYTES.load(Ordering::Relaxed), timeout0);
+        *super::PF_RING.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefill_group_deadline_bounds_aggregate_wait() {
+        let dir = std::env::temp_dir().join(format!("rs-pf-deadline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deadline.bin");
+        let slot = 4096usize;
+        let chunks = 6usize;
+        let data: Vec<u8> = (0..(chunks * slot)).map(|i| (i as u8).wrapping_mul(17)).collect();
+        std::fs::write(&path, &data).unwrap();
+        let ring = crate::expert_cache::PfRing::with_slots(None, 2, slot).unwrap();
+        let g = StubBackend::new_concrete();
+        let staging = g.alloc(data.len()).unwrap();
+        let mut stage = super::DmaStage::new();
+        stage.attach_pf_ring(ring);
+        let used0 = super::PF_STAGE_PREFETCH_USED_BYTES.load(Ordering::Relaxed);
+        let timeout0 = super::PF_STAGE_PREFETCH_TIMEOUT_BYTES.load(Ordering::Relaxed);
+        stage.set_pf_deadline(Some(std::time::Instant::now() + std::time::Duration::from_millis(30)));
+        let t0 = std::time::Instant::now();
+        stage.copy_file(&g, &data, Some(&path), 0, &staging, 0).unwrap();
+        stage.join(&g).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(elapsed >= std::time::Duration::from_millis(25), "deadline not honored: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_millis(180), "aggregate wait not bounded: {elapsed:?}");
+        assert_eq!(super::PF_STAGE_PREFETCH_USED_BYTES.load(Ordering::Relaxed), used0);
+        assert_eq!(super::PF_STAGE_PREFETCH_TIMEOUT_BYTES.load(Ordering::Relaxed) - timeout0, data.len() as u64);
+        let copies = g.copies.lock().unwrap();
+        for c in 0..chunks {
+            let want = &data[c * slot..(c + 1) * slot];
+            assert!(copies.iter().any(|(b, a, o)| *a == staging.addr() && *o == c * slot && b.as_slice() == want));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4538,6 +4659,36 @@ mod tests {
                     "KLSB idx for {name} expert {e} did not land byte-identically");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_copy_file_jobs_match_consumer_copy_file_calls_exactly() {
+        let dir = std::env::temp_dir().join(format!("strata_pf_jobs_align_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "align");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let g = StubBackend::new_concrete();
+        let cache = crate::expert_cache::ExpertCache::new(&m, &g, 64 << 20, 0, 0..1).unwrap();
+        let lx = cache.layer(0).unwrap();
+        let mats = lx.mats;
+        let (needs, sides) = super::source_sides(&m, 0);
+        let (stage_idx, stage_rec) = super::stage_side_layout(&mats, sides);
+        let staging = g.alloc(super::stage_section_bytes(&mats.map(|m| m.bytes), sides) * super::stage_groups()).unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut stage = super::DmaStage::new();
+        stage.read_log = Some(log.clone());
+        let grp = vec![(0usize, 1usize), (1, 2), (2, 3), (3, 0)];
+        let jobs = super::group_copy_file_jobs(&m, 0, &mats, &grp, &needs);
+        stage.mark(&g).unwrap();
+        super::stage_group_upload(&g, &m, 0, &mats, &grp, 0, &staging, &stage_idx, &stage_rec, &mut stage).unwrap();
+        stage.join(&g).unwrap();
+        let actual = log.lock().unwrap().clone();
+        assert!(!jobs.is_empty(), "producer must emit jobs");
+        assert_eq!(jobs, actual, "producer (path, file_off, len) sequence must equal consumer copy_file sequence exactly");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
