@@ -355,6 +355,32 @@ pub fn nta_enabled() -> bool {
 pub fn pvm_enabled() -> bool {
     std::env::var("STRATA_PVM").map(|v| v.trim() != "0").unwrap_or(true)
 }
+
+fn pvm_has_headroom() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static OK: AtomicBool = AtomicBool::new(true);
+    let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if last != u64::MAX && now_ms.saturating_sub(last) < 250 { return OK.load(Ordering::Relaxed); }
+    let headroom = (crate::memory::watchdog_floor_mb() << 20).saturating_add(1u64 << 30);
+    let ok = crate::memory::available_ram().is_some_and(|a| a > headroom);
+    OK.store(ok, Ordering::Relaxed);
+    LAST_MS.store(now_ms, Ordering::Relaxed);
+    ok
+}
+
+fn pvm_warm(ptr: usize, bytes: usize) {
+    if !pvm_enabled() || bytes == 0 || !pvm_has_headroom() { return; }
+    let key = (ptr, bytes);
+    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<(usize, usize)>>> = std::sync::OnceLock::new();
+    let mut seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.insert(key) { return; }
+    if seen.len() > 16384 { seen.clear(); }
+    drop(seen);
+    super::experts::prefetch_ranges(vec![key]);
+}
 /// Record one PVM batch (O-CPUCACHE-004): the dedicated prefetch thread coalesces a layer's ranges and issues them,
 /// counting the batch and the coalesced ranges. Published in `report`.
 pub(crate) fn note_pvm_batch(ranges: usize) {
@@ -2385,9 +2411,9 @@ pub(crate) fn tier_resolve(slice: &KlsbSlice<'_>, cols: usize) -> Option<TierHan
         }
         TIER_FALLBACKS.fetch_add(1, Relaxed);
     }
-    if !t.pread_ok && t.ent.is_none() && fresh && pvm_enabled() {
+    if !t.pread_ok && t.ent.is_none() && fresh {
         if let Some(bits) = t.bits.get(off as usize..(off + len) as usize) {
-            super::experts::prefetch_ranges(vec![(bits.as_ptr() as usize, bits.len() * 2)]);
+            pvm_warm(bits.as_ptr() as usize, bits.len() * 2);
         }
     }
     if t.ent.is_some() {
@@ -2417,7 +2443,7 @@ pub(crate) fn tier_warm_enqueue(entry_index: usize, elem_base: u64) {
         if let Some(&(off, len, _, _, _)) = t.entries.get(&key)
             && let Some(bits) = t.bits.get(off as usize..(off + len) as usize)
         {
-            super::experts::prefetch_ranges(vec![(bits.as_ptr() as usize, bits.len() * 2)]);
+            pvm_warm(bits.as_ptr() as usize, bits.len() * 2);
         }
         return;
     }
@@ -3040,9 +3066,8 @@ pub(crate) fn pin_init(m: &Model) {
 }
 
 pub(crate) struct PfStageArena {
-    map: MmapMut,
-    cap: usize,
-    cursor: Mutex<usize>,
+    views: Mutex<HashMap<PathBuf, Arc<Mmap>>>,
+    cached_bytes: AtomicU64,
 }
 
 static PF_STAGE_ARENA: OnceLock<Option<PfStageArena>> = OnceLock::new();
@@ -3057,56 +3082,24 @@ pub(crate) fn pf_stage_arena() -> Option<&'static PfStageArena> {
             Err(_) => 12288,
         };
         if mb == 0 { return None; }
-        let mut cap = mb.saturating_mul(1 << 20).min(usize::MAX as u64) as usize;
-        if let (Some(avail), Ok(floor_mb)) = (
-            crate::memory::available_ram(),
-            std::env::var("STRATA_RAM_FLOOR_MB").map(|v| v.trim().parse::<u64>().unwrap_or(2048)),
-        ) {
-            let floor = (floor_mb.clamp(512, 16384) << 20).saturating_add(2u64 << 30);
-            cap = cap.min(avail.saturating_sub(floor) as usize);
-        }
-        if cap < (1 << 20) { return None; }
-        let cap = cap.next_multiple_of(4096);
-        let path = std::env::temp_dir().join(format!("strata-pf-stage-{}.dat", std::process::id()));
-        #[cfg(windows)]
-        let file = {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
-                .custom_flags(0x0400_0000).open(&path).ok()?
-        };
-        #[cfg(not(windows))]
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).ok()?;
-        file.set_len(cap as u64).ok()?;
-        let map = unsafe { MmapMut::map_mut(&file) }.ok()?;
-        drop(file);
-        #[cfg(not(windows))]
-        { let _ = std::fs::remove_file(&path); }
-        Some(PfStageArena { map, cap, cursor: Mutex::new(0) })
+        Some(PfStageArena { views: Mutex::new(HashMap::new()), cached_bytes: AtomicU64::new(0) })
     }).as_ref()
 }
 
 impl PfStageArena {
-    pub(crate) fn used(&self) -> u64 { *lock(&self.cursor) as u64 }
+    pub(crate) fn used(&self) -> u64 { self.cached_bytes.load(Relaxed) }
 
-    pub(crate) fn reset(&self) { *lock(&self.cursor) = 0; }
+    pub(crate) fn reset(&self) { self.cached_bytes.store(0, Relaxed); }
 
-    pub(crate) fn alloc(&self, len: usize) -> Option<usize> {
-        if len == 0 { return None; }
-        let need = len.next_multiple_of(4096);
-        let mut cur = lock(&self.cursor);
-        let off = *cur;
-        let end = off.checked_add(need)?;
-        if end > self.cap { return None; }
-        *cur = end;
-        Some(off)
-    }
+    pub(crate) fn note(&self, len: usize) { self.cached_bytes.fetch_add(len as u64, Relaxed); }
 
-    pub(crate) fn slice(&self, off: usize, len: usize) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(off), len) }
-    }
-
-    pub(crate) fn slice_mut(&self, off: usize, len: usize) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(off) as *mut u8, len) }
+    pub(crate) fn view(&self, path: &Path) -> Option<Arc<Mmap>> {
+        let mut views = lock(&self.views);
+        if let Some(m) = views.get(path) { return Some(m.clone()); }
+        let f = std::fs::File::open(path).ok()?;
+        let m = Arc::new(unsafe { Mmap::map(&f) }.ok()?);
+        views.insert(path.to_path_buf(), m.clone());
+        Some(m)
     }
 }
 

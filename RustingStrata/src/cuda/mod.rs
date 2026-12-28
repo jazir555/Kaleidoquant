@@ -230,6 +230,7 @@ pub struct Gpu {
     pinned: std::sync::Mutex<Vec<(usize, usize, bool)>>,
     /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
     margin: AtomicUsize,
+    zero_gen: Arc<AtomicU64>,
 }
 
 const RING: usize = 64 << 20;
@@ -963,7 +964,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), dma_stage: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), lora_tmp: Default::default(), klsb_wb: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), dma_stage: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), lora_tmp: Default::default(), klsb_wb: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0), zero_gen: Arc::new(AtomicU64::new(0)) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1017,8 +1018,12 @@ impl Gpu {
 
     pub fn ptr<T>(&self, s: &CudaSlice<T>) -> u64 { s.device_ptr(&self.stream).0 }
 
+    fn bump_zero_gen(&self) { self.zero_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+
     pub fn zeros_slice<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(&self, n: usize) -> anyhow::Result<CudaSlice<T>> {
-        Ok(self.stream.alloc_zeros::<T>(n.max(1))?)
+        let s = self.stream.alloc_zeros::<T>(n.max(1))?;
+        self.bump_zero_gen();
+        Ok(s)
     }
 
     /// GEMV column count (a multiple of 32 and of the type's block) and kernel name: a partial last super-block
@@ -1423,7 +1428,7 @@ impl Gpu {
                 // before the expert pools fit against the remaining free memory, so the margin still holds in
                 // total (the pools simply fit fewer slots).
                 match self.stream.alloc_zeros::<u8>(bytes.max(1)) {
-                    Ok(s) => Ok(Buf::new(self.ptr(&s), s.len(), s)),
+                    Ok(s) => { self.bump_zero_gen(); Ok(Buf::new(self.ptr(&s), s.len(), s)) }
                     Err(_) => {
                         static WARN: std::sync::Once = std::sync::Once::new();
                         WARN.call_once(|| crate::say!("klsb: dense sidecar buffer did not fit in VRAM ({e:#}); using mapped host memory"));
@@ -1719,6 +1724,9 @@ struct PleOffloadCuda {
     ctx: Arc<CudaContext>,
     main: Arc<CudaStream>,
     side: Arc<CudaStream>,
+    main_ready: CudaEvent,
+    zero_gen: Arc<AtomicU64>,
+    zero_synced: AtomicU64,
     slots: std::sync::Mutex<Vec<PleSlotState>>,
     gpu_use: AtomicBool,
     gather_fn: CudaFunction,
@@ -1796,6 +1804,8 @@ impl PleOffloadCuda {
     }
 
     fn with_slots(gpu: &Gpu, nslots: usize, host_fence_on_wait: bool) -> anyhow::Result<Self> {
+        let main_ready = gpu.ctx.new_event(None)?;
+        let zero_synced = gpu.zero_gen.load(std::sync::atomic::Ordering::SeqCst);
         let side = gpu.stream.fork()?;
         let gather_fn = gpu.fns.get("ple_gather_rows").context("kernel ple_gather_rows missing")?.clone();
         let mut slots = Vec::with_capacity(nslots);
@@ -1809,11 +1819,23 @@ impl PleOffloadCuda {
                 off_dev, off_pin,
             });
         }
+        gpu.bump_zero_gen();
         Ok(Self {
-            ctx: gpu.ctx.clone(), main: gpu.stream.clone(), side,
+            ctx: gpu.ctx.clone(), main: gpu.stream.clone(), side, main_ready,
+            zero_gen: gpu.zero_gen.clone(), zero_synced: AtomicU64::new(zero_synced),
             slots: std::sync::Mutex::new(slots), gpu_use: AtomicBool::new(false), gather_fn,
             host_fence_on_wait,
         })
+    }
+
+    fn sync_main_zeroed(&self) -> anyhow::Result<()> {
+        let g = self.zero_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if g != self.zero_synced.load(std::sync::atomic::Ordering::SeqCst) {
+            self.main_ready.record(&self.main)?;
+            self.side.wait(&self.main_ready)?;
+            self.zero_synced.store(g, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     fn enqueue_copy(&self, src: &[u8], dst: &Buf, dst_off: usize, slot: usize) -> anyhow::Result<bool> {
@@ -1828,6 +1850,7 @@ impl PleOffloadCuda {
         let t_drv = std::time::Instant::now();
         let i = st.get(slot).map(|_| slot)
             .ok_or_else(|| anyhow::anyhow!("PLE enqueue_copy: slot {slot} out of {}", st.len()))?;
+        self.sync_main_zeroed()?;
         if st[i].main_used {
             if let Some(ev) = &st[i].main_done { self.side.wait(ev)?; }
             st[i].main_used = false;
@@ -1905,6 +1928,7 @@ impl PleOffload for PleOffloadCuda {
         if st[i].copy_pending {
             if let Some(ev) = &st[i].copy_done { ev.synchronize()?; }
         }
+        self.sync_main_zeroed()?;
         if st[i].main_used {
             if let Some(ev) = &st[i].main_done { self.side.wait(ev)?; }
             st[i].main_used = false;
@@ -2150,6 +2174,7 @@ impl Backend for Gpu {
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = self.ctx.new_event(None)?;
+        self.bump_zero_gen();
         let g = Gpu {
             ctx: self.ctx.clone(),
             side: self.stream.fork()?,
@@ -2197,6 +2222,7 @@ impl Backend for Gpu {
             // A handle on the same device: no floor until one is set, as on a backend from `new`. `load_part`, which
             // loads the draft through this handle, calls `set_vram_margin` on it.
             margin: AtomicUsize::new(0),
+            zero_gen: self.zero_gen.clone(),
         };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::new(g))
@@ -2210,6 +2236,7 @@ impl Backend for Gpu {
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         self.check_floor(bytes)?;
         let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
+        self.bump_zero_gen();
         Ok(Buf::new(self.ptr(&s), s.len(), s))
     }
 
@@ -2378,7 +2405,9 @@ impl Backend for Gpu {
 
     fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
-        Ok(unsafe { result::memset_d8_async(dst.addr(), 0, dst.len(), self.stream.cu_stream()) }?)
+        unsafe { result::memset_d8_async(dst.addr(), 0, dst.len(), self.stream.cu_stream()) }?;
+        self.bump_zero_gen();
+        Ok(())
     }
 
     /// `cuMemGetInfo` counts memory that `cuMemFreeAsync` returned to the stream-ordered allocator as used, although

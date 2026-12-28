@@ -6,7 +6,7 @@ use crate::backend::{Backend, Buf, GpuTensor, KlsbSide, PinnedHost, PleOffload, 
 use crate::model::Model;
 use crate::quant::GgmlType;
 use anyhow::Context;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
@@ -793,7 +793,7 @@ impl PfRing {
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let start = meta.consumed_seq;
-            let seq = (start..start.saturating_add(8)).find(|&s| meta.ready.get(&s) == Some(key));
+            let seq = (start..start.saturating_add(slots)).find(|&s| meta.ready.get(&s) == Some(key));
             if let Some(seq) = seq {
                 for s in start..=seq {
                     meta.ready.remove(&s);
@@ -1095,25 +1095,21 @@ impl DmaStage {
             && let Some(arena) = crate::klsb::packed::pf_stage_arena()
             && !src.is_empty()
         {
+            let view = arena.view(path);
             for (fo, n, cached) in cache.plan(path, file_off, src.len()) {
                 let delta = (fo - file_off) as usize;
-                if let Some(a) = cached {
+                if cached && let Some(m) = &view {
                     cache.hits.fetch_add(n as u64, Relaxed);
                     self.copied += n as u64;
                     self.direct_bytes += n as u64;
-                    self.copy_direct(gpu, arena.slice(a, n), dst, off + delta)?;
+                    self.copy_direct(gpu, &m[fo as usize..fo as usize + n], dst, off + delta)?;
                     continue;
                 }
-                let floor = (crate::memory::watchdog_floor_mb() << 20).saturating_add(512 << 20);
-                let room = crate::memory::available_ram().is_some_and(|a| a.saturating_sub(n as u64) > floor);
-                let a = if room { arena.alloc(n) } else { None };
-                let Some(a) = a else {
-                    self.copy_file_sink(gpu, &src[delta..delta + n], Some(path), fo, dst, off + delta, None)?;
-                    continue;
-                };
-                self.copy_file_sink(gpu, &src[delta..delta + n], Some(path), fo, dst, off + delta,
-                    Some(arena.slice_mut(a, n)))?;
-                cache.insert(path, fo, n, a);
+                self.copy_file_sink(gpu, &src[delta..delta + n], Some(path), fo, dst, off + delta, None)?;
+                if !cached {
+                    cache.insert(path, fo, n);
+                    arena.note(n);
+                }
                 cache.misses.fetch_add(n as u64, Relaxed);
             }
             return Ok(());
@@ -1470,7 +1466,7 @@ impl PreadFiles {
 }
 
 #[derive(Clone, Copy)]
-struct PfRegion { off: u64, len: usize, arena_off: usize }
+struct PfRegion { off: u64, len: usize }
 
 pub(crate) struct PfStageCache {
     regions: Mutex<HashMap<PathBuf, Vec<PfRegion>>>,
@@ -1480,6 +1476,20 @@ pub(crate) struct PfStageCache {
 }
 
 static PF_STAGE_CACHE: OnceLock<Option<PfStageCache>> = OnceLock::new();
+static PF_PREAD_ENQUEUED: OnceLock<Mutex<HashSet<(PathBuf, u64, usize)>>> = OnceLock::new();
+
+pub(crate) fn pf_pread_dedup(jobs: Vec<(PathBuf, u64, usize)>) -> Vec<(PathBuf, u64, usize)> {
+    if pf_stage_cache().is_none() { return jobs; }
+    let mut seen = PF_PREAD_ENQUEUED.get_or_init(|| Mutex::new(HashSet::new()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    jobs.into_iter().filter(|j| seen.insert(j.clone())).collect()
+}
+
+pub(crate) fn pf_pread_dedup_reset() {
+    if let Some(s) = PF_PREAD_ENQUEUED.get() {
+        s.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 pub(crate) fn pf_stage_cache() -> Option<&'static PfStageCache> {
     PF_STAGE_CACHE.get_or_init(|| {
@@ -1495,6 +1505,7 @@ pub(crate) fn pf_stage_cache_reset() {
     if let Some(c) = pf_stage_cache() {
         c.regions.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(arena) = crate::klsb::packed::pf_stage_arena() { arena.reset(); }
+        pf_pread_dedup_reset();
     }
 }
 
@@ -1507,7 +1518,7 @@ pub(crate) fn pf_stage_cache_stats() -> (u64, u64, u64, u64) {
 }
 
 impl PfStageCache {
-    pub(crate) fn plan(&self, path: &Path, off: u64, len: usize) -> Vec<(u64, usize, Option<usize>)> {
+    pub(crate) fn plan(&self, path: &Path, off: u64, len: usize) -> Vec<(u64, usize, bool)> {
         let mut out = Vec::new();
         if len == 0 { return out; }
         let end = off + len as u64;
@@ -1520,25 +1531,25 @@ impl PfStageCache {
             if r.off + r.len as u64 <= cur { continue; }
             if r.off > cur {
                 let n = (r.off - cur) as usize;
-                out.push((cur, n, None));
+                out.push((cur, n, false));
                 cur = r.off;
             }
             let cov_end = (r.off + r.len as u64).min(end);
             let n = (cov_end - cur) as usize;
-            out.push((cur, n, Some(r.arena_off + (cur - r.off) as usize)));
+            out.push((cur, n, true));
             cur = cov_end;
             if cur >= end { break; }
         }
-        if cur < end { out.push((cur, (end - cur) as usize, None)); }
+        if cur < end { out.push((cur, (end - cur) as usize, false)); }
         out
     }
 
-    pub(crate) fn insert(&self, path: &Path, off: u64, len: usize, arena_off: usize) {
+    pub(crate) fn insert(&self, path: &Path, off: u64, len: usize) {
         if len == 0 { return; }
         let mut regions = self.regions.lock().unwrap_or_else(|e| e.into_inner());
         let rs = regions.entry(path.to_path_buf()).or_default();
         let idx = rs.partition_point(|r| r.off < off);
-        rs.insert(idx, PfRegion { off, len, arena_off });
+        rs.insert(idx, PfRegion { off, len });
         self.bytes.fetch_add(len as u64, Relaxed);
     }
 }
@@ -1546,7 +1557,7 @@ impl PfStageCache {
 pub(crate) fn pf_stage_uncovered(path: &Path, off: u64, len: usize, out: &mut Vec<(PathBuf, u64, usize)>) {
     if let Some(c) = pf_stage_cache() {
         for (fo, n, cached) in c.plan(path, off, len) {
-            if cached.is_none() { out.push((path.to_path_buf(), fo, n)); }
+            if !cached { out.push((path.to_path_buf(), fo, n)); }
         }
     } else {
         out.push((path.to_path_buf(), off, len));

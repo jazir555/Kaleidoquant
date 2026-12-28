@@ -1615,166 +1615,154 @@ pub fn pagefile_current_bytes() -> Option<u64> {
     None
 }
 
-/// Watchdog trip predicates (wave 7, pure — unit-tested below). Poll
-/// cadence 500 ms: below-floor/no-measure streaks of 4 ≈ 2 s (spanning a
-/// governor tick); pagefile window 20 polls = 10 s; thrash window
-/// 60 polls = 30 s.
-const WD_BELOW_FLOOR_POLLS: u32 = 4;
-const WD_NO_MEASURE_POLLS: u32 = 4;
-const WD_PAGEFILE_WINDOW_POLLS: usize = 20;
-const WD_PAGEFILE_GROWTH_MAX: u64 = 256 << 20;
-const WD_THRASH_WINDOW_POLLS: usize = 60;
-const WD_THRASH_TRIMS_MIN: u64 = 6;
+const WD_FLOOR_POLLS: u32 = 4;
+const WD_FAST_WINDOW: usize = 4;
+const WD_THRASH_WINDOW: usize = 12;
+const WD_HISTORY_POLLS: usize = WD_THRASH_WINDOW + 2;
 
-fn wd_below_floor_trip(unhealthy_streak: u32) -> bool {
-    unhealthy_streak >= WD_BELOW_FLOOR_POLLS
+const WD_SPILL_GROWTH_MAX: u64 = 96 << 20;
+const WD_PAGEFILE_SUSTAINED_MAX: u64 = 192 << 20;
+const WD_SYS_READ_RATE_PER_POLL: u64 = 100 << 20;
+const WD_SYS_READ_EXTREME_PER_POLL: u64 = 450 << 20;
+const WD_SYS_WRITE_RATE_PER_POLL: u64 = 25 << 20;
+const WD_RANDOM_IO_OPS_PER_POLL: u64 = 10_000;
+const WD_DISK_SATURATED_BUSY_PCT: u64 = 95;
+const WD_AVAIL_COLLAPSE_MAX: u64 = 1 << 30;
+const WD_THRASH_TRIMS_MIN: u64 = 4;
+const WD_THRASH_REBOUNDS_MIN: u64 = 3;
+
+fn watchdog_disabled() -> bool {
+    std::env::var("STRATA_WATCHDOG").ok().as_deref().map(str::trim) == Some("0")
 }
 
-fn wd_no_measure_trip(fail_streak: u32) -> bool {
-    fail_streak >= WD_NO_MEASURE_POLLS
+#[derive(Clone, Copy, Default)]
+struct WdPoint {
+    avail: Option<u64>,
+    pf: Option<u64>,
+    sys_read: Option<u64>,
+    sys_write: Option<u64>,
+    sys_busy: Option<u64>,
+    sys_elapsed: Option<u64>,
+    proc_read: Option<u64>,
+    proc_read_ops: Option<u64>,
+    proc_write: Option<u64>,
+    private_commit: u64,
+    trims: u64,
+    shed: u64,
+    rebounds: u64,
 }
 
-/// Spill in progress: system pagefile usage grew by more than 256 MiB over
-/// the 10 s window while avail sits under floor+512 MiB — commit growth at
-/// near-floor avail is pager write-out, regardless of the avail point value.
-/// (Wave 8 central, two false-trip iterations: at floor+2 GiB and floor+1 GiB
-/// gates the trip fired on load-phase commit ramps — fill faults + chunked
-/// prefill staging fault-in grow system pagefile sustainedly at avail
-/// 3–4 GiB with zero spill and zero governor trims. System pagefile
-/// (total−avail) conflates working-set commit growth with write-out; only
-/// near-floor growth distinguishes spill. Below-floor trip remains the
-/// backstop at the floor itself.)
-fn wd_pagefile_trip(pf_now: u64, pf_then: u64, avail: u64, floor: u64) -> bool {
-    avail < floor.saturating_add(512u64 << 20) && pf_now.saturating_sub(pf_then) > WD_PAGEFILE_GROWTH_MAX
+#[derive(Clone, Copy)]
+struct WdTrip {
+    reason: &'static str,
+    source: &'static str,
 }
 
-/// Wave 11 (permanent pagefile-thrash fix): true spill-in-progress predicate
-/// over `pagefile_current_bytes()` (actual pagefile-in-use, NOT commit charge).
-/// Pagefile-in-use grows ONLY when the memory manager writes dirty pages out
-/// to disk. A 64 MiB growth over a 2 s window (>32 MB/s sustained SSD writes)
-/// while our process is under memory pressure means genuine spill attributable
-/// to this run — no avail-zone gate needed and no false trips from load-time
-/// commit establishment. The watchdog does NOT mitigate with `EmptyWorkingSet`
-/// (which forces dirty anon pages into the pagefile); it hard-trips immediately.
-/// Wave 11b (user directive: "much stronger cap"): a 2 s short window
-/// (4 polls) with a 64 MiB threshold = 32 MiB/s of real pager write-out, plus
-/// an absolute 256 MiB cumulative ceiling above the run-start pagefile-in-use
-/// baseline. At the observed 330 MiB/s spill rate this caps total SSD writes
-/// to ~130–260 MiB before termination. Any detected spill is an immediate
-/// hard `exit(3)`.
-const WD_SPILL_WINDOW_POLLS: usize = 4;
-const WD_SPILL_GROWTH_MAX: u64 = 64 << 20;
-const WD_SPILL_CEILING: u64 = 256 << 20;
-
-fn wd_spill_trip(pf_now: u64, pf_then: u64, pressured: bool) -> bool {
-    pressured && pf_now.saturating_sub(pf_then) > WD_SPILL_GROWTH_MAX
+fn wd_delta<F: Fn(&WdPoint) -> Option<u64>>(hist: &std::collections::VecDeque<WdPoint>, window: usize, f: F) -> Option<u64> {
+    if hist.len() <= window { return None; }
+    f(hist.back()?).zip(f(&hist[hist.len() - 1 - window])).map(|(now, then)| now.saturating_sub(then))
 }
 
-fn wd_spill_ceiling_trip(pf_now: u64, pf_base: u64, pressured: bool) -> bool {
-    pressured && pf_now.saturating_sub(pf_base) > WD_SPILL_CEILING
+fn wd_saturated(avail: Option<u64>, floor: u64) -> bool {
+    avail.is_some_and(|a| a < floor.saturating_add(1u64 << 30))
 }
 
-/// Wave 9 (central, user directive, refined): the watchdog protects the DISK
-/// (SSD wear) at RAM saturation — nothing else. High RAM utilization is the
-/// goal and must never trip anything. All disk-activity signals are therefore
-/// gated to the saturation zone only (avail < floor+512 MiB), where commit
-/// growth means the memory manager is writing dirty pages out:
-/// (a) avail-collapse slope: >1 GiB drop over a 10 s window, sustained two
-///     consecutive windows, inside the saturation zone — trips seconds
-///     before the floor breach while spill is underway;
-/// (b) process IO rate: read+write bytes >1 GiB/s sustained over 10 s
-///     (`GetProcessIoCounters`) inside the saturation zone — refault/write
-///     storms at saturation. Above the zone, load bursts (fill pread
-///     ~2 GiB/s at avail 10–20 GiB) and prefill burns at avail 3–4 GiB are
-///     legitimate utilization and never trip.
-const WD_SLOPE_DROP_MAX: u64 = 1 << 30;
-
-fn wd_avail_collapse_trip(avail_now: u64, avail_then: u64, floor: u64) -> bool {
-    avail_now < floor.saturating_add(512u64 << 20)
-        && avail_then.saturating_sub(avail_now) > WD_SLOPE_DROP_MAX
+fn wd_near_floor(avail: Option<u64>, floor: u64) -> bool {
+    avail.is_some_and(|a| a < floor.saturating_add(ANON_SATURATION_MARGIN))
 }
 
-fn wd_disk_io_trip(io_delta: u64, window_polls: usize, avail: u64, floor: u64) -> bool {
-    // rate > 1 GiB/s over window_polls × 500 ms  <=>  delta > window_polls × 512 MiB
-    avail < floor.saturating_add(512u64 << 20)
-        && io_delta > (window_polls as u64) * (512u64 << 20)
+fn wd_evaluate(hist: &std::collections::VecDeque<WdPoint>, floor: u64, fail_streak: u32, unhealthy_streak: u32) -> Option<WdTrip> {
+    let trip = |reason, source| Some(WdTrip { reason, source });
+    if fail_streak >= WD_FLOOR_POLLS { return trip("telemetry-unavailable", "RAM floor breach"); }
+    if unhealthy_streak >= WD_FLOOR_POLLS { return trip("ram-floor-breach", "RAM floor breach"); }
+    let now = hist.back().copied().unwrap_or_default();
+    if wd_near_floor(now.avail, floor) {
+        if wd_delta(hist, WD_FAST_WINDOW, |p| p.pf).is_some_and(|d| d > WD_SPILL_GROWTH_MAX)
+            || wd_delta(hist, WD_THRASH_WINDOW, |p| p.pf).is_some_and(|d| d > WD_PAGEFILE_SUSTAINED_MAX)
+        {
+            return trip("pagefile-spill", "pagefile spill");
+        }
+        let trims = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.trims)).unwrap_or(0);
+        let shed = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.shed)).unwrap_or(0);
+        let rebounds = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.rebounds)).unwrap_or(0);
+        if (trims >= WD_THRASH_TRIMS_MIN && shed < trims.saturating_mul(64 << 20))
+            || rebounds >= WD_THRASH_REBOUNDS_MIN
+        {
+            return trip("anon-commit-thrash", "anon commit thrash");
+        }
+    }
+    let busy_pct = match (
+        wd_delta(hist, WD_FAST_WINDOW, |p| p.sys_busy),
+        wd_delta(hist, WD_FAST_WINDOW, |p| p.sys_elapsed),
+    ) {
+        (Some(b), Some(e)) if e > 0 => b.saturating_mul(100) / e,
+        _ => 0,
+    };
+    if wd_saturated(now.avail, floor) && busy_pct > WD_DISK_SATURATED_BUSY_PCT {
+        return trip("disk-saturation", "disk saturation");
+    }
+    let sys_read_delta = wd_delta(hist, WD_FAST_WINDOW, |p| p.sys_read).unwrap_or(0);
+    if wd_saturated(now.avail, floor)
+        && sys_read_delta > (WD_FAST_WINDOW as u64) * WD_SYS_READ_RATE_PER_POLL
+        && (sys_read_delta > (WD_FAST_WINDOW as u64) * WD_SYS_READ_EXTREME_PER_POLL
+            || busy_pct > WD_DISK_SATURATED_BUSY_PCT
+            || wd_delta(hist, WD_FAST_WINDOW, |p| p.proc_read_ops).is_some_and(|d| d > (WD_FAST_WINDOW as u64) * WD_RANDOM_IO_OPS_PER_POLL))
+    {
+        return trip("system-disk-read-storm", "system disk read storm");
+    }
+    if wd_saturated(now.avail, floor)
+        && wd_delta(hist, WD_FAST_WINDOW, |p| p.sys_write).is_some_and(|d| d > (WD_FAST_WINDOW as u64) * WD_SYS_WRITE_RATE_PER_POLL)
+    {
+        return trip("system-disk-write-storm", "system disk write storm");
+    }
+    let avail_drop = match (now.avail, hist.len().checked_sub(1 + WD_FAST_WINDOW).and_then(|i| hist.get(i)).and_then(|p| p.avail)) {
+        (Some(a), Some(t)) => t.saturating_sub(a),
+        _ => 0,
+    };
+    if wd_near_floor(now.avail, floor) && avail_drop > WD_AVAIL_COLLAPSE_MAX {
+        return trip("ram-collapse", "RAM floor breach");
+    }
+    None
 }
 
-/// Sustained faulty READ trip (2026-12-26, user directive): the watchdog fires on
-/// read storms as well as pagefile write-out. Gated to the saturation zone
-/// (`avail < floor+512 MiB`) so healthy high utilization and load-phase fill
-/// pread (~2 GiB/s at avail 10–20 GiB) never trip. Within that zone, a single
-/// on-demand pass over active experts cannot sustain >700 MiB/s for 10 s
-/// (`WD_READ_RATE_MAX`); sustained reads at that rate mean re-reads / a read
-/// amplification loop hammering the disk, so abort before SSD wear compounds.
-const WD_READ_RATE_PER_POLL: u64 = 350 << 20;
-
-fn wd_read_storm_trip(read_delta: u64, window_polls: usize, avail: u64, floor: u64) -> bool {
-    avail < floor.saturating_add(512u64 << 20)
-        && read_delta > (window_polls as u64) * WD_READ_RATE_PER_POLL
+fn wd_rate_mibps(delta: Option<u64>, polls: usize) -> f64 {
+    delta.unwrap_or(0) as f64 / (polls as f64 * 0.5) / (1 << 20) as f64
 }
 
-/// Ungated read-storm detection (2026-12-26): a scattered 4 KiB fault/refault loop can hammer
-/// the SSD while `avail` is still 3-4 GiB above the saturation zone, so the zone-gated
-/// `wd_read_storm_trip` never fires. Two orthogonal signatures identify it:
-/// (a) sustained read ops >25k/s (a sequential 1 MiB pread stream is ~1.5k ops/s even at 1.5 GiB/s;
-///     random 4 KiB sidecar/Q4/tier/pagefile faults are ~375k ops/s at the same bandwidth);
-/// (b) sustained read bandwidth >1.2 GiB/s over 20 s (load-phase fill pread is a <10 s burst;
-///     a repeated read-amplification loop is 20+ GiB per short run).
-const WD_READ_OPS_STORM_PER_POLL: u64 = 12_500;
-const WD_READ_BW_STORM_PER_POLL: u64 = 600 << 20;
-const WD_READ_BW_STORM_POLLS: usize = 40;
-const WD_READ_STORM_WINDOW_POLLS: usize = 20;
-/// Cumulative decode read-amplification trip: >12 GiB of process reads inside 60 s AFTER
-/// decode begins means the same active rows are being re-read many times over (healthy
-/// active-row streaming is ~20 MiB/token; a 64-token run should read well under 2 GiB,
-/// whereas the zero-reuse v4 decode path reads ~16-20 GiB). Starting at decode avoids
-/// counting legitimate fill + prefill sequential pread (~20 GiB).
-const WD_READ_TOTAL_BUDGET: u64 = 12 << 30;
-const WD_READ_TOTAL_WINDOW_POLLS: usize = 120;
-
-fn wd_read_ops_storm_trip(ops_delta: u64, window_polls: usize) -> bool {
-    ops_delta > (window_polls as u64) * WD_READ_OPS_STORM_PER_POLL
+fn wd_trip_report(trip: WdTrip, hist: &std::collections::VecDeque<WdPoint>, floor_mb: u64, uptime_s: u64) -> String {
+    let now = hist.back().copied().unwrap_or_default();
+    let r = WD_FAST_WINDOW;
+    let sys_read = wd_rate_mibps(wd_delta(hist, r, |p| p.sys_read), r);
+    let sys_write = wd_rate_mibps(wd_delta(hist, r, |p| p.sys_write), r);
+    let proc_read = wd_rate_mibps(wd_delta(hist, r, |p| p.proc_read), r);
+    let proc_write = wd_rate_mibps(wd_delta(hist, r, |p| p.proc_write), r);
+    let proc_ops = wd_delta(hist, r, |p| p.proc_read_ops).unwrap_or(0) as f64 / (r as f64 * 0.5);
+    let busy_pct = match (wd_delta(hist, r, |p| p.sys_busy), wd_delta(hist, r, |p| p.sys_elapsed)) {
+        (Some(b), Some(e)) if e > 0 => (b.saturating_mul(100) / e).min(100),
+        _ => 0,
+    };
+    let pf_delta_2s = wd_delta(hist, WD_FAST_WINDOW, |p| p.pf).unwrap_or(0) >> 20;
+    let pf_delta_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| p.pf).unwrap_or(0) >> 20;
+    let avail_delta_2s = match (now.avail, hist.len().checked_sub(1 + r).and_then(|i| hist.get(i)).and_then(|p| p.avail)) {
+        (Some(a), Some(t)) => t.saturating_sub(a) >> 20,
+        _ => 0,
+    };
+    let commit_delta_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.private_commit)).unwrap_or(0) >> 20;
+    let trims_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.trims)).unwrap_or(0);
+    let shed_per_trim = if trims_6s > 0 { (wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.shed)).unwrap_or(0) >> 20) / trims_6s } else { 0 };
+    let rebounds_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.rebounds)).unwrap_or(0);
+    format!(
+        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | governor trims={} shed={} MiB/trim rebounds={} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
+        trip.reason, trip.source, sys_read, sys_write, busy_pct,
+        now.avail.unwrap_or(0) >> 20, floor_mb, avail_delta_2s,
+        now.pf.unwrap_or(0) >> 20, pf_delta_2s, pf_delta_6s,
+        proc_read, proc_ops, proc_write, now.private_commit >> 20, commit_delta_6s,
+        trims_6s, shed_per_trim, rebounds_6s, uptime_s,
+    )
 }
 
-fn wd_read_bw_storm_trip(read_delta: u64, window_polls: usize) -> bool {
-    read_delta > (window_polls as u64) * WD_READ_BW_STORM_PER_POLL
-}
-
-fn wd_read_total_storm_trip(read_delta: u64, window_polls: usize) -> bool {
-    window_polls <= WD_READ_TOTAL_WINDOW_POLLS && read_delta > WD_READ_TOTAL_BUDGET
-}
-
-fn wd_read_storm_kill_switch() -> bool {
-    std::env::var("STRATA_WD_READ_STORM").ok().as_deref().map(str::trim) == Some("0")
-}
-
-const WD_ANON_THRASH_WINDOW_POLLS: usize = 60;
-const WD_ANON_THRASH_TRIMS_MIN: u64 = 4;
-const WD_ANON_THRASH_REBOUNDS_MIN: u64 = 3;
-const WD_ANON_THRASH_PF_DELTA_MIN: u64 = 2 << 30;
-const WD_ANON_THRASH_COMMIT_MIN: u64 = 8 << 30;
-
-fn wd_anon_thrash_trip(
-    proc_pf_delta: u64,
-    dirty_anon: u64,
-    trims_in_window: u64,
-    rebounds_in_window: u64,
-    avail: u64,
-    floor: u64,
-) -> bool {
-    trims_in_window >= WD_ANON_THRASH_TRIMS_MIN
-        && rebounds_in_window >= WD_ANON_THRASH_REBOUNDS_MIN
-        && proc_pf_delta >= WD_ANON_THRASH_PF_DELTA_MIN
-        && dirty_anon >= WD_ANON_THRASH_COMMIT_MIN
-        && avail < floor.saturating_add(2u64 << 30)
-}
-
-/// Process-attributable disk bytes (reads+writes) for the IO-rate trip.
-/// Windows: `GetProcessIoCounters`. Other platforms: no signal (None —
-/// the slope/below-floor/thrash trips remain armed there).
 #[cfg(windows)]
-fn process_io_bytes() -> Option<u64> {
+fn process_io_detail() -> Option<(u64, u64, u64)> {
     #[repr(C)]
     struct IoCounters {
         read_ops: u64,
@@ -1791,366 +1779,139 @@ fn process_io_bytes() -> Option<u64> {
     let mut c = IoCounters { read_ops: 0, write_ops: 0, other_ops: 0, read_bytes: 0, write_bytes: 0, other_bytes: 0 };
     unsafe {
         if GetProcessIoCounters(GetCurrentProcess(), &mut c) != 0 {
-            Some(c.read_bytes.saturating_add(c.write_bytes))
+            Some((c.read_bytes, c.read_ops, c.write_bytes))
         } else {
             None
         }
     }
 }
 
-/// Process-attributable disk READ bytes and ops (`GetProcessIoCounters`), for the
-/// read-storm trips. Separate from `process_io_bytes()` (read+write) so a faulty read loop
-/// is detected distinctly from pagefile write-out, and ops distinguish scattered 4 KiB
-/// refault storms from healthy sequential 1 MiB pread streams.
+#[cfg(not(windows))]
+fn process_io_detail() -> Option<(u64, u64, u64)> {
+    None
+}
+
 #[cfg(windows)]
-fn process_read_counters() -> Option<(u64, u64)> {
-    #[repr(C)]
-    struct IoCounters {
-        read_ops: u64,
-        write_ops: u64,
-        other_ops: u64,
-        read_bytes: u64,
-        write_bytes: u64,
-        other_bytes: u64,
+fn system_disk_io_counters() -> Option<(u64, u64, u64, u64)> {
+    use std::sync::{Mutex, OnceLock};
+    struct Pdh {
+        query: *mut std::ffi::c_void,
+        read: *mut std::ffi::c_void,
+        write: *mut std::ffi::c_void,
+        busy: *mut std::ffi::c_void,
     }
+    unsafe impl Send for Pdh {}
+    unsafe impl Sync for Pdh {}
+    #[link(name = "pdh")]
     unsafe extern "system" {
-        fn GetProcessIoCounters(process: *mut std::ffi::c_void, counters: *mut IoCounters) -> i32;
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut *mut std::ffi::c_void) -> i32;
+        fn PdhAddEnglishCounterW(query: *mut std::ffi::c_void, path: *const u16, user: usize, counter: *mut *mut std::ffi::c_void) -> i32;
+        fn PdhCollectQueryData(query: *mut std::ffi::c_void) -> i32;
+        fn PdhGetFormattedCounterValue(counter: *mut std::ffi::c_void, format: u32, ty: *mut u32, value: *mut [u64; 2]) -> i32;
     }
-    let mut c = IoCounters { read_ops: 0, write_ops: 0, other_ops: 0, read_bytes: 0, write_bytes: 0, other_bytes: 0 };
-    unsafe {
-        if GetProcessIoCounters(GetCurrentProcess(), &mut c) != 0 {
-            Some((c.read_bytes, c.read_ops))
-        } else {
-            None
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+    static PDH: OnceLock<Mutex<Option<Pdh>>> = OnceLock::new();
+    let mut guard = PDH.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let mut q: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 { return None; }
+            let mut p = Pdh { query: q, read: std::ptr::null_mut(), write: std::ptr::null_mut(), busy: std::ptr::null_mut() };
+            let paths = [
+                (wide(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"), &mut p.read),
+                (wide(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"), &mut p.write),
+                (wide(r"\PhysicalDisk(_Total)\% Disk Time"), &mut p.busy),
+            ];
+            for (path, out) in paths {
+                if PdhAddEnglishCounterW(q, path.as_ptr(), 0, out) != 0 { return None; }
+            }
+            *guard = Some(p);
         }
     }
-}
-
-fn process_read_bytes() -> Option<u64> {
-    process_read_counters().map(|(b, _)| b)
-}
-
-#[cfg(not(windows))]
-fn process_read_counters() -> Option<(u64, u64)> {
-    None
-}
-
-#[cfg(not(windows))]
-fn process_io_bytes() -> Option<u64> {
-    None
-}
-
-/// Shed/refault thrash (the iter3 shape): at least 6 governor trims
-/// (soft+hard) inside 30 s while avail NEVER recovered above floor+2 GiB
-/// in the window — repeated trimming that buys nothing, disk saturated
-/// above the floor where the avail-only trip would never fire.
-fn wd_thrash_trip(trims_in_window: u64, avail_max_in_window: u64, shed_in_window: u64, floor: u64) -> bool {
-    if !wd_gating_enabled() {
-        return trims_in_window >= WD_THRASH_TRIMS_MIN && avail_max_in_window < floor.saturating_add(2u64 << 30);
+    let p = guard.as_ref()?;
+    unsafe {
+        if PdhCollectQueryData(p.query) != 0 { return None; }
+        let val = |c: *mut std::ffi::c_void| -> Option<f64> {
+            let mut v = [0u64; 2];
+            if PdhGetFormattedCounterValue(c, 0x00000200, std::ptr::null_mut(), &mut v) != 0 { return None; }
+            Some(f64::from_bits(v[1]))
+        };
+        let r = val(p.read)?;
+        let w = val(p.write)?;
+        let b = val(p.busy)?;
+        Some((r.max(0.0) as u64, w.max(0.0) as u64, (b.max(0.0).min(100.0) * 5_000.0) as u64, 500_000))
     }
-    trims_in_window >= WD_THRASH_TRIMS_MIN
-        && avail_max_in_window < floor.saturating_add(ANON_SATURATION_MARGIN)
-        && shed_in_window < trims_in_window.saturating_mul(64u64 << 20)
 }
 
-/// RAM watchdog (wave 2; made unconditional wave 7): a hard automated
-/// kill BEFORE pagefile spill damages the disk. The governor trims the
-/// working set, but total committed anon plus OS/app pressure can still
-/// exhaust available RAM — at that point the memory manager writes dirty
-/// anon pages to the pagefile (the saturation/spill loop bounded mode
-/// exists to prevent). This thread exists to ALWAYS save the disk: it is
-/// armed unconditionally at runner entry (never gated on bounded mode,
-/// projection registration, window state or the bounded latch — any such
-/// dependency is a defect), polls every 500 ms on a lock-free path (direct
-/// Win32/`/proc` reads + atomic counters only: no governor, window or
-/// latch locks, no env reads after spawn), and trips on ANY of:
-/// (i) avail below the floor (default 2048 MiB, `STRATA_RAM_FLOOR_MB`
-///     user override, clamped 512-16384) for 4 consecutive polls (~2 s,
-///     spanning a governor tick — single-sample dips are fill bursts);
-/// (ii) pagefile-growth (`wd_pagefile_trip`, restored wave 9 at the
-///     saturation gate avail < floor+512 MiB, two consecutive windows):
-///     near the floor, sustained commit growth is pager write-out (SSD
-///     wear); above the zone the same growth is legitimate establishment
-///     and never trips. The watchdog protects the disk at saturation only —
-///     RAM utilization above the zone is the goal;
-/// (iii) thrash: >=6 governor trims in 30 s with avail never recovering
-///     above floor+2 GiB (`wd_thrash_trip`) — the iter3 shed/refault
-///     shape that hovered above the floor while saturating the disk;
-/// (iv) FAIL-CLOSED: avail unmeasurable for 4 consecutive polls
-///     (`wd_no_measure_trip`) — unmeasurable avail is a breach, never a
-///     pass (a successful reading of 0 is exhaustion, `Some(0)`, distinct
-///     from query failure: see `watchdog_avail`).
-/// A trip increments its reason counter, prints one stderr line naming
-/// condition/avail/pagefile, and exits via `process::exit(3)` — immediate
-/// termination: no unwinding through faulting code, no destructors, no
-/// joins, no flush storms. Spawn failure is logged loudly and re-armed on
-/// the next runner entry (never swallowed). 3072 MiB measured
-/// false-tripping legit settle bursts where other apps fluctuate avail by
-/// ±2 GiB — 2048 still leaves >= 1.5 GiB above spill onset at observed
-/// fall rates. It never fires above the floor on a healthy run.
+#[cfg(not(windows))]
+fn system_disk_io_counters() -> Option<(u64, u64, u64, u64)> {
+    None
+}
+
 pub fn spawn_ram_watchdog() {
     static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SPAWNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    if watchdog_disabled() {
+        eprintln!("*** RAM WATCHDOG DISABLED (STRATA_WATCHDOG=0) — disk UNPROTECTED");
+        return;
+    }
     let floor_mb: u64 = watchdog_floor_mb();
     let floor_bytes: u64 = floor_mb << 20;
     let spawned = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || {
-        // Sustained-below-floor grace (root-cause fix 2026-12-25): abort only after
-        // 4 consecutive below-floor polls (~2 s, spanning at least one 1 s governor
-        // trim tick). Load-time fill bursts dip avail transiently while the governor
-        // trims file pages back to standby; a single-sample abort killed healthy
-        // runs 39 MiB below the floor before the first recovery tick.
-        // Wave 7: `unhealthy` counts below-floor AND unmeasurable polls
-        // (fail-closed); `fail` counts unmeasurable polls alone. Reset only
-        // on a measured at/above-floor reading.
+        let started = std::time::Instant::now();
         let mut unhealthy = 0u32;
         let mut fail = 0u32;
-        #[derive(Clone, Copy)]
-        struct WdSample {
-            avail: Option<u64>,
-            pf: Option<u64>,
-            trims: u64,
-            io: Option<u64>,
-            shed: u64,
-            read: Option<u64>,
-            read_ops: Option<u64>,
-            private_commit: u64,
-            rebounds: u64,
-        }
-        let mut hist: std::collections::VecDeque<WdSample> = std::collections::VecDeque::new();
-        let mut pf_base: Option<u64> = None;
-        let mut read_base: Option<u64> = None;
-        let mut read_start_polls: usize = 0;
+        let mut hist: std::collections::VecDeque<WdPoint> = std::collections::VecDeque::new();
+        let mut sys_cum = (0u64, 0u64, 0u64, 0u64);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             WATCHDOG_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let avail = watchdog_avail();
             let pf = pagefile_current_bytes();
-            if pf_base.is_none() { pf_base = pf; }
-            let io = process_io_bytes();
-            let (read, read_ops) = process_read_counters().unzip();
-            if read_base.is_none() && decode_started() {
-                read_base = read;
-                read_start_polls = WATCHDOG_POLLS.load(std::sync::atomic::Ordering::Relaxed) as usize;
-            }
-            let trims = ws_trim_count() + ws_hard_trim_count();
-            let shed = ws_shed_bytes();
-            let private_commit = process_private_commit_bytes();
-            let rebounds = ws_refault_rebound_count();
+            let (proc_read, proc_read_ops, proc_write) = process_io_detail().map_or((None, None, None), |(r, o, w)| (Some(r), Some(o), Some(w)));
+            let (sys_read, sys_write, sys_busy, sys_elapsed) = match system_disk_io_counters() {
+                Some((r, w, b, e)) => {
+                    sys_cum.0 = sys_cum.0.saturating_add(r / 2);
+                    sys_cum.1 = sys_cum.1.saturating_add(w / 2);
+                    sys_cum.2 = sys_cum.2.saturating_add(b);
+                    sys_cum.3 = sys_cum.3.saturating_add(e);
+                    (Some(sys_cum.0), Some(sys_cum.1), Some(sys_cum.2), Some(sys_cum.3))
+                }
+                None => (None, None, None, None),
+            };
             match avail {
                 Some(a) => {
                     fail = 0;
                     WATCHDOG_AVAIL_MIN.fetch_min(a, std::sync::atomic::Ordering::Relaxed);
                     if a < floor_bytes { unhealthy += 1; } else { unhealthy = 0; }
                 }
-                None => {
-                    fail += 1;
-                    unhealthy += 1;
-                }
+                None => { fail += 1; unhealthy += 1; }
             }
-            hist.push_back(WdSample { avail, pf, trims, io, shed, read, read_ops, private_commit, rebounds });
-            if hist.len() > WD_THRASH_WINDOW_POLLS + 2 {
-                hist.pop_front();
-            }
-            // Trip evaluation, priority order: no-measure, below-floor,
-            // true-spill (mitigate then trip), pagefile growth, disk-activity,
-            // disk-io, thrash. Any trip is immediate exit(3).
-            let mut reason: Option<&'static str> = None;
-            if wd_no_measure_trip(fail) {
-                reason = Some("no-measure");
-            } else if wd_below_floor_trip(unhealthy) {
-                reason = Some("below-floor");
-            } else if let (Some(a), Some(pf_now)) = (avail, pf) {
-                // Wave 11b: TRUE spill signal (pagefile-in-use growth, NOT
-                // commit charge) on a 2 s short window + absolute cumulative
-                // ceiling, with pressure corroboration. Any spill is an
-                // immediate hard trip so SSD writes stay bounded to ~hundreds
-                // of MiB.
-                if hist.len() > WD_SPILL_WINDOW_POLLS {
-                    let pf_then = hist[hist.len() - 1 - WD_SPILL_WINDOW_POLLS].pf;
-                    // User directive: the watchdog protects the DISK at RAM
-                    // saturation only. High utilization (avail >= floor+512 MiB)
-                    // is the goal and must never trip — only genuine spill in
-                    // the saturation zone (avail < floor+512 MiB) kills the run.
-                    let pressure = a < floor_bytes.saturating_add(ANON_SATURATION_MARGIN);
-                    let rate = pf_then.is_some_and(|t| wd_spill_trip(pf_now, t, pressure));
-                    let ceiling = pf_base.is_some_and(|b| wd_spill_ceiling_trip(pf_now, b, pressure));
-                    // Spill in the saturation zone is immediate disk damage:
-                    // do NOT call EmptyWorkingSet (it writes dirty anon pages
-                    // to the pagefile), kill before further write-out.
-                    if rate || ceiling {
-                        reason = Some("spill-writeout");
-                    }
-                }
-                // Wave 8→9 (central): pagefile-growth evaluation history —
-                // single-window at floor+2GiB/+1GiB gates false-tripped on
-                // load-phase commit growth (working-set establishment, zero
-                // OS pagefile-peak movement). User directive (wave 9): the
-                // watchdog protects the DISK at saturation only; utilization
-                // above the saturation zone is the goal. Restored below at
-                // the floor+512MiB gate with two-window sustainment, where
-                // commit growth is write-out.
-                // Pagefile-growth trip restored at the saturation gate only
-                // (avail < floor+512 MiB via `wd_pagefile_trip`, sustained two
-                // consecutive 10 s windows): near the floor, commit growth IS
-                // write-out (the wave-8 trips at avail 2555–3028 MiB were this
-                // zone — disk spikes the user observed). Above the zone the
-                // same growth is legitimate working-set establishment.
-                if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
-                    let pf_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].pf;
-                    if let Some(pf_then) = pf_then
-                        && wd_pagefile_trip(pf_now, pf_then, a, floor_bytes)
-                    {
-                        reason = Some("pagefile-growth");
-                    }
-                }
-                // Disk-activity trips (wave 9): sustained avail collapse over
-                // two consecutive 10 s windows, or process IO rate >1 GiB/s
-                // over 10 s — both gated to the saturation zone
-                // (avail < floor+512 MiB). RAM utilization above the zone is
-                // the goal and never trips; these fire only when saturation
-                // turns utilization into disk spill/storm.
-                if reason.is_none() && hist.len() > 2 * WD_PAGEFILE_WINDOW_POLLS {
-                    let a_mid = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].avail;
-                    let a_old = hist[hist.len() - 1 - 2 * WD_PAGEFILE_WINDOW_POLLS].avail;
-                    if let (Some(am), Some(ao)) = (a_mid, a_old)
-                        && wd_avail_collapse_trip(a, am, floor_bytes)
-                        && wd_avail_collapse_trip(am, ao, floor_bytes)
-                    {
-                        reason = Some("disk-activity");
-                    }
-                }
-                if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
-                    let io_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].io;
-                    if let (Some(io_now), Some(io_then)) = (io, io_then)
-                        && wd_disk_io_trip(io_now.saturating_sub(io_then), WD_PAGEFILE_WINDOW_POLLS, a, floor_bytes)
-                    {
-                        reason = Some("disk-io");
-                    }
-                }
-                // Faulty-read trip (2026-12-26): sustained >700 MiB/s of process
-                // reads inside the saturation zone means re-reads / a read
-                // amplification loop, not a single on-demand pass. Catches the
-                // read storms that precede or accompany pagefile write-out.
-                if reason.is_none() && hist.len() > WD_PAGEFILE_WINDOW_POLLS {
-                    let read_then = hist[hist.len() - 1 - WD_PAGEFILE_WINDOW_POLLS].read;
-                    if let (Some(read_now), Some(read_then)) = (read, read_then)
-                        && wd_read_storm_trip(read_now.saturating_sub(read_then), WD_PAGEFILE_WINDOW_POLLS, a, floor_bytes)
-                    {
-                        reason = Some("read-storm");
-                    }
-                }
-                // Ungated read-storm trips: scattered 4 KiB refault loops or sustained
-                // >1.2 GiB/s read amplification while avail is still above the saturation
-                // zone (where the gated trip above is blind). Identify the read pattern
-                // explicitly so it can be traced to the offending cache/tier path.
-                if reason.is_none() && !wd_read_storm_kill_switch() {
-                    if hist.len() > WD_READ_STORM_WINDOW_POLLS {
-                        let ops_then = hist[hist.len() - 1 - WD_READ_STORM_WINDOW_POLLS].read_ops;
-                        if let (Some(ops_now), Some(ops_then)) = (read_ops, ops_then)
-                            && wd_read_ops_storm_trip(ops_now.saturating_sub(ops_then), WD_READ_STORM_WINDOW_POLLS)
-                        {
-                            reason = Some("read-storm-ops");
-                        }
-                    }
-                    if reason.is_none() && hist.len() > WD_READ_BW_STORM_POLLS {
-                        let read_then = hist[hist.len() - 1 - WD_READ_BW_STORM_POLLS].read;
-                        if let (Some(read_now), Some(read_then)) = (read, read_then)
-                            && wd_read_bw_storm_trip(read_now.saturating_sub(read_then), WD_READ_BW_STORM_POLLS)
-                        {
-                            reason = Some("read-storm-sustained");
-                        }
-                    }
-                    if reason.is_none() && decode_started() {
-                        let decode_polls = WATCHDOG_POLLS.load(std::sync::atomic::Ordering::Relaxed) as usize - read_start_polls;
-                        if let (Some(read_now), Some(base)) = (read, read_base)
-                            && wd_read_total_storm_trip(read_now.saturating_sub(base), decode_polls)
-                        {
-                            reason = Some("read-storm-amplification");
-                        }
-                    }
-                }
-                if reason.is_none() && hist.len() > WD_THRASH_WINDOW_POLLS {
-                    let start = hist.len() - 1 - WD_THRASH_WINDOW_POLLS;
-                    let trims_in_window = trims.saturating_sub(hist[start].trims);
-                    let shed_in_window = shed.saturating_sub(hist[start].shed);
-                    let avail_max = hist.iter().skip(start).filter_map(|s| s.avail).max().unwrap_or(u64::MAX);
-                    if wd_thrash_trip(trims_in_window, avail_max, shed_in_window, floor_bytes) {
-                        reason = Some("thrash");
-                    }
-                }
-                if reason.is_none() && hist.len() > WD_ANON_THRASH_WINDOW_POLLS {
-                    let start = hist.len() - 1 - WD_ANON_THRASH_WINDOW_POLLS;
-                    let trims_in_window = trims.saturating_sub(hist[start].trims);
-                    let rebounds_in_window = rebounds.saturating_sub(hist[start].rebounds);
-                    let proc_pf_delta = private_commit.saturating_sub(hist[start].private_commit);
-                    if let Some(a) = avail
-                        && wd_anon_thrash_trip(proc_pf_delta, private_commit, trims_in_window, rebounds_in_window, a, floor_bytes)
-                    {
-                        reason = Some("anon-thrash");
-                    }
-                }
-            }
-            if let Some(name) = reason {
-                let counter = match name {
-                    "below-floor" => &WATCHDOG_TRIP_BELOW_FLOOR,
-                    "pagefile-growth" | "spill-writeout" => &WATCHDOG_TRIP_PAGEFILE,
-                    "disk-activity" | "disk-io" | "read-storm" | "read-storm-ops" | "read-storm-sustained" | "read-storm-amplification" => &WATCHDOG_TRIP_DISK,
-                    "thrash" => &WATCHDOG_TRIP_THRASH,
-                    "anon-thrash" => &WATCHDOG_TRIP_ANON_THRASH,
-                    _ => &WATCHDOG_TRIP_NO_MEASURE,
-                };
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let read_detail = if name.starts_with("read-storm") {
-                    let polls = if name == "read-storm-sustained" { WD_READ_BW_STORM_POLLS } else if name == "read-storm-amplification" { (WATCHDOG_POLLS.load(std::sync::atomic::Ordering::Relaxed) as usize).saturating_sub(read_start_polls).min(WD_READ_TOTAL_WINDOW_POLLS) } else { WD_READ_STORM_WINDOW_POLLS };
-                    let start = hist.len().saturating_sub(1 + polls);
-                    let secs = (polls as f64) * 0.5;
-                    let bytes = match (read, hist.get(start).and_then(|s| s.read)) {
-                        (Some(now), Some(then)) => now.saturating_sub(then),
-                        _ => 0,
-                    };
-                    let ops = match (read_ops, hist.get(start).and_then(|s| s.read_ops)) {
-                        (Some(now), Some(then)) => now.saturating_sub(then),
-                        _ => 0,
-                    };
-                    format!(
-                        " read storm identified: {:.0} MiB/s, {:.0} read ops/s over {:.1} s ({} MiB read, {} ops; {}; check exact CPU cache thrash, packed tier loads, prefill prefetch, pagefile reads)",
-                        (bytes >> 20) as f64 / secs,
-                        ops as f64 / secs,
-                        secs,
-                        bytes >> 20,
-                        ops,
-                        if secs > 0.0 && ops as f64 / secs > 25_000.0 {
-                            "scattered small-read/refault pattern"
-                        } else {
-                            "sequential high-volume re-read pattern (active rows re-read with zero reuse)"
-                        },
-                    )
-                } else if name == "anon-thrash" {
-                    let start = hist.len().saturating_sub(1 + WD_ANON_THRASH_WINDOW_POLLS);
-                    let proc_pf_delta = private_commit.saturating_sub(hist.get(start).map_or(private_commit, |s| s.private_commit));
-                    let rebounds_in_window = rebounds.saturating_sub(hist.get(start).map_or(rebounds, |s| s.rebounds));
-                    let trims_in_window = trims.saturating_sub(hist.get(start).map_or(trims, |s| s.trims));
-                    format!(
-                        " anon thrash identified: process pagefile delta {} MiB over {} s, dirty anon {} MiB, governor trims {}, refault rebounds {} (CPU anon write/refault cycle, not a read-storm)",
-                        proc_pf_delta >> 20,
-                        (WD_ANON_THRASH_WINDOW_POLLS as f64) * 0.5,
-                        private_commit >> 20,
-                        trims_in_window,
-                        rebounds_in_window,
-                    )
-                } else {
-                    String::new()
-                };
-                eprintln!("*** RAM WATCHDOG TRIP [{}]: avail {} MiB (floor {} MiB), system pagefile {} MiB, process pagefile {} MiB, governor trims {}{} — aborting before pagefile spill damages the disk (STRATA_RAM_FLOOR_MB={} to tolerate more pressure, STRATA_WD_READ_STORM=0 to disable ungated read-storm trips)", name, avail.map_or(0, |a| a >> 20), floor_mb, pf.map_or(0, |p| p >> 20), pagefile_bytes() >> 20, trims, read_detail, floor_mb);
+            hist.push_back(WdPoint {
+                avail, pf, sys_read, sys_write, sys_busy, sys_elapsed,
+                proc_read, proc_read_ops, proc_write,
+                private_commit: process_private_commit_bytes(),
+                trims: ws_trim_count() + ws_hard_trim_count(),
+                shed: ws_shed_bytes(),
+                rebounds: ws_refault_rebound_count(),
+            });
+            if hist.len() > WD_HISTORY_POLLS { hist.pop_front(); }
+            if let Some(trip) = wd_evaluate(&hist, floor_bytes, fail, unhealthy) {
+                match trip.reason {
+                    "ram-floor-breach" | "telemetry-unavailable" | "ram-collapse" => &WATCHDOG_TRIP_BELOW_FLOOR,
+                    "pagefile-spill" => &WATCHDOG_TRIP_PAGEFILE,
+                    "anon-commit-thrash" => &WATCHDOG_TRIP_ANON_THRASH,
+                    _ => &WATCHDOG_TRIP_DISK,
+                }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("{}", wd_trip_report(trip, &hist, floor_mb, started.elapsed().as_secs()));
                 std::process::exit(3);
             }
         }
     });
     match spawned {
-        Ok(_) =>         eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional; trips: below-floor, spill-writeout, pagefile-growth, disk-activity, disk-io, read-storm, read-storm-ops, read-storm-sustained, read-storm-amplification, thrash, anon-thrash, no-measure)", floor_mb),
+        Ok(_) => eprintln!("RAM watchdog: armed (floor {} MiB, poll 500 ms, unconditional, source-agnostic systemic saturation rules: ram-floor-breach, pagefile-spill, disk-saturation, system-disk-read-storm, system-disk-write-storm, anon-commit-thrash, ram-collapse, telemetry-unavailable; STRATA_WATCHDOG=0 disables)", floor_mb),
         Err(e) => {
             SPAWNED.store(false, std::sync::atomic::Ordering::Relaxed);
             eprintln!("*** RAM WATCHDOG SPAWN FAILED ({e}) — disk UNPROTECTED until armed; will retry on next runner entry");
@@ -2865,87 +2626,273 @@ mod tests {
         assert!(!anon_safe_shed_ok(20 * gib, 19 * gib, room, 0));
     }
 
-    #[test]
-    fn watchdog_anon_thrash_predicate_requires_commit_trims_and_rebounds() {
-        let gib: u64 = 1 << 30;
-        let floor = 2048 << 20;
-        assert!(wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 3, floor + gib, floor));
-        assert!(!wd_anon_thrash_trip(gib, 12 * gib, 6, 3, floor + gib, floor));
-        assert!(!wd_anon_thrash_trip(3 * gib, 4 * gib, 6, 3, floor + gib, floor));
-        assert!(!wd_anon_thrash_trip(3 * gib, 12 * gib, 3, 3, floor + gib, floor));
-        assert!(!wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 2, floor + gib, floor));
-        assert!(!wd_anon_thrash_trip(3 * gib, 12 * gib, 6, 3, floor + 3 * gib, floor));
+    fn wd_hist(n: usize, point: WdPoint) -> std::collections::VecDeque<WdPoint> {
+        (0..n).map(|_| point).collect()
     }
 
     #[test]
-    fn watchdog_trip_predicates_fire_and_hold() {
+    fn generalized_watchdog_fires_on_every_systemic_dimension() {
         let mib: u64 = 1 << 20;
         let gib: u64 = 1 << 30;
-        let floor = 2048 * mib;
-        // (ii-wave11) true pagefile-in-use spill: >64 MiB/10 s while pressured.
-        assert!(wd_spill_trip(10 * gib + 65 * mib, 10 * gib, true));
-        assert!(!wd_spill_trip(10 * gib + 64 * mib, 10 * gib, true)); // strict >
-        assert!(!wd_spill_trip(10 * gib + 300 * mib, 10 * gib, false)); // no pressure
-        assert!(wd_spill_ceiling_trip(10 * gib + 257 * mib, 10 * gib, true));
-        assert!(!wd_spill_ceiling_trip(10 * gib + 256 * mib, 10 * gib, true)); // strict >
-        assert!(!wd_spill_ceiling_trip(10 * gib + 300 * mib, 10 * gib, false)); // no pressure
-        // (i)/(iv) streaks: 3 polls hold, 4 trip (~2 s at 500 ms cadence).
-        assert!(!wd_below_floor_trip(3));
-        assert!(wd_below_floor_trip(4));
-        assert!(!wd_no_measure_trip(3));
-        assert!(wd_no_measure_trip(4));
-        // (ii) pagefile growth >256 MiB/10 s while avail < floor+512 MiB.
-        assert!(wd_pagefile_trip(10 * gib + 300 * mib, 10 * gib, floor + 256 * mib, floor));
-        assert!(!wd_pagefile_trip(10 * gib + 256 * mib, 10 * gib, floor + 256 * mib, floor)); // strict >
-        assert!(!wd_pagefile_trip(10 * gib + 300 * mib, 10 * gib, floor + 512 * mib, floor)); // at gate: above
-        assert!(wd_pagefile_trip(10 * gib + 257 * mib, 10 * gib, floor + 512 * mib - 1, floor));
-        // (v) disk-activity: avail collapse >1 GiB/10 s while avail < floor+512 MiB (saturation zone only).
-        assert!(wd_avail_collapse_trip(floor + 256 * mib, floor + 256 * mib + 2 * gib, floor));
-        assert!(!wd_avail_collapse_trip(floor + 256 * mib, floor + 256 * mib + gib, floor)); // drop == 1 GiB: strict >
-        assert!(!wd_avail_collapse_trip(floor + 512 * mib, floor + 512 * mib + 2 * gib, floor)); // at gate: above
-        assert!(wd_avail_collapse_trip(floor + 512 * mib - 1, floor + 512 * mib - 1 + 2 * gib, floor));
-        assert!(!wd_avail_collapse_trip(floor + 5 * gib, floor + 5 * gib + 3 * gib, floor)); // healthy load burst: utilization never trips
-        // (vi) disk-io: >1 GiB/s sustained (delta > polls×512 MiB) while avail < floor+512 MiB.
-        assert!(wd_disk_io_trip(20 * 512 * mib + 1, 20, floor + 256 * mib, floor));
-        assert!(!wd_disk_io_trip(20 * 512 * mib, 20, floor + 256 * mib, floor)); // strict >
-        assert!(!wd_disk_io_trip(20 * 512 * mib + 1, 20, floor + 512 * mib, floor)); // at gate: above
-        assert!(!wd_disk_io_trip(0, 20, floor, floor));
-        // (vii) read-storm: >700 MiB/s sustained (delta > polls*350 MiB at 500ms/poll) while avail < floor+512 MiB.
-        assert!(wd_read_storm_trip(20 * 350 * mib + 1, 20, floor + 256 * mib, floor));
-        assert!(!wd_read_storm_trip(20 * 350 * mib, 20, floor + 256 * mib, floor)); // strict >
-        assert!(!wd_read_storm_trip(20 * 350 * mib + 1, 20, floor + 512 * mib, floor)); // above zone: fill pread ok
-        assert!(!wd_read_storm_trip(0, 20, floor, floor));
-        // (vii-b) ungated read-storm ops: >25k ops/s (4 KiB refault storm), while a
-        // sequential 1 MiB pread stream (~1.5k ops/s at 1.5 GiB/s) never trips.
-        assert!(wd_read_ops_storm_trip(20 * 12_500 + 1, 20));
-        assert!(!wd_read_ops_storm_trip(20 * 12_500, 20));
-        assert!(!wd_read_ops_storm_trip(20 * 2_000, 20));
-        // (vii-c) ungated sustained read bandwidth: >1.2 GiB/s over 20 s.
-        assert!(wd_read_bw_storm_trip(40 * 600 * mib + 1, 40));
-        assert!(!wd_read_bw_storm_trip(40 * 600 * mib, 40));
-        // (vii-d) cumulative decode read amplification: >12 GiB inside 60 s (120 polls).
-        assert!(wd_read_total_storm_trip(12 * gib + 1, 120));
-        assert!(!wd_read_total_storm_trip(12 * gib, 120));
-        assert!(!wd_read_total_storm_trip(12 * gib + 1, 121)); // past the 60 s window
-        assert!(!wd_pagefile_trip(10 * gib, 10 * gib, floor, floor)); // no growth, at floor
-        // (iii) thrash: >=6 trims/30 s inside the saturation zone AND poor shed rate
-        // (<64 MiB/trim), never on healthy high utilization above the zone.
-        assert!(wd_thrash_trip(6, floor + 256 * mib, 0, floor));
-        assert!(!wd_thrash_trip(5, floor + 256 * mib, 0, floor));
-        assert!(!wd_thrash_trip(10, floor + 512 * mib, 0, floor)); // at gate: above zone
-        assert!(!wd_thrash_trip(10, floor + 2 * gib, 0, floor));
-        assert!(!wd_thrash_trip(10, floor + 3 * gib, 0, floor));
-        assert!(!wd_thrash_trip(6, floor + 256 * mib, 6 * 64 * mib, floor)); // healthy shedding
-        assert!(wd_thrash_trip(6, floor, 0, floor));
+        let floor = 512 * mib;
+        let base = WdPoint {
+            avail: Some(8 * gib),
+            pf: Some(1000 * mib),
+            sys_read: Some(0),
+            sys_write: Some(0),
+            sys_busy: Some(0),
+            sys_elapsed: Some(0),
+            proc_read: Some(0),
+            proc_read_ops: Some(0),
+            proc_write: Some(0),
+            private_commit: 10 * gib,
+            trims: 0,
+            shed: 0,
+            rebounds: 0,
+        };
+        let h = wd_hist(WD_HISTORY_POLLS, base);
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
+        assert!(wd_evaluate(&h, floor, 4, 0).unwrap().reason == "telemetry-unavailable");
+        assert!(wd_evaluate(&h, floor, 0, 4).unwrap().reason == "ram-floor-breach");
+
+        let mut p = base;
+        p.avail = Some(floor + 256 * mib);
+        let mut h = wd_hist(WD_HISTORY_POLLS, p);
+        for (i, s) in h.iter_mut().enumerate() {
+            s.pf = Some(if i < WD_HISTORY_POLLS - WD_FAST_WINDOW { 880 * mib } else { 1000 * mib });
+        }
+        assert!(wd_evaluate(&h, floor, 0, 0).unwrap().reason == "pagefile-spill");
+
+        let mut h = wd_hist(WD_HISTORY_POLLS, p);
+        for (i, s) in h.iter_mut().enumerate() {
+            s.sys_busy = Some((i as u64) * 99 * 5_000);
+            s.sys_elapsed = Some((i as u64) * 500_000);
+        }
+        assert!(wd_evaluate(&h, floor, 0, 0).unwrap().reason == "disk-saturation");
+
+        let mut h = wd_hist(WD_HISTORY_POLLS, p);
+        for (i, s) in h.iter_mut().enumerate() {
+            s.sys_read = Some((i as u64) * 160 * mib);
+            s.proc_read_ops = Some((i as u64) * 30_000);
+            s.sys_busy = Some((i as u64) * 60 * 5_000);
+            s.sys_elapsed = Some((i as u64) * 500_000);
+        }
+        let t = wd_evaluate(&h, floor, 0, 0).unwrap();
+        assert_eq!(t.reason, "system-disk-read-storm");
+        assert_eq!(t.source, "system disk read storm");
+        assert!(wd_trip_report(t, &h, floor >> 20, 10).contains("*** RAM WATCHDOG TRIP [system-disk-read-storm]"));
+        assert!(wd_trip_report(t, &h, floor >> 20, 10).contains("DOMINANT SOURCE: system disk read storm"));
+
+        let mut h = wd_hist(WD_HISTORY_POLLS, p);
+        for (i, s) in h.iter_mut().enumerate() {
+            s.sys_read = Some((i as u64) * 500 * mib);
+        }
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "system-disk-read-storm");
+
+        let mut h = wd_hist(WD_HISTORY_POLLS, p);
+        for (i, s) in h.iter_mut().enumerate() {
+            s.sys_write = Some((i as u64) * 30 * mib);
+        }
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "system-disk-write-storm");
+
+        let mut h = wd_hist(WD_HISTORY_POLLS, p);
+        for (i, s) in h.iter_mut().enumerate() {
+            if i < WD_HISTORY_POLLS - WD_THRASH_WINDOW { s.trims = 0; s.shed = 0; s.rebounds = 0; }
+            else { s.trims = 4; s.shed = 0; s.rebounds = 3; }
+        }
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "anon-commit-thrash");
+
+        let mut h = wd_hist(WD_HISTORY_POLLS, p);
+        for (i, s) in h.iter_mut().enumerate() {
+            s.avail = Some(if i < WD_HISTORY_POLLS - WD_FAST_WINDOW { floor + 256 * mib + 5 * gib } else { floor + 256 * mib });
+        }
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "ram-collapse");
     }
 
     #[test]
-    fn wd_thrash_gating_never_trips_healthy_high_utilization() {
+    fn watchdog_trip_report_identifies_source_and_all_telemetry() {
         let mib: u64 = 1 << 20;
         let gib: u64 = 1 << 30;
-        let floor = 2048 * mib;
-        // Healthy high utilization: many trims, avail above saturation zone.
-        assert!(!wd_thrash_trip(60, floor + 30 * gib, 0, floor));
+        let floor = 512 * mib;
+        let p = WdPoint {
+            avail: Some(floor + 128 * mib),
+            pf: Some(2200 * mib),
+            sys_read: Some(400 * mib * 500),
+            sys_write: Some(20 * mib * 500),
+            sys_busy: Some(40 * 500_000),
+            sys_elapsed: Some(100 * 500_000),
+            proc_read: Some(10 * mib * 500),
+            proc_read_ops: Some(2_000 * 500),
+            proc_write: Some(mib * 500),
+            private_commit: 11 * gib,
+            trims: 3,
+            shed: 150 * mib,
+            rebounds: 1,
+        };
+        let h = wd_hist(WD_HISTORY_POLLS, p);
+        let trip = WdTrip { reason: "system-disk-read-storm", source: "system disk read storm" };
+        let r = wd_trip_report(trip, &h, floor >> 20, 42);
+        for token in ["*** RAM WATCHDOG TRIP [system-disk-read-storm]", "DOMINANT SOURCE: system disk read storm",
+            "sys-disk read=", "busy=", "RAM avail=", "floor=", "pagefile-in-use=",
+            "process read=", "private-commit=", "governor trims=", "EXIT-3 REPORT", "STRATA_WATCHDOG=0"] {
+            assert!(r.contains(token), "missing {token} in {r}");
+        }
+    }
+
+    #[test]
+    fn generalized_watchdog_never_trips_healthy_high_utilization() {
+        let gib: u64 = 1 << 30;
+        let floor = 512 << 20;
+        let mut p = WdPoint { avail: Some(14 * gib), pf: Some(3 * gib), sys_read: Some(400 * (1 << 20) * 500), sys_busy: Some(20 * 500_000), sys_elapsed: Some(100 * 500_000), trims: 20, shed: 20 * (64 << 20), ..Default::default() };
+        p.sys_write = Some(2 * (1 << 20) * 500);
+        for _ in 0..WD_HISTORY_POLLS - 1 { p.pf = Some(3 * gib); }
+        let h = wd_hist(WD_HISTORY_POLLS, p);
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
+    }
+
+    #[test]
+    fn watchdog_fast_window_trips_storms_within_three_seconds() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 512 * mib;
+        let point = |avail: Option<u64>| WdPoint {
+            avail,
+            pf: Some(1000 * mib),
+            sys_read: Some(0),
+            sys_write: Some(0),
+            sys_busy: Some(0),
+            sys_elapsed: Some(0),
+            proc_read: Some(0),
+            proc_read_ops: Some(0),
+            proc_write: Some(0),
+            private_commit: 10 * gib,
+            trims: 0,
+            shed: 0,
+            rebounds: 0,
+        };
+        let sat = Some(floor + 256 * mib);
+        assert_eq!(WD_FAST_WINDOW * 500, 2000);
+        assert_eq!(WD_THRASH_WINDOW * 500, 6000);
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_read = Some((i as u64) * 160 * mib);
+            p.proc_read = Some((i as u64) * 160 * mib);
+            p.proc_read_ops = Some((i as u64) * 30_000);
+            p.sys_busy = Some((i as u64) * 60 * 5_000);
+            p.sys_elapsed = Some((i as u64) * 500_000);
+            p
+        }).collect();
+        let t = wd_evaluate(&h, floor, 0, 0).unwrap();
+        assert_eq!(t.reason, "system-disk-read-storm");
+        let report = wd_trip_report(t, &h, floor >> 20, 3);
+        assert!(report.contains("*** RAM WATCHDOG TRIP [system-disk-read-storm] — DOMINANT SOURCE: system disk read storm"));
+        assert!(report.contains("sys-disk read=320.0 MiB/s"));
+        assert!(report.contains("EXIT-3 REPORT"));
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_write = Some((i as u64) * 30 * mib);
+            p
+        }).collect();
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "system-disk-write-storm");
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_busy = Some((i as u64) * 99 * 5_000);
+            p.sys_elapsed = Some((i as u64) * 500_000);
+            p
+        }).collect();
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "disk-saturation");
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.pf = Some(1000 * mib + (i as u64) * 40 * mib);
+            p
+        }).collect();
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "pagefile-spill");
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            if i == 0 { p.avail = Some(floor + 256 * mib + 2 * gib); }
+            p
+        }).collect();
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "ram-collapse");
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_THRASH_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.trims = (i as u64) / 3;
+            p.rebounds = (i as u64) / 4;
+            p
+        }).collect();
+        assert_eq!(h.len(), WD_THRASH_WINDOW + 1);
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "anon-commit-thrash");
+    }
+
+    #[test]
+    fn watchdog_fast_window_ignores_prefill_transients() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 512 * mib;
+        let point = |avail: Option<u64>| WdPoint {
+            avail,
+            pf: Some(1000 * mib),
+            sys_read: Some(0),
+            sys_write: Some(0),
+            sys_busy: Some(0),
+            sys_elapsed: Some(0),
+            proc_read: Some(0),
+            proc_read_ops: Some(0),
+            proc_write: Some(0),
+            private_commit: 10 * gib,
+            trims: 0,
+            shed: 0,
+            rebounds: 0,
+        };
+        let sat = Some(floor + 256 * mib);
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_read = Some((i as u64) * 275 * mib);
+            p.proc_read = Some((i as u64) * 275 * mib);
+            p.proc_read_ops = Some((i as u64) * 1_000);
+            p.sys_busy = Some((i as u64) * 65 * 5_000);
+            p.sys_elapsed = Some((i as u64) * 500_000);
+            p
+        }).collect();
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_read = Some(if i == 0 { 0 } else { 275 * mib });
+            p.sys_busy = Some(if i == 0 { 0 } else { 500_000 });
+            p.sys_elapsed = Some((i as u64) * 500_000);
+            p
+        }).collect();
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_write = Some((i as u64) * 10 * mib);
+            p.pf = Some(1000 * mib + (i as u64) * 10 * mib);
+            p
+        }).collect();
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(Some(floor + 256 * mib + 512 * mib));
+            if i > 0 { p.avail = sat; }
+            p
+        }).collect();
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_THRASH_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.trims = (i as u64) / 6;
+            p.shed = ((i as u64) / 6) * 128 * mib;
+            p
+        }).collect();
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
     }
 
     #[test]
@@ -3031,17 +2978,13 @@ mod tests {
     fn watchdog_measurements_do_not_panic() {
         let _ = watchdog_avail();
         let _ = pagefile_current_bytes();
-        let _ = process_io_bytes();
-        let _ = process_read_bytes();
-        let _ = process_read_counters();
+        let _ = process_io_detail();
+        let _ = system_disk_io_counters();
         #[cfg(windows)]
         {
             assert!(watchdog_avail().is_some());
             assert!(pagefile_current_bytes().is_some());
-            assert!(process_io_bytes().is_some());
-            let (r, _ops) = process_read_counters().unwrap();
-            assert!(process_read_bytes().unwrap() == r);
-            assert!(process_io_bytes().unwrap() >= r);
+            let _ = process_io_detail().unwrap();
         }
     }
 
