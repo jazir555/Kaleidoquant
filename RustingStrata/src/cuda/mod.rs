@@ -224,6 +224,8 @@ pub struct Gpu {
     /// `lora_delta`'s temp buffer (buffer, capacity): allocated on the first draft-lane call and grown only when a
     /// wider request needs it, so the decode hot path carries no per-call `cudaMalloc` (Pass 66 audit).
     lora_tmp: std::sync::Mutex<(Option<Buf>, usize)>,
+    /// Canonical decoded BF16 weight staging for the exact grouped GEMM (buffer, capacity in bytes).
+    klsb_wb: std::sync::Mutex<(Option<Buf>, usize)>,
     /// Host ranges pinned by `host_register` (address, length), unpinned on drop.
     pinned: std::sync::Mutex<Vec<(usize, usize, bool)>>,
     /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
@@ -924,7 +926,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string(), "klsb_v6_wb_decode".to_string(), "klsb_bf16_exact_gemm".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -961,7 +963,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), dma_stage: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), lora_tmp: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), dma_stage: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), lora_tmp: Default::default(), klsb_wb: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -2015,7 +2017,7 @@ impl Gpu {
         let max_cnt = tiles_host.chunks_exact(8).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
         let max_nr = tiles_host.chunks_exact(8).map(|t| (t[4] >> 32) as usize).max().unwrap_or(0);
         const WPB: usize = 8;
-        const NTW: usize = 8;
+        const NTW: usize = 16;
         let chunks = max_cnt.div_ceil(NTW);
         let row_blocks = max_nr.div_ceil(WPB);
         if chunks == 0 || row_blocks == 0 { return Ok(()); }
@@ -2044,16 +2046,42 @@ impl Gpu {
         if n_tiles == 0 || rows == 0 || cols == 0 { return Ok(()); }
         let max_cnt = tiles_host.chunks_exact(6).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
         const WPB: usize = 8;
-        const NTW: usize = 8;
+        const NTW: usize = 16;
         let chunks = max_cnt.div_ceil(NTW);
         if chunks == 0 { return Ok(()); }
         anyhow::ensure!(n_tiles <= 65535 && chunks <= 65535,
             "klsb exact grouped base gemm: {} tiles / {} chunks", n_tiles, chunks);
-        let mut c = cfg((rows.div_ceil(WPB) as u32, chunks as u32), (32 * WPB) as u32, 0);
-        c.grid_dim.2 = n_tiles as u32;
-        launch!(self, "klsb_gemm_grouped_base", c,
-            tiles, x, x_stride as i32, xrow, y, y_stride as i32,
-            rows as i32, cols as i32, scale, act & 3, mode);
+        const STAGE_CAP: usize = 512usize << 20;
+        let stage_bytes = n_tiles * rows * cols * 2;
+        let staged = if cols % 256 == 0 && cols >= 256 && stage_bytes <= STAGE_CAP {
+            let mut g = self.klsb_wb.lock().unwrap();
+            let buf = match g.0.as_ref() {
+                Some(b) if b.len() >= stage_bytes => Some(b.addr()),
+                _ if !self.capturing() => {
+                    g.0 = Some(self.alloc(stage_bytes)?);
+                    g.1 = stage_bytes;
+                    g.0.as_ref().map(|b| b.addr())
+                }
+                _ => None,
+            };
+            buf
+        } else { None };
+        if let Some(wb) = staged {
+            let mut dc = cfg(((cols >> 8) as u32, rows as u32), 32, 0);
+            dc.grid_dim.2 = n_tiles as u32;
+            launch!(self, "klsb_v6_wb_decode", dc, tiles, wb, rows as i32, cols as i32, mode);
+            let mut c = cfg((rows.div_ceil(WPB) as u32, max_cnt.div_ceil(32) as u32), (32 * WPB) as u32, 0);
+            c.grid_dim.2 = n_tiles as u32;
+            launch!(self, "klsb_bf16_exact_gemm", c,
+                tiles, wb, x, x_stride as i32, xrow, y, y_stride as i32,
+                rows as i32, cols as i32, scale, act & 3);
+        } else {
+            let mut c = cfg((rows.div_ceil(WPB) as u32, chunks as u32), (32 * WPB) as u32, 0);
+            c.grid_dim.2 = n_tiles as u32;
+            launch!(self, "klsb_gemm_grouped_base", c,
+                tiles, x, x_stride as i32, xrow, y, y_stride as i32,
+                rows as i32, cols as i32, scale, act & 3, mode);
+        }
         let positions: u64 = tiles_host.chunks_exact(6).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
@@ -2110,6 +2138,7 @@ impl Backend for Gpu {
             cs: Default::default(),
             mla_part: Default::default(),
             lora_tmp: Default::default(),
+            klsb_wb: Default::default(),
             pinned: Default::default(),
             // A handle on the same device: no floor until one is set, as on a backend from `new`. `load_part`, which
             // loads the draft through this handle, calls `set_vram_margin` on it.
@@ -6729,3 +6758,4 @@ impl Drop for Gpu {
         }
     }
 }
+

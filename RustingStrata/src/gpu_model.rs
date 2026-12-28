@@ -46,6 +46,13 @@ fn kv_replacement_bytes(bytes: usize, cap: usize, new: usize) -> usize {
 fn kv_growth_shrink(need: usize, free: usize, vram_margin: usize) -> usize {
     need.saturating_add(vram_margin).saturating_sub(free).saturating_add(64 << 20)
 }
+
+const PROMPT_CACHE_VRAM_SLACK: usize = 64 << 20;
+
+fn prompt_cache_headroom(margin: usize, free: usize, cost: usize) -> (usize, usize) {
+    let target = margin.saturating_add(cost).saturating_add(PROMPT_CACHE_VRAM_SLACK);
+    (target, target.saturating_sub(free))
+}
 use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
@@ -1072,6 +1079,7 @@ pub struct GpuModel<'a> {
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
     pub prompt_cache_identity: u64,
+    prompt_cache_vram_reserved: bool,
     ctx: usize,
     pub pos: usize,
     pub cache: Option<ExpertCache>,
@@ -2483,7 +2491,7 @@ impl<'a> GpuModel<'a> {
             crate::weights::trim_working_set();
         }
         let nlay = layers.len();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, hit_ready: 0, hit_late: 0, bus_picks: 0, argmax_device: 0, argmax_host: 0, route_snap_hits: 0, route_snap_misses: 0, last_misses: vec![0; nlay], mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, prompt_cache_identity: 0, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_gpu, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, row_cap, tree_run: Default::default(), draft_lora_run: Default::default(), draft_scratch: None, tree_force_fallback: std::cell::Cell::new(false), prompt_recording: std::cell::Cell::new(false), draft_force_uncaptured: std::cell::Cell::new(false), x, worker, logits, amax, ids, slots, step_buf, rope_buf, host_emb: Vec::new(), host_step: Vec::new(), rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, hit_ready: 0, hit_late: 0, bus_picks: 0, argmax_device: 0, argmax_host: 0, route_snap_hits: 0, route_snap_misses: 0, last_misses: vec![0; nlay], mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), ngram_gate: DraftGate::default(), ext_gate: DraftGate::default(), split_time: Default::default(), k, nsnap, snap_wanted, snap_failed: false, snap_fixed_bytes, snap_per_state_bytes, short, pf, pf_auto, pf_arena, prompt_cache_path: None, prompt_cache_identity: 0, prompt_cache_vram_reserved: false, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, rows_kvt: None,
@@ -4900,6 +4908,60 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    fn reserve_prompt_cache_headroom(&mut self, max_toks: usize) -> anyhow::Result<bool> {
+        let (free, _) = self.gpu.mem_info()?;
+        let saved: usize = saved_lens(&self.layers).map(|(c, s)| c + s).sum();
+        let mut kv_grow = 0;
+        if let Some(&cap) = self.kv_cap.get(self.cur) {
+            let rows = max_toks.saturating_sub(self.kv_drop.get(self.cur).copied().unwrap_or(0));
+            let new = rows.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx);
+            if new > cap {
+                for l in &self.layers {
+                    if let Mixer::Attn { kc, vc, .. } = &l.mixer {
+                        kv_grow += kv_replacement_bytes(kc[self.cur].len(), cap, new)
+                            + kv_replacement_bytes(vc[self.cur].len(), cap, new);
+                    }
+                }
+            }
+        }
+        let cost = saved + kv_grow;
+        let orig = self.vram_margin;
+        let (target, short) = prompt_cache_headroom(orig, free, cost);
+        self.vram_margin = target;
+        if short > 0 {
+            self.gpu.sync_freed()?;
+            let cache = self.cache.as_mut().unwrap();
+            let budget = cache.slot_bytes_total().saturating_sub(short);
+            if cache.resize(self.m, &*self.gpu, budget)? {
+                self.gpu.graph_clear()?;
+                self.gpu.sync_freed()?;
+            }
+        }
+        Ok(self.gpu.mem_info()?.0 >= orig / 2 + cost + PROMPT_CACHE_VRAM_SLACK)
+    }
+
+    fn reserve_prompt_cache_vram(&mut self) {
+        if self.prompt_cache_vram_reserved { return }
+        self.prompt_cache_vram_reserved = true;
+        if !crate::backend::margin_floor() { return }
+        let max_toks = self.parked.iter().map(|p| p.ids.len()).max().unwrap_or(0);
+        let mut ok = true;
+        let mut part = Some(&mut *self);
+        while let Some(q) = part {
+            if q.cache.is_some() {
+                match q.reserve_prompt_cache_headroom(max_toks) {
+                    Ok(fits) => ok &= fits,
+                    Err(e) => { crate::say!("warning: prompt cache VRAM headroom: {e:#}"); ok = false; }
+                }
+            }
+            part = q.next.as_deref_mut();
+        }
+        if !ok {
+            crate::say!("warning: prompt cache states dropped: not enough VRAM headroom to restore them with --vram-margin intact");
+            self.parked.clear();
+        }
+    }
+
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
         ensure!(self.rpc.is_empty(), "--prompt-cache does not work with --rpc");
@@ -4924,6 +4986,9 @@ impl<'a> GpuModel<'a> {
             total_toks += pk.ids.len();
             total_bytes += pk.bytes();
             self.insert_parked(pk);
+        }
+        if !self.parked.is_empty() {
+            self.reserve_prompt_cache_vram();
         }
         if !self.parked.is_empty() {
             crate::say!(
@@ -8376,6 +8441,18 @@ mod tests {
         assert!(free + old - need < margin);
         // A shrink never underflows when free already covers margin + need.
         assert_eq!(super::kv_growth_shrink(10 << 20, 2000 << 20, margin), 64 << 20);
+    }
+
+    #[test]
+    fn prompt_cache_reserves_restore_headroom_above_margin() {
+        let mib = 1 << 20;
+        let (margin, free, cost) = (512 * mib, 281 * mib, 65 * mib);
+        let (target, short) = super::prompt_cache_headroom(margin, free, cost);
+        assert_eq!(target, (512 + 65 + 64) * mib);
+        assert_eq!(short, (512 + 65 + 64 - 281) * mib);
+        assert_eq!(free + short - cost, margin + super::PROMPT_CACHE_VRAM_SLACK);
+        assert!(free + short - cost >= margin / 2 + super::PROMPT_CACHE_VRAM_SLACK);
+        assert_eq!(super::prompt_cache_headroom(0, 4096 * mib, cost), (cost + super::PROMPT_CACHE_VRAM_SLACK, 0));
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the

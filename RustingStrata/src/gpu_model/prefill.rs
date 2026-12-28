@@ -244,7 +244,7 @@ fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condva
         }
         unsafe { SetThreadPriority(GetCurrentThread(), -1); }
     }
-    let mut files: std::collections::HashMap<std::path::PathBuf, std::fs::File> = std::collections::HashMap::new();
+    let mut files: std::collections::HashMap<std::path::PathBuf, crate::expert_cache::PreadFiles> = std::collections::HashMap::new();
     loop {
         let chunk = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,11 +256,12 @@ fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condva
         let mut ok = false;
         let f = match files.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
-            std::collections::hash_map::Entry::Vacant(e) => std::fs::File::open(path).ok().map(|f| e.insert(f)),
+            std::collections::hash_map::Entry::Vacant(e) =>
+                crate::expert_cache::open_pread_file(path).ok().map(|f| e.insert(f)),
         };
         match ring.take_slot(chunk.seq) {
             Ok(Some((idx, mut guard))) => {
-                ok = f.is_some_and(|f| pf_pread_into(f, *off, &mut guard.as_mut_buf()[..*n]).is_ok());
+                ok = f.is_some_and(|f| f.read(*off, &mut guard.as_mut_buf()[..*n]).is_ok());
                 drop(guard);
                 if ok { ring.publish(chunk.seq, chunk.key.clone(), idx); }
                 else { ring.recycle(idx, false); }
@@ -272,8 +273,9 @@ fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condva
     }
 }
 
-fn pf_pread_enqueue(jobs: Vec<PfPreadJob>) -> Option<(PfPreadToken, u64)> {
+fn pf_pread_enqueue(mut jobs: Vec<PfPreadJob>) -> Option<(PfPreadToken, u64)> {
     if jobs.is_empty() || !*PF_STAGE_PREFETCH { return None; }
+    jobs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let bytes: u64 = jobs.iter().map(|&(_, _, n)| n as u64).sum();
     if bytes == 0 { return None; }
     pace_stage_touch(bytes);
@@ -897,6 +899,10 @@ pub struct PfFixCounters {
     pub active_rows_groups: u64,
     pub active_rows_tiles: u64,
     pub active_rows_fallback: u64,
+    pub pf_stage_cache_bytes: u64,
+    pub pf_stage_cache_hits: u64,
+    pub pf_stage_cache_misses: u64,
+    pub pf_stage_cache_used: u64,
 }
 
 #[allow(dead_code)]
@@ -1005,6 +1011,10 @@ pub fn pf_fix_counters() -> PfFixCounters {
         active_rows_groups: PF_ACTIVE_ROWS_GROUPS.load(Relaxed),
         active_rows_tiles: PF_ACTIVE_ROWS_TILES.load(Relaxed),
         active_rows_fallback: PF_ACTIVE_ROWS_FALLBACK.load(Relaxed),
+        pf_stage_cache_bytes: crate::expert_cache::pf_stage_cache_stats().0,
+        pf_stage_cache_hits: crate::expert_cache::pf_stage_cache_stats().1,
+        pf_stage_cache_misses: crate::expert_cache::pf_stage_cache_stats().2,
+        pf_stage_cache_used: crate::expert_cache::pf_stage_cache_stats().3,
     }
 }
 
@@ -1012,7 +1022,7 @@ pub fn pf_fix_counters() -> PfFixCounters {
 #[allow(dead_code)]
 pub fn pf_fix_counters_report() -> String {
     let c = pf_fix_counters();
-    format!(
+    let base = format!(
         "prefill fix phases: stage {} us, grouped-gemm {} us, join {} us (beside-entry {} / beside {} / copy {}), \
          prefetch enq {} B ({} batches), used {} B, ahead {} B (useful {} B), dropped {} B, timed-out {} B, wait {} us; \
          early staged {} experts / {} B (used {}); \
@@ -1029,7 +1039,9 @@ pub fn pf_fix_counters_report() -> String {
          c.engram_arena_layers, c.engram_arena_base_tiles, c.engram_arena_rebased_tiles,
          c.engram_arena_pread_bytes >> 20, c.engram_arena_skipped_rebase_bytes >> 20,
          c.engram_arena_experts, c.engram_arena_init_fail,
-         c.active_rows_bytes, c.active_rows_groups, c.active_rows_tiles, c.active_rows_fallback)
+         c.active_rows_bytes, c.active_rows_groups, c.active_rows_tiles, c.active_rows_fallback);
+    format!("{base}; stage cache: {} B ({} hits, {} misses, {} used)",
+        c.pf_stage_cache_bytes, c.pf_stage_cache_hits, c.pf_stage_cache_misses, c.pf_stage_cache_used)
 }
 
 /// Number of staging sections rotated by the copy and compute pipeline. The step loop runs grouped GEMMs `lag`
@@ -1321,7 +1333,7 @@ fn group_copy_file_jobs(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, us
             let len = end - k;
             let slice = &w.data[e0 * mat.bytes..(e0 + len) * mat.bytes];
             if let Some((path, file_off)) = crate::expert_cache::gguf_span_file(m, slice) {
-                jobs.push((path, file_off, slice.len()));
+                crate::expert_cache::pf_stage_uncovered(&path, file_off, slice.len(), &mut jobs);
             }
             k = end;
         }
@@ -1337,7 +1349,7 @@ fn group_copy_file_jobs(m: &Model, il: usize, mats: &[Mat; 3], grp: &[(usize, us
                         if let (Some(rec_s), Some(rec_file_off)) = (rec_s, s.entry.rec_off.checked_add(rec_start as u64)) {
                             let rec = &rec_s[rec_start..rec_end];
                             if !rec.is_empty() {
-                                jobs.push((ks.file_path().to_path_buf(), rec_file_off, rec.len()));
+                                crate::expert_cache::pf_stage_uncovered(ks.file_path(), rec_file_off, rec.len(), &mut jobs);
                             }
                         }
                     }
@@ -1520,7 +1532,7 @@ fn stage_group_upload_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[Mat; 
             // bytes from the GGUF file into the bounce ring instead of faulting mmap pages into the
             // process working set. Anonymous/built RAM tensors keep the direct copy path.
             match crate::expert_cache::gguf_span_file(m, slice) {
-                Some((path, file_off)) => stage.copy_file(g, slice, Some(&path), file_off, staging, dst_off)?,
+                Some((path, file_off)) => stage.copy_file_stage(g, slice, Some(&path), file_off, staging, dst_off)?,
                 None => stage.copy(g, slice, staging, dst_off)?,
             }
             // No weights::cold() here (root-cause fix 2026-12-25): explicitly dropping
@@ -1927,7 +1939,10 @@ impl GpuModel<'_> {
         // A fresh-start call first settles the previous prompt's deferred routing (mid-prompt segments of a
         // cached prefill start at pos > 0 and skip this, so no segment settles the routing its own earlier
         // segments just recorded).
-        if self.pos == 0 { self.settle_at_entry(); }
+        if self.pos == 0 {
+            crate::expert_cache::pf_stage_cache_reset();
+            self.settle_at_entry();
+        }
         // Exact sidecar and canonical-BF16 modes: chunked prefill runs the step kernels per
         // row for covered archs (`exact_chunk_covered`: per-row GEMV projections/o-proj/FFN,
         // per-row decode attention, separate residual adds) and bit-matches step prefill
@@ -4689,6 +4704,76 @@ mod tests {
         let actual = log.lock().unwrap().clone();
         assert!(!jobs.is_empty(), "producer must emit jobs");
         assert_eq!(jobs, actual, "producer (path, file_off, len) sequence must equal consumer copy_file sequence exactly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_chunk_stage_cache_reads_each_distinct_expert_once_exactly() {
+        crate::expert_cache::pf_stage_cache_reset();
+        let dir = std::env::temp_dir().join(format!("strata_pf_multichunk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf_path, klsb_path) = write_synthetic_klsb_moe_gguf(&dir, "multichunk");
+        let mut gg = Gguf::open_plain(&gguf_path).unwrap();
+        gg.attach_klsb(&klsb_path).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let g = StubBackend::new_concrete();
+        let cache = crate::expert_cache::ExpertCache::new(&m, &g, 64 << 20, 0, 0..1).unwrap();
+        let lx = cache.layer(0).unwrap();
+        let mats = lx.mats;
+        let (needs, sides) = super::source_sides(&m, 0);
+        let (stage_idx, stage_rec) = super::stage_side_layout(&mats, sides);
+        let staging = g.alloc(super::stage_section_bytes(&mats.map(|m| m.bytes), sides) * super::stage_groups()).unwrap();
+        let mut stage = super::DmaStage::new();
+        stage.mark(&g).unwrap();
+        let enq_before = super::pf_fix_counters().pf_prefetch_enq_bytes;
+        let chunks: [Vec<(usize, usize)>; 3] = [
+            vec![(0, 0), (1, 1)],
+            vec![(1, 0), (0, 1)],
+            vec![(0, 1), (1, 0)],
+        ];
+        let mut cold_bytes = 0u64;
+        for (ci, grp) in chunks.iter().enumerate() {
+            let jobs = super::group_copy_file_jobs(&m, 0, &mats, grp, &needs);
+            let bytes: u64 = jobs.iter().map(|&(_, _, n)| n as u64).sum();
+            if ci == 0 { cold_bytes = bytes; }
+            let _ = super::pf_pread_enqueue(jobs);
+            g.copies.lock().unwrap().clear();
+            super::stage_group_upload(&g, &m, 0, &mats, grp, 0, &staging, &stage_idx, &stage_rec, &mut stage).unwrap();
+            stage.join(&g).unwrap();
+            let copies = g.copies.lock().unwrap();
+            let mut landed = vec![0u8; staging.len()];
+            for (b, addr, o) in copies.iter() {
+                if *addr == staging.addr() {
+                    landed[*o..*o + b.len()].copy_from_slice(b.as_slice());
+                }
+            }
+            for (mi, name) in super::MATS.iter().enumerate() {
+                let mat = mats[mi];
+                let whole = m.w.layer(0, name).unwrap();
+                for &(e, pos) in grp {
+                    let q4 = &whole.data[e * mat.bytes..(e + 1) * mat.bytes];
+                    let at = super::STAGE * mat.off + pos * mat.bytes;
+                    assert_eq!(&landed[at..at + q4.len()], q4, "chunk {ci}: Q4 for {name} e={e} did not land byte-identically");
+                    let Some((idx_bytes, rec_cap, _)) = needs[mi] else { continue };
+                    let ks = m.klsb_slice(&whole).unwrap();
+                    let blocks_per = (mat.rows as u64 * mat.cols as u64) / 256;
+                    let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+                    let (rec_start, rec_end, idx_buf) =
+                        crate::expert_cache::klsb_validated_upload(&ks, e as u64 * blocks_per, blocks_per).unwrap();
+                    let rec = &rec_s[rec_start..rec_end];
+                    assert_eq!(&landed[stage_rec[mi] + pos * rec_cap..stage_rec[mi] + pos * rec_cap + rec.len()], rec,
+                        "chunk {ci}: KLSB rec for {name} e={e} did not land byte-identically");
+                    assert_eq!(&landed[stage_idx[mi] + pos * idx_bytes..stage_idx[mi] + pos * idx_bytes + idx_buf.len()], &idx_buf[..],
+                        "chunk {ci}: KLSB idx for {name} e={e} did not land byte-identically");
+                }
+            }
+        }
+        let enq = super::pf_fix_counters().pf_prefetch_enq_bytes - enq_before;
+        let c = super::pf_fix_counters();
+        assert!(cold_bytes > 0, "the first chunk must read cold experts");
+        assert!(enq <= cold_bytes, "multi-chunk prefetch enq {enq} exceeds distinct cold bytes {cold_bytes}");
+        assert!(c.pf_stage_cache_hits > 0, "the cache must serve later chunks");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

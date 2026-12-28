@@ -3039,6 +3039,74 @@ pub(crate) fn pin_init(m: &Model) {
     crate::klsb::set_pin_arena(crate::klsb::PinArena::new(storage, index));
 }
 
+pub(crate) struct PfStageArena {
+    map: MmapMut,
+    cap: usize,
+    cursor: Mutex<usize>,
+}
+
+static PF_STAGE_ARENA: OnceLock<Option<PfStageArena>> = OnceLock::new();
+
+pub(crate) fn pf_stage_arena() -> Option<&'static PfStageArena> {
+    PF_STAGE_ARENA.get_or_init(|| {
+        let mb: u64 = match std::env::var("STRATA_PF_STAGE_CACHE_MB") {
+            Ok(v) => match v.trim().parse() { Ok(n) => n, Err(_) => return None },
+            Err(_) => 12288,
+        };
+        if mb == 0 { return None; }
+        let mut cap = mb.saturating_mul(1 << 20).min(usize::MAX as u64) as usize;
+        if let (Some(avail), Ok(floor_mb)) = (
+            crate::memory::available_ram(),
+            std::env::var("STRATA_RAM_FLOOR_MB").map(|v| v.trim().parse::<u64>().unwrap_or(2048)),
+        ) {
+            let floor = (floor_mb.clamp(512, 16384) << 20).saturating_add(2u64 << 30);
+            cap = cap.min(avail.saturating_sub(floor) as usize);
+        }
+        if cap < (1 << 20) { return None; }
+        let cap = cap.next_multiple_of(4096);
+        let path = std::env::temp_dir().join(format!("strata-pf-stage-{}.dat", std::process::id()));
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
+                .custom_flags(0x0400_0000).open(&path).ok()?
+        };
+        #[cfg(not(windows))]
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).ok()?;
+        file.set_len(cap as u64).ok()?;
+        let map = unsafe { MmapMut::map_mut(&file) }.ok()?;
+        drop(file);
+        #[cfg(not(windows))]
+        { let _ = std::fs::remove_file(&path); }
+        Some(PfStageArena { map, cap, cursor: Mutex::new(0) })
+    }).as_ref()
+}
+
+impl PfStageArena {
+    pub(crate) fn used(&self) -> u64 { *lock(&self.cursor) as u64 }
+
+    pub(crate) fn reset(&self) { *lock(&self.cursor) = 0; }
+
+    pub(crate) fn alloc(&self, len: usize) -> Option<usize> {
+        if len == 0 { return None; }
+        let need = len.next_multiple_of(4096);
+        let mut cur = lock(&self.cursor);
+        let off = *cur;
+        let end = off.checked_add(need)?;
+        if end > self.cap { return None; }
+        *cur = end;
+        Some(off)
+    }
+
+    pub(crate) fn slice(&self, off: usize, len: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(off), len) }
+    }
+
+    pub(crate) fn slice_mut(&self, off: usize, len: usize) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(off) as *mut u8, len) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,8 @@ use crate::quant::GgmlType;
 use anyhow::Context;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
 /// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
 const KEEP: f32 = 0.95;
@@ -462,7 +463,7 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
     // (fill anti-fault path; `STRATA_FILL_PREAD=0` / disabled stage restore the direct copy).
     // Idx bytes are the rebased heap buffer (RAM) and keep the direct copy path unchanged.
     let rec_file_off = ks.entry.rec_off.checked_add(rec_start as u64).context("klsb: record file offset overflow")?;
-    stage.copy_file(gpu, rec, Some(ks.klsb.file_path()), rec_file_off, dst, rec_off)?;
+    stage.copy_file_stage(gpu, rec, Some(ks.klsb.file_path()), rec_file_off, dst, rec_off)?;
     stage.copy(gpu, &idx_buf, dst, idx_off)?;
     crate::backend::klsb_gpu_prof::add_sidecar_upload(rec.len() + idx_buf.len());
     Ok(())
@@ -864,7 +865,7 @@ pub(crate) struct DmaStage {
     /// Whether slot `idx`'s last chunk was queued async from the pinned slot (its side-stream
     /// event gates reuse); a fallback `htod` chunk leaves no slot event and fences globally.
     ring_queued: [bool; FILL_RING_SLOTS],
-    files: HashMap<PathBuf, Arc<std::fs::File>>,
+    files: HashMap<PathBuf, Arc<PreadFiles>>,
     /// Verification counters (fill wall breakdown): pread bytes/calls/wall time,
     /// direct-path bytes, global ring fences, per-slot event fences + host time blocked in
     /// them, allocated ring slots/bytes, pace sleep time.
@@ -1085,6 +1086,43 @@ impl DmaStage {
     /// exactly [`Self::copy`] (kill-switch / unresolved span / graph capture).
     pub(crate) fn copy_file(&mut self, gpu: &dyn Backend, src: &[u8], path: Option<&Path>, file_off: u64,
                             dst: &Buf, off: usize) -> anyhow::Result<()> {
+        self.copy_file_sink(gpu, src, path, file_off, dst, off, None)
+    }
+
+    pub(crate) fn copy_file_stage(&mut self, gpu: &dyn Backend, src: &[u8], path: Option<&Path>, file_off: u64,
+                                  dst: &Buf, off: usize) -> anyhow::Result<()> {
+        if let (Some(path), Some(cache)) = (path, pf_stage_cache())
+            && let Some(arena) = crate::klsb::packed::pf_stage_arena()
+            && !src.is_empty()
+        {
+            for (fo, n, cached) in cache.plan(path, file_off, src.len()) {
+                let delta = (fo - file_off) as usize;
+                if let Some(a) = cached {
+                    cache.hits.fetch_add(n as u64, Relaxed);
+                    self.copied += n as u64;
+                    self.direct_bytes += n as u64;
+                    self.copy_direct(gpu, arena.slice(a, n), dst, off + delta)?;
+                    continue;
+                }
+                let floor = (crate::memory::watchdog_floor_mb() << 20).saturating_add(512 << 20);
+                let room = crate::memory::available_ram().is_some_and(|a| a.saturating_sub(n as u64) > floor);
+                let a = if room { arena.alloc(n) } else { None };
+                let Some(a) = a else {
+                    self.copy_file_sink(gpu, &src[delta..delta + n], Some(path), fo, dst, off + delta, None)?;
+                    continue;
+                };
+                self.copy_file_sink(gpu, &src[delta..delta + n], Some(path), fo, dst, off + delta,
+                    Some(arena.slice_mut(a, n)))?;
+                cache.insert(path, fo, n, a);
+                cache.misses.fetch_add(n as u64, Relaxed);
+            }
+            return Ok(());
+        }
+        self.copy_file(gpu, src, path, file_off, dst, off)
+    }
+
+    fn copy_file_sink(&mut self, gpu: &dyn Backend, src: &[u8], path: Option<&Path>, file_off: u64,
+                      dst: &Buf, off: usize, sink: Option<&mut [u8]>) -> anyhow::Result<()> {
         if let (Some(path), Some(log)) = (path, &self.read_log) {
             log.lock().unwrap_or_else(|e| e.into_inner()).push((path.to_path_buf(), file_off, src.len()));
         }
@@ -1092,18 +1130,21 @@ impl DmaStage {
         if self.pread_on && !self.released && !gpu.capturing() && !src.is_empty() {
             if let Some(path) = path {
                 let file = self.file_for(path)?;
-                return self.ring_copy(gpu, &file, path, file_off, src.len(), dst, off);
+                return self.ring_copy(gpu, &file, path, file_off, src.len(), dst, off, sink);
             }
+        }
+        if let Some(s) = sink {
+            s[..src.len()].copy_from_slice(src);
         }
         self.direct_bytes += src.len() as u64;
         self.copy_direct(gpu, src, dst, off)
     }
 
-    fn file_for(&mut self, path: &Path) -> anyhow::Result<Arc<std::fs::File>> {
+    fn file_for(&mut self, path: &Path) -> anyhow::Result<Arc<PreadFiles>> {
         if let Some(f) = self.files.get(path) {
             return Ok(f.clone());
         }
-        let f = Arc::new(std::fs::File::open(path).with_context(|| format!("open {} for pread fill", path.display()))?);
+        let f = Arc::new(open_pread_file(path).with_context(|| format!("open {} for pread fill", path.display()))?);
         self.files.insert(path.to_path_buf(), f.clone());
         Ok(f)
     }
@@ -1231,10 +1272,10 @@ impl DmaStage {
         }
     }
 
-    fn ring_copy(&mut self, gpu: &dyn Backend, file: &Arc<std::fs::File>, path: &Path, file_off: u64,
-                 len: usize, dst: &Buf, off: usize) -> anyhow::Result<()> {
+    fn ring_copy(&mut self, gpu: &dyn Backend, file: &Arc<PreadFiles>, path: &Path, file_off: u64,
+                 len: usize, dst: &Buf, off: usize, mut sink: Option<&mut [u8]>) -> anyhow::Result<()> {
         if let Some(ring) = self.pf_ring.clone() {
-            return self.pf_ring_copy(gpu, &ring, file, path, file_off, len, dst, off);
+            return self.pf_ring_copy(gpu, &ring, file, path, file_off, len, dst, off, sink);
         }
         self.ensure_ring(gpu)?;
         let mut done = 0usize;
@@ -1249,8 +1290,11 @@ impl DmaStage {
             {
                 let ring = self.ring.as_mut().unwrap();
                 let buf = &mut ring[idx].as_mut_buf()[..chunk];
-                pread_into(file, file_off + done as u64, buf).with_context(|| format!(
+                file.read(file_off + done as u64, buf).with_context(|| format!(
                     "pread fill: read {} bytes at {}+{} from {} failed", chunk, file_off, done, path.display()))?;
+                if let Some(s) = sink.as_mut() {
+                    s[done..done + chunk].copy_from_slice(buf);
+                }
             }
             self.pread_ns += t0.elapsed().as_nanos();
             self.pread_bytes += chunk as u64;
@@ -1272,8 +1316,9 @@ impl DmaStage {
         Ok(())
     }
 
-    fn pf_ring_copy(&mut self, gpu: &dyn Backend, ring: &Arc<PfRing>, file: &Arc<std::fs::File>,
-                    path: &Path, file_off: u64, len: usize, dst: &Buf, off: usize) -> anyhow::Result<()> {
+    fn pf_ring_copy(&mut self, gpu: &dyn Backend, ring: &Arc<PfRing>, file: &Arc<PreadFiles>,
+                    path: &Path, file_off: u64, len: usize, dst: &Buf, off: usize,
+                    mut sink: Option<&mut [u8]>) -> anyhow::Result<()> {
         let slot_bytes = ring.slot_bytes();
         let deadline = self.pf_deadline.unwrap_or_else(|| std::time::Instant::now() + crate::gpu_model::prefill::PF_PREAD_WAIT);
         let mut done = 0usize;
@@ -1291,7 +1336,7 @@ impl DmaStage {
                     crate::gpu_model::prefill::PF_STAGE_PREFETCH_TIMEOUT_BYTES.fetch_add(chunk as u64, std::sync::atomic::Ordering::Relaxed);
                     let (_, idx, mut guard) = ring.take_inline_slot()?;
                     let t0 = std::time::Instant::now();
-                    pread_into(file, file_off + done as u64, &mut guard.as_mut_buf()[..chunk])
+                    file.read(file_off + done as u64, &mut guard.as_mut_buf()[..chunk])
                         .with_context(|| format!(
                             "pread fill: read {} bytes at {}+{} from {} failed", chunk, file_off, done, path.display()))?;
                     self.pread_ns += t0.elapsed().as_nanos();
@@ -1301,6 +1346,9 @@ impl DmaStage {
                     (idx, guard)
                 }
             };
+            if let Some(s) = sink.as_mut() {
+                s[done..done + chunk].copy_from_slice(&guard.as_buf()[..chunk]);
+            }
             let queued = self.enqueue_bounce(gpu, &mut guard, chunk, dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
             drop(guard);
             ring.recycle(idx, queued);
@@ -1380,6 +1428,127 @@ fn pread_into(file: &std::fs::File, mut off: u64, buf: &mut [u8]) -> std::io::Re
         off += n as u64;
     }
     Ok(())
+}
+
+pub(crate) struct PreadFiles {
+    buffered: std::fs::File,
+    unbuffered: Option<std::fs::File>,
+}
+
+pub(crate) fn open_pread_file(path: &Path) -> std::io::Result<PreadFiles> {
+    let buffered = std::fs::File::open(path)?;
+    #[cfg(windows)]
+    let unbuffered = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000 | 0x4000_0000).open(path).ok()
+    };
+    #[cfg(not(windows))]
+    let unbuffered = None;
+    Ok(PreadFiles { buffered, unbuffered })
+}
+
+impl PreadFiles {
+    pub(crate) fn read(&self, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if let Some(uf) = &self.unbuffered {
+            let mut done = 0usize;
+            while buf.len() - done >= 4096 {
+                let cur = &mut buf[done..];
+                let p = cur.as_mut_ptr() as usize;
+                let lead = (4096 - (p % 4096)) % 4096;
+                let len = (cur.len() - lead) & !4095;
+                let o = off + (done as u64) + lead as u64;
+                if len == 0 || o % 4096 != 0 || pread_into(uf, o, &mut cur[lead..lead + len]).is_err() { break; }
+                done += lead + len;
+            }
+            return pread_into(&self.buffered, off + done as u64, &mut buf[done..]);
+        }
+        pread_into(&self.buffered, off, buf)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PfRegion { off: u64, len: usize, arena_off: usize }
+
+pub(crate) struct PfStageCache {
+    regions: Mutex<HashMap<PathBuf, Vec<PfRegion>>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    bytes: AtomicU64,
+}
+
+static PF_STAGE_CACHE: OnceLock<Option<PfStageCache>> = OnceLock::new();
+
+pub(crate) fn pf_stage_cache() -> Option<&'static PfStageCache> {
+    PF_STAGE_CACHE.get_or_init(|| {
+        if crate::klsb::packed::pf_stage_arena().is_none() { return None; }
+        Some(PfStageCache {
+            regions: Mutex::new(HashMap::new()),
+            hits: AtomicU64::new(0), misses: AtomicU64::new(0), bytes: AtomicU64::new(0),
+        })
+    }).as_ref()
+}
+
+pub(crate) fn pf_stage_cache_reset() {
+    if let Some(c) = pf_stage_cache() {
+        c.regions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(arena) = crate::klsb::packed::pf_stage_arena() { arena.reset(); }
+    }
+}
+
+pub(crate) fn pf_stage_cache_stats() -> (u64, u64, u64, u64) {
+    match pf_stage_cache() {
+        Some(c) => (c.bytes.load(Relaxed), c.hits.load(Relaxed), c.misses.load(Relaxed),
+                    crate::klsb::packed::pf_stage_arena().map_or(0, |a| a.used())),
+        None => (0, 0, 0, 0),
+    }
+}
+
+impl PfStageCache {
+    pub(crate) fn plan(&self, path: &Path, off: u64, len: usize) -> Vec<(u64, usize, Option<usize>)> {
+        let mut out = Vec::new();
+        if len == 0 { return out; }
+        let end = off + len as u64;
+        let mut cur = off;
+        let regions = self.regions.lock().unwrap_or_else(|e| e.into_inner());
+        let empty: Vec<PfRegion> = Vec::new();
+        let rs = regions.get(path).unwrap_or(&empty);
+        for r in rs {
+            if r.off >= end { break; }
+            if r.off + r.len as u64 <= cur { continue; }
+            if r.off > cur {
+                let n = (r.off - cur) as usize;
+                out.push((cur, n, None));
+                cur = r.off;
+            }
+            let cov_end = (r.off + r.len as u64).min(end);
+            let n = (cov_end - cur) as usize;
+            out.push((cur, n, Some(r.arena_off + (cur - r.off) as usize)));
+            cur = cov_end;
+            if cur >= end { break; }
+        }
+        if cur < end { out.push((cur, (end - cur) as usize, None)); }
+        out
+    }
+
+    pub(crate) fn insert(&self, path: &Path, off: u64, len: usize, arena_off: usize) {
+        if len == 0 { return; }
+        let mut regions = self.regions.lock().unwrap_or_else(|e| e.into_inner());
+        let rs = regions.entry(path.to_path_buf()).or_default();
+        let idx = rs.partition_point(|r| r.off < off);
+        rs.insert(idx, PfRegion { off, len, arena_off });
+        self.bytes.fetch_add(len as u64, Relaxed);
+    }
+}
+
+pub(crate) fn pf_stage_uncovered(path: &Path, off: u64, len: usize, out: &mut Vec<(PathBuf, u64, usize)>) {
+    if let Some(c) = pf_stage_cache() {
+        for (fo, n, cached) in c.plan(path, off, len) {
+            if cached.is_none() { out.push((path.to_path_buf(), fo, n)); }
+        }
+    } else {
+        out.push((path.to_path_buf(), off, len));
+    }
 }
 
 /// Resolve a GGUF-mmap slice to `(file, byte offset)` for pread sourcing, or `None` when the
