@@ -1,7 +1,10 @@
 [build]
-# Cache rustc invocations in sccache (winget: Mozilla.sccache; Pass 35). Release-profile
-# builds (incremental off) hit the cache on clean rebuilds / dep rebuilds; the test
-# profile stays incremental and bypasses the cache. Remove this line if sccache is absent.
+# Cache rustc invocations in sccache (winget: Mozilla.sccache; Pass 35). Dep crates hit
+# the cache on rebuilds in every profile; first-party units bypass it where incremental
+# is on (release since 2026-12-28, see Cargo.toml; dev) — true edits miss sccache anyway
+# and reverts replay from the incremental session. The test profile stays non-
+# incremental, so its first-party units remain cache hits (Pass 45 design). Remove this
+# line if sccache is absent.
 rustc-wrapper = "sccache"
 # Compile-time AVX2/AVX-512 kernel selection (fused KLSB dot, GEMMs) needs target-cpu=native;
 # without it a plain `cargo build --release` silently falls back to ~10x slower generic CPU
@@ -15,8 +18,21 @@ linker = "rust-lld"
 # Pagefile-thrash guard (wave 11): cap parallel rustc/lld memory and drop debug
 # info from optimized/test builds. A `cargo test --release --lib` with default
 # jobs + debug info pushed system pagefile peak 7866 -> 21529 MiB on this 32 GiB
-# box (SSD wear). These are defaults; an explicit env still overrides them.
+# box (SSD wear). Debug info stays dropped (the two DEBUG=0 lines below are the
+# real guard). Jobs was 2 while debug info was still in the equation; with
+# debug=0 everywhere and sccache absorbing most dep work, jobs only bites on
+# genuine dep rebuilds (Cargo.lock / toolchain / cache-eviction changes), where
+# 2 serialized ~20 opt-level-3 dep crates. 8 keeps worst-case concurrent
+# rustc memory well under the wave-11 incident level; revert to 2 if the
+# pagefile ever peaks high again. These are defaults; an explicit env still
+# overrides them.
 [env]
-CARGO_BUILD_JOBS = { value = "2", force = false }
+CARGO_BUILD_JOBS = { value = "8", force = false }
 CARGO_PROFILE_RELEASE_DEBUG = { value = "0", force = false }
 CARGO_PROFILE_TEST_DEBUG = { value = "0", force = false }
+# sccache server max cache: set via USER env (setx SCCACHE_CACHE_SIZE 20G), NOT here —
+# cargo [env] does not reach the sccache server process (verified 2026-12-28: server
+# stayed at its 10 GiB default through cargo-spawned builds). 20 GiB matches the
+# BUILD_SPEED.md convention for the llama.cpp builds; opt-level-3 dep artifacts (cudarc,
+# ash, tokenizers, rustls, image) filled 5 GiB within days and eviction = recompile.
+# After changing it: sccache --stop-server (next build restarts the server).

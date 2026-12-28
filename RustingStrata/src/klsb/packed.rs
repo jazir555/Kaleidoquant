@@ -3051,6 +3051,9 @@ pub(crate) fn pf_stage_arena() -> Option<&'static PfStageArena> {
     PF_STAGE_ARENA.get_or_init(|| {
         let mb: u64 = match std::env::var("STRATA_PF_STAGE_CACHE_MB") {
             Ok(v) => match v.trim().parse() { Ok(n) => n, Err(_) => return None },
+            #[cfg(not(test))]
+            Err(_) => 0,
+            #[cfg(test)]
             Err(_) => 12288,
         };
         if mb == 0 { return None; }

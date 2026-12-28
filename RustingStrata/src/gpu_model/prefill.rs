@@ -273,9 +273,8 @@ fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condva
     }
 }
 
-fn pf_pread_enqueue(mut jobs: Vec<PfPreadJob>) -> Option<(PfPreadToken, u64)> {
+fn pf_pread_enqueue(jobs: Vec<PfPreadJob>) -> Option<(PfPreadToken, u64)> {
     if jobs.is_empty() || !*PF_STAGE_PREFETCH { return None; }
-    jobs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let bytes: u64 = jobs.iter().map(|&(_, _, n)| n as u64).sum();
     if bytes == 0 { return None; }
     pace_stage_touch(bytes);
@@ -3592,7 +3591,8 @@ impl GpuModel<'_> {
                     // every not-yet-staged group NOW, so parallel workers fill the pinned bounce ring directly
                     // while the earlier steps' grouped GEMMs run. `copy` below waits each batch bounded; ring
                     // occupancy bounds outstanding bytes, no demand batch is dropped.
-                    let pf_on = *PF_STAGE_PREFETCH && npin.is_none() && !arena_on && !active_on;
+                    let pf_on = *PF_STAGE_PREFETCH && npin.is_none() && !arena_on && !active_on
+                        && crate::expert_cache::pf_stage_cache().is_none();
                     let span_table = pf_on.then(|| pf_span_table(model, il));
                     let mut ahead_prev = PF_AHEAD_RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let _stage_tokens: Vec<Option<(PfPreadToken, u64)>> = if span_table.is_some() {
@@ -7008,5 +7008,3 @@ mod tests {
         let _ = inv;
     }
 }
-
-// build-speed-probe

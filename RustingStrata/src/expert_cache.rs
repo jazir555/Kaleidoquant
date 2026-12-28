@@ -1460,6 +1460,7 @@ impl PreadFiles {
                 let len = (cur.len() - lead) & !4095;
                 let o = off + (done as u64) + lead as u64;
                 if len == 0 || o % 4096 != 0 || pread_into(uf, o, &mut cur[lead..lead + len]).is_err() { break; }
+                if lead > 0 { pread_into(&self.buffered, off + done as u64, &mut cur[..lead])?; }
                 done += lead + len;
             }
             return pread_into(&self.buffered, off + done as u64, &mut buf[done..]);
@@ -5636,6 +5637,28 @@ pub(crate) mod klsb_v4_test {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pread_files_read_fills_every_byte_at_unaligned_offsets_and_addresses() {
+        let path = std::env::temp_dir().join(format!("strata-pread-files-{}", std::process::id()));
+        let data: Vec<u8> = (0..(256usize << 10)).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let f = open_pread_file(&path).unwrap();
+        for off in [0usize, 1, 3, 17, 4093, 4095, 4096, 4097, 8191, 8192, 12287] {
+            for len in [1usize, 16, 64, 4095, 4096, 4097, 8192, 12345] {
+                for shift in 0..16usize {
+                    let mut buf = vec![0xAAu8; shift + len + 7];
+                    f.read(off as u64, &mut buf[shift..shift + len]).unwrap();
+                    assert_eq!(&buf[shift..shift + len], &data[off..off + len],
+                        "off={off} len={len} shift={shift} unbuffered={}", f.unbuffered.is_some());
+                    assert_eq!(&buf[..shift], &vec![0xAAu8; shift]);
+                    assert_eq!(&buf[shift + len..], &vec![0xAAu8; 7]);
+                }
+            }
+        }
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn the_host_cache_hands_out_its_blocks_and_takes_them_back() {
