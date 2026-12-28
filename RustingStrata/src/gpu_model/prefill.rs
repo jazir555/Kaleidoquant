@@ -6900,7 +6900,20 @@ mod tests {
         assert_eq!(expand(&unop_tiles, 32), expand(&coal_tiles, 32));
         let unop4: Vec<u64> = unop_tiles.chunks_exact(6).flat_map(|t| [t[0], t[1], t[2], t[3]]).collect();
         let coal4: Vec<u64> = coal_tiles.chunks_exact(6).flat_map(|t| [t[0], t[1], t[2], t[3]]).collect();
-        assert_eq!(expand(&unop4, 8), expand(&coal4, 8));
+        let expand4 = |tiles: &[u64]| -> Vec<(usize, [u64; 3])> {
+            tiles.chunks_exact(4).flat_map(|t| {
+                let mc = t[3];
+                let m0 = mc as u32 as usize;
+                let cnt = (mc >> 32) as usize;
+                let key = [t[0], t[1], t[2]];
+                (0..cnt.div_ceil(8)).flat_map(move |c| {
+                    let c0 = c * 8;
+                    let num = 8.min(cnt - c0);
+                    (0..num).map(move |tok| (m0 + c0 + tok, key))
+                }).collect::<Vec<_>>()
+            }).collect()
+        };
+        assert_eq!(expand4(&unop4), expand4(&coal4));
         let mut keys: Vec<_> = coal_tiles.chunks_exact(6).map(|t| [t[0], t[1], t[2], t[4]]).collect();
         keys.sort_unstable();
         keys.dedup();
@@ -6981,7 +6994,7 @@ mod tests {
             let y = b.zeros::<f32>(t * k * rows_e).unwrap();
             b.sync().unwrap();
             gpu.klsb_gemm_grouped_base_mode(rows_e, cols, tb.addr(), tiles,
-                x_buf.addr(), cols, t, 0, y.addr(), rows_e, 0.75, 0,
+                x_buf.addr(), cols, t, xrow_dev.addr(), y.addr(), rows_e, 0.75, 0,
                 crate::backend::klsb_kernel_flags(4, 4, false, true)).unwrap();
             b.sync().unwrap();
             b.get(&y, 0, t * k * rows_e).unwrap()

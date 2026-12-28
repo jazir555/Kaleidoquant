@@ -2005,13 +2005,15 @@ impl Gpu {
 
     fn klsb_diag(s: &str) -> bool { std::env::var(s).is_ok_and(|v| v != "0") }
 
-    fn klsb_check_y(&self, y: u64, n: usize, tag: &str, geom: &str) -> anyhow::Result<()> {
+    fn klsb_check_y(&self, p: u64, n: usize, tag: &str, geom: &str) -> anyhow::Result<()> {
         static FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !Self::klsb_diag("STRATA_KLSB_DIAG_CHECK") || FOUND.load(Relaxed) { return Ok(()); }
+        if CALLS.fetch_add(1, Relaxed) > 100000 { return Ok(()); }
         self.sync()?;
-        let n = n.min(4096);
+        let n = n.min(1 << 20);
         if n == 0 { return Ok(()); }
-        let buf = Buf::new(y, 4 * n, &());
+        let buf = Buf::new(p, 4 * n, &());
         let mut bytes = vec![0u8; 4 * n];
         <Self as Backend>::dtoh(self, &buf, 0, &mut bytes)?;
         if let Some((i, x)) = bytes.chunks_exact(4).enumerate()
@@ -2060,8 +2062,10 @@ impl Gpu {
                 tiles, x, x_stride as i32, xrow, y, y_stride as i32,
                 rows as i32, cols as i32, scale, act & 3, mode);
         }
-        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} max_nr={max_nr} chunks={chunks} row_blocks={row_blocks}");
-        Self::klsb_check_y(y, max_cnt * rows, "active", &g)?;
+        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} max_nr={max_nr} chunks={chunks} row_blocks={row_blocks} ystride={y_stride} xstride={x_stride}");
+        let max_m0 = tiles_host.chunks_exact(8).map(|t| (t[3] as u32) as usize).max().unwrap_or(0);
+        self.klsb_check_y(x, (max_m0 + max_cnt) * x_stride, "active_x", &g)?;
+        self.klsb_check_y(y, (max_m0 + max_cnt) * y_stride, "active_y", &g)?;
         let positions: u64 = tiles_host.chunks_exact(8).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
@@ -2127,8 +2131,10 @@ impl Gpu {
                 tiles, x, x_stride as i32, xrow, y, y_stride as i32,
                 rows as i32, cols as i32, scale, act & 3, mode);
         }
-        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} chunks={chunks} staged={}", staged.is_some());
-        Self::klsb_check_y(y, max_cnt * rows, "base", &g)?;
+        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} chunks={chunks} staged={} ystride={y_stride} xstride={x_stride}", staged.is_some());
+        let max_m0 = tiles_host.chunks_exact(6).map(|t| (t[3] as u32) as usize).max().unwrap_or(0);
+        self.klsb_check_y(x, (max_m0 + max_cnt) * x_stride, "base_x", &g)?;
+        self.klsb_check_y(y, (max_m0 + max_cnt) * y_stride, "base_y", &g)?;
         let positions: u64 = tiles_host.chunks_exact(6).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
