@@ -2005,14 +2005,14 @@ impl Gpu {
 
     fn klsb_diag(s: &str) -> bool { std::env::var(s).is_ok_and(|v| v != "0") }
 
-    fn klsb_check_y(&self, p: u64, n: usize, tag: &str, geom: &str) -> anyhow::Result<()> {
+    fn klsb_check_y(&self, p: u64, n: usize, tag: &str, geom: &str) -> anyhow::Result<bool> {
         static FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !Self::klsb_diag("STRATA_KLSB_DIAG_CHECK") || FOUND.load(Relaxed) { return Ok(()); }
-        if CALLS.fetch_add(1, Relaxed) > 100000 { return Ok(()); }
+        if !Self::klsb_diag("STRATA_KLSB_DIAG_CHECK") || FOUND.load(Relaxed) { return Ok(false); }
+        if CALLS.fetch_add(1, Relaxed) > 100000 { return Ok(false); }
         self.sync()?;
         let n = n.min(1 << 20);
-        if n == 0 { return Ok(()); }
+        if n == 0 { return Ok(false); }
         let buf = Buf::new(p, 4 * n, &());
         let mut bytes = vec![0u8; 4 * n];
         <Self as Backend>::dtoh(self, &buf, 0, &mut bytes)?;
@@ -2022,8 +2022,9 @@ impl Gpu {
         {
             FOUND.store(true, Relaxed);
             crate::say!("DIAG NONFINITE {tag} geom={geom} idx={i} val={x}");
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2900,6 +2901,25 @@ impl Backend for Gpu {
         launch!(self, "klsb_gemm_grouped", c,
             tiles, x, x_stride as i32, xrow, y, y_stride as i32,
             rows as i32, cols as i32, scale, act & 3, mode);
+        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} chunks={chunks} ystride={y_stride} xstride={x_stride}");
+        let max_m0 = tiles_host.chunks_exact(4).map(|t| (t[3] as u32) as usize).max().unwrap_or(0);
+        self.klsb_check_y(x, (max_m0 + max_cnt) * x_stride, "rebased_x", &g)?;
+        if self.klsb_check_y(y, (max_m0 + max_cnt) * y_stride, "rebased_y", &g)?
+            && Self::klsb_diag("STRATA_KLSB_DIAG_TILES")
+        {
+            for t in 0..n_tiles.min(8) {
+                let (q4, rec, idx, mc) = (tiles_host[4*t], tiles_host[4*t+1], tiles_host[4*t+2], tiles_host[4*t+3]);
+                let mut ib = [0u8; 64];
+                let mut rb = [0u8; 96];
+                let mut qb = [0u8; 32];
+                <Self as Backend>::dtoh(self, &Buf::new(idx, 64, &()), 0, &mut ib)?;
+                <Self as Backend>::dtoh(self, &Buf::new(rec, 96, &()), 0, &mut rb)?;
+                <Self as Backend>::dtoh(self, &Buf::new(q4, 32, &()), 0, &mut qb)?;
+                let iv: Vec<u32> = ib.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                crate::say!("DIAG tile {t} m0={} cnt={} q4={q4:x} rec={rec:x} idx={idx:x} idx32={iv:?} rec96={:02x?} q4_32={:02x?}",
+                    mc as u32, mc >> 32, &rb[..32], &qb[..32]);
+            }
+        }
         let positions: u64 = tiles_host.chunks_exact(4).map(|t| (t[3] >> 32) as u64).sum();
         crate::backend::klsb_gpu_prof::add_exact_kernel((rows as u64) * (cols as u64) * positions);
         Ok(())
