@@ -264,10 +264,10 @@ fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condva
                 ok = f.is_some_and(|f| f.read(*off, &mut guard.as_mut_buf()[..*n]).is_ok());
                 drop(guard);
                 if ok { ring.publish(chunk.seq, chunk.key.clone(), idx); }
-                else { ring.recycle(idx, false); }
+                else { ring.fail_key(chunk.key.clone()); ring.recycle(idx, false); }
             }
-            Ok(None) => { ok = true; }
-            Err(_) => { ok = false; }
+            Ok(None) => { ring.fail_key(chunk.key.clone()); ok = true; }
+            Err(_) => { ring.fail_key(chunk.key.clone()); ok = false; }
         }
         chunk.token.done(ok);
     }
@@ -300,6 +300,7 @@ fn pf_pread_enqueue(jobs: Vec<PfPreadJob>) -> Option<(PfPreadToken, u64)> {
             while done < len {
                 let n = (len - done).min(slot_bytes);
                 let seq = ring.reserve();
+                ring.note_queued((path.clone(), off + done as u64, n));
                 st.q.push_back(PfPreadChunk { seq, key: (path.clone(), off + done as u64, n), token: token.clone() });
                 done += n;
             }

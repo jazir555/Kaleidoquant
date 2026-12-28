@@ -224,8 +224,8 @@ pub struct Gpu {
     /// `lora_delta`'s temp buffer (buffer, capacity): allocated on the first draft-lane call and grown only when a
     /// wider request needs it, so the decode hot path carries no per-call `cudaMalloc` (Pass 66 audit).
     lora_tmp: std::sync::Mutex<(Option<Buf>, usize)>,
-    /// Canonical decoded BF16 weight staging for the exact grouped GEMM (buffer, capacity in bytes).
-    klsb_wb: std::sync::Mutex<(Option<Buf>, usize)>,
+    /// Canonical decoded BF16 weight staging for the exact grouped GEMM (two grow-only slots).
+    klsb_wb: std::sync::Mutex<(Option<Buf>, Option<Buf>)>,
     /// Host ranges pinned by `host_register` (address, length), unpinned on drop.
     pinned: std::sync::Mutex<Vec<(usize, usize, bool)>>,
     /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
@@ -260,6 +260,10 @@ const GEMMD_SLOT: usize = GEMMD_SPLIT_ROWS / 128 * 4 + 2 * 64 * GEMMD_SPLIT_ROWS
 /// A recorded graph. Its handles are plain CUDA driver handles, which any thread may launch once the context is
 /// bound (cudarc leaves `CudaGraph` without `Send` only because it holds raw pointers).
 struct Graph(CudaGraph);
+
+pub(crate) const KLSB_EXACT_WPB: usize = 8;
+pub(crate) const KLSB_EXACT_NTW: usize = 32;
+pub(crate) const KLSB_WB_STAGE_CAP: usize = 512 << 20;
 
 pub(crate) const AMAX_PARTS: usize = 64;
 const TOPK_PARTS: usize = 32;
@@ -850,6 +854,33 @@ macro_rules! launch {
         let kt = if *KPROF {
             let fl = Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
             Some(CudaTimer { stream: $g.st().clone(), start: $g.st().record_event(fl)?, end: $g.ctx.new_event(fl)? })
+        } else { None };
+        unsafe { b.launch($cfg) }.with_context(|| format!("launch {}", $name))?;
+        if let Some(mut kt) = kt {
+            kt.stop()?;
+            $g.stream.synchronize().and_then(|_| $g.side.synchronize())?;
+            let d = kt.elapsed()?;
+            let mut m = KPROF_T.lock().unwrap();
+            let cf = $cfg;
+            let e = m.entry(format!("{} g{}x{}z{} b{}", $name, cf.grid_dim.0, cf.grid_dim.1, cf.grid_dim.2, cf.block_dim.0)).or_insert((0.0, 0));
+            e.0 += d.as_secs_f64() * 1000.0;
+            e.1 += 1;
+        }
+        if *SYNC_EACH {
+            $g.stream.synchronize().and_then(|_| $g.side.synchronize()).with_context(|| format!("kernel {} failed", $name))?;
+        }
+    }};
+}
+
+macro_rules! launch_on {
+    ($g:expr, $stream:expr, $name:expr, $cfg:expr, $($a:expr),* $(,)?) => {{
+        let stream: &Arc<CudaStream> = $stream;
+        let f = $g.f($name);
+        let mut b = stream.launch_builder(f);
+        $( let v = $a; b.arg(&v); )*
+        let kt = if *KPROF {
+            let fl = Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
+            Some(CudaTimer { stream: stream.clone(), start: stream.record_event(fl)?, end: $g.ctx.new_event(fl)? })
         } else { None };
         unsafe { b.launch($cfg) }.with_context(|| format!("launch {}", $name))?;
         if let Some(mut kt) = kt {
@@ -2065,8 +2096,8 @@ impl Gpu {
         if n_tiles == 0 || rows == 0 || cols == 0 { return Ok(()); }
         let max_cnt = tiles_host.chunks_exact(8).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
         let max_nr = tiles_host.chunks_exact(8).map(|t| (t[4] >> 32) as usize).max().unwrap_or(0);
-        const WPB: usize = 8;
-        const NTW: usize = 32;
+        const WPB: usize = KLSB_EXACT_WPB;
+        const NTW: usize = KLSB_EXACT_NTW;
         let chunks = max_cnt.div_ceil(NTW);
         let row_blocks = max_nr.div_ceil(WPB);
         if chunks == 0 || row_blocks == 0 { return Ok(()); }
@@ -2096,11 +2127,39 @@ impl Gpu {
         Ok(())
     }
 
+    fn klsb_stage_batch_tiles(n_tiles: usize, per_tile_bytes: usize, cap_bytes: usize) -> usize {
+        if n_tiles == 0 { return 0; }
+        if per_tile_bytes == 0 { return n_tiles.min(65535); }
+        (cap_bytes / per_tile_bytes).clamp(1, n_tiles.min(65535))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn klsb_gemm_grouped_base_mode(
         &self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
         x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
         scale: f32, act: i32, mode: u32,
+    ) -> anyhow::Result<()> {
+        self.klsb_gemm_grouped_base_impl(rows, cols, tiles, tiles_host, x, x_stride, _n_x, xrow, y, y_stride, scale, act, mode, self.klsb_stage_cap())
+    }
+
+    fn klsb_stage_cap(&self) -> usize {
+        KLSB_WB_STAGE_CAP.min((self.sms << 20).clamp(16 << 20, KLSB_WB_STAGE_CAP))
+    }
+
+    fn klsb_wb_slot(&self, slot: &mut Option<Buf>, need: usize) -> anyhow::Result<Option<u64>> {
+        if let Some(b) = slot.as_ref() {
+            if b.len() >= need { return Ok(Some(b.addr())); }
+        }
+        if self.capturing() { return Ok(None); }
+        *slot = Some(self.alloc(need)?);
+        Ok(slot.as_ref().map(|b| b.addr()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn klsb_gemm_grouped_base_impl(
+        &self, rows: usize, cols: usize, tiles: u64, tiles_host: &[u64],
+        x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize,
+        scale: f32, act: i32, mode: u32, stage_cap: usize,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(cols % 32 == 0, "klsb exact grouped base gemm: {cols} columns is not a multiple of 32");
         anyhow::ensure!(tiles_host.len() % 6 == 0,
@@ -2108,40 +2167,91 @@ impl Gpu {
         let n_tiles = tiles_host.len() / 6;
         if n_tiles == 0 || rows == 0 || cols == 0 { return Ok(()); }
         let max_cnt = tiles_host.chunks_exact(6).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
-        const WPB: usize = 8;
-        const NTW: usize = 32;
+        const WPB: usize = KLSB_EXACT_WPB;
+        const NTW: usize = KLSB_EXACT_NTW;
         let chunks = max_cnt.div_ceil(NTW);
         if chunks == 0 { return Ok(()); }
-        anyhow::ensure!(n_tiles <= 65535 && chunks <= 65535,
-            "klsb exact grouped base gemm: {} tiles / {} chunks", n_tiles, chunks);
-        const STAGE_CAP: usize = 512usize << 20;
-        let stage_bytes = n_tiles * rows * cols * 2;
-        let staged = if !Self::klsb_diag("STRATA_KLSB_GEMM_FUSED")
-            && !Self::klsb_diag("STRATA_KLSB_GEMM_OLD")
-            && !Self::klsb_diag("STRATA_KLSB_GEMM_OLD_BASE")
-            && (mode & crate::backend::KLSB_KERNEL_V4) != 0 && cols % 256 == 0 && cols >= 256 && stage_bytes <= STAGE_CAP {
-            let mut g = self.klsb_wb.lock().unwrap();
-            let buf = match g.0.as_ref() {
-                Some(b) if b.len() >= stage_bytes => Some(b.addr()),
-                _ if !self.capturing() => {
-                    g.0 = Some(self.alloc(stage_bytes)?);
-                    g.1 = stage_bytes;
-                    g.0.as_ref().map(|b| b.addr())
+        let legacy = Self::klsb_diag("STRATA_KLSB_GEMM_OLD") || Self::klsb_diag("STRATA_KLSB_GEMM_OLD_BASE");
+        let per_tile = rows.checked_mul(cols).and_then(|v| v.checked_mul(2));
+        let mut staged: Option<([u64; 2], usize, bool)> = None;
+        if !legacy && !Self::klsb_diag("STRATA_KLSB_GEMM_FUSED")
+            && (mode & crate::backend::KLSB_KERNEL_V4) != 0 && cols % 256 == 0 && cols >= 256 {
+            if let Some(per_tile) = per_tile {
+                let mut batch_tiles = Self::klsb_stage_batch_tiles(n_tiles, per_tile, stage_cap);
+                if self.capturing() {
+                    let have = { let g = self.klsb_wb.lock().unwrap(); g.0.as_ref().map_or(0, |b| b.len()) };
+                    batch_tiles = batch_tiles.min(have / per_tile);
                 }
-                _ => None,
-            };
-            buf
-        } else { None };
-        if let Some(wb) = staged {
-            let mut dc = cfg(((cols >> 8) as u32, rows as u32), 32, 0);
-            dc.grid_dim.2 = n_tiles as u32;
-            launch!(self, "klsb_v6_wb_decode", dc, tiles, wb, rows as i32, cols as i32, mode);
-            let mut c = cfg((rows.div_ceil(WPB) as u32, max_cnt.div_ceil(32) as u32), (32 * WPB) as u32, 0);
-            c.grid_dim.2 = n_tiles as u32;
-            launch!(self, "klsb_bf16_exact_gemm", c,
-                tiles, wb, x, x_stride as i32, xrow, y, y_stride as i32,
-                rows as i32, cols as i32, scale, act & 3);
-        } else if Self::klsb_diag("STRATA_KLSB_GEMM_OLD") || Self::klsb_diag("STRATA_KLSB_GEMM_OLD_BASE") {
+                if batch_tiles > 0 {
+                    let batch_bytes = batch_tiles.saturating_mul(per_tile);
+                    let want_overlap = !self.capturing() && !*KPROF && !*SYNC_EACH && n_tiles > batch_tiles;
+                    let mut slots = [0u64; 2];
+                    let mut overlap = false;
+                    let mut ready = false;
+                    {
+                        let mut g = self.klsb_wb.lock().unwrap();
+                        match self.klsb_wb_slot(&mut g.0, batch_bytes) {
+                            Ok(Some(a)) => { slots[0] = a; ready = true; }
+                            Ok(None) => {}
+                            Err(_) => {}
+                        }
+                        if ready && want_overlap {
+                            if let Ok(Some(a)) = self.klsb_wb_slot(&mut g.1, batch_bytes) {
+                                slots[1] = a;
+                                overlap = true;
+                            }
+                        }
+                    }
+                    if ready { staged = Some((slots, batch_tiles, overlap)); }
+                }
+            }
+        }
+        let staged_yes = staged.is_some();
+        if staged.is_none() {
+            anyhow::ensure!(n_tiles <= 65535 && chunks <= 65535,
+                "klsb exact grouped base gemm: {} tiles / {} chunks", n_tiles, chunks);
+        } else {
+            anyhow::ensure!(rows <= 65535 && chunks <= 65535,
+                "klsb exact grouped base gemm: {} rows / {} chunks", rows, chunks);
+        }
+        if let Some((slots, batch_tiles, overlap)) = staged {
+            if !self.capturing() && self.nb.load(Relaxed) < BESIDE {
+                let entry = self.side.record_event(None)?;
+                self.stream.wait(&entry)?;
+            }
+            if overlap { self.side.join(&self.stream)?; }
+            let mut t0 = 0usize;
+            let mut idx = 0usize;
+            while t0 < n_tiles {
+                let len = batch_tiles.min(n_tiles - t0);
+                let slot = if overlap { idx % 2 } else { 0 };
+                let stream = if slot == 0 { &self.stream } else { &self.side };
+                let wb = slots[slot];
+                let bt = tiles + (t0 * 6 * 8) as u64;
+                let bmax = tiles_host[t0 * 6..(t0 + len) * 6].chunks_exact(6).map(|t| (t[3] >> 32) as usize).max().unwrap_or(0);
+                let mut dc = cfg(((cols >> 8) as u32, rows as u32), 32, 0);
+                dc.grid_dim.2 = len as u32;
+                let mut c = cfg((rows.div_ceil(WPB) as u32, bmax.div_ceil(NTW) as u32), (32 * WPB) as u32, 0);
+                c.grid_dim.2 = len as u32;
+                if self.capturing() {
+                    launch!(self, "klsb_v6_wb_decode", dc, bt, wb, rows as i32, cols as i32, mode);
+                    launch!(self, "klsb_bf16_exact_gemm", c,
+                        bt, wb, x, x_stride as i32, xrow, y, y_stride as i32,
+                        rows as i32, cols as i32, scale, act & 3);
+                } else {
+                    launch_on!(self, stream, "klsb_v6_wb_decode", dc, bt, wb, rows as i32, cols as i32, mode);
+                    launch_on!(self, stream, "klsb_bf16_exact_gemm", c,
+                        bt, wb, x, x_stride as i32, xrow, y, y_stride as i32,
+                        rows as i32, cols as i32, scale, act & 3);
+                }
+                idx += 1;
+                t0 += len;
+            }
+            if overlap {
+                let done = self.side.record_event(None)?;
+                self.stream.wait(&done)?;
+            }
+        } else if legacy {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Relaxed) { crate::say!("DIAG base legacy launch rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt}"); }
             let mut c = cfg((rows.div_ceil(WPB) as u32, max_cnt.div_ceil(8) as u32), (32 * WPB) as u32, 0);
@@ -2156,7 +2266,7 @@ impl Gpu {
                 tiles, x, x_stride as i32, xrow, y, y_stride as i32,
                 rows as i32, cols as i32, scale, act & 3, mode);
         }
-        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} chunks={chunks} staged={} ystride={y_stride} xstride={x_stride}", staged.is_some());
+        let g = format!("rows={rows} cols={cols} tiles={n_tiles} max_cnt={max_cnt} chunks={chunks} staged={} ystride={y_stride} xstride={x_stride}", staged_yes);
         let max_m0 = tiles_host.chunks_exact(6).map(|t| (t[3] as u32) as usize).max().unwrap_or(0);
         self.klsb_check_y(x, (max_m0 + max_cnt) * x_stride, "base_x", &g)?;
         self.klsb_check_y(y, (max_m0 + max_cnt) * y_stride, "base_y", &g)?;
@@ -5100,6 +5210,220 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         crate::say!("v6 two-stage parity: {checked} dots across M=16/32/64/128 bit-identical");
+    }
+
+    #[test]
+    fn klsb_stage_batch_tiles_partitions_in_order() {
+        assert_eq!(Gpu::klsb_stage_batch_tiles(0, 100, 1000), 0);
+        assert_eq!(Gpu::klsb_stage_batch_tiles(37, 100, 1000), 10);
+        assert_eq!(Gpu::klsb_stage_batch_tiles(37, 100, 99), 1);
+        assert_eq!(Gpu::klsb_stage_batch_tiles(37, 100, 0), 1);
+        assert_eq!(Gpu::klsb_stage_batch_tiles(37, 0, 1000), 37);
+        assert_eq!(Gpu::klsb_stage_batch_tiles(70000, 1, 1 << 20), 65535);
+        for (n, per, cap) in [(1usize, 7usize, 7usize), (64, 3, 10), (129, 128 << 10, 512 << 20), (1000, 1 << 20, 3 << 20)] {
+            let bt = Gpu::klsb_stage_batch_tiles(n, per, cap);
+            let mut seen = Vec::new();
+            let mut t0 = 0usize;
+            while t0 < n {
+                let len = bt.min(n - t0);
+                assert!(len * per <= cap || len == 1, "batch over cap");
+                seen.extend(t0..t0 + len);
+                t0 += len;
+            }
+            assert_eq!(seen, (0..n).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn klsb_exact_geometry_matches_kernel_constants() {
+        let src = include_str!("kernels.cu");
+        let define = |name: &str| -> usize {
+            src.lines()
+                .find(|l| l.starts_with("#define ") && l.split_whitespace().nth(1) == Some(name))
+                .unwrap_or_else(|| panic!("{name} define missing"))
+                .split_whitespace().last().unwrap().parse().unwrap()
+        };
+        assert_eq!(define("KLSB_WS_T"), super::KLSB_EXACT_NTW);
+        assert_eq!(define("KLSB_WPB"), super::KLSB_EXACT_WPB);
+        assert_eq!(define("KLSB_WS_G"), 4);
+        assert_eq!(define("KLSB_NTW"), 8);
+        assert!(src.matches("klsb_ws_gemm<KLSB_WS_T, KLSB_WS_G>").count() >= 2);
+        let at = src.find("klsb_bf16_ws_gemm<").expect("bf16 ws instantiation");
+        let seg = &src[at + "klsb_bf16_ws_gemm<".len()..];
+        let seg = &seg[..seg.find('>').unwrap()];
+        let norm: String = seg.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(norm == format!("{},4", super::KLSB_EXACT_NTW) || norm == "KLSB_WS_T,KLSB_WS_G", "bf16 instantiation {seg}");
+    }
+
+    #[test]
+    fn klsb_gemm_grouped_base_multi_batch_matches_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping v6 multi-batch parity: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (rows_e, cols, n_exp) = (128usize, 512usize, 4usize);
+        let dir = std::env::temp_dir().join(format!("strata-klsb-v6-multibatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let kpath = dir.join("model.klsb");
+        crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, cols, rows_e, n_exp,
+            GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+        crate::klsb::tests::write_v6_sidecar_for_q4(&kpath, &g, &["blk.0.ffn_gate_exps.weight"], 4);
+        g.attach_klsb(&kpath).unwrap();
+        let t = g.tensors.get("blk.0.ffn_gate_exps.weight").unwrap();
+        let bytes = g.bytes(t);
+        let k = crate::klsb::Klsb::open(&kpath).unwrap();
+        k.validate_metadata_against(&g).unwrap();
+        let ks = crate::klsb::KlsbSlice::resolve(&k, &g, bytes).unwrap();
+        let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width,
+            ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+        let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+        let idx_s = ks.klsb.idx_slice(ks.entry).unwrap();
+        let mut idx_whole = idx_s.to_vec();
+        idx_whole.extend_from_slice(&(rec_s.len() as u32).to_le_bytes());
+        let q4_whole = b.alloc(bytes.len()).unwrap();
+        b.htod(bytes, &q4_whole, 0).unwrap();
+        let rec_whole = b.alloc(rec_s.len()).unwrap();
+        b.htod(rec_s, &rec_whole, 0).unwrap();
+        let idx_whole_dev = b.alloc(idx_whole.len()).unwrap();
+        b.htod(&idx_whole, &idx_whole_dev, 0).unwrap();
+        let elems_e = (rows_e * cols) as u64;
+        let cnt = 3usize;
+        let n_tiles = 37usize;
+        let m_total = cnt * n_tiles;
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        let xs: Vec<f32> = (0..m_total * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+        let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+        b.put(&xs, &x_buf, 0).unwrap();
+        let mut tiles = Vec::new();
+        for i in 0..n_tiles {
+            let e = (i % n_exp) as u64;
+            tiles.extend_from_slice(&Gpu::klsb_gemm_grouped_base_tile(
+                q4_whole.addr(), rec_whole.addr(), idx_whole_dev.addr(), i * cnt, cnt, e * elems_e, ks.entry.n_elems));
+        }
+        let tiles_dev = b.zeros::<u64>(tiles.len()).unwrap();
+        b.put(&tiles, &tiles_dev, 0).unwrap();
+        let per_tile = rows_e * cols * 2;
+        let stage_cap = 2 * per_tile;
+        let mut first: Option<Vec<f32>> = None;
+        for rep in 0..3 {
+            let y_buf = b.zeros::<f32>(m_total * rows_e).unwrap();
+            b.sync().unwrap();
+            gpu.klsb_gemm_grouped_base_impl(rows_e, cols, tiles_dev.addr(), &tiles,
+                x_buf.addr(), cols, m_total, 0, y_buf.addr(), rows_e, 0.75, 0, mode, stage_cap).unwrap();
+            b.sync().unwrap();
+            let y: Vec<f32> = b.get(&y_buf, 0, m_total * rows_e).unwrap();
+            if let Some(f) = &first {
+                assert!(y.iter().zip(f.iter()).all(|(a, bb)| a.to_bits() == bb.to_bits()), "rep {rep} differs");
+            } else { first = Some(y); }
+        }
+        {
+            let y_buf = b.zeros::<f32>(m_total * rows_e).unwrap();
+            b.sync().unwrap();
+            let td = tiles_dev.addr();
+            let xa = x_buf.addr();
+            let ya = y_buf.addr();
+            let tiles_ref = &tiles;
+            gpu.graph(0xC0FF_EE01, &mut || {
+                gpu.klsb_gemm_grouped_base_impl(rows_e, cols, td, tiles_ref, xa, cols, m_total, 0, ya, rows_e, 0.75, 0, mode, per_tile)
+            }).unwrap();
+            b.sync().unwrap();
+            let y: Vec<f32> = b.get(&y_buf, 0, m_total * rows_e).unwrap();
+            assert!(y.iter().zip(first.as_ref().unwrap().iter()).all(|(a, bb)| a.to_bits() == bb.to_bits()), "captured rep differs");
+        }
+        let y = first.unwrap();
+        let mut checked = 0usize;
+        for i in 0..n_tiles {
+            let e = i % n_exp;
+            for p in (0..cnt).map(|j| i * cnt + j) {
+                let xr = crate::klsb::bf16_round_vec(&xs[p * cols..(p + 1) * cols]);
+                for &r in &[0usize, 1, 5, 63, 64, 127] {
+                    let want = ks.exact_dot_row_bf16_fused(e * rows_e + r, cols, &xr, 0.75);
+                    assert_eq!(y[p * rows_e + r].to_bits(), want.to_bits(), "multi-batch parity tile={i} p={p} r={r}");
+                    checked += 1;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::say!("v6 multi-batch parity: {checked} dots over {n_tiles} tiles ({cnt}/tile) bit-identical across 3 reps");
+    }
+
+    #[test]
+    #[ignore]
+    fn klsb_two_stage_batch_cap_benchmark() {
+        let Ok(gpu) = Gpu::new(0) else { crate::say!("skipping v6 batch-cap benchmark: no CUDA device"); return; };
+        let b: &dyn Backend = &gpu;
+        let (rows_e, cols, n_exp) = (1024usize, 1024usize, 4usize);
+        let dir = std::env::temp_dir().join(format!("strata-klsb-v6-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let kpath = dir.join("model.klsb");
+        crate::cpu_moe::klsb_test_util::make_moe_gguf(&path, cols, rows_e, n_exp,
+            GgmlType::Q4_0, 2, GgmlType::Q4_0, 2);
+        let mut g = crate::gguf::Gguf::open_plain(&path).unwrap();
+        crate::klsb::tests::write_v6_sidecar_for_q4(&kpath, &g, &["blk.0.ffn_gate_exps.weight"], 4);
+        g.attach_klsb(&kpath).unwrap();
+        let t = g.tensors.get("blk.0.ffn_gate_exps.weight").unwrap();
+        let bytes = g.bytes(t);
+        let k = crate::klsb::Klsb::open(&kpath).unwrap();
+        k.validate_metadata_against(&g).unwrap();
+        let ks = crate::klsb::KlsbSlice::resolve(&k, &g, bytes).unwrap();
+        let mode = crate::backend::klsb_kernel_flags(ks.entry.version, ks.entry.idx_width,
+            ks.entry.v4_bitmap_mode, ks.entry.v4_compact_pool);
+        let rec_s = ks.klsb.rec_slice(ks.entry).unwrap();
+        let idx_s = ks.klsb.idx_slice(ks.entry).unwrap();
+        let mut idx_whole = idx_s.to_vec();
+        idx_whole.extend_from_slice(&(rec_s.len() as u32).to_le_bytes());
+        let q4_whole = b.alloc(bytes.len()).unwrap();
+        b.htod(bytes, &q4_whole, 0).unwrap();
+        let rec_whole = b.alloc(rec_s.len()).unwrap();
+        b.htod(rec_s, &rec_whole, 0).unwrap();
+        let idx_whole_dev = b.alloc(idx_whole.len()).unwrap();
+        b.htod(&idx_whole, &idx_whole_dev, 0).unwrap();
+        let elems_e = (rows_e * cols) as u64;
+        let cnt = 32usize;
+        let per_tile = rows_e * cols * 2;
+        crate::say!("klsb two-stage benchmark sms={} rows={rows_e} cols={cols} cnt={cnt}", gpu.sms);
+        for &m in &[64usize, 128, 256, 512, 1024] {
+            let n_tiles = m / cnt;
+            let mut seed = 0x9e37_79b9u32 ^ m as u32;
+            let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+            let xs: Vec<f32> = (0..m * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
+            let x_buf = b.zeros::<f32>(xs.len()).unwrap();
+            b.put(&xs, &x_buf, 0).unwrap();
+            let mut tiles = Vec::new();
+            for i in 0..n_tiles {
+                let e = (i % n_exp) as u64;
+                tiles.extend_from_slice(&Gpu::klsb_gemm_grouped_base_tile(
+                    q4_whole.addr(), rec_whole.addr(), idx_whole_dev.addr(), i * cnt, cnt, e * elems_e, ks.entry.n_elems));
+            }
+            let tiles_dev = b.zeros::<u64>(tiles.len()).unwrap();
+            b.put(&tiles, &tiles_dev, 0).unwrap();
+            let y_buf = b.zeros::<f32>(m * rows_e).unwrap();
+            b.sync().unwrap();
+            for &cap_mb in &[4usize, 16, 64, 512] {
+                let cap = cap_mb << 20;
+                for _ in 0..2 {
+                    gpu.klsb_gemm_grouped_base_impl(rows_e, cols, tiles_dev.addr(), &tiles,
+                        x_buf.addr(), cols, m, 0, y_buf.addr(), rows_e, 0.75, 0, mode, cap).unwrap();
+                }
+                b.sync().unwrap();
+                let reps = 10usize;
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    gpu.klsb_gemm_grouped_base_impl(rows_e, cols, tiles_dev.addr(), &tiles,
+                        x_buf.addr(), cols, m, 0, y_buf.addr(), rows_e, 0.75, 0, mode, cap).unwrap();
+                }
+                b.sync().unwrap();
+                let dt = t0.elapsed().as_secs_f64();
+                let flops = 2.0 * rows_e as f64 * cols as f64 * m as f64;
+                crate::say!("klsb two-stage M={m} cap={cap_mb}MiB tiles/batch={} TFLOPS={:.3} ms/rep={:.3}",
+                    Gpu::klsb_stage_batch_tiles(n_tiles, per_tile, cap), flops * reps as f64 / dt / 1e12, dt * 1000.0 / reps as f64);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

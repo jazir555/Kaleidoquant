@@ -353,7 +353,7 @@ pub fn nta_enabled() -> bool {
 }
 /// PVM kill-switch (O-CPUCACHE-004): `STRATA_PVM=0` disables the batched PrefetchVirtualMemory warming path.
 pub fn pvm_enabled() -> bool {
-    std::env::var("STRATA_PVM").map(|v| v.trim() != "0").unwrap_or(true)
+    std::env::var("STRATA_PVM").map(|v| v.trim() != "0").unwrap_or(true) && pvm_has_headroom()
 }
 
 fn pvm_has_headroom() -> bool {
@@ -364,8 +364,8 @@ fn pvm_has_headroom() -> bool {
     let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let last = LAST_MS.load(Ordering::Relaxed);
     if last != u64::MAX && now_ms.saturating_sub(last) < 250 { return OK.load(Ordering::Relaxed); }
-    let headroom = (crate::memory::watchdog_floor_mb() << 20).saturating_add(1u64 << 30);
-    let ok = crate::memory::available_ram().is_some_and(|a| a > headroom);
+    let headroom = (crate::memory::watchdog_floor_mb() << 20).saturating_add(4u64 << 30);
+    let ok = crate::memory::available_ram().is_some_and(|a| a > headroom) && crate::memory::ws_over_target() == 0;
     OK.store(ok, Ordering::Relaxed);
     LAST_MS.store(now_ms, Ordering::Relaxed);
     ok
@@ -376,8 +376,8 @@ fn pvm_warm(ptr: usize, bytes: usize) {
     let key = (ptr, bytes);
     static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<(usize, usize)>>> = std::sync::OnceLock::new();
     let mut seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() > 16384 && !seen.contains(&key) { return; }
     if !seen.insert(key) { return; }
-    if seen.len() > 16384 { seen.clear(); }
     drop(seen);
     super::experts::prefetch_ranges(vec![key]);
 }
@@ -2433,13 +2433,6 @@ pub(crate) fn tier_warm_enqueue(entry_index: usize, elem_base: u64) {
     let Some(t) = tier() else { return };
     let key = (entry_index, elem_base);
     if !t.pread_ok && t.ent.is_none() && pvm_enabled() {
-        let mut w = lock(&t.warm);
-        if !w.1.insert(key) { return; }
-        if w.0.len() >= 4096
-            && let Some(old) = w.0.pop_front()
-        { w.1.remove(&old); }
-        w.0.push_back(key);
-        drop(w);
         if let Some(&(off, len, _, _, _)) = t.entries.get(&key)
             && let Some(bits) = t.bits.get(off as usize..(off + len) as usize)
         {

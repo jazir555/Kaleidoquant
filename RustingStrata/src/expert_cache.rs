@@ -665,6 +665,7 @@ struct PfRingMeta {
     next_seq: u64,
     consumed_seq: u64,
     ready: HashMap<u64, PfRingKey>,
+    queued: HashSet<PfRingKey>,
     order: VecDeque<u64>,
     last_progress: std::time::Instant,
 }
@@ -702,7 +703,7 @@ impl PfRing {
             slot_bytes,
             queued: (0..slots).map(|_| AtomicBool::new(false)).collect(),
             meta: Mutex::new(PfRingMeta {
-                next_seq: 0, consumed_seq: 0, ready: HashMap::new(), order: VecDeque::new(),
+                next_seq: 0, consumed_seq: 0, ready: HashMap::new(), queued: HashSet::new(), order: VecDeque::new(),
                 last_progress: std::time::Instant::now(),
             }),
             free_cv: Condvar::new(),
@@ -777,8 +778,27 @@ impl PfRing {
         Ok((seq, idx, guard))
     }
 
+    pub(crate) fn note_queued(&self, key: PfRingKey) {
+        self.meta.lock().unwrap_or_else(|e| e.into_inner()).queued.insert(key);
+    }
+
+    pub(crate) fn is_queued(&self, key: &PfRingKey) -> bool {
+        self.meta.lock().unwrap_or_else(|e| e.into_inner()).queued.contains(key)
+    }
+
+    pub(crate) fn fail_key(&self, key: PfRingKey) {
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.queued.remove(&key);
+        self.free_cv.notify_all();
+    }
+
+    pub(crate) fn forget_key(&self, key: &PfRingKey) {
+        self.meta.lock().unwrap_or_else(|e| e.into_inner()).queued.remove(key);
+    }
+
     pub(crate) fn publish(&self, seq: u64, key: PfRingKey, idx: usize) {
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.queued.remove(&key);
         meta.ready.insert(seq, key);
         meta.order.push_back(seq);
         meta.last_progress = std::time::Instant::now();
@@ -1098,7 +1118,7 @@ impl DmaStage {
             let view = arena.view(path);
             for (fo, n, cached) in cache.plan(path, file_off, src.len()) {
                 let delta = (fo - file_off) as usize;
-                if cached && let Some(m) = &view {
+                if cached && crate::klsb::packed::pvm_enabled() && let Some(m) = &view {
                     cache.hits.fetch_add(n as u64, Relaxed);
                     self.copied += n as u64;
                     self.direct_bytes += n as u64;
@@ -1322,14 +1342,21 @@ impl DmaStage {
             let chunk = (len - done).min(slot_bytes);
             let key = (path.to_path_buf(), file_off + done as u64, chunk);
             let max_wait = deadline.saturating_duration_since(std::time::Instant::now());
-            let (idx, mut guard) = match ring.take_ready(&key, max_wait) {
+            let mut ready = ring.take_ready(&key, max_wait);
+            let mut polls = 0u32;
+            while ready.is_none() && polls < 200 && ring.is_queued(&key) {
+                ready = ring.take_ready(&key, std::time::Duration::from_millis(50));
+                polls += 1;
+            }
+            let (idx, mut guard) = match ready {
                 Some(hit) => {
                     self.pf_ring_hits += chunk as u64;
                     crate::gpu_model::prefill::PF_STAGE_PREFETCH_USED_BYTES.fetch_add(chunk as u64, std::sync::atomic::Ordering::Relaxed);
                     hit
                 }
                 None => {
-                    crate::gpu_model::prefill::PF_STAGE_PREFETCH_TIMEOUT_BYTES.fetch_add(chunk as u64, std::sync::atomic::Ordering::Relaxed);
+                    crate::gpu_model::prefill::PF_STAGE_PREFETCH_TIMEOUT_BYTES.fetch_add(chunk as u64, Relaxed);
+                    ring.forget_key(&key);
                     let (_, idx, mut guard) = ring.take_inline_slot()?;
                     let t0 = std::time::Instant::now();
                     file.read(file_off + done as u64, &mut guard.as_mut_buf()[..chunk])
@@ -1436,8 +1463,8 @@ pub(crate) fn open_pread_file(path: &Path) -> std::io::Result<PreadFiles> {
     #[cfg(windows)]
     let unbuffered = {
         use std::os::windows::fs::OpenOptionsExt;
-        if std::env::var("STRATA_PREAD_UNBUFFERED").is_ok_and(|v| v == "0") { None }
-        else { std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000 | 0x4000_0000).open(path).ok() }
+        if std::env::var("STRATA_PREAD_UNBUFFERED").is_ok_and(|v| v == "1") { std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000 | 0x4000_0000).open(path).ok() }
+        else { None }
     };
     #[cfg(not(windows))]
     let unbuffered = None;
@@ -1479,9 +1506,9 @@ static PF_STAGE_CACHE: OnceLock<Option<PfStageCache>> = OnceLock::new();
 static PF_PREAD_ENQUEUED: OnceLock<Mutex<HashSet<(PathBuf, u64, usize)>>> = OnceLock::new();
 
 pub(crate) fn pf_pread_dedup(jobs: Vec<(PathBuf, u64, usize)>) -> Vec<(PathBuf, u64, usize)> {
-    if pf_stage_cache().is_none() { return jobs; }
     let mut seen = PF_PREAD_ENQUEUED.get_or_init(|| Mutex::new(HashSet::new()))
         .lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() > 262144 { seen.clear(); }
     jobs.into_iter().filter(|j| seen.insert(j.clone())).collect()
 }
 
@@ -1502,10 +1529,10 @@ pub(crate) fn pf_stage_cache() -> Option<&'static PfStageCache> {
 }
 
 pub(crate) fn pf_stage_cache_reset() {
+    pf_pread_dedup_reset();
     if let Some(c) = pf_stage_cache() {
         c.regions.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(arena) = crate::klsb::packed::pf_stage_arena() { arena.reset(); }
-        pf_pread_dedup_reset();
     }
 }
 
@@ -5668,6 +5695,22 @@ mod tests {
             }
         }
         drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pread_files_unbuffered_is_opt_in_only() {
+        let path = std::env::temp_dir().join(format!("strata-pread-default-{}", std::process::id()));
+        std::fs::write(&path, [1u8; 4096]).unwrap();
+        let prev = std::env::var("STRATA_PREAD_UNBUFFERED").ok();
+        unsafe { std::env::remove_var("STRATA_PREAD_UNBUFFERED") };
+        assert!(open_pread_file(&path).unwrap().unbuffered.is_none());
+        unsafe { std::env::set_var("STRATA_PREAD_UNBUFFERED", "1") };
+        assert!(open_pread_file(&path).unwrap().unbuffered.is_some());
+        unsafe { std::env::set_var("STRATA_PREAD_UNBUFFERED", "0") };
+        assert!(open_pread_file(&path).unwrap().unbuffered.is_none());
+        match prev { Some(v) => unsafe { std::env::set_var("STRATA_PREAD_UNBUFFERED", v) }, None => unsafe { std::env::remove_var("STRATA_PREAD_UNBUFFERED") } }
         let _ = std::fs::remove_file(&path);
     }
 
