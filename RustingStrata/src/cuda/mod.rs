@@ -2053,7 +2053,7 @@ impl Gpu {
             "klsb exact grouped base gemm: {} tiles / {} chunks", n_tiles, chunks);
         const STAGE_CAP: usize = 512usize << 20;
         let stage_bytes = n_tiles * rows * cols * 2;
-        let staged = if cols % 256 == 0 && cols >= 256 && stage_bytes <= STAGE_CAP {
+        let staged = if (mode & crate::backend::KLSB_KERNEL_V4) != 0 && cols % 256 == 0 && cols >= 256 && stage_bytes <= STAGE_CAP {
             let mut g = self.klsb_wb.lock().unwrap();
             let buf = match g.0.as_ref() {
                 Some(b) if b.len() >= stage_bytes => Some(b.addr()),
@@ -6758,4 +6758,7 @@ impl Drop for Gpu {
         }
     }
 }
+
+
+
 
