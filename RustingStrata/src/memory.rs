@@ -1090,7 +1090,7 @@ pub fn reconciled_headroom_for(slot: AnonCommit) -> Option<u64> {
     match slot {
         AnonCommit::Evict | AnonCommit::TierArena => {}
         AnonCommit::Matrix => room = room.saturating_sub(arena).saturating_sub(matrix)
-            .saturating_sub(pin).saturating_sub(exact).saturating_sub(reserve.saturating_mul(2)),
+            .saturating_sub(pin).saturating_sub(exact).saturating_sub(reserve),
         AnonCommit::Pin => room = room.saturating_sub(arena).saturating_sub(matrix)
             .saturating_sub(exact).saturating_sub(reserve),
         AnonCommit::Exact => room = room.saturating_sub(arena).saturating_sub(matrix)
@@ -1280,7 +1280,7 @@ const HARD_CLEAN_EXCESS_MIN: usize = 512 << 20;
 /// 256 MiB step.
 fn quota_step(excess: usize, under_pressure: bool) -> usize {
     if !under_pressure { return 256 << 20; }
-    (excess / 2).clamp(256 << 20, 1usize << 30)
+    (excess / 2).clamp(256 << 20, 512 << 20)
 }
 
 /// Anti-thrash post-trim cool-down (wave 7, pure): after a quota/surge trim,
@@ -1617,6 +1617,7 @@ pub fn pagefile_current_bytes() -> Option<u64> {
 
 const WD_FLOOR_POLLS: u32 = 4;
 const WD_FAST_WINDOW: usize = 4;
+const WD_PEAK_WINDOW: usize = 2;
 const WD_THRASH_WINDOW: usize = 12;
 const WD_HISTORY_POLLS: usize = WD_THRASH_WINDOW + 2;
 
@@ -1625,6 +1626,8 @@ const WD_PAGEFILE_SUSTAINED_MAX: u64 = 192 << 20;
 const WD_SYS_READ_RATE_PER_POLL: u64 = 100 << 20;
 const WD_SYS_READ_EXTREME_PER_POLL: u64 = 450 << 20;
 const WD_SYS_WRITE_RATE_PER_POLL: u64 = 25 << 20;
+const WD_PEAK_WRITE_PER_POLL: u64 = 25 << 20;
+const WD_PEAK_READ_PER_POLL: u64 = 175 << 20;
 const WD_RANDOM_IO_OPS_PER_POLL: u64 = 10_000;
 const WD_DISK_SATURATED_BUSY_PCT: u64 = 95;
 const WD_AVAIL_COLLAPSE_MAX: u64 = 1 << 30;
@@ -1715,6 +1718,24 @@ fn wd_evaluate(hist: &std::collections::VecDeque<WdPoint>, floor: u64, fail_stre
     {
         return trip("system-disk-write-storm", "system disk write storm");
     }
+    if wd_saturated(now.avail, floor) {
+        if wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_write).is_some_and(|d| d > (WD_PEAK_WINDOW as u64) * WD_PEAK_WRITE_PER_POLL) {
+            return trip("system-disk-write-storm", "system disk write storm");
+        }
+        let peak_busy = match (
+            wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_busy),
+            wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_elapsed),
+        ) {
+            (Some(b), Some(e)) if e > 0 => b.saturating_mul(100) / e,
+            _ => 0,
+        };
+        if wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_read).is_some_and(|d| d > (WD_PEAK_WINDOW as u64) * WD_PEAK_READ_PER_POLL)
+            && (peak_busy > WD_DISK_SATURATED_BUSY_PCT
+                || wd_delta(hist, WD_PEAK_WINDOW, |p| p.proc_read_ops).is_some_and(|d| d > (WD_PEAK_WINDOW as u64) * WD_RANDOM_IO_OPS_PER_POLL))
+        {
+            return trip("system-disk-read-storm", "system disk read storm");
+        }
+    }
     let avail_drop = match (now.avail, hist.len().checked_sub(1 + WD_FAST_WINDOW).and_then(|i| hist.get(i)).and_then(|p| p.avail)) {
         (Some(a), Some(t)) => t.saturating_sub(a),
         _ => 0,
@@ -1734,6 +1755,8 @@ fn wd_trip_report(trip: WdTrip, hist: &std::collections::VecDeque<WdPoint>, floo
     let r = WD_FAST_WINDOW;
     let sys_read = wd_rate_mibps(wd_delta(hist, r, |p| p.sys_read), r);
     let sys_write = wd_rate_mibps(wd_delta(hist, r, |p| p.sys_write), r);
+    let peak_read = wd_rate_mibps(wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_read), WD_PEAK_WINDOW);
+    let peak_write = wd_rate_mibps(wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_write), WD_PEAK_WINDOW);
     let proc_read = wd_rate_mibps(wd_delta(hist, r, |p| p.proc_read), r);
     let proc_write = wd_rate_mibps(wd_delta(hist, r, |p| p.proc_write), r);
     let proc_ops = wd_delta(hist, r, |p| p.proc_read_ops).unwrap_or(0) as f64 / (r as f64 * 0.5);
@@ -1752,8 +1775,8 @@ fn wd_trip_report(trip: WdTrip, hist: &std::collections::VecDeque<WdPoint>, floo
     let shed_per_trim = if trims_6s > 0 { (wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.shed)).unwrap_or(0) >> 20) / trims_6s } else { 0 };
     let rebounds_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.rebounds)).unwrap_or(0);
     format!(
-        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | governor trims={} shed={} MiB/trim rebounds={} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
-        trip.reason, trip.source, sys_read, sys_write, busy_pct,
+        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% 1s-peak read={:.1} MiB/s write={:.1} MiB/s | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | governor trims={} shed={} MiB/trim rebounds={} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
+        trip.reason, trip.source, sys_read, sys_write, busy_pct, peak_read, peak_write,
         now.avail.unwrap_or(0) >> 20, floor_mb, avail_delta_2s,
         now.pf.unwrap_or(0) >> 20, pf_delta_2s, pf_delta_6s,
         proc_read, proc_ops, proc_write, now.private_commit >> 20, commit_delta_6s,
@@ -2226,7 +2249,12 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             (floor_mb << 20) + (128u64 << 20)
                         };
                         let emergency_cooldown = if gov_recovery_enabled() { 2 } else { 5 };
-                        let emergency_quota = c.ws.saturating_sub(clean_excess / 2).max(target);
+                        let emergency_drop = if avail_now.is_some_and(|av| av < (floor_mb << 20) + (128u64 << 20)) {
+                            clean_excess / 2
+                        } else {
+                            (clean_excess / 2).min(512usize << 20)
+                        };
+                        let emergency_quota = c.ws.saturating_sub(emergency_drop).max(target);
                         if let Some(av) = avail_now
                             && av < emergency_gate
                             && clean_excess >= HARD_CLEAN_EXCESS_MIN
@@ -2508,8 +2536,8 @@ mod tests {
     fn quota_step_scales_with_excess_under_pressure() {
         let mib = 1usize << 20;
         assert_eq!(quota_step(100 * mib, true), 256 * mib);
-        assert_eq!(quota_step(2 * 1024 * mib, true), 1024 * mib);
-        assert_eq!(quota_step(8 * 1024 * mib, true), 1024 * mib);
+        assert_eq!(quota_step(2 * 1024 * mib, true), 512 * mib);
+        assert_eq!(quota_step(8 * 1024 * mib, true), 512 * mib);
         assert_eq!(quota_step(8 * 1024 * mib, false), 256 * mib);
     }
 
@@ -2890,6 +2918,67 @@ mod tests {
             let mut p = point(sat);
             p.trims = (i as u64) / 6;
             p.shed = ((i as u64) / 6) * 128 * mib;
+            p
+        }).collect();
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
+    }
+
+    #[test]
+    fn watchdog_peak_window_trips_subsecond_storms_only_when_saturated() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 512 * mib;
+        assert_eq!(WD_PEAK_WINDOW * 500, 1000);
+        let point = |avail: Option<u64>| WdPoint {
+            avail,
+            pf: Some(1000 * mib),
+            sys_read: Some(0),
+            sys_write: Some(0),
+            sys_busy: Some(0),
+            sys_elapsed: Some(0),
+            proc_read: Some(0),
+            proc_read_ops: Some(0),
+            proc_write: Some(0),
+            private_commit: 10 * gib,
+            trims: 0,
+            shed: 0,
+            rebounds: 0,
+        };
+        let sat = Some(floor + 256 * mib);
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_write = Some([0, 0, 0, 30 * mib, 60 * mib][i]);
+            p
+        }).collect();
+        let t = wd_evaluate(&h, floor, 0, 0).unwrap();
+        assert_eq!(t.reason, "system-disk-write-storm");
+        let report = wd_trip_report(t, &h, floor >> 20, 3);
+        assert!(report.contains("*** RAM WATCHDOG TRIP [system-disk-write-storm] — DOMINANT SOURCE: system disk write storm"));
+        assert!(report.contains("1s-peak read=0.0 MiB/s write=60.0 MiB/s"));
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_read = Some([0, 0, 0, 200 * mib, 400 * mib][i]);
+            p.sys_busy = Some([0, 0, 0, 99 * 5_000, 2 * 99 * 5_000][i] as u64);
+            p.sys_elapsed = Some((i as u64) * 500_000);
+            p
+        }).collect();
+        assert_eq!(wd_evaluate(&h, floor, 0, 0).unwrap().reason, "system-disk-read-storm");
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(sat);
+            p.sys_read = Some([0, 0, 0, 275 * mib, 550 * mib][i]);
+            p.sys_busy = Some((i as u64) * 65 * 5_000);
+            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.proc_read_ops = Some((i as u64) * 1_000);
+            p
+        }).collect();
+        assert!(wd_evaluate(&h, floor, 0, 0).is_none());
+
+        let h: std::collections::VecDeque<WdPoint> = (0..=WD_FAST_WINDOW).map(|i| {
+            let mut p = point(Some(14 * gib));
+            p.sys_write = Some([0, 0, 0, 30 * mib, 60 * mib][i]);
             p
         }).collect();
         assert!(wd_evaluate(&h, floor, 0, 0).is_none());

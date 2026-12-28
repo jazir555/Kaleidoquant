@@ -10395,6 +10395,9 @@ __device__ __forceinline__ void klsb_ws_gemm(const u64* __restrict__ tiles, cons
     #pragma unroll
     for (int tok = 0; tok < T; tok++) acc[tok] = 0.0f;
     __shared__ float xsh[T][G * 32];
+    __shared__ int xrsh[T];
+    if ((int)threadIdx.x < num) { int p = m0 + c0 + (int)threadIdx.x; xrsh[threadIdx.x] = xrow ? xrow[p] : p; }
+    __syncthreads();
     bool dense = (reca == 0 && idxa == 0 && !active);
     const u16* wr = dense ? ((const u16*)q4a + (size_t)row * (size_t)cols) : nullptr;
     const u8* q4mat = nullptr;
@@ -10414,17 +10417,19 @@ __device__ __forceinline__ void klsb_ws_gemm(const u64* __restrict__ tiles, cons
     for (int gg = 0; gg < ng; gg += G) {
         int gcount = min(G, ng - gg);
         int total4 = num * gcount * 8;
-        for (int e = threadIdx.x; e < total4; e += 32 * KLSB_WPB) {
-            int c4 = e & 7, rest = e >> 3;
-            int tok = rest / gcount, gi = rest - tok * gcount;
-            int p = m0 + c0 + tok;
-            int xr = xrow ? xrow[p] : p;
-            const float4 v = *reinterpret_cast<const float4*>(x + (size_t)xr * (size_t)x_stride + (size_t)(gg + gi) * 32 + c4 * 4);
-            float* dst = &xsh[tok][gi * 32 + c4 * 4];
-            dst[0] = klsb_round_f32_to_bf16(v.x);
-            dst[1] = klsb_round_f32_to_bf16(v.y);
-            dst[2] = klsb_round_f32_to_bf16(v.z);
-            dst[3] = klsb_round_f32_to_bf16(v.w);
+        if (gcount == G) {
+            for (int e = threadIdx.x; e < total4; e += 32 * KLSB_WPB) {
+                int tok = e / (G * 8), gi = (e >> 3) & (G - 1), c4 = e & 7;
+                const float4 v = *reinterpret_cast<const float4*>(x + (size_t)xrsh[tok] * (size_t)x_stride + (size_t)(gg + gi) * 32 + c4 * 4);
+                *reinterpret_cast<float4*>(&xsh[tok][gi * 32 + c4 * 4]) = make_float4(klsb_round_f32_to_bf16(v.x), klsb_round_f32_to_bf16(v.y), klsb_round_f32_to_bf16(v.z), klsb_round_f32_to_bf16(v.w));
+            }
+        } else {
+            for (int e = threadIdx.x; e < total4; e += 32 * KLSB_WPB) {
+                int c4 = e & 7, rest = e >> 3;
+                int tok = rest / gcount, gi = rest - tok * gcount;
+                const float4 v = *reinterpret_cast<const float4*>(x + (size_t)xrsh[tok] * (size_t)x_stride + (size_t)(gg + gi) * 32 + c4 * 4);
+                *reinterpret_cast<float4*>(&xsh[tok][gi * 32 + c4 * 4]) = make_float4(klsb_round_f32_to_bf16(v.x), klsb_round_f32_to_bf16(v.y), klsb_round_f32_to_bf16(v.z), klsb_round_f32_to_bf16(v.w));
+            }
         }
         __syncthreads();
         #pragma unroll
@@ -10574,6 +10579,93 @@ extern "C" __global__ void klsb_v6_wb_decode(const u64* __restrict__ tiles, u16*
     u64 ge = elem_base + (u64)row * (u64)cols + (u64)blk * 256u;
     u64 eb = ge >> 8;
     const u8* q4blk = (const u8*)q4b + (size_t)eb * 144u;
+    if ((flags & KLSB_F_QWIDTH) && (flags & KLSB_F_COMPACT)) {
+        const u8* rp = rec + klsb_idx_read(idx, eb, flags);
+        u32 real_groups = 8u;
+        if (n_elems != 0ull) {
+            u64 bs = (ge >> 8) * 256ull;
+            if (bs >= n_elems) real_groups = 0u;
+            else {
+                u64 rem = n_elems - bs;
+                u32 real = (u32)(rem < 256ull ? rem : 256ull);
+                real_groups = real >> 5;
+            }
+        }
+        u32 real_elems = real_groups * 32u;
+        int gi = lane >> 2;
+        const u8* qb = q4blk + (size_t)gi * 18u;
+        float d = h2f((u16)qb[0] | ((u16)qb[1] << 8));
+        u32 p0 = (u32)(lane & 3) * 8u;
+        u32 seg_off = p0 & 15u;
+        u32 hi_seg = (p0 >> 4) & 1u;
+        u64 nibword = (u64)ld32(qb + 2 + seg_off) | ((u64)ld32(qb + 2 + seg_off + 4) << 32);
+        u32 q0_byte = 0u;
+        u32 qn8[8];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            u32 qn = (u32)((nibword >> (8 * k + 4 * hi_seg)) & 15u);
+            qn8[k] = qn;
+            if (qn == 8u && (u32)gi < real_groups) q0_byte |= 1u << (7 - k);
+        }
+        u32 q0_count = klsb_warp_sum_u32((u32)klsb_popc(q0_byte));
+        u32 n_exc = (u32)rp[0] | ((u32)rp[1] << 8);
+        u32 esc_byte = q0_byte;
+        for (u32 i = 0; i < n_exc; i++) {
+            u32 pos = (u32)rp[2u + i];
+            if ((pos >> 3) == (u32)lane) esc_byte |= 1u << (7u - (pos & 7u));
+        }
+        u32 my_bits = 0u;
+        u32 base_local = (u32)lane << 3;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            if ((esc_byte >> (7 - k)) & 1u) continue;
+            u32 local = base_local + (u32)k;
+            my_bits += (local >= real_elems) ? 8u : KLSB_V6_QW[qn8[k]];
+        }
+        KlsbV4Block b;
+        b.rp = rp;
+        b.flags = flags;
+        b.real_elems = real_elems;
+        b.lo_off = 2u + n_exc;
+        b.lo_bit_pref = klsb_prefix_excl(my_bits, lane);
+        u32 total_bits = klsb_warp_sum_u32(my_bits);
+        b.pool_off = b.lo_off + ((total_bits + 7u) >> 3);
+        b.esc_pref = klsb_prefix_excl((u32)klsb_popc(esc_byte), lane);
+        b.width = 0; b.base_hi7 = 0; b.has_pool = 0; b.sign_off = b.hi_off = b.low_off = 0; b.n_esc = 0;
+        if (q0_count + n_exc != 0u) klsb_v4_parse_hdr(b, rp, b.pool_off);
+        b.esc_byte = esc_byte;
+        u32 rank = b.esc_pref;
+        u32 bit = b.lo_bit_pref;
+        u16 bits8[8];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            u32 local = base_local + (u32)k;
+            u16 anchor = klsb_bf16_ceil_bits(((float)((int)qn8[k] - 8) - 0.5f) * d);
+            u16 bits;
+            if ((esc_byte >> (7 - k)) & 1u) {
+                bits = klsb_v4_pool_word(b, rank);
+                rank++;
+            } else {
+                u32 w = (local >= real_elems) ? 8u : KLSB_V6_QW[qn8[k]];
+                u32 byte = bit >> 3, sh = bit & 7u;
+                u32 v = (u32)rp[b.lo_off + byte];
+                if (sh + w > 8u) v |= ((u32)rp[b.lo_off + byte + 1u]) << 8;
+                int delta = (int)((v >> sh) & ((1u << w) - 1u));
+                int mask = (anchor >> 15) ? -1 : 0;
+                bits = (u16)((int)anchor + ((delta ^ mask) - mask));
+                bit += w;
+            }
+            bits8[k] = bits;
+        }
+        u16* out = wbuf + ((size_t)t * (size_t)rows + (size_t)row) * (size_t)cols + (size_t)blk * 256u;
+        uint4 packed;
+        packed.x = (u32)bits8[0] | ((u32)bits8[1] << 16);
+        packed.y = (u32)bits8[2] | ((u32)bits8[3] << 16);
+        packed.z = (u32)bits8[4] | ((u32)bits8[5] << 16);
+        packed.w = (u32)bits8[6] | ((u32)bits8[7] << 16);
+        *reinterpret_cast<uint4*>(out + lane * 8) = packed;
+        return;
+    }
     KlsbV4Block b;
     klsb_v4_prepare(b, rec, idx, eb, q4blk, flags, ge >> 8, n_elems, lane);
     u16* out = wbuf + ((size_t)t * (size_t)rows + (size_t)row) * (size_t)cols + (size_t)blk * 256u;
@@ -10589,6 +10681,9 @@ template<int T, int G>
 __device__ void klsb_bf16_ws_gemm(const u64* __restrict__ tiles, const u16* __restrict__ wbuf,
     const float* __restrict__ x, int x_stride, const int* __restrict__ xrow,
     float* __restrict__ y, int y_stride, int rows, int cols, float scale, int act) {
+    constexpr int RR = 4;
+    constexpr int TG = T / RR;
+    constexpr int RGROUPS = KLSB_WPB / RR;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int t = (int)blockIdx.z;
     u64 mc = tiles[6 * t + 3];
@@ -10596,50 +10691,75 @@ __device__ void klsb_bf16_ws_gemm(const u64* __restrict__ tiles, const u16* __re
     int c0 = (int)blockIdx.y * T;
     if (c0 >= cnt) return;
     int num = min(T, cnt - c0);
-    int row = (int)blockIdx.x * KLSB_WPB + warp;
-    if (row >= rows) return;
-    const u16* wr = wbuf + ((size_t)t * (size_t)rows + (size_t)row) * (size_t)cols;
-    float acc[T];
+    int wrg = warp % RGROUPS, wtg = warp / RGROUPS;
+    int row0 = (int)blockIdx.x * KLSB_WPB + wrg * RR;
+    int tok0 = wtg * TG;
+    const u16* wr[RR];
+    bool ok[RR];
     #pragma unroll
-    for (int tok = 0; tok < T; tok++) acc[tok] = 0.0f;
+    for (int r = 0; r < RR; r++) {
+        int row = row0 + r;
+        ok[r] = row < rows;
+        wr[r] = wbuf + ((size_t)t * (size_t)rows + (size_t)(ok[r] ? row : 0)) * (size_t)cols;
+    }
+    float acc[RR][TG];
+    #pragma unroll
+    for (int r = 0; r < RR; r++)
+        #pragma unroll
+        for (int tok = 0; tok < TG; tok++) acc[r][tok] = 0.0f;
     __shared__ float xsh[T][G * 32];
+    __shared__ int xrsh[T];
+    if ((int)threadIdx.x < num) { int p = m0 + c0 + (int)threadIdx.x; xrsh[threadIdx.x] = xrow ? xrow[p] : p; }
+    __syncthreads();
     int ng = cols >> 5;
     for (int gg = 0; gg < ng; gg += G) {
         int gcount = min(G, ng - gg);
         int total4 = num * gcount * 8;
-        for (int e = threadIdx.x; e < total4; e += 32 * KLSB_WPB) {
-            int c4 = e & 7, rest = e >> 3;
-            int tok = rest / gcount, gi = rest - tok * gcount;
-            int p = m0 + c0 + tok;
-            int xr = xrow ? xrow[p] : p;
-            const float4 v = *reinterpret_cast<const float4*>(x + (size_t)xr * (size_t)x_stride + (size_t)(gg + gi) * 32 + c4 * 4);
-            float* dst = &xsh[tok][gi * 32 + c4 * 4];
-            dst[0] = klsb_round_f32_to_bf16(v.x);
-            dst[1] = klsb_round_f32_to_bf16(v.y);
-            dst[2] = klsb_round_f32_to_bf16(v.z);
-            dst[3] = klsb_round_f32_to_bf16(v.w);
+        if (gcount == G) {
+            for (int e = threadIdx.x; e < total4; e += 32 * KLSB_WPB) {
+                int tok = e / (G * 8), gi = (e >> 3) & (G - 1), c4 = e & 7;
+                const float4 v = *reinterpret_cast<const float4*>(x + (size_t)xrsh[tok] * (size_t)x_stride + (size_t)(gg + gi) * 32 + c4 * 4);
+                *reinterpret_cast<float4*>(&xsh[tok][gi * 32 + c4 * 4]) = make_float4(klsb_round_f32_to_bf16(v.x), klsb_round_f32_to_bf16(v.y), klsb_round_f32_to_bf16(v.z), klsb_round_f32_to_bf16(v.w));
+            }
+        } else {
+            for (int e = threadIdx.x; e < total4; e += 32 * KLSB_WPB) {
+                int c4 = e & 7, rest = e >> 3;
+                int tok = rest / gcount, gi = rest - tok * gcount;
+                const float4 v = *reinterpret_cast<const float4*>(x + (size_t)xrsh[tok] * (size_t)x_stride + (size_t)(gg + gi) * 32 + c4 * 4);
+                *reinterpret_cast<float4*>(&xsh[tok][gi * 32 + c4 * 4]) = make_float4(klsb_round_f32_to_bf16(v.x), klsb_round_f32_to_bf16(v.y), klsb_round_f32_to_bf16(v.z), klsb_round_f32_to_bf16(v.w));
+            }
         }
         __syncthreads();
         #pragma unroll
         for (int gi = 0; gi < G; gi++) {
             if (gi >= gcount) break;
-            float wv = __uint_as_float((u32)wr[(gg + gi) * 32 + lane] << 16);
+            float xv[TG];
             #pragma unroll
-            for (int tok = 0; tok < T; tok++)
-                if (tok < num) acc[tok] = klsb_fadd(klsb_fmul(wv, xsh[tok][gi * 32 + lane]), acc[tok]);
+            for (int tok = 0; tok < TG; tok++) xv[tok] = (tok0 + tok < num) ? xsh[tok0 + tok][gi * 32 + lane] : 0.0f;
+            float wv[RR];
+            #pragma unroll
+            for (int r = 0; r < RR; r++) wv[r] = __uint_as_float((u32)wr[r][(gg + gi) * 32 + lane] << 16);
+            #pragma unroll
+            for (int tok = 0; tok < TG; tok++)
+                #pragma unroll
+                for (int r = 0; r < RR; r++)
+                    if (tok0 + tok < num) acc[r][tok] = klsb_fadd(klsb_fmul(wv[r], xv[tok]), acc[r][tok]);
         }
         __syncthreads();
     }
     #pragma unroll
-    for (int tok = 0; tok < T; tok++) {
-        if (tok >= num) continue;
-        float res = klsb_reduce_tree(acc[tok]);
-        if (lane == 0) {
-            float v = klsb_fmul(res, scale);
-            float* yp = y + (size_t)(m0 + c0 + tok) * (size_t)y_stride + row;
-            if (act == 0) *yp = v;
-            else if (act == 1) *yp = klsb_fmul(silu(*yp), v);
-            else *yp = klsb_fadd(*yp, v);
+    for (int tok = 0; tok < TG; tok++) {
+        if (tok0 + tok >= num) continue;
+        #pragma unroll
+        for (int r = 0; r < RR; r++) {
+            float res = klsb_reduce_tree(acc[r][tok]);
+            if (lane == 0 && ok[r]) {
+                float v = klsb_fmul(res, scale);
+                float* yp = y + (size_t)(m0 + c0 + tok0 + tok) * (size_t)y_stride + (row0 + r);
+                if (act == 0) *yp = v;
+                else if (act == 1) *yp = klsb_fmul(silu(*yp), v);
+                else *yp = klsb_fadd(*yp, v);
+            }
         }
     }
 }

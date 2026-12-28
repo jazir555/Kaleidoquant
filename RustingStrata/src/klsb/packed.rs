@@ -10,7 +10,7 @@ use super::{Klsb, KlsbSlice};
 use crate::expert_cache::MATS;
 use crate::model::Model;
 use anyhow::{bail, Context};
-use memmap2::{Mmap, MmapMut};
+use memmap2::Mmap;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -622,65 +622,37 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-struct Scratch {
-    map: Arc<MmapMut>,
-    cap: usize,
-    free: Vec<(usize, usize)>,
-}
+static MATBUF_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
-static SCRATCH: OnceLock<std::sync::Mutex<Option<Scratch>>> = OnceLock::new();
-
-fn scratch() -> &'static std::sync::Mutex<Option<Scratch>> {
-    SCRATCH.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-fn scratch_ensure() -> Option<Arc<MmapMut>> {
-    let mut g = lock(scratch());
-    if let Some(s) = g.as_ref() { return Some(s.map.clone()); }
-    let cap = pin_projection_bytes().max(64 << 20) as usize;
-    let bytes = cap.next_multiple_of(4096);
-    let path = std::env::temp_dir().join(format!("strata-matrix-cache-{}.dat", std::process::id()));
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
-            .custom_flags(0x100 | 0x0400_0000).open(&path).ok()?
-    };
-    #[cfg(not(windows))]
-    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
-        .open(&path).ok()?;
-    file.set_len(bytes as u64).ok()?;
-    let map = Arc::new(unsafe { MmapMut::map_mut(&file) }.ok()?);
-    *g = Some(Scratch { map: map.clone(), cap: bytes, free: vec![(0, bytes)] });
-    Some(map)
+fn matbuf_live_limit() -> u64 {
+    pin_projection_bytes()
+        .saturating_add(ring_mib() << 20)
+        .saturating_add(32 << 20)
 }
 
 struct MatBuf {
-    map: Arc<MmapMut>,
-    off: usize,
-    len: usize,
+    buf: Vec<u16>,
 }
 
 impl MatBuf {
     fn alloc(elems: usize) -> Option<MatBuf> {
-        let bytes = elems.checked_mul(2)?;
-        let map = scratch_ensure()?;
-        let mut g = lock(scratch());
-        let s = g.as_mut()?;
-        let idx = s.free.iter().enumerate()
-            .filter(|&(_, &(_, n))| n >= bytes)
-            .min_by_key(|&(_, &(_, n))| n)
-            .map(|(i, _)| i)?;
-        let (off, n) = s.free.remove(idx);
-        if n > bytes {
-            s.free.push((off + bytes, n - bytes));
-            s.free.sort_unstable();
+        let bytes = (elems as u64).checked_mul(2)?;
+        let prev = MATBUF_LIVE_BYTES.fetch_add(bytes, Relaxed);
+        if prev.saturating_add(bytes) > matbuf_live_limit() {
+            MATBUF_LIVE_BYTES.fetch_sub(bytes, Relaxed);
+            return None;
         }
-        Some(MatBuf { map, off, len: elems })
+        let mut buf: Vec<u16> = Vec::new();
+        if buf.try_reserve_exact(elems).is_err() {
+            MATBUF_LIVE_BYTES.fetch_sub(bytes, Relaxed);
+            return None;
+        }
+        unsafe { buf.set_len(elems); }
+        Some(MatBuf { buf })
     }
 
     fn read_from(&mut self, src: &std::fs::File, off: u64, bytes: usize) -> std::io::Result<()> {
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(self.off) as *mut u8, bytes) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr() as *mut u8, bytes) };
         crate::weights::read_span_until_required(src, off, dst, bytes)
     }
 }
@@ -688,28 +660,13 @@ impl MatBuf {
 impl std::ops::Deref for MatBuf {
     type Target = [u16];
     fn deref(&self) -> &[u16] {
-        unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(self.off) as *const u16, self.len) }
+        &self.buf
     }
 }
 
 impl Drop for MatBuf {
     fn drop(&mut self) {
-        let mut g = lock(scratch());
-        let Some(s) = g.as_mut() else { return };
-        let bytes = self.len * 2;
-        let idx = s.free.partition_point(|&(o, _)| o < self.off);
-        s.free.insert(idx, (self.off, bytes));
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(s.free.len());
-        for (o, n) in s.free.drain(..) {
-            if let Some(last) = merged.last_mut()
-                && last.0 + last.1 == o
-            {
-                last.1 += n;
-            } else {
-                merged.push((o, n));
-            }
-        }
-        s.free = merged;
+        MATBUF_LIVE_BYTES.fetch_sub((self.buf.len() as u64) * 2, Relaxed);
     }
 }
 
@@ -1802,11 +1759,11 @@ impl PackedTier {
         // at saturation. `STRATA_TIER_PREAD=1` opts into pread serving for bisection.
         let pread_env = std::env::var("STRATA_TIER_PREAD").unwrap_or_default();
         let bounded_here = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + len);
-        let pread_ok = src.is_some() && bounded_here && pread_env == "1";
+        let pread_ok = src.is_some() && bounded_here && pread_env != "0";
         if pread_ok {
             eprintln!("packed tier: bounded mode — serving rows via pread (matrix cache + ring; STRATA_TIER_PREAD=0 forces mmap slices)");
         } else if src.is_some() && bounded_here {
-            eprintln!("packed tier: bounded mode — serving rows via mmap slices (file-backed clean pages; STRATA_TIER_PREAD=1 forces pread)");
+            eprintln!("packed tier: bounded mode — serving rows via mmap slices (file-backed clean pages; STRATA_TIER_PREAD=0 forces mmap slices)");
         }
         let matrix_cache = pread_ok.then(|| {
             // Wave 3: cap sized to governor room (`tier_cache_cap`: avail/3 +
@@ -2400,7 +2357,7 @@ pub(crate) fn tier_resolve(slice: &KlsbSlice<'_>, cols: usize) -> Option<TierHan
     }
     TIER_RESOLVES.fetch_add(1, Relaxed);
     TIER_CALLS.fetch_add(1, Relaxed);
-    let fresh = note_resolve_window(key, (len * 2) as u64);
+    note_resolve_window(key, (len * 2) as u64);
     if t.pread_ok && tl_stage_get(t as *const PackedTier as usize, key).is_some() {
         TIER_RESOLVE_TL_HITS.fetch_add(1, Relaxed);
     }
@@ -2410,11 +2367,6 @@ pub(crate) fn tier_resolve(slice: &KlsbSlice<'_>, cols: usize) -> Option<TierHan
             return Some(TierHandle { tier: t, rows: rows as usize, kind: TierKind::Staged(arc) });
         }
         TIER_FALLBACKS.fetch_add(1, Relaxed);
-    }
-    if !t.pread_ok && t.ent.is_none() && fresh {
-        if let Some(bits) = t.bits.get(off as usize..(off + len) as usize) {
-            pvm_warm(bits.as_ptr() as usize, bits.len() * 2);
-        }
     }
     if t.ent.is_some() {
         return Some(TierHandle { tier: t, rows: rows as usize, kind: TierKind::Ent { off, seg_len } });
@@ -2888,18 +2840,7 @@ pub(crate) fn pin_init(m: &Model) {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(2500);
-    let file_env = std::env::var("STRATA_KLSB_PIN_FILE").ok();
-    let file_trimmed = file_env.as_deref().map(str::trim);
-    // Bounded mode forces the anonymous arena (see above); an explicit `=0` already selected it.
-    let file_backed = file_trimmed != Some("0") && !bounded;
-    let file_path: Option<PathBuf> = if file_backed {
-        Some(match file_trimmed {
-            Some("1") | None => std::env::temp_dir().join("strata-pin.dat"),
-            Some(p) => PathBuf::from(p),
-        })
-    } else {
-        None
-    };
+    let file_backed = false;
     let Some(ks) = m.w.g.klsb() else { return };
     let Ok(pbytes) = std::fs::read(profile_path(m)) else {
         eprintln!("klsb pin: no routing profile, skipping");
@@ -3013,39 +2954,14 @@ pub(crate) fn pin_init(m: &Model) {
     // Storage is pre-sized now; only the small rebased idx regions are written at init. Rec/Q4
     // spans copy in lazily on first lookup, so enabling pin faults no scattered sidecar/GGUF
     // spans and writes no multi-GiB file at startup (the Pass 36 thrash abort).
-    let mut storage = match &file_path {
-        Some(p) => {
-            let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(p) else {
-                eprintln!("klsb pin: cannot create {}; pin disabled", p.display());
-                return;
-            };
-            if f.set_len(used).is_err() {
-                eprintln!("klsb pin: sizing {} failed; pin disabled", p.display());
-                return;
-            }
-            match unsafe { MmapMut::map_mut(&f) } {
-                Ok(map) => {
-                    let leaked: &'static mut MmapMut = Box::leak(Box::new(map));
-                    crate::klsb::PinStorage::File(&leaked[..used as usize])
-                }
-                Err(e) => {
-                    eprintln!("klsb pin: mapping {} failed ({e}); pin disabled", p.display());
-                    return;
-                }
-            }
-        }
-        None => crate::klsb::PinStorage::Ram(vec![0u8; used as usize]),
-    };
+    let mut storage = crate::klsb::PinStorage::Ram(vec![0u8; used as usize]);
     {
         let b = storage.bytes_mut();
         for (off, idx_copy) in &idx_writes {
             b[*off as usize..*off as usize + idx_copy.len()].copy_from_slice(idx_copy);
         }
     }
-    let detail = match (&storage, &file_path) {
-        (crate::klsb::PinStorage::File(_), Some(p)) => format!(" at {}", p.display()),
-        _ => String::new(),
-    };
+    let detail = String::new();
     eprintln!(
         "klsb pin: pinned {pinned_experts} experts ({} MiB idx+rec+Q4 {} pin arena{}, ranks {skip}..{}; rec/Q4 materialize on first use)",
         used >> 20,
@@ -3240,17 +3156,21 @@ mod tests {
     }
 
     #[test]
-    fn mat_buf_scratch_alloc_and_reuse() {
+    fn mat_buf_anon_alloc_and_live_bound() {
+        let base = MATBUF_LIVE_BYTES.load(Relaxed);
         let n = 1024;
         let a = MatBuf::alloc(n).unwrap();
         let b = MatBuf::alloc(n).unwrap();
-        assert!(a.off + a.len * 2 <= b.off || b.off + b.len * 2 <= a.off);
-        assert_eq!(a.len, n);
-        assert_eq!(b.len, n);
-        assert_eq!(a[0], 0);
+        assert_eq!(a.len(), n);
+        assert_eq!(b.len(), n);
+        assert_eq!(MATBUF_LIVE_BYTES.load(Relaxed), base + 4 * n as u64);
         drop(a);
         drop(b);
+        assert_eq!(MATBUF_LIVE_BYTES.load(Relaxed), base);
+        let over = (matbuf_live_limit() / 2 + (1 << 20)) as usize;
+        assert!(MatBuf::alloc(over).is_none());
+        assert_eq!(MATBUF_LIVE_BYTES.load(Relaxed), base);
         let c = MatBuf::alloc(n).unwrap();
-        assert_eq!(c.len, n);
+        assert_eq!(c.len(), n);
     }
 }
