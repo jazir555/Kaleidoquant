@@ -784,6 +784,11 @@ impl PfRing {
             v.try_reserve_exact(slot_bytes)
                 .with_context(|| format!("allocate {} bytes prefill bounce buffer", slot_bytes))?;
             unsafe { v.set_len(slot_bytes); }
+            let mut p = 0usize;
+            while p < slot_bytes {
+                v[p] = 0;
+                p += 4096;
+            }
             bufs.push(BounceSlot::Ram(v));
         }
         crate::memory::add_host_share_pinned((slots * slot_bytes) as u64);
@@ -1294,6 +1299,11 @@ impl DmaStage {
                 v.try_reserve_exact(FILL_RING_SLOT_BYTES)
                     .with_context(|| format!("allocate {} MiB fill bounce buffer", FILL_RING_SLOT_BYTES >> 20))?;
                 unsafe { v.set_len(FILL_RING_SLOT_BYTES); }
+                let mut p = 0usize;
+                while p < FILL_RING_SLOT_BYTES {
+                    v[p] = 0;
+                    p += 4096;
+                }
                 slots.push(BounceSlot::Ram(v));
             }
             crate::say!("fill pread ring: pinned staging unavailable, bouncing through {} MiB of resident RAM (STRATA_FILL_PREAD=0 restores direct copies)", (FILL_RING_SLOTS * FILL_RING_SLOT_BYTES) >> 20);

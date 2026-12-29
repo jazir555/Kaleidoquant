@@ -861,6 +861,7 @@ fn maybe_open_decode_window(avail: Option<u64>) {
 /// generalized materialization window — see the section header). Called by
 /// `runner` once the projection is registered, before any fill.
 pub fn note_fill_start() {
+    crate::klsb::packed::scratch_pool_shed_to_floor();
     mat_begin(MAT_KIND_FILL);
 }
 

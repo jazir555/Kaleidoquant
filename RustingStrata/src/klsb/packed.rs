@@ -850,7 +850,7 @@ fn scratch_return(buf: Vec<u16>) {
 /// accounting is unchanged in kind: `AnonCommit::Scratch` publishes the live
 /// free-pool bytes exactly as `scratch_take`/`scratch_return` do, and the
 /// lock is dropped before any buffer is freed (same leaf discipline).
-fn scratch_pool_shed_to_floor() {
+pub(crate) fn scratch_pool_shed_to_floor() {
     let mut shed: Vec<Vec<u16>> = Vec::new();
     {
         let mut pool = lock(&SCRATCH_POOL);
@@ -2776,8 +2776,7 @@ impl PackedTier {
         // discarded, never written back; see `tl_pressure_clear` and
         // `scratch_pool_shed_to_floor`). The cache-cap peek releases its lock
         // before the booking call.
-        if self.matrix_cache.as_ref().is_some_and(|c| lock(c).cap > 0)
-            && !crate::memory::matrix_insert_headroom_ok(bytes as u64)
+        if !crate::memory::matrix_insert_headroom_ok(bytes as u64)
         {
             TIER_FILL_GATED_LOADS.fetch_add(1, Relaxed);
             TIER_FILL_GATED_BYTES.fetch_add(bytes as u64, Relaxed);
