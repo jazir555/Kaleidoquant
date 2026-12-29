@@ -734,6 +734,10 @@ impl Cache {
         }
         self.miss();
         let bytes = key.2.checked_mul(2)?;
+        if crate::memory::decode_started() {
+            self.rejected();
+            return None;
+        }
         if self.in_window_on() && self.enabled {
             // Decode-once admission inside a materialization window: first touch
             // admits immediately (no probation round-trip — the window's distinct
@@ -1645,8 +1649,8 @@ pub(crate) fn tracked_prefetch_enqueue(ranges: Vec<(usize, usize)>, demand: bool
 #[derive(Default)]
 struct WarmInner {
     inflight: HashSet<Key>,
-    warm: HashMap<Key, u64>,
-    order: VecDeque<Key>,
+    warm: HashMap<Key, (u64, u64)>,
+    seq: u64,
     warm_bytes: u64,
 }
 
@@ -1667,7 +1671,7 @@ fn warm_shared() -> &'static WarmShared {
 fn warm_clear() {
     if let Ok(mut g) = warm_shared().inner.lock() {
         g.warm.clear();
-        g.order.clear();
+        g.seq = 0;
         g.warm_bytes = 0;
     }
 }
@@ -1733,13 +1737,28 @@ thread_local! {
 pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
     if !span_warm_enabled() { return; }
     let key: Key = (s.q4.as_ptr() as usize, s.elem_base, len);
+    let q4_lo = ((s.elem_base / 32) * 18) as usize;
+    let q4_hi = (((s.elem_base + len as u64) / 32) * 18) as usize;
+    if let Some(q4) = s.q4.get(q4_lo..q4_hi) {
+        if !q4.is_empty() {
+            prefetch_ranges(vec![(q4.as_ptr() as usize, q4.len())]);
+        }
+    }
+    let budget = warm_budget();
     let shared = warm_shared();
     {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if g.warm.contains_key(&key) {
-                bump(&G_WARM_SKIPPED, 1);
-                return;
+            if let Some(&(b, _)) = g.warm.get(&key) {
+                if budget > 0 {
+                    g.seq = g.seq.wrapping_add(1).max(1);
+                    let seq = g.seq;
+                    if let Some(e) = g.warm.get_mut(&key) { e.1 = seq; }
+                    bump(&G_WARM_SKIPPED, 1);
+                    return;
+                }
+                g.warm.remove(&key);
+                g.warm_bytes = g.warm_bytes.saturating_sub(b);
             }
             if !g.inflight.contains(&key) {
                 g.inflight.insert(key);
@@ -1747,13 +1766,6 @@ pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
             }
             bump(&G_WARM_WAITS, 1);
             g = shared.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-    let q4_lo = ((s.elem_base / 32) * 18) as usize;
-    let q4_hi = (((s.elem_base + len as u64) / 32) * 18) as usize;
-    if let Some(q4) = s.q4.get(q4_lo..q4_hi) {
-        if !q4.is_empty() {
-            prefetch_ranges(vec![(q4.as_ptr() as usize, q4.len())]);
         }
     }
     let mut bytes = 0u64;
@@ -1789,13 +1801,20 @@ pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
     {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.inflight.remove(&key);
-        let budget = warm_budget();
-        if span_bytes > 0 && budget > 0 && span_bytes <= budget && g.warm.insert(key, span_bytes).is_none() {
-            g.order.push_back(key);
+        if span_bytes > 0 && budget > 0 && span_bytes <= budget && !g.warm.contains_key(&key) {
+            g.seq = g.seq.wrapping_add(1).max(1);
+            let seq = g.seq;
+            g.warm.insert(key, (span_bytes, seq));
             g.warm_bytes += span_bytes;
-            while g.warm_bytes > budget {
-                let Some(old) = g.order.pop_front() else { break };
-                if let Some(b) = g.warm.remove(&old) { g.warm_bytes -= b; }
+            if g.warm_bytes > budget {
+                let mut lru: Vec<(u64, Key)> = g.warm.iter().map(|(&k, &(_, s))| (s, k)).collect();
+                lru.sort_unstable();
+                for &(_, old) in &lru {
+                    if g.warm_bytes <= budget { break; }
+                    if let Some((b, _)) = g.warm.remove(&old) {
+                        g.warm_bytes = g.warm_bytes.saturating_sub(b);
+                    }
+                }
             }
         }
     }

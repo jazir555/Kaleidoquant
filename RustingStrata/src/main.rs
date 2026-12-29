@@ -7596,6 +7596,32 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         stop
     }} }
+    // Decode-open pressure bound (pagefile write-storm fix): under load
+    // (avail < floor+2 GiB) reclaim discretionary residency BEFORE decode
+    // faults start paging dirty anon out — pressure-relieve the packed-tier /
+    // upload / pf-stage caches, flush+cap the exact BF16 cache to avail/3
+    // when its resident bytes exceed that, and clamp the parked-state budget
+    // to avail/3 (the next park then trims older parked states to it).
+    // All residency-only: evicted entries re-derive identical bytes on demand
+    // (EXACTNESS §2; slot Arcs held by in-flight serves stay valid).
+    {
+        let floor_band = (memory::watchdog_floor_mb() << 20).saturating_add(2u64 << 30);
+        if let Some(avail) = memory::available_ram() && avail < floor_band {
+            let want = floor_band.saturating_sub(avail).clamp(256 << 20, 2u64 << 30);
+            let freed = memory::pressure_relief_now(want);
+            let cap3 = (avail / 3).max(64 << 20);
+            if let Runner::Gpu(g) = r {
+                let resident = rusting_strata::model::klsb_cache_stats().resident_bytes;
+                if resident > cap3 && let Some(side) = g.model().w.g.klsb() {
+                    // `set_expert_cache` reconfigures (flushes map Arcs, resets
+                    // cache stats): in-flight filled slots remain valid.
+                    side.set_expert_cache(cap3 as usize);
+                }
+                if (g.cache_ram as u64) > cap3 { g.cache_ram = cap3 as usize; }
+            }
+            say!("decode-open pressure bound: avail {} MiB < floor+2GiB, pressure-relieved {} MiB (want {} MiB), exact/parked caps {} MiB", avail >> 20, freed >> 20, want >> 20, cap3 >> 20);
+        }
+    }
     memory::mark_decode_started();
     'outer: while out.len() < n {
         if let Some(d) = dump_logits_at() && out.len() == d { dump_top5(out.len(), &logits); }

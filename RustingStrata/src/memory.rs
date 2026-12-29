@@ -1451,6 +1451,10 @@ static WATCHDOG_TRIP_NO_MEASURE: std::sync::atomic::AtomicU64 = std::sync::atomi
 static WATCHDOG_TRIP_DISK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHDOG_TRIP_ANON_THRASH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHDOG_SPILL_MITIGATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Anticipatory pressure-eviction accounting (`pressure_relief_now`): calls and
+/// discretionary-anon bytes actually freed. Published in the trip report.
+static PRESSURE_EVICT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESSURE_EVICT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Minimum avail sampled by the watchdog across the whole run (`u64::MAX`
 /// before the first poll). Unlike the window-scoped `MAT_MIN_AVAIL` this is
 /// folded on EVERY poll, window or not.
@@ -1467,6 +1471,24 @@ pub fn mark_decode_started() {
 pub fn decode_started() -> bool {
     DECODE_STARTED.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// Anticipatory discretionary-cache relief (residency-only, bytes-identical):
+/// free up to `want` bytes of CLEAN/discretionary host caches — packed-tier
+/// matrix cache (+ ring + scratch pool), then expert upload / pf-stage caches —
+/// BEFORE the OS pages dirty anon out to the pagefile. Dropping a cache `Arc`
+/// frees resident anon with zero disk writes; a later demand re-reads the same
+/// file bytes. Called by the governor tick on pagefile-growth/avail pressure
+/// and by `main` at decode open. `STRATA_NO_PRESSURE_EVICT=1` disables.
+pub fn pressure_relief_now(want: u64) -> u64 {
+    if want == 0 || bisect_off("STRATA_NO_PRESSURE_EVICT") { return 0; }
+    let freed_packed = crate::klsb::packed::evict_pressure(want);
+    let freed_exp = if freed_packed < want { crate::expert_cache::evict_pressure(want - freed_packed) } else { 0 };
+    let freed = freed_packed.saturating_add(freed_exp);
+    PRESSURE_EVICT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PRESSURE_EVICT_BYTES.fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
+    freed
+}
+
 /// Governor trims judged ineffective (WS did not fall within 1/8 of target
 /// by the next tick — shed pages refaulted): the shed→refault cycle count
 /// the anti-thrash cool-down escalates on (`trim_cooldown`).
@@ -1646,7 +1668,8 @@ const WD_SYS_READ_EXTREME_PER_POLL: u64 = 450 << 20;
 const WD_SYS_WRITE_RATE_PER_POLL: u64 = 25 << 20;
 const WD_PEAK_WRITE_PER_POLL: u64 = 25 << 20;
 const WD_PEAK_READ_PER_POLL: u64 = 175 << 20;
-const WD_MAX_DISKS: usize = 4;
+const WD_MAX_DISKS: usize = 6;
+const _: () = assert!(WD_MAX_DISKS == 6);
 const WD_DISK_WRITE_PER_POLL: u64 = 25 << 20;
 const WD_E_WRITE_PER_POLL: u64 = (35 << 20) / 2;
 const WD_RANDOM_IO_OPS_PER_POLL: u64 = 10_000;
@@ -1678,6 +1701,11 @@ struct WdPoint {
     proc_read_ops: Option<u64>,
     proc_write: Option<u64>,
     private_commit: u64,
+    mat_bytes: u64,
+    scratch_bytes: u64,
+    tl_bytes: u64,
+    exact_res: u64,
+    matbuf_live: u64,
     trims: u64,
     shed: u64,
     rebounds: u64,
@@ -1694,6 +1722,21 @@ struct WdTrip {
 fn wd_delta<F: Fn(&WdPoint) -> Option<u64>>(hist: &std::collections::VecDeque<WdPoint>, window: usize, f: F) -> Option<u64> {
     if hist.len() <= window { return None; }
     f(hist.back()?).zip(f(&hist[hist.len() - 1 - window])).map(|(now, then)| now.saturating_sub(then))
+}
+
+/// Rate rule over a poll window, time-normalized by the actual elapsed span
+/// (`sys_elapsed` delta, microseconds): true iff bytes folded in the window
+/// exceed `per_poll` bytes per nominal 500 ms poll at the measured cadence.
+/// Identical thresholds at nominal cadence; under poll-thread starvation the
+/// window stretches in wall time and poll-count math would dilute (or, with
+/// elapsed-scaled cumulatives, inflate) the effective rate. Falls back to
+/// poll-count math when elapsed is unmeasured (None/0, e.g. synthetic points).
+fn wd_rate_exceeds<F: Fn(&WdPoint) -> Option<u64>>(hist: &std::collections::VecDeque<WdPoint>, window: usize, f: F, per_poll: u64) -> bool {
+    let Some(d) = wd_delta(hist, window, f) else { return false };
+    match wd_delta(hist, window, |p| p.sys_elapsed) {
+        Some(e) if e > 0 => (d as u128) * 500_000 > (per_poll as u128) * (e as u128),
+        _ => d > per_poll * (window as u64),
+    }
 }
 
 fn wd_saturated(avail: Option<u64>, floor: u64) -> bool {
@@ -1784,80 +1827,112 @@ fn wd_evaluate(hist: &std::collections::VecDeque<WdPoint>, floor: u64, fail_stre
     if wd_saturated(now.avail, floor) && busy_pct > WD_DISK_SATURATED_BUSY_PCT {
         return trip("disk-saturation", "disk saturation");
     }
-    let sys_read_delta = wd_delta(hist, WD_FAST_WINDOW, |p| p.sys_read).unwrap_or(0);
     if wd_saturated(now.avail, floor)
-        && sys_read_delta > (WD_FAST_WINDOW as u64) * WD_SYS_READ_RATE_PER_POLL
-        && (sys_read_delta > (WD_FAST_WINDOW as u64) * WD_SYS_READ_EXTREME_PER_POLL
+        && wd_rate_exceeds(hist, WD_FAST_WINDOW, |p| p.sys_read, WD_SYS_READ_RATE_PER_POLL)
+        && (wd_rate_exceeds(hist, WD_FAST_WINDOW, |p| p.sys_read, WD_SYS_READ_EXTREME_PER_POLL)
             || busy_pct > WD_DISK_SATURATED_BUSY_PCT
-            || wd_delta(hist, WD_FAST_WINDOW, |p| p.proc_read_ops).is_some_and(|d| d > (WD_FAST_WINDOW as u64) * WD_RANDOM_IO_OPS_PER_POLL))
+            || wd_rate_exceeds(hist, WD_FAST_WINDOW, |p| p.proc_read_ops, WD_RANDOM_IO_OPS_PER_POLL))
     {
         return trip("system-disk-read-storm", "system disk read storm");
     }
     if wd_saturated(now.avail, floor)
-        && wd_delta(hist, WD_FAST_WINDOW, |p| p.sys_write).is_some_and(|d| d > (WD_FAST_WINDOW as u64) * WD_SYS_WRITE_RATE_PER_POLL)
+        && wd_rate_exceeds(hist, WD_FAST_WINDOW, |p| p.sys_write, WD_SYS_WRITE_RATE_PER_POLL)
     {
         return trip("system-disk-write-storm", "system disk write storm");
     }
-    if wd_saturated(now.avail, floor) {
-        if wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_write).is_some_and(|d| d > (WD_PEAK_WINDOW as u64) * WD_PEAK_WRITE_PER_POLL) {
-            return trip("system-disk-write-storm", "system disk write storm");
-        }
-        let peak_busy = match (
-            wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_busy),
-            wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_elapsed),
-        ) {
-            (Some(b), Some(e)) if e > 0 => b.saturating_mul(100) / e,
-            _ => 0,
-        };
-        if wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_read).is_some_and(|d| d > (WD_PEAK_WINDOW as u64) * WD_PEAK_READ_PER_POLL)
-            && (peak_busy > WD_DISK_SATURATED_BUSY_PCT
-                || wd_delta(hist, WD_PEAK_WINDOW, |p| p.proc_read_ops).is_some_and(|d| d > (WD_PEAK_WINDOW as u64) * WD_RANDOM_IO_OPS_PER_POLL))
-        {
-            return trip("system-disk-read-storm", "system disk read storm");
-        }
+    // 1s-peak rules evaluate in saturated windows and throughout decode: a
+    // decode pagefile burst craters avail through the saturated gate inside
+    // the spike itself, so gating the peak detector on current avail missed
+    // exactly the spikes it exists to catch (and the 2s sustained average
+    // dilutes a 1s burst below threshold). Load-fill moments at healthy avail
+    // stay on sustained rules only (system writeback transients there are
+    // not inferencing storms). Read-peak guards: the random-ops signature
+    // trips ungated in decode; busy>95% alone requires saturation — a
+    // sequential sidecar stream legitimately pins busy at 100%.
+    let peak_active = wd_saturated(now.avail, floor) || decode_started();
+    // Peak writes additionally require the spill signature when avail is
+    // healthy: pagefile-in-use actually grew over the peak window. Ambient
+    // system writes (pf flat, >50 MiB/s for a second) are not a spill storm;
+    // a real spill grows the pagefile inside the spike window itself.
+    let pf_grew_peak = wd_delta(hist, WD_PEAK_WINDOW, |p| p.pf).is_some_and(|d| d > (WD_SPILL_GROWTH_MAX / 2));
+    let peak_write_active = wd_saturated(now.avail, floor) || (decode_started() && pf_grew_peak);
+    if peak_write_active && wd_rate_exceeds(hist, WD_PEAK_WINDOW, |p| p.sys_write, WD_PEAK_WRITE_PER_POLL) {
+        return trip("system-disk-write-storm", "system disk write storm");
+    }
+    let peak_busy = match (
+        wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_busy),
+        wd_delta(hist, WD_PEAK_WINDOW, |p| p.sys_elapsed),
+    ) {
+        (Some(b), Some(e)) if e > 0 => b.saturating_mul(100) / e,
+        _ => 0,
+    };
+    if peak_active && wd_rate_exceeds(hist, WD_PEAK_WINDOW, |p| p.sys_read, WD_PEAK_READ_PER_POLL)
+        && (wd_rate_exceeds(hist, WD_PEAK_WINDOW, |p| p.proc_read_ops, WD_RANDOM_IO_OPS_PER_POLL)
+            || (peak_busy > WD_DISK_SATURATED_BUSY_PCT && wd_saturated(now.avail, floor)))
+    {
+        return trip("system-disk-read-storm", "system disk read storm");
     }
     for (slot, &letter) in now.disk_letters.iter().enumerate() {
         if letter == 0 { continue; }
-        let gated = if letter == b'C' {
-            wd_saturated(now.avail, floor)
+        // Sustained (2s-average) rules keep their avail/engine attribution
+        // gates; 1s-peak rules evaluate when saturated or in decode (C:),
+        // resp. in decode or near the floor (D:/E:) — peak writes during
+        // decode must not wait for avail to crater through the gate, while
+        // load-fill transients at healthy avail stay sustained-only.
+        let saturated = wd_saturated(now.avail, floor);
+        let near_floor = wd_near_floor(now.avail, floor);
+        let sustained_gated = if letter == b'C' {
+            saturated
         } else {
-            wd_saturated(now.avail, floor) && (engine_active || wd_near_floor(now.avail, floor))
+            saturated && (engine_active || near_floor)
         };
-        if !gated { continue; }
+        let peak_gated = if letter == b'C' {
+            saturated || decode_started()
+        } else {
+            decode_started() || near_floor
+        };
+        if !sustained_gated && !peak_gated { continue; }
         let label = disk_label(letter);
         let wpp = if letter == b'E' { WD_E_WRITE_PER_POLL } else { WD_DISK_WRITE_PER_POLL };
         let dbusy = |w: usize| match (wd_delta(hist, w, |p| p.disks[slot].busy), wd_delta(hist, w, |p| p.sys_elapsed)) {
             (Some(b), Some(e)) if e > 0 => b.saturating_mul(100) / e,
             _ => 0,
         };
-        let b2 = dbusy(WD_FAST_WINDOW);
-        if b2 > WD_DISK_SATURATED_BUSY_PCT {
-            return Some(WdTrip { reason: "disk-saturation", source: format!("{} busy-storm {}%", label, b2.min(100)) });
+        if sustained_gated {
+            let b2 = dbusy(WD_FAST_WINDOW);
+            if b2 > WD_DISK_SATURATED_BUSY_PCT {
+                return Some(WdTrip { reason: "disk-saturation", source: format!("{} busy-storm {}%", label, b2.min(100)) });
+            }
+            if wd_rate_exceeds(hist, WD_FAST_WINDOW, |p| p.disks[slot].write, wpp) {
+                let d = wd_delta(hist, WD_FAST_WINDOW, |p| p.disks[slot].write);
+                return Some(WdTrip { reason: "system-disk-write-storm", source: format!("{} write-storm {:.1} MiB/s busy {}%", label, wd_rate_mibps(d, WD_FAST_WINDOW), b2.min(100)) });
+            }
+            if wd_rate_exceeds(hist, WD_FAST_WINDOW, |p| p.disks[slot].read, WD_SYS_READ_RATE_PER_POLL)
+                && (wd_rate_exceeds(hist, WD_FAST_WINDOW, |p| p.disks[slot].read, WD_SYS_READ_EXTREME_PER_POLL)
+                    || b2 > WD_DISK_SATURATED_BUSY_PCT
+                    || wd_rate_exceeds(hist, WD_FAST_WINDOW, |p| p.proc_read_ops, WD_RANDOM_IO_OPS_PER_POLL))
+            {
+                let d = wd_delta(hist, WD_FAST_WINDOW, |p| p.disks[slot].read);
+                return Some(WdTrip { reason: "system-disk-read-storm", source: format!("{} read-storm {:.1} MiB/s busy {}%", label, wd_rate_mibps(d, WD_FAST_WINDOW), b2.min(100)) });
+            }
         }
-        if let Some(d) = wd_delta(hist, WD_FAST_WINDOW, |p| p.disks[slot].write)
-            && d > (WD_FAST_WINDOW as u64) * wpp
-        {
-            return Some(WdTrip { reason: "system-disk-write-storm", source: format!("{} write-storm {:.1} MiB/s busy {}%", label, wd_rate_mibps(Some(d), WD_FAST_WINDOW), b2.min(100)) });
-        }
-        if let Some(d) = wd_delta(hist, WD_FAST_WINDOW, |p| p.disks[slot].read)
-            && d > (WD_FAST_WINDOW as u64) * WD_SYS_READ_RATE_PER_POLL
-            && (d > (WD_FAST_WINDOW as u64) * WD_SYS_READ_EXTREME_PER_POLL
-                || b2 > WD_DISK_SATURATED_BUSY_PCT
-                || wd_delta(hist, WD_FAST_WINDOW, |p| p.proc_read_ops).is_some_and(|x| x > (WD_FAST_WINDOW as u64) * WD_RANDOM_IO_OPS_PER_POLL))
-        {
-            return Some(WdTrip { reason: "system-disk-read-storm", source: format!("{} read-storm {:.1} MiB/s busy {}%", label, wd_rate_mibps(Some(d), WD_FAST_WINDOW), b2.min(100)) });
-        }
-        if let Some(d) = wd_delta(hist, WD_PEAK_WINDOW, |p| p.disks[slot].write)
-            && d > (WD_PEAK_WINDOW as u64) * wpp
-        {
-            return Some(WdTrip { reason: "system-disk-write-storm", source: format!("{} write-storm(1s-peak) {:.1} MiB/s busy {}%", label, wd_rate_mibps(Some(d), WD_PEAK_WINDOW), dbusy(WD_PEAK_WINDOW).min(100)) });
-        }
-        if let Some(d) = wd_delta(hist, WD_PEAK_WINDOW, |p| p.disks[slot].read)
-            && d > (WD_PEAK_WINDOW as u64) * WD_PEAK_READ_PER_POLL
-            && (dbusy(WD_PEAK_WINDOW) > WD_DISK_SATURATED_BUSY_PCT
-                || wd_delta(hist, WD_PEAK_WINDOW, |p| p.proc_read_ops).is_some_and(|x| x > (WD_PEAK_WINDOW as u64) * WD_RANDOM_IO_OPS_PER_POLL))
-        {
-            return Some(WdTrip { reason: "system-disk-read-storm", source: format!("{} read-storm(1s-peak) {:.1} MiB/s busy {}%", label, wd_rate_mibps(Some(d), WD_PEAK_WINDOW), dbusy(WD_PEAK_WINDOW).min(100)) });
+        if peak_gated {
+            let peak_write_gated = if letter == b'C' {
+                saturated || (decode_started() && pf_grew_peak)
+            } else {
+                near_floor || (decode_started() && pf_grew_peak)
+            };
+            if peak_write_gated && wd_rate_exceeds(hist, WD_PEAK_WINDOW, |p| p.disks[slot].write, wpp) {
+                let d = wd_delta(hist, WD_PEAK_WINDOW, |p| p.disks[slot].write);
+                return Some(WdTrip { reason: "system-disk-write-storm", source: format!("{} write-storm(1s-peak) {:.1} MiB/s busy {}%", label, wd_rate_mibps(d, WD_PEAK_WINDOW), dbusy(WD_PEAK_WINDOW).min(100)) });
+            }
+            if wd_rate_exceeds(hist, WD_PEAK_WINDOW, |p| p.disks[slot].read, WD_PEAK_READ_PER_POLL)
+                && (wd_rate_exceeds(hist, WD_PEAK_WINDOW, |p| p.proc_read_ops, WD_RANDOM_IO_OPS_PER_POLL)
+                    || (dbusy(WD_PEAK_WINDOW) > WD_DISK_SATURATED_BUSY_PCT && saturated))
+            {
+                let d = wd_delta(hist, WD_PEAK_WINDOW, |p| p.disks[slot].read);
+                return Some(WdTrip { reason: "system-disk-read-storm", source: format!("{} read-storm(1s-peak) {:.1} MiB/s busy {}%", label, wd_rate_mibps(d, WD_PEAK_WINDOW), dbusy(WD_PEAK_WINDOW).min(100)) });
+            }
         }
     }
     let avail_drop = match (now.avail, hist.len().checked_sub(1 + WD_FAST_WINDOW).and_then(|i| hist.get(i)).and_then(|p| p.avail)) {
@@ -1895,6 +1970,11 @@ fn wd_trip_report(trip: WdTrip, hist: &std::collections::VecDeque<WdPoint>, floo
         _ => 0,
     };
     let commit_delta_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.private_commit)).unwrap_or(0) >> 20;
+    let mat_delta_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.mat_bytes)).unwrap_or(0) >> 20;
+    let scratch_delta_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.scratch_bytes)).unwrap_or(0) >> 20;
+    let tl_delta_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.tl_bytes)).unwrap_or(0) >> 20;
+    let exact_delta_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.exact_res)).unwrap_or(0) >> 20;
+    let (scratch_hits, scratch_misses, scratch_dropped, _matbuf_live_now) = crate::klsb::packed::scratch_stats();
     let trims_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.trims)).unwrap_or(0);
     let shed_per_trim = if trims_6s > 0 { (wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.shed)).unwrap_or(0) >> 20) / trims_6s } else { 0 };
     let rebounds_6s = wd_delta(hist, WD_THRASH_WINDOW, |p| Some(p.rebounds)).unwrap_or(0);
@@ -1914,13 +1994,20 @@ fn wd_trip_report(trip: WdTrip, hist: &std::collections::VecDeque<WdPoint>, floo
     let (tier_fb, tier_loads, tier_skips, tier_rereads, tier_pvm) = crate::klsb::packed::fault_stats();
     let xs = crate::klsb::experts::exact_cache_stats();
     format!(
-        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% 1s-peak read={:.1} MiB/s write={:.1} MiB/s | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | governor trims={} shed={} MiB/trim rebounds={} | tier fb={} loads={} skips={} rereads={} pvm={} | exact hits={} misses={} evict={} adm={} preloads={} res={}MiB | disks: {} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
+        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% 1s-peak read={:.1} MiB/s write={:.1} MiB/s | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | governor trims={} shed={} MiB/trim rebounds={} | pressure-evict calls={} freed={}MiB | tier fb={} loads={} skips={} rereads={} pvm={} | exact hits={} misses={} evict={} adm={} preloads={} res={}MiB | anon-slots matrix-live={}MiB (+{}MiB/6s) scratch-pool={}MiB (+{}MiB/6s) tl={}MiB (+{}MiB/6s) exact-res-delta={}MiB matbuf-live={}MiB scratch hits={} misses={} dropped={}MiB | disks: {} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
         trip.reason, trip.source, sys_read, sys_write, busy_pct, peak_read, peak_write,
         now.avail.unwrap_or(0) >> 20, floor_mb, avail_delta_2s,
         now.pf.unwrap_or(0) >> 20, pf_delta_2s, pf_delta_6s,
         proc_read, proc_ops, proc_write, now.private_commit >> 20, commit_delta_6s,
-        trims_6s, shed_per_trim, rebounds_6s, tier_fb, tier_loads, tier_skips, tier_rereads, tier_pvm,
-        xs.hits, xs.misses, xs.evictions, xs.admissions, xs.preloads, xs.resident_bytes >> 20, disks_seg, uptime_s,
+        trims_6s, shed_per_trim, rebounds_6s,
+        PRESSURE_EVICT_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        PRESSURE_EVICT_BYTES.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        tier_fb, tier_loads, tier_skips, tier_rereads, tier_pvm,
+        xs.hits, xs.misses, xs.evictions, xs.admissions, xs.preloads, xs.resident_bytes >> 20,
+        now.mat_bytes >> 20, mat_delta_6s, now.scratch_bytes >> 20, scratch_delta_6s,
+        now.tl_bytes >> 20, tl_delta_6s, exact_delta_6s, now.matbuf_live >> 20,
+        scratch_hits, scratch_misses, scratch_dropped >> 20,
+        disks_seg, uptime_s,
     )
 }
 
@@ -1989,9 +2076,15 @@ fn system_disk_sample() -> Option<((u64, u64, u64, u64), Vec<(u8, f64, f64, f64)
             for (path, out) in paths {
                 if PdhAddEnglishCounterW(q, path.as_ptr(), 0, out) != 0 { return None; }
             }
-            for idx in 0..4u32 {
-                for letter in [b'C', b'D', b'E', b'F', b'G', b'H'] {
-                    if p.disks.len() >= WD_MAX_DISKS || p.disks.iter().any(|(l, _, _, _)| *l == letter) { continue; }
+            // Letter-major enumeration (C:/D:/E: first, every index tried).
+            // `PdhAddEnglishCounterW` does NOT validate instance existence —
+            // it succeeds for e.g. "0 C:" when C: is disk 2, and the failure
+            // only surfaces at format time — so binding the first added
+            // candidate per letter deadens every letter not on disk 0
+            // (observed: only D: ever reported). Keep ALL candidates and
+            // bind, per poll, the first whose values actually format.
+            for letter in [b'C', b'D', b'E', b'F', b'G', b'H'] {
+                for idx in 0..8u32 {
                     let inst = format!("{} {}:", idx, letter as char);
                     let mut dr = std::ptr::null_mut();
                     let mut dw = std::ptr::null_mut();
@@ -2012,6 +2105,19 @@ fn system_disk_sample() -> Option<((u64, u64, u64, u64), Vec<(u8, f64, f64, f64)
         }
     }
     let p = guard.as_ref()?;
+    // Measured collect interval: PDH rates are averaged over the interval
+    // since the previous collect, so crediting a fixed 500 ms per poll
+    // undercounts cumulatives whenever the poll thread is delayed (decode
+    // saturates every core) — exactly when storms peak. Scale by real dt
+    // (clamped against clock jumps); identical math at the nominal cadence.
+    static LAST_COLLECT: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let dt_us: u64 = {
+        let now = std::time::Instant::now();
+        let mut last = LAST_COLLECT.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+        let dt = last.map_or(500_000, |t| now.duration_since(t).as_micros() as u64);
+        *last = Some(now);
+        dt.clamp(50_000, 30_000_000)
+    };
     unsafe {
         if PdhCollectQueryData(p.query) != 0 { return None; }
         let val = |c: *mut std::ffi::c_void| -> Option<f64> {
@@ -2024,11 +2130,13 @@ fn system_disk_sample() -> Option<((u64, u64, u64, u64), Vec<(u8, f64, f64, f64)
         let b = val(p.busy)?;
         let mut per: Vec<(u8, f64, f64, f64)> = Vec::new();
         for &(letter, cr, cw, cb) in &p.disks {
+            if per.iter().any(|(l, _, _, _)| *l == letter) { continue; }
             if let (Some(rd), Some(wd), Some(bd)) = (val(cr), val(cw), val(cb)) {
                 per.push((letter, rd.max(0.0), wd.max(0.0), bd.max(0.0).min(100.0)));
             }
         }
-        Some(((r.max(0.0) as u64, w.max(0.0) as u64, (b.max(0.0).min(100.0) * 5_000.0) as u64, 500_000), per))
+        let busy_scaled = (b.max(0.0).min(100.0) * dt_us as f64 / 100.0) as u64;
+        Some(((r.max(0.0) as u64, w.max(0.0) as u64, busy_scaled, dt_us), per))
     }
 }
 
@@ -2059,40 +2167,85 @@ pub fn spawn_ram_watchdog() {
     let floor_mb: u64 = watchdog_floor_mb();
     let floor_bytes: u64 = floor_mb << 20;
     let spawned = std::thread::Builder::new().name("strata-ram-watchdog".into()).spawn(move || {
+        #[cfg(windows)]
+        {
+            // Best-effort priority bump: decode saturates every core, and a
+            // starved 500 ms poll stretches every rate window. Failure ignored.
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThread() -> *mut std::ffi::c_void;
+                fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+            }
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), 1); }
+        }
         let started = std::time::Instant::now();
         let mut unhealthy = 0u32;
         let mut fail = 0u32;
+        #[cfg(windows)]
+        let (mut disk_none_streak, mut disk_empty_streak, mut disk_missing_streak) = (0u32, 0u32, 0u32);
+        let mut panic_streak = 0u32;
         let mut hist: std::collections::VecDeque<WdPoint> = std::collections::VecDeque::new();
         let mut sys_cum = (0u64, 0u64, 0u64, 0u64);
         let mut disk_cum: std::collections::HashMap<u8, (u64, u64, u64)> = std::collections::HashMap::new();
+        // Fixed letter->slot mapping (C..H positions): stable across polls
+        // even if a disk appears mid-run, unlike sorted-cum-key assignment.
+        const WD_LETTERS: [u8; 6] = [b'C', b'D', b'E', b'F', b'G', b'H'];
+        let build_points = |cum: &std::collections::HashMap<u8, (u64, u64, u64)>| -> ([PerDiskPoint; WD_MAX_DISKS], [u8; WD_MAX_DISKS]) {
+            let mut pts = [PerDiskPoint::default(); WD_MAX_DISKS];
+            let mut lets = [0u8; WD_MAX_DISKS];
+            for (slot, letter) in WD_LETTERS.iter().enumerate() {
+                if let Some(c) = cum.get(letter) {
+                    pts[slot] = PerDiskPoint { read: Some(c.0), write: Some(c.1), busy: Some(c.2) };
+                    lets[slot] = *letter;
+                }
+            }
+            (pts, lets)
+        };
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             WATCHDOG_POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let avail = watchdog_avail();
             let pf = pagefile_current_bytes();
             let (proc_read, proc_read_ops, proc_write) = process_io_detail().map_or((None, None, None), |(r, o, w)| (Some(r), Some(o), Some(w)));
-            let (sys_read, sys_write, sys_busy, sys_elapsed, disk_points, disk_letters) = match system_disk_sample() {
+            // Panic in the sampler must not silently blind the watchdog: a
+            // caught panic counts as a failed sample (disk streak below).
+            let sampled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(system_disk_sample)).ok().flatten();
+            let (disk_none_now, disk_empty_now, disk_missing_now) = match &sampled {
+                None => (true, false, false),
+                Some((_, per)) => (
+                    false,
+                    per.is_empty(),
+                    disk_cum.keys().any(|l| !per.iter().any(|(pl, _, _, _)| pl == l)),
+                ),
+            };
+            #[cfg(windows)]
+            {
+                if disk_none_now { disk_none_streak += 1; } else { disk_none_streak = 0; }
+                if disk_empty_now { disk_empty_streak += 1; } else { disk_empty_streak = 0; }
+                if disk_missing_now { disk_missing_streak += 1; } else { disk_missing_streak = 0; }
+            }
+            let _ = (disk_none_now, disk_empty_now, disk_missing_now);
+            let (sys_read, sys_write, sys_busy, sys_elapsed, disk_points, disk_letters) = match sampled {
                 Some(((r, w, b, e), per)) => {
-                    sys_cum.0 = sys_cum.0.saturating_add(r / 2);
-                    sys_cum.1 = sys_cum.1.saturating_add(w / 2);
+                    sys_cum.0 = sys_cum.0.saturating_add(r.saturating_mul(e) / 1_000_000);
+                    sys_cum.1 = sys_cum.1.saturating_add(w.saturating_mul(e) / 1_000_000);
                     sys_cum.2 = sys_cum.2.saturating_add(b);
                     sys_cum.3 = sys_cum.3.saturating_add(e);
                     for (letter, rd, wd, bd) in &per {
                         let c = disk_cum.entry(*letter).or_insert((0, 0, 0));
-                        c.0 = c.0.saturating_add((*rd as u64) / 2);
-                        c.1 = c.1.saturating_add((*wd as u64) / 2);
-                        c.2 = c.2.saturating_add((*bd * 5_000.0) as u64);
+                        c.0 = c.0.saturating_add((*rd as u64).saturating_mul(e) / 1_000_000);
+                        c.1 = c.1.saturating_add((*wd as u64).saturating_mul(e) / 1_000_000);
+                        c.2 = c.2.saturating_add((*bd * e as f64 / 100.0) as u64);
                     }
-                    let mut letters: Vec<u8> = disk_cum.keys().copied().collect();
-                    letters.sort_unstable();
-                    letters.truncate(WD_MAX_DISKS);
-                    let mut pts = [PerDiskPoint::default(); WD_MAX_DISKS];
-                    let mut lets = [0u8; WD_MAX_DISKS];
-                    for (i, l) in letters.iter().enumerate() {
-                        let c = disk_cum[l];
-                        pts[i] = PerDiskPoint { read: Some(c.0), write: Some(c.1), busy: Some(c.2) };
-                        lets[i] = *l;
-                    }
+                    let (pts, lets) = build_points(&disk_cum);
+                    (Some(sys_cum.0), Some(sys_cum.1), Some(sys_cum.2), Some(sys_cum.3), pts, lets)
+                }
+                // Carry forward last cumulatives (frozen deltas) instead of
+                // None points that poison every window for 14 polls after
+                // recovery; the disk streaks above trip telemetry-unavailable
+                // if the outage persists. None only before the first success.
+                None if sys_cum.3 > 0 => {
+                    let (pts, lets) = build_points(&disk_cum);
                     (Some(sys_cum.0), Some(sys_cum.1), Some(sys_cum.2), Some(sys_cum.3), pts, lets)
                 }
                 None => (None, None, None, None, [PerDiskPoint::default(); WD_MAX_DISKS], [0u8; WD_MAX_DISKS]),
@@ -2109,6 +2262,11 @@ pub fn spawn_ram_watchdog() {
                 avail, pf, sys_read, sys_write, sys_busy, sys_elapsed,
                 proc_read, proc_read_ops, proc_write,
                 private_commit: process_private_commit_bytes(),
+                mat_bytes: live_matrix_cache_bytes(),
+                scratch_bytes: crate::klsb::packed::SCRATCH_POOL_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+                tl_bytes: tl_cache_bytes(),
+                exact_res: exact_cache_live().1,
+                matbuf_live: crate::klsb::packed::scratch_stats().3,
                 trims: ws_trim_count() + ws_hard_trim_count(),
                 shed: ws_shed_bytes(),
                 rebounds: ws_refault_rebound_count(),
@@ -2116,14 +2274,40 @@ pub fn spawn_ram_watchdog() {
                 disk_letters,
             });
             if hist.len() > WD_HISTORY_POLLS { hist.pop_front(); }
-            if let Some(trip) = wd_evaluate(&hist, floor_bytes, fail, unhealthy, fill_active_now() || decode_started()) {
+            // Telemetry failure is never silent passage: avail failures AND
+            // disk-telemetry failures (sample None / zero enumerated disks /
+            // a previously-seen disk gone missing) feed the same fail streak
+            // `wd_evaluate` trips telemetry-unavailable on.
+            #[cfg(windows)]
+            let eval_fail = fail.max(disk_none_streak).max(disk_empty_streak).max(disk_missing_streak).max(panic_streak);
+            #[cfg(not(windows))]
+            let eval_fail = fail.max(panic_streak);
+            let engine_active = fill_active_now() || decode_started();
+            let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wd_evaluate(&hist, floor_bytes, eval_fail, unhealthy, engine_active)
+            }));
+            let trip_opt = match evaluated {
+                Ok(t) => { panic_streak = 0; t },
+                Err(_) => {
+                    panic_streak += 1;
+                    if panic_streak >= WD_FLOOR_POLLS {
+                        Some(WdTrip { reason: "telemetry-unavailable", source: "RAM floor breach".to_string() })
+                    } else { None }
+                }
+            };
+            if let Some(trip) = trip_opt {
                 match trip.reason {
                     "ram-floor-breach" | "telemetry-unavailable" | "ram-collapse" => &WATCHDOG_TRIP_BELOW_FLOOR,
                     "pagefile-spill" => &WATCHDOG_TRIP_PAGEFILE,
                     "anon-commit-thrash" => &WATCHDOG_TRIP_ANON_THRASH,
                     _ => &WATCHDOG_TRIP_DISK,
                 }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("{}", wd_trip_report(trip, &hist, floor_mb, started.elapsed().as_secs()));
+                // Exit is unconditional once a rule fires: a report-format
+                // panic degrades to a minimal trip line, never a skipped exit.
+                let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    wd_trip_report(trip.clone(), &hist, floor_mb, started.elapsed().as_secs())
+                })).unwrap_or_else(|_| format!("*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | EXIT-3 REPORT", trip.reason, trip.source));
+                eprintln!("{report}");
                 std::process::exit(3);
             }
         }
@@ -2359,15 +2543,19 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 (Some(a), Some(p)) => p.saturating_sub(a),
                                 _ => 0,
                             };
-                            let shortfall = avail_now.map(|a| floor_b.saturating_add(1u64 << 30).saturating_sub(a)).unwrap_or(0);
+                            // Anticipatory band: act while avail is still up to
+                            // floor+2 GiB (a full GiB above the floor+512 MiB
+                            // emergency zone) on any pagefile-in-use growth or a
+                            // fast avail drop — reclaiming discretionary caches
+                            // costs zero writes, waiting costs pagefile writes.
+                            let band2 = floor_b.saturating_add(2u64 << 30);
+                            let shortfall = avail_now.map(|a| band2.saturating_sub(a)).unwrap_or(0);
                             let low_avail = avail_now.is_some_and(|a| a < floor_b.saturating_add(4u64 << 30));
-                            let pf_pressure = grew > (8 << 20) && low_avail;
-                            let avail_pressure = avail_now.is_some_and(|a| a < floor_b.saturating_add(1u64 << 30)) && (avail_drop > (32 << 20) || shortfall > (512 << 20));
+                            let pf_pressure = grew > (4 << 20) && low_avail;
+                            let avail_pressure = avail_now.is_some_and(|a| a < band2) && (avail_drop > (64 << 20) || shortfall > (512 << 20));
                             if (fill_active_now() || decode_started()) && !bisect_off("STRATA_NO_PRESSURE_EVICT") && (pf_pressure || avail_pressure) {
-                                let want = grew.saturating_mul(4).saturating_add(avail_drop).saturating_add(shortfall / 2).clamp(128 << 20, 1u64 << 30);
-                                let freed_packed = crate::klsb::packed::evict_pressure(want);
-                                let freed_exp = if freed_packed < want { crate::expert_cache::evict_pressure(want - freed_packed) } else { 0 };
-                                let freed = freed_packed.saturating_add(freed_exp);
+                                let want = grew.saturating_mul(4).saturating_add(avail_drop).saturating_add(shortfall / 2).clamp(256 << 20, 2u64 << 30);
+                                let freed = pressure_relief_now(want);
                                 if last_evict_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
                                     last_evict_log = Some(std::time::Instant::now());
                                     eprintln!("working-set governor: pressure relief want {} MiB freed {} MiB (pf grew {} MiB/tick, avail {:?} MiB, drop {} MiB)", want >> 20, freed >> 20, grew >> 20, avail_now.map(|a| a >> 20), avail_drop >> 20);
@@ -2441,22 +2629,19 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         }
                         let private_commit = c.private_usage as u64;
                         let rebounds = ws_refault_rebound_count();
-                        let target = anon_safe_target(target, private_commit, ANON_SAFE_CLEAN_ROOM) as usize;
-                        // Trim-effectiveness signal (Pass 66 R2): the live working-set excess over target, published
-                        // for the [ts] report. Large + many trims == the trim cannot reclaim the WS (locked pages or
-                        // a re-fault hot set), which is the trim-storm diagnosis, not a quota mistake.
-                        WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
-                        // Shed accounting: credit last tick's soft-trim drop once.
-                        if shed_baseline > 0 && c.ws < shed_baseline {
-                            WS_SHED_BYTES.fetch_add((shed_baseline - c.ws) as u64, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        shed_baseline = c.ws;
-                        // Sheddable clean excess: WS minus the GENUINE private/locked
-                        // estimate (wave 10 / RC2). The conservative trim `untrimmable`
-                        // double-counts TL stage arcs (Arc clones of matrix-cache bytes
-                        // already in `arena`) and locked/evict overlap, which pushed
-                        // clean_excess below HARD_CLEAN_EXCESS_MIN and disabled hard
-                        // recovery trims entirely at saturation.
+                        // Sheddable-clean accounting floor: the RESIDENT private
+                        // estimate (`genuine_anon`), NOT raw private commit.
+                        // `private_usage` counts non-resident WDDM-backed VA
+                        // (~10.4 GiB invariant on the canonical GPU run), so
+                        // flooring clean excess at it understates clean file WS
+                        // by that much — at ws 16365 MiB / commit 15795 MiB every
+                        // shed gate (`ws > commit + 512 MiB + 512 MiB`) was
+                        // arithmetically dead and trims stayed 0 while the OS
+                        // paged dirty anon out. `genuine_anon` charges arena +
+                        // pin remainder + resident extra + evict + locked
+                        // (overlap once); the quota target floors below
+                        // (`untrimmable`, tightening `+2 GiB`) still protect it.
+                        // Legacy branch (recovery off) keeps the commit floor.
                         let genuine_anon = genuine_untrimmable(
                             arena,
                             GOV_EXTRA.load(std::sync::atomic::Ordering::Relaxed),
@@ -2466,8 +2651,25 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             klsb_idle,
                             pin_projected,
                         );
+                        let shed_floor = if gov_recovery_enabled() { genuine_anon } else { private_commit };
+                        let target = anon_safe_target(target, shed_floor, ANON_SAFE_CLEAN_ROOM) as usize;
+                        // Trim-effectiveness signal (Pass 66 R2): the live working-set excess over target, published
+                        // for the [ts] report. Large + many trims == the trim cannot reclaim the WS (locked pages or
+                        // a re-fault hot set), which is the trim-storm diagnosis, not a quota mistake.
+                        WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
+                        // Shed accounting: credit last tick's soft-trim drop once.
+                        if shed_baseline > 0 && c.ws < shed_baseline {
+                            WS_SHED_BYTES.fetch_add((shed_baseline - c.ws) as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        shed_baseline = c.ws;
+                        // Sheddable clean excess: WS minus the GENUINE resident
+                        // private/locked estimate (`genuine_anon`, above). The
+                        // conservative `untrimmable` double-counts TL stage arcs
+                        // (already in `arena`) and locked/evict overlap; flooring
+                        // at raw private commit additionally charges the
+                        // non-resident WDDM VA (see `shed_floor`).
                         let mut clean_excess = c.ws.saturating_sub(if gov_recovery_enabled() {
-                            genuine_anon.max(private_commit) as usize
+                            genuine_anon as usize
                         } else {
                             untrimmable.max(private_commit) as usize
                         });
@@ -2498,7 +2700,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         if let Some(av) = avail_now
                             && av < emergency_gate
                             && clean_excess >= HARD_CLEAN_EXCESS_MIN
-                            && anon_safe_shed_ok(c.ws as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
+                            && anon_safe_shed_ok(c.ws as u64, shed_floor, ANON_SAFE_CLEAN_ROOM, rebounds)
                             && last_hard.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(emergency_cooldown))
                             && (if hard_trim_kill_switch {
                                 EmptyWorkingSet(proc) != 0
@@ -2536,7 +2738,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                                 shed_baseline = c.ws;
                                 WS_OVER_TARGET.store(c.ws.saturating_sub(target) as u64, std::sync::atomic::Ordering::Relaxed);
                                 avail_now = available_ram();
-                                clean_excess = c.ws.saturating_sub(if gov_recovery_enabled() { genuine_anon.max(c.private_usage as u64) as usize } else { untrimmable.max(c.private_usage as u64) as usize });
+                                clean_excess = c.ws.saturating_sub(if gov_recovery_enabled() { genuine_anon as usize } else { untrimmable.max(c.private_usage as u64) as usize });
                             }
                         }
                         // Soft-trim gate (disk-spike fix 2026-12-25): only lower the quota
@@ -2592,8 +2794,8 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             || fill_quota_due
                             || decode_open_due)
                             && (decode_open_due || !trim_suppressed)
-                            && (anon_safe_shed_ok(c.ws as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
-                                || (decode_open_due && anon_safe_shed_ok(c.ws as u64, c.private_usage as u64, ANON_SAFE_CLEAN_ROOM, rebounds)))
+                            && (anon_safe_shed_ok(c.ws as u64, shed_floor, ANON_SAFE_CLEAN_ROOM, rebounds)
+                                || (decode_open_due && anon_safe_shed_ok(c.ws as u64, shed_floor, ANON_SAFE_CLEAN_ROOM, rebounds)))
                         {
                             if decode_open_due { decode_trim_fired = true; }
                             // R2 (Pass 66): per-trim ws-delta + surge escalation. If the last soft trim did not
@@ -2618,7 +2820,7 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             // un-trimmable pages and only forces their refault.
                             if ineffective >= 5 && hard_due
                                 && clean_excess >= HARD_CLEAN_EXCESS_MIN
-                                && anon_safe_shed_ok(c.ws as u64, c.private_usage as u64, ANON_SAFE_CLEAN_ROOM, rebounds)
+                                && anon_safe_shed_ok(c.ws as u64, shed_floor, ANON_SAFE_CLEAN_ROOM, rebounds)
                                 && avail_now.is_some_and(|a| a < (floor_mb << 20) + (1u64 << 30))
                             {
                                 ineffective = 0;
@@ -2929,7 +3131,7 @@ mod tests {
             private_commit: 10 * gib,
             trims: 0,
             shed: 0,
-            rebounds: 0, disks: Default::default(), disk_letters: [0; WD_MAX_DISKS],
+            rebounds: 0, mat_bytes: 0, scratch_bytes: 0, tl_bytes: 0, exact_res: 0, matbuf_live: 0, disks: Default::default(), disk_letters: [0; WD_MAX_DISKS],
         };
         let h = wd_hist(WD_HISTORY_POLLS, base);
         assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
@@ -3009,6 +3211,7 @@ mod tests {
             trims: 3,
             shed: 150 * mib,
             rebounds: 1,
+            mat_bytes: 0, scratch_bytes: 0, tl_bytes: 0, exact_res: 0, matbuf_live: 0,
             disks: Default::default(),
             disk_letters: [0; WD_MAX_DISKS],
         };
@@ -3051,7 +3254,7 @@ mod tests {
             private_commit: 10 * gib,
             trims: 0,
             shed: 0,
-            rebounds: 0, disks: Default::default(), disk_letters: [0; WD_MAX_DISKS],
+            rebounds: 0, mat_bytes: 0, scratch_bytes: 0, tl_bytes: 0, exact_res: 0, matbuf_live: 0, disks: Default::default(), disk_letters: [0; WD_MAX_DISKS],
         };
         let sat = Some(floor + 256 * mib);
         assert_eq!(WD_FAST_WINDOW * 500, 2000);
@@ -3130,7 +3333,7 @@ mod tests {
             private_commit: 10 * gib,
             trims: 0,
             shed: 0,
-            rebounds: 0, disks: Default::default(), disk_letters: [0; WD_MAX_DISKS],
+            rebounds: 0, mat_bytes: 0, scratch_bytes: 0, tl_bytes: 0, exact_res: 0, matbuf_live: 0, disks: Default::default(), disk_letters: [0; WD_MAX_DISKS],
         };
         let sat = Some(floor + 256 * mib);
 
@@ -3197,7 +3400,7 @@ mod tests {
             private_commit: 10 * gib,
             trims: 0,
             shed: 0,
-            rebounds: 0, disks: Default::default(), disk_letters: [0; WD_MAX_DISKS],
+            rebounds: 0, mat_bytes: 0, scratch_bytes: 0, tl_bytes: 0, exact_res: 0, matbuf_live: 0, disks: Default::default(), disk_letters: [0; WD_MAX_DISKS],
         };
         let sat = Some(floor + 256 * mib);
 
@@ -3262,6 +3465,7 @@ mod tests {
                     trims: 0,
                     shed: 0,
                     rebounds: 0,
+                    mat_bytes: 0, scratch_bytes: 0, tl_bytes: 0, exact_res: 0, matbuf_live: 0,
                     disks: Default::default(),
                     disk_letters: [0; WD_MAX_DISKS],
                 };

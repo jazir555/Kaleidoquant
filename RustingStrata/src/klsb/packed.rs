@@ -437,6 +437,15 @@ fn scratch_pool_drain(want: u64) -> u64 {
     freed
 }
 
+pub(crate) fn scratch_stats() -> (u64, u64, u64, u64) {
+    (
+        SCRATCH_HITS.load(Relaxed),
+        SCRATCH_MISSES.load(Relaxed),
+        SCRATCH_DROPPED_BYTES.load(Relaxed),
+        MATBUF_LIVE_BYTES.load(Relaxed),
+    )
+}
+
 pub(crate) fn fault_stats() -> (u64, u64, u64, u64, u64) {
     (
         TIER_FALLBACKS.load(Relaxed),
@@ -849,7 +858,7 @@ fn warm_scratch_pool(entries: &HashMap<(usize, u64), (u64, u64, u64, u64, u64)>)
     if want < max_bytes {
         return 0;
     }
-    let slots = ((want / max_bytes) as usize).clamp(2, 32);
+    let slots = ((want / max_bytes) as usize).clamp(2, 256);
     // Allocate + fault pages WITHOUT the pool lock (open is single-threaded
     // here in practice — ring/warm threads spawn after the tier is leaked —
     // but keep the lock hold to the push so the invariant is unconditional).
@@ -1298,6 +1307,111 @@ impl MatrixCache {
         victims
     }
 
+    /// Anticipatory-pressure eviction (last resort within the cache): after a
+    /// generation roll demotes current pins to gen-0 admitted, evict oldest
+    /// admitted entries from the CLOCK front regardless of the referenced bit,
+    /// then probation. The unreferenced-only passes above cannot free a
+    /// decode-hot referenced set, so under pagefile pressure the OS would page
+    /// these dirty anon bytes out instead — a zero-write cache drop plus a
+    /// later identical-bytes re-read is strictly cheaper. Victims are dropped
+    /// by the caller outside the lock; `Arc` clones held by TL/in-flight/ring
+    /// keep the bytes alive and valid (residency-only, EXACTNESS §2).
+    fn evict_forced(&mut self, want: u64) -> (Vec<std::sync::Arc<MatBuf>>, u64) {
+        let mut victims: Vec<std::sync::Arc<MatBuf>> = Vec::new();
+        if self.cap == 0 || want == 0 { return (victims, 0); }
+        self.roll_generation();
+        let mut freed = 0u64;
+        while freed < want {
+            let Some(front) = self.probation.pop_front() else { break };
+            let Some(e) = self.map.get(&front) else { continue };
+            if e.admitted { continue; }
+            if let Some(e) = self.map.remove(&front) {
+                let sz = (e.arc.len() * 2) as u64;
+                self.prob_bytes = self.prob_bytes.saturating_sub(sz);
+                self.bytes = self.bytes.saturating_sub(sz);
+                freed += sz;
+                victims.push(e.arc);
+                self.ghost_push(front);
+            }
+        }
+        let mut steps = 0usize;
+        while freed < want && steps < 8192 {
+            steps += 1;
+            let Some(front) = self.order.pop_front() else { break };
+            let evictable = matches!(self.map.get(&front), Some(e) if e.admitted && e.generation == 0);
+            if evictable && let Some(e) = self.map.remove(&front) {
+                let sz = (e.arc.len() * 2) as u64;
+                self.adm_bytes = self.adm_bytes.saturating_sub(sz);
+                self.bytes = self.bytes.saturating_sub(sz);
+                freed += sz;
+                victims.push(e.arc);
+            }
+        }
+        self.sync();
+        (victims, freed)
+    }
+
+    fn evict_to_fit(&mut self, nbytes: u64, victims: &mut Vec<std::sync::Arc<MatBuf>>) {
+        let mut steps = 0usize;
+        while self.cap > 0 && self.bytes.saturating_add(nbytes) > self.cap && steps < 8192 {
+            steps += 1;
+            let mut acted = false;
+            while let Some(front) = self.probation.front().copied() {
+                let prob = matches!(self.map.get(&front), Some(e) if !e.admitted);
+                self.probation.pop_front();
+                acted = true;
+                if prob && let Some(e) = self.map.remove(&front) {
+                    let sz = (e.arc.len() * 2) as u64;
+                    self.prob_bytes = self.prob_bytes.saturating_sub(sz);
+                    self.bytes = self.bytes.saturating_sub(sz);
+                    victims.push(e.arc);
+                    self.ghost_push(front);
+                }
+                break;
+            }
+            if acted {
+                continue;
+            }
+            let Some(front) = self.order.pop_front() else { break };
+            enum Act { Rotate, Evict, Stale }
+            let act = match self.map.get(&front) {
+                Some(e) if e.admitted => {
+                    if e.generation != 0 && e.generation == self.cur_gen {
+                        Act::Rotate
+                    } else if e.referenced {
+                        Act::Rotate
+                    } else {
+                        Act::Evict
+                    }
+                }
+                _ => Act::Stale,
+            };
+            match act {
+                Act::Rotate => {
+                    if let Some(e) = self.map.get_mut(&front) {
+                        if e.generation == 0 {
+                            e.referenced = false;
+                        }
+                    }
+                    self.order.push_back(front);
+                    if steps > 4096 {
+                        break;
+                    }
+                }
+                Act::Evict => {
+                    if let Some(e) = self.map.remove(&front) {
+                        let sz = (e.arc.len() * 2) as u64;
+                        self.adm_bytes = self.adm_bytes.saturating_sub(sz);
+                        self.bytes = self.bytes.saturating_sub(sz);
+                        victims.push(e.arc);
+                    }
+                }
+                Act::Stale => {}
+            }
+        }
+        self.sync();
+    }
+
     fn evict_pressure(&mut self, want: u64) -> (Vec<std::sync::Arc<MatBuf>>, u64) {
         let mut victims = self.evict_unreferenced(want);
         let mut freed: u64 = victims.iter().map(|a| (a.len() * 2) as u64).sum();
@@ -1311,6 +1425,11 @@ impl MatrixCache {
             let v3 = self.evict_unreferenced(want - freed);
             freed += v3.iter().map(|a| (a.len() * 2) as u64).sum::<u64>();
             victims.extend(v3);
+        }
+        if freed < want {
+            let (v4, f4) = self.evict_forced(want - freed);
+            freed += f4;
+            victims.extend(v4);
         }
         (victims, freed)
     }
@@ -1381,6 +1500,7 @@ impl MatrixCache {
                 // are again untouchable; only demoted outsiders compete in CLOCK.
                 self.roll_generation();
             }
+            self.evict_to_fit(nbytes, &mut victims);
             let generation = self.cur_gen;
             self.map.insert(key, CacheEntry { arc: v, referenced: true, admitted: true, generation });
             self.bytes += nbytes;
@@ -1391,6 +1511,11 @@ impl MatrixCache {
         let ghost_admit = self.ghost_set.remove(&key) && crate::memory::matrix_cache_admission_ok();
         if ghost_admit {
             TIER_ADMISSION_HITS.fetch_add(1, Relaxed);
+        }
+        self.evict_to_fit(nbytes, &mut victims);
+        if self.cap > 0 && self.bytes.saturating_add(nbytes) > self.cap {
+            self.sync();
+            return victims;
         }
         self.map.insert(key, CacheEntry { arc: v, referenced: ghost_admit, admitted: ghost_admit, generation: 0 });
         self.bytes += nbytes;
@@ -2660,7 +2785,11 @@ impl PackedTier {
         }
         TIER_LOADS.fetch_add(1, Relaxed);
         let staged: Option<std::sync::Arc<MatBuf>> = (|| {
-            if MATBUF_LIVE_BYTES.load(Relaxed).saturating_add(bytes as u64) > matbuf_live_limit()
+            if (MATBUF_LIVE_BYTES.load(Relaxed).saturating_add(bytes as u64) > matbuf_live_limit()
+                || self.matrix_cache.as_ref().is_some_and(|c| {
+                    let cc = lock(c);
+                    cc.cap > 0 && cc.bytes.saturating_add(bytes as u64) > cc.cap
+                }))
                 && let Some(cache) = &self.matrix_cache
             {
                 // Evict-for-room (deadlock fix, preserved): victims are dropped

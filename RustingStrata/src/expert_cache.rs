@@ -1552,9 +1552,15 @@ pub(crate) fn evict_pressure(want: u64) -> u64 {
         crate::memory::set_upload_cache_bytes(cache.bytes as u64);
     }
     if freed < want && let Some(c) = pf_stage_cache() {
-        let mut regions = c.regions.lock().unwrap_or_else(|e| e.into_inner());
-        regions.clear();
-        c.bytes.store(0, Relaxed);
+        {
+            let mut regions = c.regions.lock().unwrap_or_else(|e| e.into_inner());
+            regions.clear();
+            c.bytes.store(0, Relaxed);
+        }
+        // Return arena occupancy too (clearing region metadata alone left the
+        // arena exhausted while reporting 0 bytes — same reset as
+        // `pf_stage_cache_reset`; views re-plan from the file, bytes identical).
+        if let Some(arena) = crate::klsb::packed::pf_stage_arena() { arena.reset(); }
     }
     freed
 }
