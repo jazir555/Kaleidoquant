@@ -59,6 +59,12 @@ static TIER_ADMISSION_HITS: AtomicU64 = AtomicU64::new(0);
 static TIER_PACE_US: AtomicU64 = AtomicU64::new(0);
 /// Retries granted to expired singleflight `Failed` entries (per-token window).
 static TIER_FAILED_RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Zero-write fill gate (`stage_matrix_try` / ring stager): loads refused by
+/// the governor booking BEFORE any anonymous buffer is dirtied, served instead
+/// from the clean read-only mmap slice (identical bytes, EXACTNESS §2.1
+/// residency-only). Counted in `report` next to the scratch-pool line.
+static TIER_FILL_GATED_LOADS: AtomicU64 = AtomicU64::new(0);
+static TIER_FILL_GATED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 // ---- Wave 3 (no-residual): restream instrumentation + working-set pinning ----
 // Headline counters separating first-touch reads from RE-READS of a matrix already
@@ -760,6 +766,10 @@ static SCRATCH_MISSES: AtomicU64 = AtomicU64::new(0);
 /// Bytes freed to the allocator because a return exceeded the pool cap (or
 /// pooling is disabled): nonzero only on the cold/full path, never steady state.
 static SCRATCH_DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes freed to the allocator by pressure sheds (`scratch_pool_shed_to_floor`):
+/// freed dirty pages are discarded by the OS, never written back — shedding the
+/// free pool under fill pressure removes the trim-write source outright.
+static SCRATCH_SHED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Bytes committed by the one-time warmup at tier open.
 static SCRATCH_WARMED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -827,6 +837,52 @@ fn scratch_return(buf: Vec<u16>) {
         }
     }
     SCRATCH_DROPPED_BYTES.fetch_add(cap_bytes, Relaxed);
+}
+
+/// Shed free pooled buffers down to a small floor (two smallest, <=32 MiB
+/// total) under fill-headroom pressure. Free pooled buffers are dirty anon
+/// the OS cannot distinguish from cold retains: while the GPU fill faults
+/// clean file pages in, the trimmer writes these pages to the pagefile
+/// (proc write 0.0, sustained pagefile growth — the armed-canonical trip).
+/// Freeing them to the allocator discards the pages with zero disk writes;
+/// the retained floor keeps best-fit reuse alive, and decode demand re-warms
+/// the pool through normal `scratch_return` once pressure passes. Governor
+/// accounting is unchanged in kind: `AnonCommit::Scratch` publishes the live
+/// free-pool bytes exactly as `scratch_take`/`scratch_return` do, and the
+/// lock is dropped before any buffer is freed (same leaf discipline).
+fn scratch_pool_shed_to_floor() {
+    let mut shed: Vec<Vec<u16>> = Vec::new();
+    {
+        let mut pool = lock(&SCRATCH_POOL);
+        if pool.free.len() <= 2 {
+            return;
+        }
+        // Best-fit take scans the whole vec, so ordering is free to change.
+        pool.free.sort_unstable_by_key(|b| b.capacity());
+        let mut keep_bytes = 0u64;
+        let mut split = pool.free.len();
+        for (i, b) in pool.free.iter().enumerate() {
+            let sz = (b.capacity() as u64) * 2;
+            if i < 2 && keep_bytes.saturating_add(sz) <= (32 << 20) {
+                keep_bytes = keep_bytes.saturating_add(sz);
+            } else {
+                split = i;
+                break;
+            }
+        }
+        if split >= pool.free.len() {
+            return;
+        }
+        let mut freed = 0u64;
+        for b in pool.free.drain(split..) {
+            freed = freed.saturating_add((b.capacity() as u64) * 2);
+            shed.push(b);
+        }
+        pool.bytes = pool.bytes.saturating_sub(freed);
+        publish_scratch_pool(pool.bytes);
+        SCRATCH_SHED_BYTES.fetch_add(freed, Relaxed);
+    }
+    drop(shed);
 }
 
 /// Warm the pool once at tier open (fill/warmup, before the matrix cache is
@@ -1702,6 +1758,17 @@ impl TierRing {
             if len == 0 || len * 2 > (32 << 20) { continue; }
             let bytes = (len * 2) as usize;
             if self.budget > 0 && (bytes as u64) > self.budget { continue; }
+            // Zero-write fill gate, stager side: never claim/evict a ring slot
+            // for a matrix the governor booking would refuse to retain — the
+            // load would dirty anonymous pages for a serve the clean mmap
+            // slice already answers identically. Skipped keys are dropped
+            // (demand backstops every warm enqueue) and counted with the
+            // loader-side gate in `report`.
+            if !crate::memory::matrix_insert_headroom_ok(bytes as u64) {
+                TIER_FILL_GATED_LOADS.fetch_add(1, Relaxed);
+                TIER_FILL_GATED_BYTES.fetch_add(bytes as u64, Relaxed);
+                continue;
+            }
             // Wave 3: the ring is a first-touch path only. A matrix already
             // cache-resident (demand-loaded or previously staged) needs no slot,
             // no fill and no NTA — wave 2 claimed a slot, hit the cache inside
@@ -2668,6 +2735,30 @@ impl PackedTier {
             return Some(arc);
         }
         let src = self.src.as_ref()?;
+        // Zero-write fill gate (armed-canonical 1 MiB/s burst cap): a load the
+        // governor booking (`matrix_insert_headroom_ok` — the same gate
+        // `MatrixCache::insert` applies to retention) would refuse must not
+        // dirty anonymous pages first. Background loads (`from_warm`: ring
+        // stagers, warm threads) are speculative and demand backstops them;
+        // demand loads are gated only before decode starts (load-fill +
+        // prefill epochs) — in decode the private serve below, including the
+        // evict-for-room sequence that fixed the fb=0 deadlock, is preserved
+        // verbatim. A gated load returns BEFORE singleflight registration (no
+        // pace charge, no `Failed` state): `tier_resolve`/`row_pread` serve
+        // the identical bytes from the clean read-only mmap slice, so the
+        // refused matrix costs zero pagefile writes. The pooled free buffers
+        // are shed to the allocator floor at the same moment (freed pages are
+        // discarded, never written back; see `scratch_pool_shed_to_floor`).
+        // The cache-cap peek releases its lock before the booking call.
+        if self.matrix_cache.as_ref().is_some_and(|c| lock(c).cap > 0)
+            && (from_warm || !crate::memory::decode_started())
+            && !crate::memory::matrix_insert_headroom_ok(bytes as u64)
+        {
+            TIER_FILL_GATED_LOADS.fetch_add(1, Relaxed);
+            TIER_FILL_GATED_BYTES.fetch_add(bytes as u64, Relaxed);
+            scratch_pool_shed_to_floor();
+            return None;
+        }
         // Load timing starts before the pace reservation/registration so the
         // reported load average includes any pace wait the loader repays.
         let load_t0 = std::time::Instant::now();
@@ -3044,11 +3135,13 @@ pub(crate) fn report() {
         // one-time warmed bytes, steady-state reuse hits vs cold misses and
         // pool-full frees. Steady state target: misses stop growing, hits
         // track loads, dropped-to-allocator bytes stay 0.
-        crate::say!("scratch pool: {} MiB pooled (cap {} MiB), warmed {} MiB at open, reuse hits {}, cold misses {}, freed-over-cap {} MiB",
+        crate::say!("scratch pool: {} MiB pooled (cap {} MiB), warmed {} MiB at open, reuse hits {}, cold misses {}, freed-over-cap {} MiB, fill-gated loads {} ({} MiB served from clean slices), pressure-shed {} MiB",
             SCRATCH_POOL_BYTES.load(Relaxed) >> 20, scratch_pool_cap() >> 20,
             SCRATCH_WARMED_BYTES.load(Relaxed) >> 20,
             SCRATCH_HITS.load(Relaxed), SCRATCH_MISSES.load(Relaxed),
-            SCRATCH_DROPPED_BYTES.load(Relaxed) >> 20);
+            SCRATCH_DROPPED_BYTES.load(Relaxed) >> 20,
+            TIER_FILL_GATED_LOADS.load(Relaxed), TIER_FILL_GATED_BYTES.load(Relaxed) >> 20,
+            SCRATCH_SHED_BYTES.load(Relaxed) >> 20);
         // Wave-3 restream verdict: first-touch vs RE-READ loads, run distinct,
         // active-window (epoch) max distinct, pin spills, and ring/NTA waste
         // eliminated. RE-READS = 0 is the no-residual target for the active
@@ -3386,17 +3479,18 @@ pub fn pin_stats() -> (u64, u64) {
 }
 
 /// Pin hot v4 idx+rec+Q4 spans so decode reads contiguous resident pages instead of faulting
-/// scattered mmap records all generation (Pass 24). Default storage is Pass 28's file-backed
-/// cache (`%TEMP%\strata-pin.dat`, `STRATA_KLSB_PIN_FILE=<path>` to override): storage is
-/// pre-sized and only the small rebased idx regions are written at init; rec/Q4 spans copy in
-/// on first use (Pass 38 — the eager copy faulted ~3.9 GiB of scattered spans at startup and
-/// thrashed, Pass 36), so the OS evicts cold pinned experts under pressure instead of paging
-/// anonymous memory (the Pass 25 `pagefile.sys` freeze). Env:
+/// scattered mmap records all generation (Pass 24). Storage is the anonymous RAM arena,
+/// always (`file_backed = false` below — the Pass 28 `%TEMP%\strata-pin.dat` writable
+/// mapping was removed in dea70ff because its materialized spans flushed to C: all run):
+/// the arena is pre-sized, only the small rebased idx regions are written at init, and
+/// rec/Q4 spans copy in on first use (Pass 38 — the eager copy faulted ~3.9 GiB of
+/// scattered spans at startup and thrashed, Pass 36). Governor-charged (`AnonCommit::Pin`,
+/// sized by `pin_cap`'s anonymous branch against the tier arena plus headroom), so its
+/// commit is booked before the fill rather than paging out mid-run. Env:
 /// `STRATA_KLSB_PIN_RAM=<expert count>` (wave 11: DEFAULT OFF in bounded mode — the anonymous
 /// pin arena is dirty anon that spills to the pagefile at saturation; `=750` opts back in for
 /// high-RAM machines; `=0` is explicit off), `STRATA_KLSB_PIN_SKIP=<rank offset>`
-/// (default 2500 ≈ GPU pool + packed-tier coverage), `STRATA_KLSB_PIN_FILE=0` for the legacy
-/// anonymous arena (commit-budgeted against the packed tier, see `pin_cap`). Partial arena kept.
+/// (default 2500 ≈ GPU pool + packed-tier coverage). Partial arena kept.
 pub(crate) fn pin_init(m: &Model) {
     let want: usize = std::env::var("STRATA_KLSB_PIN_RAM")
         .ok()

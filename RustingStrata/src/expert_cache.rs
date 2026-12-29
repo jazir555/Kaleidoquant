@@ -3577,6 +3577,15 @@ impl ExpertCache {
                     let t = m.w.layer(i / n, name)?.expert(i % n, n);
                     let Some(ks) = m.klsb_slice(&t) else { continue };
                     if t.rows * t.cols * 2 > side.expert_cache_free() { break 'experts; }
+                    // Zero-write fill gate: stop the preload while the governor
+                    // booking refuses this matrix (the `fill`-epoch clean-touch
+                    // projection no longer fits above floor+512 MiB). Tier staging
+                    // and exact-cache materialization both dirty anonymous pages
+                    // that the OS trims to the pagefile under fill pressure; the
+                    // deferred experts fill on first demand (`fill_first`,
+                    // identical bytes). At healthy avail the booking passes and
+                    // the preload is unchanged.
+                    if !crate::memory::matrix_insert_headroom_ok((t.rows * t.cols * 2) as u64) { break 'experts; }
                     hot.push(crate::klsb::experts::Matrix::new(ks, t.rows * t.cols));
                 }
             }
