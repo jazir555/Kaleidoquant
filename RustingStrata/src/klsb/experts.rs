@@ -1677,6 +1677,8 @@ fn q4_file_range(addr: usize, len: usize) -> Option<(PathBuf, u64)> {
 
 const WARM_NO_READ_TTL: std::time::Duration = std::time::Duration::from_millis(250);
 const WARM_RECENT_CAP: usize = 8192;
+const WARM_MARK_BUDGET: u64 = 6 << 30;
+const WARM_MARK_KEY_CAP: usize = 8192;
 
 #[derive(Default)]
 struct WarmInner {
@@ -1724,9 +1726,9 @@ fn warm_clear() {
 }
 
 fn warm_budget() -> u64 {
-    let avail = crate::memory::available_ram().unwrap_or(0);
-    let floor = crate::memory::watchdog_floor_mb() << 20;
-    (avail / 3).saturating_sub(floor)
+    let avail = crate::memory::available_ram().unwrap_or(WARM_MARK_BUDGET);
+    let floor = (crate::memory::watchdog_floor_mb() << 20).saturating_add(2 << 30);
+    WARM_MARK_BUDGET.min(avail.saturating_sub(floor) / 2)
 }
 
 struct SpanFile {
@@ -1803,12 +1805,45 @@ thread_local! {
     static WARM_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
 }
 
+static READ_DIAG: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_READ_DIAG").is_some());
+static READ_DIAG_ONCE: OnceLock<()> = OnceLock::new();
+
+fn spawn_read_diag() {
+    READ_DIAG_ONCE.get_or_init(|| {
+        let t0 = Instant::now();
+        let _ = std::thread::Builder::new().name("strata-read-diag".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let cs = cache_stats();
+            let (fb, loads, skips, rereads, pvm) = super::packed::fault_stats();
+            let (shits, smisses, sdrop, slive) = super::packed::scratch_stats();
+            let (ecb, ecc, ecpf) = crate::expert_cache::global_pread_diag();
+            let (wlive, wbytes) = warm_shared().inner.lock()
+                .map_or((0usize, 0u64), |g| (g.warm.len(), g.warm_bytes));
+            let line = format!("READ_DIAG t={:.0}s budget={}MiB wlive={} wbytes={}MiB spans={} bytes={}MiB ops={} skipped={} waits={} | exact hits={} misses={} preloads={} fill_mb={} bypass={} | tier fb={} loads={} skips={} rereads={} pvm={} shits={} smisses={} slive={}MiB | ec_fill={}MiB/{}calls pfr_hits={}MiB",
+                t0.elapsed().as_secs_f64(), warm_budget() >> 20, wlive, wbytes >> 20,
+                cs.warm_spans, cs.warm_bytes >> 20, cs.warm_ops, cs.warm_skipped,
+                G_WARM_WAITS.load(Relaxed), cs.hits, cs.misses, cs.preloads,
+                cs.matrix_fill_bytes >> 20, cs.bypass_calls,
+                fb, loads, skips, rereads, pvm, shits, smisses, slive >> 20,
+                ecb >> 20, ecc, ecpf >> 20);
+            if let Some(dir) = std::env::var_os("TEMP") {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("kilo").join("readdiag.live")) {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            eprintln!("{line}");
+        });
+    });
+}
+
 pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
     if !span_warm_enabled() { return; }
+    if *READ_DIAG { spawn_read_diag(); }
     let key: Key = (s.q4.as_ptr() as usize, s.elem_base, len);
     let Some(elem_end) = s.elem_base.checked_add(len as u64) else { return };
-    let budget = warm_budget();
     let shared = warm_shared();
+    let budget = warm_budget();
     let now = Instant::now();
     {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1858,9 +1893,14 @@ pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
                     let mut done = 0u64;
                     while done < n {
                         let want = ((n - done) as usize).min(4 << 20);
+                        let fo = off + done;
+                        if !crate::expert_cache::pread_once(&sf.path, fo, want) {
+                            done += want as u64;
+                            continue;
+                        }
                         if buf.len() < want { buf.resize(want, 0); }
                         ops += 1;
-                        let got = warm_read_at(&file, &mut buf[..want], off + done);
+                        let got = warm_read_at(&file, &mut buf[..want], fo);
                         if got == 0 { break; }
                         bytes += got as u64;
                         done += got as u64;
@@ -1884,11 +1924,11 @@ pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
             let seq = g.seq;
             g.warm.insert(key, (span_bytes, seq));
             g.warm_bytes += span_bytes;
-            if g.warm_bytes > budget {
+            if g.warm_bytes > budget || g.warm.len() > WARM_MARK_KEY_CAP {
                 let mut lru: Vec<(u64, Key)> = g.warm.iter().map(|(&k, &(_, s))| (s, k)).collect();
                 lru.sort_unstable();
                 for &(_, old) in &lru {
-                    if g.warm_bytes <= budget { break; }
+                    if g.warm_bytes <= budget && g.warm.len() <= WARM_MARK_KEY_CAP { break; }
                     if let Some((b, _)) = g.warm.remove(&old) {
                         g.warm_bytes = g.warm_bytes.saturating_sub(b);
                     }

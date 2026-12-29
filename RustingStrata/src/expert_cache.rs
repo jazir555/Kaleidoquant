@@ -721,6 +721,14 @@ fn place_decoded_expert(m: &Model, gpu: &dyn Backend, il: usize, name: &str, mat
 /// routes every ring/direct copy back through synchronous `htod` (wave 4).
 pub(crate) const FILL_RING_SLOTS: usize = 16;
 const FILL_RING_SLOT_BYTES: usize = 4 << 20;
+
+static G_DIAG_FILL_BYTES: AtomicU64 = AtomicU64::new(0);
+static G_DIAG_FILL_CALLS: AtomicU64 = AtomicU64::new(0);
+static G_DIAG_PFRING_HITS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn global_pread_diag() -> (u64, u64, u64) {
+    (G_DIAG_FILL_BYTES.load(Relaxed), G_DIAG_FILL_CALLS.load(Relaxed), G_DIAG_PFRING_HITS.load(Relaxed))
+}
 pub(crate) const PF_RING_SLOTS: usize = 16;
 pub(crate) const PF_RING_SLOT_BYTES: usize = 4 << 20;
 pub(crate) const RING_EVENT_SLOTS: usize = PLE_OFFLOAD_SLOTS + if PF_RING_SLOTS > FILL_RING_SLOTS { PF_RING_SLOTS } else { FILL_RING_SLOTS };
@@ -1019,16 +1027,16 @@ pub(crate) struct DmaStage {
     pace_last: std::time::Instant,
 }
 
-/// Pace-bucket burst allowance: 512 MiB of placements may run ahead of the
-/// sustained rate before `pace_wait` sleeps (raised from 128 MiB in the
-/// 2026-12-25 root-cause fix so a single settle burst is not slept off).
-const PACE_BURST: f64 = 512.0 * 1024.0 * 1024.0;
+/// Pace-bucket burst allowance: 64 MiB of placements may run ahead of the
+/// sustained rate before `pace_wait` sleeps (bounded below the watchdog's
+/// read-storm peak so a cold fill/prefill burst cannot trip it).
+const PACE_BURST: f64 = 64.0 * 1024.0 * 1024.0;
 
 fn pace_rate_bounded() -> f64 {
     static PACE_MIBPS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
         let mibps = PACE_MIBPS.get_or_init(|| {
-            std::env::var("STRATA_PACE_MIBPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(768.0)
+            std::env::var("STRATA_PACE_MIBPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(24.0)
         });
         if *mibps > 0.0 { *mibps * 1024.0 * 1024.0 } else { f64::INFINITY }
     } else {
@@ -1426,6 +1434,8 @@ impl DmaStage {
             self.pread_ns += t0.elapsed().as_nanos();
             self.pread_bytes += chunk as u64;
             self.pread_calls += 1;
+            G_DIAG_FILL_BYTES.fetch_add(chunk as u64, Relaxed);
+            G_DIAG_FILL_CALLS.fetch_add(1, Relaxed);
             self.ring_used[idx] = true;
             let queued = {
                 let mut ring = self.ring.take().unwrap();
@@ -1463,6 +1473,7 @@ impl DmaStage {
             let (idx, mut guard) = match ready {
                 Some(hit) => {
                     self.pf_ring_hits += chunk as u64;
+                    G_DIAG_PFRING_HITS.fetch_add(chunk as u64, Relaxed);
                     crate::gpu_model::prefill::PF_STAGE_PREFETCH_USED_BYTES.fetch_add(chunk as u64, std::sync::atomic::Ordering::Relaxed);
                     hit
                 }
@@ -1477,6 +1488,8 @@ impl DmaStage {
                     self.pread_ns += t0.elapsed().as_nanos();
                     self.pread_bytes += chunk as u64;
                     self.pread_calls += 1;
+                    G_DIAG_FILL_BYTES.fetch_add(chunk as u64, Relaxed);
+                    G_DIAG_FILL_CALLS.fetch_add(1, Relaxed);
                     self.pf_ring_misses += chunk as u64;
                     (idx, guard)
                 }
@@ -1567,6 +1580,7 @@ fn pread_into(file: &std::fs::File, mut off: u64, buf: &mut [u8]) -> std::io::Re
 }
 
 pub(crate) struct PreadFiles {
+    path: PathBuf,
     buffered: std::fs::File,
     unbuffered: Option<std::fs::File>,
 }
@@ -1581,7 +1595,7 @@ pub(crate) fn open_pread_file(path: &Path) -> std::io::Result<PreadFiles> {
     };
     #[cfg(not(windows))]
     let unbuffered = None;
-    Ok(PreadFiles { buffered, unbuffered })
+    Ok(PreadFiles { path: path.to_path_buf(), buffered, unbuffered })
 }
 
 impl PreadFiles {
@@ -1599,9 +1613,13 @@ impl PreadFiles {
                 if lead > 0 { pread_into(&self.buffered, off + done as u64, &mut cur[..lead])?; }
                 done += lead + len;
             }
-            return pread_into(&self.buffered, off + done as u64, &mut buf[done..]);
+            pread_into(&self.buffered, off + done as u64, &mut buf[done..])?;
+            pread_once(&self.path, off, buf.len());
+            return Ok(());
         }
-        pread_into(&self.buffered, off, buf)
+        pread_into(&self.buffered, off, buf)?;
+        pread_once(&self.path, off, buf.len());
+        Ok(())
     }
 }
 
@@ -1617,12 +1635,22 @@ pub(crate) struct PfStageCache {
 
 static PF_STAGE_CACHE: OnceLock<Option<PfStageCache>> = OnceLock::new();
 static PF_PREAD_ENQUEUED: OnceLock<Mutex<HashSet<(PathBuf, u64, usize)>>> = OnceLock::new();
+const PF_PREAD_DEDUP_CAP: usize = 1 << 20;
+
+static PREAD_WARMED: OnceLock<Mutex<HashSet<(PathBuf, u64, usize)>>> = OnceLock::new();
 
 pub(crate) fn pf_pread_dedup(jobs: Vec<(PathBuf, u64, usize)>) -> Vec<(PathBuf, u64, usize)> {
     let mut seen = PF_PREAD_ENQUEUED.get_or_init(|| Mutex::new(HashSet::new()))
         .lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() > 262144 { seen.clear(); }
+    if seen.len() > PF_PREAD_DEDUP_CAP { seen.clear(); }
     jobs.into_iter().filter(|j| seen.insert(j.clone())).collect()
+}
+
+pub(crate) fn pread_once(path: &Path, off: u64, len: usize) -> bool {
+    let mut seen = PREAD_WARMED.get_or_init(|| Mutex::new(HashSet::new()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() > PF_PREAD_DEDUP_CAP { seen.clear(); }
+    seen.insert((path.to_path_buf(), off, len))
 }
 
 pub(crate) fn pf_pread_dedup_reset() {
@@ -3858,7 +3886,7 @@ impl ExpertCache {
     /// TTFT and hit-rate both paid for a rate chosen when the WS governor could
     /// not yet hold its quota (Pass 65 locked accounting + hard trim + watchdog
     /// floor now bound the burst instead). Default is 768 MiB/s bounded
-    /// (`STRATA_PACE_MIBPS` overrides; 0 = unpaced), burst up to 512 MiB scaled by
+    /// (`STRATA_PACE_MIBPS` overrides; 0 = unpaced), burst up to 64 MiB scaled by
     /// available RAM in `pace_wait`. Latched-mode
     /// lookup keeps this cheap per call.
     fn pace_rate_bounded(&self) -> f64 {

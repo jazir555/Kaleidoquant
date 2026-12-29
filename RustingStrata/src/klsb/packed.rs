@@ -2637,8 +2637,9 @@ impl PackedTier {
         static PACE_CFG: OnceLock<(f64, f64)> = OnceLock::new();
         *PACE_CFG.get_or_init(|| {
             let mib = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(d);
-            let rate = mib("STRATA_LOADER_PACE_MIBPS", 3072.0) * 1024.0 * 1024.0;
-            let burst = mib("STRATA_LOADER_BURST_MIB", 256.0) * 1024.0 * 1024.0;
+            let bounded = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
+            let rate = mib("STRATA_LOADER_PACE_MIBPS", if bounded { 24.0 } else { 3072.0 }) * 1024.0 * 1024.0;
+            let burst = mib("STRATA_LOADER_BURST_MIB", if bounded { 64.0 } else { 256.0 }) * 1024.0 * 1024.0;
             (if rate > 0.0 { rate } else { f64::INFINITY }, if burst > 0.0 { burst } else { f64::INFINITY })
         })
     }
