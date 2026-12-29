@@ -18,17 +18,21 @@ linker = "rust-lld"
 # info from optimized/test builds. A `cargo test --release --lib` with default
 # jobs + debug info pushed system pagefile peak 7866 -> 21529 MiB on this 32 GiB
 # box (SSD wear). Debug info stays dropped (the two DEBUG=0 lines below are the
-# real guard). Jobs was 2 while debug info was still in the equation; with
-# debug=0 everywhere and sccache absorbing most dep work, jobs only bites on
-# genuine dep rebuilds (Cargo.lock / toolchain / cache-eviction changes), where
-# 2 serialized ~20 opt-level-3 dep crates. 8 keeps worst-case concurrent
-# rustc memory well under the wave-11 incident level; revert to 2 if the
-# pagefile ever peaks high again. These are defaults; an explicit env still
-# overrides them.
+# real guard). Jobs reverted 8 -> 2 (2026-12-29): E: is a worn drive (65%
+# health) and parallel writers multiply instantaneous MiB/s even when total
+# MB is unchanged; jobs=2 paces cold dep rebuilds (~20 opt3 crates serialized,
+# one-time) and keeps peak write rate down. Explicit env still overrides.
 [env]
-CARGO_BUILD_JOBS = { value = "8", force = false }
+CARGO_BUILD_JOBS = { value = "2", force = false }
 CARGO_PROFILE_RELEASE_DEBUG = { value = "0", force = false }
 CARGO_PROFILE_TEST_DEBUG = { value = "0", force = false }
+# sccache cache pinned to the healthy C: NVMe (its current default location;
+# 6.2 GB of 20 GiB used 2026-12-29). Cache churn belongs on C:, not the worn
+# E: target disk; dep hits also avoid recompile writes on either disk.
+# force=false so a user SCCACHE_DIR still wins; if the server is already
+# running with another dir, `sccache --stop-server` to apply (next build
+# respawns it under the new env).
+SCCACHE_DIR = { value = 'C:\Users\mmeadow\AppData\Local\Mozilla\sccache\cache', force = false }
 # sccache server max cache: set via USER env (setx SCCACHE_CACHE_SIZE 20G), NOT here —
 # cargo [env] does not reach the sccache server process (verified 2026-12-28: server
 # stayed at its 10 GiB default through cargo-spawned builds). 20 GiB matches the
@@ -36,15 +40,13 @@ CARGO_PROFILE_TEST_DEBUG = { value = "0", force = false }
 # ash, tokenizers, rustls, image) filled 5 GiB within days and eviction = recompile.
 # After changing it: sccache --stop-server (next build restarts the server).
 
-# Disk separation (2026-12-29): no build.target-dir is set in this repo file on
-# purpose (a hard-coded absolute path breaks other machines/CI). To keep cargo
-# writes off the C: NVMe that serves the .klsb/.gguf inference files, set a
-# per-machine USER env var instead (env CARGO_TARGET_DIR outranks config
-# build.target-dir and the default <crate>/target):
+# Disk placement (2026-12-29, supersedes the keep-off-C: rule): verification
+# churn (check/test/dev iterations) goes to the healthy C: NVMe; release (rare)
+# stays on E:. No build.target-dir is hard-set here (breaks other machines/CI);
+# placement is per-invocation env (CARGO_TARGET_DIR outranks config and the
+# default <crate>/target). User env default keeps release on E::
 #   setx CARGO_TARGET_DIR "E:\cargo-target\rustingstrata"
-# then open a NEW shell so cargo sees it. Fallback: unset CARGO_TARGET_DIR
-# (setx CARGO_TARGET_DIR /d) -> default RustingStrata\target on the workspace
-# drive. If a target-dir is ever set here, the env var above still overrides it.
-# sccache's own cache (%LOCALAPPDATA%\Mozilla\sccache) is a separate C: writer;
-# see BUILD_SPEED.md "Disk separation" before measured runs. Jobs/debug
-# protocol above (CARGO_BUILD_JOBS / *_DEBUG=0) unchanged.
+# then open a NEW shell. Check/test/dev runs override per-shell to
+# C:\cargo-target\rustingstrata-dev (protocol + rationale in BUILD_SPEED.md).
+# sccache cache is pinned on C: via SCCACHE_DIR above. Jobs/debug protocol
+# (CARGO_BUILD_JOBS=2, *_DEBUG=0) unchanged.

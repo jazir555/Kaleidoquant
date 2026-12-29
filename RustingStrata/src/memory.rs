@@ -1670,8 +1670,9 @@ const WD_WRITE_RATE_BPS: u64 = 1 << 20;
 const WD_READ_SUSTAINED_BPS: u64 = 40 << 20;
 const WD_READ_PEAK_BPS: u64 = 100 << 20;
 const WD_READ_OPS_BPS: u64 = 5_000;
+const WD_LETTERS: [u8; 6] = [b'C', b'D', b'E', b'F', b'G', b'H'];
 const WD_MAX_DISKS: usize = 6;
-const _: () = assert!(WD_MAX_DISKS == 6);
+const _: () = assert!(WD_MAX_DISKS == WD_LETTERS.len());
 const WD_READ_STORM_BUSY_PCT: u64 = 90;
 const WD_DISK_SATURATED_BUSY_PCT: u64 = 95;
 const WD_AVAIL_COLLAPSE_MAX: u64 = 1 << 30;
@@ -1701,6 +1702,7 @@ struct WdPoint {
     proc_read: Option<u64>,
     proc_read_ops: Option<u64>,
     proc_write: Option<u64>,
+    top_write: u64,
     private_commit: u64,
     mat_bytes: u64,
     scratch_bytes: u64,
@@ -1724,12 +1726,16 @@ fn wd_start_idx(hist: &std::collections::VecDeque<WdPoint>, window_us: u64) -> O
     let back = hist.back()?;
     let now_e = back.sys_elapsed?;
     if hist.front().and_then(|p| p.sys_elapsed).is_some_and(|f| now_e > f) {
+        let mut best: Option<(usize, u64)> = None;
         for (idx, p) in hist.iter().enumerate() {
-            if let Some(e) = p.sys_elapsed && now_e >= e.saturating_add(window_us) {
-                return Some((idx, now_e - e));
+            let Some(e) = p.sys_elapsed else { continue };
+            if e > now_e { continue; }
+            let span = now_e - e;
+            if span >= window_us && best.map_or(true, |(_, b)| span < b) {
+                best = Some((idx, span));
             }
         }
-        return None;
+        return best;
     }
     let polls = ((window_us + WD_POLL_US - 1) / WD_POLL_US).max(1) as usize;
     if hist.len() > polls {
@@ -1795,7 +1801,7 @@ fn disk_models() -> &'static std::collections::HashMap<u8, String> {
             fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         }
         let mut m: HashMap<u8, String> = HashMap::new();
-        for letter in [b'C', b'D', b'E', b'F', b'G'] {
+        for letter in WD_LETTERS {
             unsafe {
                 let path: Vec<u16> = format!("\\\\.\\{}:", letter as char).encode_utf16().chain(std::iter::once(0)).collect();
                 let h = CreateFileW(path.as_ptr(), 0, 0x0000_0003, std::ptr::null_mut(), 3, 0, std::ptr::null_mut());
@@ -1966,14 +1972,14 @@ fn wd_trip_report(trip: WdTrip, hist: &std::collections::VecDeque<WdPoint>, floo
         disks_seg.push_str(&format!("{}: r={:.1} w={:.1} busy={}% cumW={}MiB wb300={:.1} ", letter as char, dr, dw, db, cumw, wb));
     }
     let disks_seg = disks_seg.trim_end().to_string();
-    let (top_name, top_bps) = top_writer();
-    let top_mibps = top_bps as f64 / (1 << 20) as f64;
+    let (top_name, _top_bps) = top_writer();
+    let top_mibps = wd_window_rate(hist, WD_SUSTAINED_US, |p| Some(p.top_write));
     let self_share = if sys_write > 0.0 { (proc_write / sys_write * 100.0).min(999.0) } else { 0.0 };
     let top_share = if sys_write > 0.0 { (top_mibps / sys_write * 100.0).min(999.0) } else { 0.0 };
     let (tier_fb, tier_loads, tier_skips, tier_rereads, tier_pvm) = crate::klsb::packed::fault_stats();
     let xs = crate::klsb::experts::exact_cache_stats();
     format!(
-        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% 1s-peak-read={:.1} MiB/s 300ms-burst-write={:.1} MiB/s | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | writers self={:.1} MiB/s ({:.0}%) top-ext {} {:.1} MiB/s ({:.0}%) | governor trims={} shed={} MiB/trim rebounds={} | pressure-evict calls={} freed={}MiB | tier fb={} loads={} skips={} rereads={} pvm={} | exact hits={} misses={} evict={} adm={} preloads={} res={}MiB | anon-slots matrix-live={}MiB (+{}MiB/6s) scratch-pool={}MiB (+{}MiB/6s) tl={}MiB (+{}MiB/6s) exact-res-delta={}MiB matbuf-live={}MiB scratch hits={} misses={} dropped={}MiB | disks: {} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
+        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% 1s-peak-read={:.1} MiB/s 300ms-burst-write={:.1} MiB/s | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | writers self={:.1} MiB/s ({:.0}%) top-ext {} {:.1} MiB/s ({:.0}%, process-global not per-disk) | governor trims={} shed={} MiB/trim rebounds={} | pressure-evict calls={} freed={}MiB | tier fb={} loads={} skips={} rereads={} pvm={} | exact hits={} misses={} evict={} adm={} preloads={} res={}MiB | anon-slots matrix-live={}MiB (+{}MiB/6s) scratch-pool={}MiB (+{}MiB/6s) tl={}MiB (+{}MiB/6s) exact-res-delta={}MiB matbuf-live={}MiB scratch hits={} misses={} dropped={}MiB | disks: {} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
         trip.reason, trip.source, sys_read, sys_write, busy_pct, peak_read, burst_write,
         now.avail.unwrap_or(0) >> 20, floor_mb, avail_delta_2s,
         now.pf.unwrap_or(0) >> 20, pf_delta_2s, pf_delta_6s,
@@ -2062,9 +2068,10 @@ fn system_disk_sample() -> Option<((u64, u64, u64, u64), Vec<(u8, f64, f64, f64,
             // candidate per letter deadens every letter not on disk 0
             // (observed: only D: ever reported). Keep ALL candidates and
             // bind, per poll, the first whose values actually format.
-            for letter in [b'C', b'D', b'E', b'F', b'G', b'H'] {
-                for idx in 0..8u32 {
-                    let inst = format!("{} {}:", idx, letter as char);
+            for letter in WD_LETTERS {
+                for inst in (0..16u32).map(|idx| format!("{} {}:", idx, letter as char))
+                    .chain(std::iter::once(format!("{}:", letter as char)))
+                {
                     let mut dr = std::ptr::null_mut();
                     let mut dw = std::ptr::null_mut();
                     let mut db = std::ptr::null_mut();
@@ -2128,11 +2135,16 @@ fn system_disk_io_counters() -> Option<(u64, u64, u64, u64)> {
 }
 
 static TOP_WRITER_BPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TOP_WRITE_CUM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TOP_WRITER_NAME: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
 
 fn top_writer() -> (String, u64) {
     let name = TOP_WRITER_NAME.get_or_init(|| std::sync::Mutex::new("unknown".to_string())).lock().unwrap_or_else(|e| e.into_inner()).clone();
     (name, TOP_WRITER_BPS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn top_writer_cum_bytes() -> u64 {
+    TOP_WRITE_CUM_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(windows)]
@@ -2148,7 +2160,7 @@ fn top_writer_sample() {
     unsafe extern "system" {
         fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut *mut std::ffi::c_void) -> i32;
         fn PdhAddEnglishCounterW(query: *mut std::ffi::c_void, path: *const u16, user: usize, counter: *mut *mut std::ffi::c_void) -> i32;
-        fn PdhExpandWildcardCounterPathW(wildcard: *const u16, buffer: *mut u16, length: *mut u32, flags: u32) -> i32;
+        fn PdhExpandWildCardPathW(wildcard: *const u16, buffer: *mut u16, length: *mut u32, flags: u32) -> i32;
         fn PdhCollectQueryData(query: *mut std::ffi::c_void) -> i32;
         fn PdhGetFormattedCounterValue(counter: *mut std::ffi::c_void, format: u32, ty: *mut u32, value: *mut [u64; 2]) -> i32;
     }
@@ -2163,13 +2175,13 @@ fn top_writer_sample() {
             let mut cap: u32 = 4096;
             let mut buf: Vec<u16> = vec![0u16; cap as usize];
             let mut len: u32 = cap;
-            let mut rc = PdhExpandWildcardCounterPathW(wild.as_ptr(), buf.as_mut_ptr(), &mut len, 0);
+            let mut rc = PdhExpandWildCardPathW(wild.as_ptr(), buf.as_mut_ptr(), &mut len, 0);
             if rc != 0 {
                 cap = len.max(4096);
                 if cap > 1 << 20 { return; }
                 buf.resize(cap as usize, 0);
                 len = cap;
-                rc = PdhExpandWildcardCounterPathW(wild.as_ptr(), buf.as_mut_ptr(), &mut len, 0);
+                rc = PdhExpandWildCardPathW(wild.as_ptr(), buf.as_mut_ptr(), &mut len, 0);
             }
             if rc != 0 { return; }
             let mut counters: Vec<(String, *mut std::ffi::c_void)> = Vec::new();
@@ -2196,6 +2208,14 @@ fn top_writer_sample() {
         }
     }
     let p = guard.as_ref().unwrap();
+    static LAST_TOP_SAMPLE: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let dt_us: u64 = {
+        let now = std::time::Instant::now();
+        let mut last = LAST_TOP_SAMPLE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+        let dt = last.map_or(WD_POLL_US * 10, |t| now.duration_since(t).as_micros() as u64);
+        *last = Some(now);
+        dt.clamp(50_000, 30_000_000)
+    };
     unsafe {
         if PdhCollectQueryData(p.query) != 0 { return; }
         let mut best_name: Option<String> = None;
@@ -2208,6 +2228,7 @@ fn top_writer_sample() {
         }
         if let Some(n) = best_name {
             TOP_WRITER_BPS.store(best_val as u64, std::sync::atomic::Ordering::Relaxed);
+            TOP_WRITE_CUM_BYTES.fetch_add((best_val * dt_us as f64 / 1_000_000.0) as u64, std::sync::atomic::Ordering::Relaxed);
             let lock = TOP_WRITER_NAME.get_or_init(|| Mutex::new("unknown".to_string()));
             let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
             *slot = n.chars().take(64).collect();
@@ -2355,7 +2376,6 @@ fn wd_worker_loop(floor_mb: u64, floor_bytes: u64) {
         let mut disk_cum: std::collections::HashMap<u8, (u64, u64, u64, u64)> = std::collections::HashMap::new();
         // Fixed letter->slot mapping (C..H positions): stable across polls
         // even if a disk appears mid-run, unlike sorted-cum-key assignment.
-        const WD_LETTERS: [u8; 6] = [b'C', b'D', b'E', b'F', b'G', b'H'];
         let build_points = |cum: &std::collections::HashMap<u8, (u64, u64, u64, u64)>| -> ([PerDiskPoint; WD_MAX_DISKS], [u8; WD_MAX_DISKS]) {
             let mut pts = [PerDiskPoint::default(); WD_MAX_DISKS];
             let mut lets = [0u8; WD_MAX_DISKS];
@@ -2439,6 +2459,7 @@ fn wd_worker_loop(floor_mb: u64, floor_bytes: u64) {
             hist.push_back(WdPoint {
                 avail, pf, sys_read, sys_write, sys_busy, sys_elapsed,
                 proc_read, proc_read_ops, proc_write,
+                top_write: top_writer_cum_bytes(),
                 private_commit: process_private_commit_bytes(),
                 mat_bytes: live_matrix_cache_bytes(),
                 scratch_bytes: crate::klsb::packed::SCRATCH_POOL_BYTES.load(std::sync::atomic::Ordering::Relaxed),
@@ -3333,6 +3354,7 @@ mod tests {
             proc_read: Some(0),
             proc_read_ops: Some(0),
             proc_write: Some(0),
+            top_write: 0,
             private_commit: 10 * gib,
             trims: 0,
             shed: 0,
@@ -3353,17 +3375,17 @@ mod tests {
 
         let mut h = wd_hist(WD_HISTORY_POLLS, p);
         for (i, s) in h.iter_mut().enumerate() {
-            s.sys_busy = Some((i as u64) * 99 * 5_000);
-            s.sys_elapsed = Some((i as u64) * 500_000);
+            s.sys_busy = Some((i as u64) * 99 * 1_000);
+            s.sys_elapsed = Some((i as u64) * WD_POLL_US);
         }
         assert!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason == "disk-saturation");
 
         let mut h = wd_hist(WD_HISTORY_POLLS, p);
         for (i, s) in h.iter_mut().enumerate() {
-            s.sys_read = Some((i as u64) * 160 * mib);
-            s.proc_read_ops = Some((i as u64) * 30_000);
-            s.sys_busy = Some((i as u64) * 60 * 5_000);
-            s.sys_elapsed = Some((i as u64) * 500_000);
+            s.sys_read = Some((i as u64) * 32 * mib);
+            s.proc_read_ops = Some((i as u64) * 6_000);
+            s.sys_busy = Some((i as u64) * 60 * 1_000);
+            s.sys_elapsed = Some((i as u64) * WD_POLL_US);
         }
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert_eq!(t.reason, "system-disk-read-storm");
@@ -3413,6 +3435,7 @@ mod tests {
             proc_read: Some(10 * mib * 500),
             proc_read_ops: Some(2_000 * 500),
             proc_write: Some(mib * 500),
+            top_write: 0,
             private_commit: 11 * gib,
             trims: 3,
             shed: 150 * mib,
@@ -3457,6 +3480,7 @@ mod tests {
             proc_read: Some(0),
             proc_read_ops: Some(0),
             proc_write: Some(0),
+            top_write: 0,
             private_commit: 10 * gib,
             trims: 0,
             shed: 0,
@@ -3467,14 +3491,13 @@ mod tests {
         assert_eq!(WD_THRASH_US, 6_000_000);
         assert_eq!(WD_POLL_US, 100_000);
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.sys_read = Some((i as u64) * 160 * mib);
-            p.proc_read = Some((i as u64) * 160 * mib);
-            p.proc_read_ops = Some((i as u64) * 30_000);
-            p.sys_busy = Some((i as u64) * 60 * 5_000);
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_read = Some((i as u64) * 32 * mib);
+            p.proc_read = Some((i as u64) * 32 * mib);
+            p.proc_read_ops = Some((i as u64) * 6_000);
+            p.sys_busy = Some((i as u64) * 60 * 1_000);
             p
         }).collect();
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
@@ -3484,47 +3507,46 @@ mod tests {
         assert!(report.contains("sys-disk read=320.0 MiB/s"));
         assert!(report.contains("EXIT-3 REPORT"));
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.sys_write = Some((i as u64) * 30 * mib);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_write = Some((i as u64) * 6 * mib);
             p
         }).collect();
         assert_eq!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason, "system-disk-write-storm");
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.sys_busy = Some((i as u64) * 99 * 5_000);
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_busy = Some((i as u64) * 99 * 1_000);
             p
         }).collect();
         assert_eq!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason, "disk-saturation");
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.pf = Some(1000 * mib + (i as u64) * 40 * mib);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.pf = Some(1000 * mib + (i as u64) * 8 * mib);
             p
         }).collect();
         assert_eq!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason, "pagefile-spill");
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
             if i == 0 { p.avail = Some(floor + 256 * mib + 2 * gib); }
             p
         }).collect();
         assert_eq!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason, "ram-collapse");
 
-        let h: std::collections::VecDeque<WdPoint> = (0..13).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..61).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.trims = (i as u64) / 3;
-            p.rebounds = (i as u64) / 4;
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.trims = (i as u64) / 15;
+            p.rebounds = (i as u64) / 20;
             p
         }).collect();
-        assert_eq!(h.len(), 13);
+        assert_eq!(h.len(), 61);
         assert_eq!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason, "anon-commit-thrash");
     }
 
@@ -3543,6 +3565,7 @@ mod tests {
             proc_read: Some(0),
             proc_read_ops: Some(0),
             proc_write: Some(0),
+            top_write: 0,
             private_commit: 10 * gib,
             trims: 0,
             shed: 0,
@@ -3550,44 +3573,42 @@ mod tests {
         };
         let sat = Some(floor + 256 * mib);
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.sys_read = Some((i as u64) * 200 * mib);
-            p.proc_read = Some((i as u64) * 200 * mib);
-            p.proc_read_ops = Some((i as u64) * 1_000);
-            p.sys_busy = Some((i as u64) * 65 * 5_000);
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_read = Some((i as u64) * 40 * mib);
+            p.proc_read = Some((i as u64) * 40 * mib);
+            p.proc_read_ops = Some((i as u64) * 200);
+            p.sys_busy = Some((i as u64) * 65 * 1_000);
             p
         }).collect();
         assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(Some(14 * gib));
-            p.sys_read = Some((i as u64) * 40 * mib);
-            p.proc_read = Some((i as u64) * 40 * mib);
-            p.proc_read_ops = Some((i as u64) * 10_000);
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_read = Some((i as u64) * 8 * mib);
+            p.proc_read = Some((i as u64) * 8 * mib);
+            p.proc_read_ops = Some((i as u64) * 2_000);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
             p
         }).collect();
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert_eq!(t.reason, "system-disk-read-storm");
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
             p.sys_read = Some(if i == 0 { 0 } else { 275 * mib });
-            p.sys_busy = Some(if i == 0 { 0 } else { 500_000 });
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_busy = Some(if i == 0 { 0 } else { WD_POLL_US });
             p
         }).collect();
         assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.sys_write = Some((i as u64) * (WD_WRITE_RATE_BPS / 2));
-            p.pf = Some(1000 * mib + (i as u64) * 10 * mib);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_write = Some((i as u64) * (WD_WRITE_RATE_BPS / 10));
+            p.pf = Some(1000 * mib + (i as u64) * 2 * mib);
             p
         }).collect();
         assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
@@ -3599,11 +3620,11 @@ mod tests {
         }).collect();
         assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
 
-        let h: std::collections::VecDeque<WdPoint> = (0..13).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..61).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.trims = (i as u64) / 6;
-            p.shed = ((i as u64) / 6) * 128 * mib;
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.trims = (i as u64) / 30;
+            p.shed = ((i as u64) / 30) * 128 * mib;
             p
         }).collect();
         assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
@@ -3626,6 +3647,7 @@ mod tests {
             proc_read: Some(0),
             proc_read_ops: Some(0),
             proc_write: Some(0),
+            top_write: 0,
             private_commit: 10 * gib,
             trims: 0,
             shed: 0,
@@ -3633,10 +3655,15 @@ mod tests {
         };
         let sat = Some(floor + 256 * mib);
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let w = |i: usize| -> u64 {
+            if i <= 14 { (i as u64) * 3 * mib }
+            else if i <= 17 { 42 * mib }
+            else { (42 + 6 * (i as u64 - 17)) * mib }
+        };
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.sys_write = Some([0, 0, 0, 30 * mib, 60 * mib][i]);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_write = Some(w(i));
             p
         }).collect();
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
@@ -3645,35 +3672,90 @@ mod tests {
         assert!(report.contains("*** RAM WATCHDOG TRIP [system-disk-write-storm] — DOMINANT SOURCE: system disk write-storm 30.0 MiB/s/2s"));
         assert!(report.contains("1s-peak-read=0.0 MiB/s 300ms-burst-write=60.0 MiB/s"));
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.sys_read = Some([0, 0, 0, 200 * mib, 400 * mib][i]);
-            p.sys_busy = Some([0, 0, 0, 99 * 5_000, 2 * 99 * 5_000][i] as u64);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.proc_read_ops = Some([0, 0, 0, 20_000, 40_000][i]);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_read = Some(if i <= 16 { 0 } else { ((i - 16) as u64) * 100 * mib });
+            p.sys_busy = Some(if i <= 16 { 0 } else { ((i - 16) as u64) * 99 * 1_000 });
+            p.proc_read_ops = Some(if i <= 16 { 0 } else { ((i - 16) as u64) * 10_000 });
             p
         }).collect();
         assert_eq!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason, "system-disk-read-storm");
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.sys_read = Some([0, 0, 0, 275 * mib, 550 * mib][i]);
-            p.sys_busy = Some((i as u64) * 65 * 5_000);
-            p.sys_elapsed = Some((i as u64) * 500_000);
-            p.proc_read_ops = Some((i as u64) * 1_000);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_read = Some((i as u64) * 55 * mib);
+            p.sys_busy = Some((i as u64) * 65 * 1_000);
+            p.proc_read_ops = Some((i as u64) * 200);
             p
         }).collect();
         assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
 
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(Some(14 * gib));
-            p.sys_write = Some([0, 0, 0, 30 * mib, 60 * mib][i]);
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_write = Some(w(i));
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
             p
         }).collect();
         assert_eq!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason, "system-disk-write-storm");
+    }
+
+    #[test]
+    fn wd_start_idx_prefers_nearest_span_and_resists_jitter() {
+        let p = |e: u64| WdPoint { sys_elapsed: Some(e), ..Default::default() };
+        let mut h: std::collections::VecDeque<WdPoint> = [0, 400_000, 900_000, 1_300_000, 1_700_000, 2_100_000]
+            .iter().map(|&e| p(e)).collect();
+        assert_eq!(wd_start_idx(&h, WD_BURST_US), Some((4, 400_000)));
+        assert_eq!(wd_start_idx(&h, WD_READ_PEAK_US), Some((2, 1_200_000)));
+        assert_eq!(wd_start_idx(&h, WD_SUSTAINED_US), Some((0, 2_100_000)));
+        h.push_back(p(2_200_000));
+        assert_eq!(wd_start_idx(&h, WD_BURST_US), Some((4, 500_000)));
+    }
+
+    #[test]
+    fn watchdog_burst_detects_short_write_burst_under_jittery_polls() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 512 * mib;
+        let elapsed = [0, 100_000, 200_000, 300_000, 1_100_000, 1_200_000, 1_300_000, 1_400_000];
+        let cumw = [0, 0, 0, 0, 0, 200_000, 400_000, 600_000];
+        let h: std::collections::VecDeque<WdPoint> = (0..elapsed.len()).map(|i| WdPoint {
+            avail: Some(14 * gib),
+            pf: Some(1000 * mib),
+            sys_write: Some(cumw[i]),
+            sys_elapsed: Some(elapsed[i]),
+            ..Default::default()
+        }).collect();
+        assert_eq!(wd_start_idx(&h, WD_BURST_US), Some((4, 300_000)));
+        let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
+        assert_eq!(t.reason, "system-disk-write-storm");
+        assert!(t.source.contains("300ms-burst"), "source: {}", t.source);
+    }
+
+    #[test]
+    fn watchdog_trip_report_averages_top_ext_over_matching_2s_window() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 512 * mib;
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| WdPoint {
+            avail: Some(floor + 256 * mib),
+            pf: Some(1000 * mib),
+            sys_read: Some(0),
+            sys_write: Some((i as u64) * 8 * mib / 10),
+            sys_busy: Some(0),
+            sys_elapsed: Some((i as u64) * WD_POLL_US),
+            proc_read: Some(0),
+            proc_read_ops: Some(0),
+            proc_write: Some((i as u64) * 2 * mib / 10),
+            top_write: (i as u64) * 4 * mib / 10,
+            private_commit: 10 * gib,
+            trims: 0, shed: 0, rebounds: 0,
+            ..Default::default()
+        }).collect();
+        let trip = WdTrip { reason: "system-disk-write-storm", source: "system disk write-storm 1.6 MiB/s/2s".to_string() };
+        let report = wd_trip_report(trip, &h, floor >> 20, 3);
+        assert!(report.contains("top-ext unknown 4.0 MiB/s (50%, process-global not per-disk)"), "report: {report}");
     }
 
     #[test]
@@ -3682,19 +3764,21 @@ mod tests {
         let gib: u64 = 1 << 30;
         let floor = 512 * mib;
         let sat = Some(floor + 256 * mib);
-        let hist = |avail: Option<u64>, letter: u8, reads: [u64; 5], writes: [u64; 5], busys: [u64; 5], opss: [u64; 5]| {
+        let ramp = |step: u64| -> Vec<u64> { (0..21).map(|i| (i as u64) * step).collect() };
+        let hist = |avail: Option<u64>, letter: u8, reads: &[u64], writes: &[u64], busys: &[u64], opss: &[u64]| {
             let mut h: std::collections::VecDeque<WdPoint> = std::collections::VecDeque::new();
-            for i in 0..5 {
+            for i in 0..21 {
                 let mut p = WdPoint {
                     avail,
                     pf: Some(1000 * mib),
                     sys_read: Some(0),
                     sys_write: Some(0),
                     sys_busy: Some(0),
-                    sys_elapsed: Some((i as u64) * 500_000),
+                    sys_elapsed: Some((i as u64) * WD_POLL_US),
                     proc_read: Some(0),
                     proc_read_ops: Some(opss[i]),
                     proc_write: Some(0),
+                    top_write: 0,
                     private_commit: 10 * gib,
                     trims: 0,
                     shed: 0,
@@ -3709,103 +3793,105 @@ mod tests {
             }
             h
         };
-        let z: [u64; 5] = [0; 5];
+        let z: Vec<u64> = vec![0; 21];
 
-        let h = hist(sat, b'E', z, [0, 20 * mib, 40 * mib, 60 * mib, 80 * mib], z, z);
+        let h = hist(sat, b'E', &z, &ramp(4 * mib), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, true).unwrap();
         assert_eq!(t.reason, "system-disk-write-storm");
         assert!(t.source.contains("E:"), "source: {}", t.source);
         assert!(t.source.contains("write-storm 40.0 MiB/s"), "source: {}", t.source);
         let report = wd_trip_report(t.clone(), &h, floor >> 20, 3);
-        eprintln!("{}", report);
         assert!(report.contains("disks: E: r=0.0 w=40.0"));
         assert!(report.contains("cumW=80MiB"));
 
-        let h = hist(Some(14 * gib), b'E', z, [0, 20 * mib, 40 * mib, 60 * mib, 80 * mib], z, z);
+        let h = hist(Some(14 * gib), b'E', &z, &ramp(4 * mib), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert_eq!(t.reason, "system-disk-write-storm");
         assert!(t.source.contains("E:"), "source: {}", t.source);
         assert!(t.source.contains("write-storm 40.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(sat, b'E', z, [0, 20 * mib, 40 * mib, 60 * mib, 80 * mib], z, z);
+        let h = hist(sat, b'E', &z, &ramp(4 * mib), &z, &z);
         assert_eq!(wd_evaluate(&h, floor, 0, 0, false).unwrap().reason, "system-disk-write-storm");
 
-        let h = hist(sat, b'E', z, [0, 15 * mib, 30 * mib, 45 * mib, 60 * mib], z, z);
+        let h = hist(sat, b'E', &z, &ramp(3 * mib), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, true).unwrap();
         assert!(t.source.contains("write-storm 30.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(Some(14 * gib), b'E', z, [0, 0, 1 * mib, 1 * mib, 2 * mib], z, z);
+        let burst: Vec<u64> = (0..21).map(|i| if i <= 16 { 0 } else { ((i - 16) as u64) * mib / 5 }).collect();
+        let h = hist(Some(14 * gib), b'E', &z, &burst, &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert!(t.source.contains("E:"), "source: {}", t.source);
         assert!(t.source.contains("write-storm(300ms-burst) 2.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(Some(14 * gib), b'E', z, [0, 1 * mib, 2 * mib, 3 * mib, 4 * mib], z, z);
+        let h = hist(Some(14 * gib), b'E', &z, &ramp(mib / 5), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert!(t.source.contains("E:"), "source: {}", t.source);
         assert!(t.source.contains("write-storm 2.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(Some(14 * gib), b'E', z, [0, 2 * mib, 4 * mib, 6 * mib, 8 * mib], z, z);
+        let h = hist(Some(14 * gib), b'E', &z, &ramp(2 * mib / 5), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert!(t.source.contains("write-storm 4.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(Some(14 * gib), b'D', z, [0, 8 * mib, 16 * mib, 24 * mib, 32 * mib], z, z);
+        let h = hist(Some(14 * gib), b'D', &z, &ramp(8 * mib / 5), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert!(t.source.contains("D:"), "source: {}", t.source);
         assert!(t.source.contains("write-storm 16.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(Some(14 * gib), b'C', z, [0, 8 * mib, 16 * mib, 24 * mib, 32 * mib], z, z);
+        let h = hist(Some(14 * gib), b'C', &z, &ramp(8 * mib / 5), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert!(t.source.contains("C:"), "source: {}", t.source);
         assert!(t.source.contains("write-storm 16.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(sat, b'C', z, [0, 6 * mib, 12 * mib, 18 * mib, 24 * mib], z, z);
+        let h = hist(sat, b'C', &z, &ramp(6 * mib / 5), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert!(t.source.contains("write-storm 12.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(sat, b'C', z, [0, 30 * mib, 60 * mib, 90 * mib, 120 * mib], z, z);
+        let h = hist(sat, b'C', &z, &ramp(6 * mib), &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert_eq!(t.reason, "system-disk-write-storm");
         assert!(t.source.contains("C:"), "source: {}", t.source);
         assert!(t.source.contains("write-storm 60.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(sat, b'E', z, [0, 0, 0, 18 * mib, 36 * mib], z, z);
+        let w18: Vec<u64> = (0..21).map(|i| if i <= 14 { 0 } else { ((i - 14) as u64) * 6 * mib }).collect();
+        let h = hist(sat, b'E', &z, &w18, &z, &z);
         let t = wd_evaluate(&h, floor, 0, 0, true).unwrap();
         assert_eq!(t.reason, "system-disk-write-storm");
         assert!(t.source.contains("E:"), "source: {}", t.source);
         assert!(t.source.contains("write-storm 18.0 MiB/s"), "source: {}", t.source);
         assert!(wd_trip_report(t, &h, floor >> 20, 3).contains("cumW=36MiB"));
 
-        let mut h = hist(Some(14 * gib), b'E', z, [0, 0, 0, 18 * mib, 36 * mib], z, z);
+        let mut h = hist(Some(14 * gib), b'E', &z, &w18, &z, &z);
         h.pop_front();
         h.pop_front();
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert_eq!(t.reason, "system-disk-write-storm");
         assert!(t.source.contains("E:"), "source: {}", t.source);
-        assert!(t.source.contains("write-storm(300ms-burst) 36.0 MiB/s"), "source: {}", t.source);
+        assert!(t.source.contains("write-storm(300ms-burst) 60.0 MiB/s"), "source: {}", t.source);
 
-        let mut h = hist(Some(14 * gib), b'C', z, [0, 0, 0, 13 * mib, 26 * mib], z, z);
+        let wc: Vec<u64> = (0..21).map(|i| if i <= 17 { 0 } else { ((i - 17) as u64) * 13 * mib / 10 }).collect();
+        let mut h = hist(Some(14 * gib), b'C', &z, &wc, &z, &z);
         h.pop_front();
         h.pop_front();
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert!(t.source.contains("C:"), "source: {}", t.source);
-        assert!(t.source.contains("write-storm(300ms-burst) 26.0 MiB/s"), "source: {}", t.source);
+        assert!(t.source.contains("write-storm(300ms-burst) 13.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(sat, b'E', [0, 150 * mib, 300 * mib, 450 * mib, 600 * mib], z, [0, 60 * 5_000, 120 * 5_000, 180 * 5_000, 240 * 5_000], [0, 30_000, 60_000, 90_000, 120_000]);
+        let h = hist(sat, b'E', &ramp(30 * mib), &z, &ramp(60 * 1_000), &ramp(6_000));
         let t = wd_evaluate(&h, floor, 0, 0, true).unwrap();
         assert_eq!(t.reason, "system-disk-read-storm");
         assert!(t.source.contains("E:"), "source: {}", t.source);
         assert!(t.source.contains("read-storm 300.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(Some(14 * gib), b'E', [0, 200 * mib, 400 * mib, 600 * mib, 800 * mib], z, [0, 65 * 5_000, 130 * 5_000, 195 * 5_000, 260 * 5_000], [0, 1_000, 2_000, 3_000, 4_000]);
+        let h = hist(Some(14 * gib), b'E', &ramp(40 * mib), &z, &ramp(65 * 1_000), &ramp(200));
         assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
 
-        let h = hist(Some(14 * gib), b'E', [0, 40 * mib, 80 * mib, 120 * mib, 160 * mib], z, [0, 65 * 5_000, 130 * 5_000, 195 * 5_000, 260 * 5_000], [0, 10_000, 20_000, 30_000, 40_000]);
+        let h = hist(Some(14 * gib), b'E', &ramp(8 * mib), &z, &ramp(65 * 1_000), &ramp(2_000));
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert_eq!(t.reason, "system-disk-read-storm");
         assert!(t.source.contains("E:"), "source: {}", t.source);
         assert!(t.source.contains("read-storm 80.0 MiB/s"), "source: {}", t.source);
 
-        let h = hist(Some(14 * gib), b'C', [0, 40 * mib, 80 * mib, 120 * mib, 160 * mib], z, [0, 65 * 5_000, 130 * 5_000, 195 * 5_000, 260 * 5_000], [0, 10_000, 20_000, 30_000, 40_000]);
+        let h = hist(Some(14 * gib), b'C', &ramp(8 * mib), &z, &ramp(65 * 1_000), &ramp(2_000));
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert!(t.source.contains("C:"), "source: {}", t.source);
         assert!(t.source.contains("read-storm 80.0 MiB/s"), "source: {}", t.source);
@@ -3944,10 +4030,10 @@ mod tests {
         assert!(wd_guarded_poll(&mut bad, t0, panicky).is_none());
         assert!(bad.is_some());
         assert_eq!(watchdog_panic_recoveries(), recoveries0 + 1);
-        let h: std::collections::VecDeque<WdPoint> = (0..5).map(|i| {
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = WdPoint { avail: Some(14 * gib), ..Default::default() };
-            p.sys_write = Some((i as u64) * 30 * mib);
-            p.sys_elapsed = Some((i as u64) * 500_000);
+            p.sys_write = Some((i as u64) * 6 * mib);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
             p
         }).collect();
         let t = wd_guarded_poll(&mut bad, t0, || (wd_evaluate(&h, floor, 0, 0, false), true)).unwrap();
@@ -3972,17 +4058,18 @@ mod tests {
         let gib: u64 = 1 << 30;
         let floor_mb = 2048u64;
         let mut h: std::collections::VecDeque<WdPoint> = std::collections::VecDeque::new();
-        for i in 0..5 {
+        for i in 0..21 {
             let mut p = WdPoint {
                 avail: Some(14 * gib),
                 pf: Some(1000 * mib),
                 sys_read: Some(0),
                 sys_write: Some(0),
                 sys_busy: Some(0),
-                sys_elapsed: Some((i as u64) * 500_000),
+                sys_elapsed: Some((i as u64) * WD_POLL_US),
                 proc_read: Some(0),
                 proc_read_ops: Some(0),
                 proc_write: Some(0),
+                top_write: 0,
                 private_commit: 10 * gib,
                 trims: 0,
                 shed: 0,
@@ -3991,7 +4078,7 @@ mod tests {
                 disks: Default::default(),
                 disk_letters: [0; WD_MAX_DISKS],
             };
-            p.disks[0] = PerDiskPoint { read: Some(0), write: Some((i as u64) * 20 * mib), busy: Some(0), read_ops: Some(0) };
+            p.disks[0] = PerDiskPoint { read: Some(0), write: Some((i as u64) * 4 * mib), busy: Some(0), read_ops: Some(0) };
             p.disk_letters[0] = b'E';
             h.push_back(p);
         }

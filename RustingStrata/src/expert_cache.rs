@@ -97,6 +97,9 @@ fn klsb_idx_at(idx: &[u8], block: u64, width: u8) -> anyhow::Result<u64> {
 fn klsb_side_need(m: &Model, il: usize, name: &str, mat: &Mat, n_expert: usize) -> anyhow::Result<Option<SideNeed>> {
     let whole = m.w.layer(il, name)?;
     let Some(ks) = m.klsb_slice(&whole) else { return Ok(None) };
+    if let Some((q4_path, q4_off)) = gguf_span_file(m, ks.q4) {
+        crate::klsb::experts::register_q4_span(ks.q4, q4_path, q4_off);
+    }
     anyhow::ensure!(mat.ty == GgmlType::Q4_0, "klsb: expert tensor blk.{il}.{name} is {} but matches a sidecar entry", mat.ty.name());
     anyhow::ensure!(ks.elem_base == 0, "klsb: expert tensor blk.{il}.{name} is a sidecar slice at {} (expected the whole tensor)", ks.elem_base);
     let elems = (mat.rows as u64).checked_mul(mat.cols as u64).context("klsb: expert matrix size overflow")?;
@@ -1735,7 +1738,11 @@ pub(crate) fn gguf_span_file(m: &Model, data: &[u8]) -> Option<(PathBuf, u64)> {
         let s = b.as_ptr() as usize;
         if start >= s && end <= s + b.len() {
             let (p, off) = m.w.g.file_of(info);
-            return Some((p.to_path_buf(), off + (start - s) as u64));
+            let path = p.to_path_buf();
+            if m.w.g.klsb().is_some_and(|k| k.match_slice(b).is_some()) {
+                crate::klsb::experts::register_q4_span(b, path.clone(), off);
+            }
+            return Some((path, off + (start - s) as u64));
         }
     }
     None

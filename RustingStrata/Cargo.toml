@@ -49,7 +49,11 @@ opt-level = 0
 debug = 0
 codegen-units = 256
 incremental = true
-panic = "abort"
+# unwind (not abort) so the watchdog supervisor's catch_unwind/respawn and
+# EXIT-3 panic telemetry work in shipped binaries; abort kills the whole process
+# with no recovery report. No unwinding in hot math paths (watchdog thread only),
+# so the perf impact is negligible.
+panic = "unwind"
 
 # incremental ON for release (measured 2026-12-28): a true content edit previously
 # recompiled the whole 8.4 MB lib + 740 KB main.rs bin at opt-level 3 (~510 s wall,
@@ -66,7 +70,8 @@ debug = 0
 strip = true
 codegen-units = 256
 lto = false
-panic = "abort"
+# unwind for watchdog catch_unwind/respawn — rationale in [profile.dev].
+panic = "unwind"
 incremental = true
 
 # Iteration tests: plain `cargo test --lib <filter>` (NOT --release, which bypasses this

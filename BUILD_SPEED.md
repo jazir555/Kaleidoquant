@@ -93,7 +93,8 @@ non-cacheable in sccache — measured: 2 rustc invocations, ~250 s each, 510 s w
 2. `CARGO_BUILD_JOBS` 2 -> 8 (`.cargo/config.toml`) — jobs=2 (wave-11 pagefile
    guard, written while debug info was still on) serialized ~20 opt-level-3 dep
    crates on Cargo.lock / toolchain / cache-eviction rebuilds. The DEBUG=0 lines
-   remain the real pagefile guard; revert jobs to 2 if the pagefile peaks high again.
+   remain the real pagefile guard. (Later reverted 8 -> 2 on 2026-12-29 to pace
+   verification writes on worn E:; see Config deltas below.)
 3. sccache max cache 10 GiB -> 20 GiB — `setx SCCACHE_CACHE_SIZE 20G` (user env) +
    `sccache --stop-server` (next build restarts the server). Cargo `[env]` does NOT
    reach the sccache server process (verified 2026-12-28: server stayed at 10 GiB
@@ -145,7 +146,7 @@ Rules:
 - **Serialize build vs generate:** never run `cargo build`, sccache-heavy dep
   rebuilds, or editor indexing concurrently with generation/measurement. Finish
   the build, let writes settle, then run. Concurrent flushes invalidate tok/s and
-  read-latency numbers. (Jobs/debug protocol unchanged: `CARGO_BUILD_JOBS=8`,
+  read-latency numbers. (Jobs/debug protocol: `CARGO_BUILD_JOBS=2`,
   `CARGO_PROFILE_RELEASE_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0` in `.cargo/config.toml`.)
 
 ### Manual Defender / Search exclusions (user-applied only — not executed here)
@@ -168,3 +169,114 @@ Searching Windows -> "Add an excluded folder" -> add `RustingStrata\target`
 (and `E:\cargo-target\rustingstrata` if used), or uncheck this workspace under
 Indexing Options -> Modify. There is no supported one-line PowerShell verb for
 Search exclusions; do not edit the indexer registry by hand.
+
+## RustingStrata verification writes — placement + pacing (2026-12-29)
+
+Trigger: a Wave-1 `cargo check --lib` to `E:\cargo-target` was aborted by the
+user for write storms. E: is a worn SATA drive (~65% health); C: is a healthy
+NVMe (~3.0 GiB/s). Engine runs must stay <1 MiB/s sustained (both disks;
+watchdog burst 300 ms >1, sustained >1 over 2 s). Builds cannot meet that by
+nature — a warm check averaged above it even paced — so the goal is MINIMIZE +
+PACE + PLACE verification writes on C:, with the watchdog running standalone
+observing. Release stays on E: (rare, distribution artifact; its incremental
+session is ~1.0 GB one-time + dirty-CGU rewrites per edit, measured above).
+
+### Measured — ONE serialized warm check (2026-12-29)
+
+`cargo +1.95.0 check --lib`, `CARGO_TARGET_DIR=E:\cargo-target\rustingstrata`,
+`CARGO_BUILD_JOBS=2`, PDH `PhysicalDisk\Disk Write Bytes/sec` sampled every
+200 ms (instances `2 c:`, `1 e:`), 5 s idle baseline subtracted for context.
+No other cargo ran this turn; cargo/rustc process count verified 0 before
+and after. Only the lib rechecked (deps fresh); exit 0.
+
+| Window | C: total | C: mean / peak | E: total | E: mean / peak |
+|---|---|---|---|---|
+| Idle baseline (5.1 s) | 1.16 MB | 0.23 / 1.95 MiB/s | 0 MB | 0 / 0 |
+| Build (23.7 s sampled; cargo reported 21.55 s) | 22.7 MB | 0.96 / 48.3 MiB/s | 30.4 MB | 1.29 / 14.7 MiB/s |
+| Post-exit tail (2.0 s) | 0.27 MB | 0.13 / 1.0 MiB/s | 6.23 MB | 3.07 / 30.5 MiB/s |
+| Net C: above baseline | ~17 MB | — | — | — |
+
+Retained on E: target grew 5685.5 -> 5768.5 MB (**+83.1 MB**) — a fresh
+incremental session (`work-products.bin`, `dep-graph.bin`, `query-cache.bin`,
+`metadata.rmeta`) + `librusting_strata-*.rmeta` + `.d` dep-info + fingerprints.
+PDH device-write integral (36.6 MB E: in-window+tail) undercounts retained
+bytes because the write-back cache flushes after the window; the 83.1 MB
+file delta is the floor for E: wear per warm check. Peak rustc WS 1503 MiB
+(jobs=2; prior full-rebuild peak 3.38 GiB). sccache saw 1 request, 0 executed
+(incremental lib unit is non-cacheable, as documented above); dep hits avoid
+recompile writes entirely when deps are warm.
+
+Prior data (unchanged, for scale): touch rebuild cumulative writes to E:
+167-233 MB (mean 17-18 MB/s, peak 64 MB/s); test-profile incremental session
+dir ~2.9 GiB (Pass 45); dev `debug\incremental` dir observed 1194.7 MB,
+`debug\deps` 1092.7 MB.
+
+### Placement decision — quantified
+
+| Run | E: target (before) | C: target (now) |
+|---|---|---|
+| Warm `check --lib` (measured) | >=83 MB retained, 1.29 MiB/s mean, 14.7 peak (+30.5 tail peak) | **0 MB**; C: ~= rmeta+fingerprint + check incremental session, order tens of MB |
+| Touch dev build (prior) | 167-233 MB cumulative | 0 MB on E:; same MB lands on healthy C: |
+| Test build/run | test session ~2.9 GiB churn on E: | 0 MB on E:; churn on C: (test wall gains kept: CGU32 + incremental) |
+| Cold/first build per target dir | GBs on E: | One-time GBs on C: (361 GB free), then warm |
+| Release build | ~1.0 GB session one-time + dirty-CGU rewrites | **Stays E:** per protocol below |
+
+Migrating check/test/dev writes E: -> C: removes ~83 MB (warm check) to
+167-233 MB (touch build) of worn-drive wear per iteration, at zero wall cost
+(C: NVMe is ~7x faster than E: SATA). Builds stay serialized vs inference
+runs, so C: write bursts never overlap `.klsb`/`.gguf` reads.
+
+### Config deltas (2026-12-29)
+
+- `RustingStrata/Cargo.toml`: no `[profile.check]` — `check` is a RESERVED
+  profile name and `--profile check` rejects with `error: profile name 'check'
+  is reserved`. Check uses plain `cargo +1.95.0 check --lib` (dev profile,
+  incremental session churn lands on C:). `[profile.test]` (opt2, CGU32,
+  strip, incremental) and `[profile.release]` unchanged.
+- `RustingStrata/.cargo/config.toml`: `CARGO_BUILD_JOBS` default 8 -> 2
+  (paces peak MiB/s; cold dep rebuilds slower, one-time); `SCCACHE_DIR`
+  pinned to `C:\Users\mmeadow\AppData\Local\Mozilla\sccache\cache`
+  (force=false; cache already there, 6.2 GB of 20 GiB — now intentional).
+  `rustc-wrapper = "sccache"` (0.22.0, winget) was already set; `*_DEBUG=0`
+  unchanged. No `build.target-dir` hard-set (breaks other machines/CI).
+
+### Protocol (every verification build)
+
+```powershell
+# 0. Serialize: confirm nothing is building, and start ONE build at a time.
+Get-Process cargo, rustc -ErrorAction SilentlyContinue   # must print nothing
+# Watchdog standalone observing during the build (build-time trips are
+# expected data: even this paced warm check averaged 1.29 MiB/s on E:).
+# Finish the build, let writes settle, THEN run the engine/watchdog clean.
+
+# 1. Check (C: target; plain dev-profile check, no --profile check — reserved name):
+$env:CARGO_TARGET_DIR = 'C:\cargo-target\rustingstrata-dev'
+$env:CARGO_BUILD_JOBS = '2'
+cargo +1.95.0 check --lib
+
+# 2. Test iterations (C: target; [profile.test] CGU32/incremental kept):
+$env:CARGO_TARGET_DIR = 'C:\cargo-target\rustingstrata-dev'
+$env:CARGO_BUILD_JOBS = '2'
+cargo +1.95.0 test --lib <filter>
+
+# 3. Release (E: target = user-env default; unset the per-shell override):
+Remove-Item Env:CARGO_TARGET_DIR   # falls back to user E:\cargo-target\rustingstrata
+$env:CARGO_BUILD_JOBS = '2'
+cargo +1.95.0 build --release
+```
+
+Rules: always `cargo +1.95.0` (alternating stable/nightly flips every
+fingerprint = full rebuild + GBs of writes; a nightly toolchain is installed
+— do not use it for this crate); never two cargo processes (target-lock
+contention masquerades as slowness and doubles write bursts); never build
+concurrently with generation/measurement. Expected writes per run: warm
+check ~tens of MB on C: / 0 on E:; touch build 167-233 MB on C:; cold build
+per target dir GBs once. Defender: add exclusion
+`C:\cargo-target\rustingstrata-dev` (admin PowerShell, narrow path only)
+alongside the E: release path above. First C:-target run pays a one-time
+dep rmeta build there — budget minutes at jobs=2.
+
+Caveats: (1) PDH totals are device-write integrals over sampled windows;
+retained-file deltas are the wear floor — both are reported, neither is
+extrapolated to cold builds. (2) Get-MpPreference needs admin; exclusion
+state unverified from this shell.

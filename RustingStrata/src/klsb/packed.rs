@@ -2012,10 +2012,14 @@ fn alloc_arena(len: usize) -> Option<&'static mut [u8]> {
     if let Some(s) = alloc_large_pages(len) {
         return Some(s);
     }
+    Some(Box::leak(alloc_heap_arena(len)?.into_boxed_slice()))
+}
+
+fn alloc_heap_arena(len: usize) -> Option<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve_exact(len).ok()?;
     buf.resize(len, 0);
-    Some(Box::leak(buf.into_boxed_slice()))
+    Some(buf)
 }
 
 /// Best-effort `VirtualLock` of the heap tier arena (Windows): locked pages cannot be paged
@@ -2202,18 +2206,43 @@ impl PackedTier {
         };
         let (b, map_holder): (&'static [u8], Option<&'static Mmap>) = if ram_wanted {
             use std::io::Read;
-            let arena: Option<&'static [u8]> = alloc_arena(len as usize).and_then(|buf| match file.read_exact(buf) {
-                Ok(()) => Some(&*buf),
-                Err(_) => None,
-            });
-            match arena {
-                Some(bytes) => {
-                    if !ARENA_LARGE.load(std::sync::atomic::Ordering::Relaxed) {
-                        let locked = virtual_lock_arena(bytes);
-                        eprintln!("packed tier: locked {} MiB of {} MiB heap RAM arena (rest pageable)", locked >> 20, bytes.len() >> 20);
+            let arena: Option<&'static [u8]> = {
+                #[cfg(windows)]
+                {
+                    if let Some(buf) = alloc_large_pages(len as usize) {
+                        match file.read_exact(buf) {
+                            Ok(()) => {
+                                if ARENA_LARGE.load(std::sync::atomic::Ordering::Relaxed) {
+                                    eprintln!("packed tier: {} MiB non-pageable large-page RAM arena", buf.len() >> 20);
+                                }
+                                Some(&*buf)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        alloc_heap_arena(len as usize).and_then(|mut v| {
+                            let locked = virtual_lock_arena(&v);
+                            if locked < v.len() {
+                                eprintln!("packed tier: VirtualLock locked only {} MiB of {} MiB heap arena; using clean read-only mmap (no dirty pageable anon)", locked >> 20, v.len() >> 20);
+                                return None;
+                            }
+                            match file.read_exact(&mut v) {
+                                Ok(()) => Some(&*Box::leak(v.into_boxed_slice())),
+                                Err(_) => None,
+                            }
+                        })
                     }
-                    (bytes, None)
                 }
+                #[cfg(not(windows))]
+                {
+                    alloc_heap_arena(len as usize).and_then(|mut v| match file.read_exact(&mut v) {
+                        Ok(()) => Some(Box::leak(v.into_boxed_slice())),
+                        Err(_) => None,
+                    })
+                }
+            };
+            match arena {
+                Some(bytes) => (bytes, None),
                 None => {
                     // Fallback maps the tier for random access: reopen without the sequential hint.
                     #[cfg(windows)]
@@ -2738,24 +2767,21 @@ impl PackedTier {
         // Zero-write fill gate (armed-canonical 1 MiB/s burst cap): a load the
         // governor booking (`matrix_insert_headroom_ok` — the same gate
         // `MatrixCache::insert` applies to retention) would refuse must not
-        // dirty anonymous pages first. Background loads (`from_warm`: ring
-        // stagers, warm threads) are speculative and demand backstops them;
-        // demand loads are gated only before decode starts (load-fill +
-        // prefill epochs) — in decode the private serve below, including the
-        // evict-for-room sequence that fixed the fb=0 deadlock, is preserved
-        // verbatim. A gated load returns BEFORE singleflight registration (no
-        // pace charge, no `Failed` state): `tier_resolve`/`row_pread` serve
-        // the identical bytes from the clean read-only mmap slice, so the
-        // refused matrix costs zero pagefile writes. The pooled free buffers
-        // are shed to the allocator floor at the same moment (freed pages are
-        // discarded, never written back; see `scratch_pool_shed_to_floor`).
-        // The cache-cap peek releases its lock before the booking call.
+        // dirty anonymous pages first, on decode demand as well as warm loads.
+        // A gated load returns BEFORE singleflight registration (no pace
+        // charge, no `Failed` state): `tier_resolve`/`row_pread` serve the
+        // identical bytes from the clean read-only mmap slice, so the refused
+        // matrix costs zero pagefile writes. The thread-local stage cache and
+        // pooled free buffers are shed at the same moment (freed pages are
+        // discarded, never written back; see `tl_pressure_clear` and
+        // `scratch_pool_shed_to_floor`). The cache-cap peek releases its lock
+        // before the booking call.
         if self.matrix_cache.as_ref().is_some_and(|c| lock(c).cap > 0)
-            && (from_warm || !crate::memory::decode_started())
             && !crate::memory::matrix_insert_headroom_ok(bytes as u64)
         {
             TIER_FILL_GATED_LOADS.fetch_add(1, Relaxed);
             TIER_FILL_GATED_BYTES.fetch_add(bytes as u64, Relaxed);
+            tl_pressure_clear();
             scratch_pool_shed_to_floor();
             return None;
         }

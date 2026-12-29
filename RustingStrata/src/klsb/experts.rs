@@ -1646,12 +1646,58 @@ pub(crate) fn tracked_prefetch_enqueue(ranges: Vec<(usize, usize)>, demand: bool
     token
 }
 
+struct Q4Span {
+    base: usize,
+    end: usize,
+    path: PathBuf,
+    file_off: u64,
+}
+
+static Q4_SPANS: OnceLock<Mutex<Vec<Q4Span>>> = OnceLock::new();
+const Q4_SPAN_CAP: usize = 4096;
+
+pub(crate) fn register_q4_span(data: &[u8], path: PathBuf, file_off: u64) {
+    let base = data.as_ptr() as usize;
+    let end = base.saturating_add(data.len());
+    if end <= base { return; }
+    let spans = Q4_SPANS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut g = spans.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|s| s.end <= base || s.base >= end);
+    if g.len() >= Q4_SPAN_CAP { g.remove(0); }
+    g.push(Q4Span { base, end, path, file_off });
+}
+
+fn q4_file_range(addr: usize, len: usize) -> Option<(PathBuf, u64)> {
+    if len == 0 { return None; }
+    let end = addr.checked_add(len)?;
+    let g = Q4_SPANS.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter().find(|s| addr >= s.base && end <= s.end)
+        .map(|s| (s.path.clone(), s.file_off + (addr - s.base) as u64))
+}
+
+const WARM_NO_READ_TTL: std::time::Duration = std::time::Duration::from_millis(250);
+const WARM_RECENT_CAP: usize = 8192;
+
 #[derive(Default)]
 struct WarmInner {
     inflight: HashSet<Key>,
     warm: HashMap<Key, (u64, u64)>,
+    recent: HashMap<Key, Instant>,
     seq: u64,
     warm_bytes: u64,
+}
+
+impl WarmInner {
+    fn recent_hit(&self, key: &Key, now: Instant) -> bool {
+        self.recent.get(key).is_some_and(|t| now.saturating_duration_since(*t) <= WARM_NO_READ_TTL)
+    }
+    fn note_recent(&mut self, key: Key, now: Instant) {
+        if self.recent.len() >= WARM_RECENT_CAP {
+            self.recent.retain(|_, t| now.saturating_duration_since(*t) <= WARM_NO_READ_TTL);
+            if self.recent.len() >= WARM_RECENT_CAP { return; }
+        }
+        self.recent.insert(key, now);
+    }
 }
 
 struct WarmShared {
@@ -1671,6 +1717,7 @@ fn warm_shared() -> &'static WarmShared {
 fn warm_clear() {
     if let Ok(mut g) = warm_shared().inner.lock() {
         g.warm.clear();
+        g.recent.clear();
         g.seq = 0;
         g.warm_bytes = 0;
     }
@@ -1682,37 +1729,59 @@ fn warm_budget() -> u64 {
     (avail / 3).saturating_sub(floor)
 }
 
-fn expert_span_ranges(s: &KlsbSlice<'_>, len: usize) -> Option<(PathBuf, Vec<(u64, u64)>)> {
+struct SpanFile {
+    path: PathBuf,
+    ranges: Vec<(u64, u64)>,
+}
+
+fn expert_span_ranges(s: &KlsbSlice<'_>, len: usize) -> Vec<SpanFile> {
+    let mut out = Vec::with_capacity(2);
     let e = s.entry;
+    let Some(elem_end) = s.elem_base.checked_add(len as u64) else { return out };
     let b0 = s.elem_base / 256;
-    let b1 = s.elem_base.checked_add(len as u64)?.div_ceil(256);
-    let start = s.klsb.idx_at(e, b0)?;
-    let end = if b1 == e.nblocks { e.rec_bytes } else { s.klsb.idx_at(e, b1)? };
-    let rec_len = end.checked_sub(start)?;
-    if rec_len > (b1 - b0).checked_mul(800)? { return None; }
-    let w = u64::from(e.idx_width);
-    if w != 4 && w != 8 { return None; }
-    let lo = b0.saturating_sub(1);
-    let hi = b1.checked_add(1)?.min(e.nblocks);
-    let mut ranges = vec![
-        (e.rec_off.checked_add(start)?, rec_len),
-        (e.idx_off.checked_add(lo.checked_mul(w)?)?, hi.checked_sub(lo)?.checked_mul(w)?),
-    ];
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (off, n) in ranges {
-        if n == 0 { continue; }
-        if let Some((po, pn)) = merged.last_mut() {
-            if off <= po.saturating_add(*pn) {
-                let e2 = off.saturating_add(n);
-                *pn = e2.saturating_sub(*po);
-                continue;
+    let b1 = elem_end.div_ceil(256);
+    if let (Some(start), Some(end)) = (s.klsb.idx_at(e, b0),
+        if b1 == e.nblocks { Some(e.rec_bytes) } else { s.klsb.idx_at(e, b1) })
+        && let Some(rec_len) = end.checked_sub(start)
+        && rec_len <= b1.saturating_sub(b0).checked_mul(800).unwrap_or(u64::MAX)
+    {
+        let w = u64::from(e.idx_width);
+        if w == 4 || w == 8 {
+            let lo = b0.saturating_sub(1);
+            if let (Some(hi), Some(idx_lo)) = (b1.checked_add(1).map(|v| v.min(e.nblocks)), lo.checked_mul(w)) {
+                let ranges = [
+                    (e.rec_off.checked_add(start), Some(rec_len)),
+                    (e.idx_off.checked_add(idx_lo), hi.checked_sub(lo).and_then(|v| v.checked_mul(w))),
+                ];
+                let mut merged: Vec<(u64, u64)> = Vec::with_capacity(2);
+                for (off, n) in ranges {
+                    let (Some(off), Some(n)) = (off, n) else { continue };
+                    if n == 0 { continue; }
+                    if let Some((po, pn)) = merged.last_mut() {
+                        if off <= po.saturating_add(*pn) {
+                            let e2 = off.saturating_add(n);
+                            *pn = e2.saturating_sub(*po);
+                            continue;
+                        }
+                    }
+                    merged.push((off, n));
+                }
+                if !merged.is_empty() {
+                    out.push(SpanFile { path: s.klsb.file_path().to_path_buf(), ranges: merged });
+                }
             }
         }
-        merged.push((off, n));
     }
-    if merged.is_empty() { return None; }
-    Some((s.klsb.file_path().to_path_buf(), merged))
+    let q4_lo = ((s.elem_base / 32) * 18) as usize;
+    let q4_hi = ((elem_end / 32) * 18) as usize;
+    if let Some(q4_len) = q4_hi.checked_sub(q4_lo)
+        && q4_len > 0
+        && q4_hi <= s.q4.len()
+        && let Some((path, off)) = q4_file_range(s.q4.as_ptr() as usize + q4_lo, q4_len)
+    {
+        out.push(SpanFile { path, ranges: vec![(off, q4_len as u64)] });
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -1737,15 +1806,10 @@ thread_local! {
 pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
     if !span_warm_enabled() { return; }
     let key: Key = (s.q4.as_ptr() as usize, s.elem_base, len);
-    let q4_lo = ((s.elem_base / 32) * 18) as usize;
-    let q4_hi = (((s.elem_base + len as u64) / 32) * 18) as usize;
-    if let Some(q4) = s.q4.get(q4_lo..q4_hi) {
-        if !q4.is_empty() {
-            prefetch_ranges(vec![(q4.as_ptr() as usize, q4.len())]);
-        }
-    }
+    let Some(elem_end) = s.elem_base.checked_add(len as u64) else { return };
     let budget = warm_budget();
     let shared = warm_shared();
+    let now = Instant::now();
     {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -1759,6 +1823,11 @@ pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
                 }
                 g.warm.remove(&key);
                 g.warm_bytes = g.warm_bytes.saturating_sub(b);
+                bump(&G_WARM_SKIPPED, 1);
+            }
+            if budget == 0 && g.recent_hit(&key, now) {
+                bump(&G_WARM_SKIPPED, 1);
+                return;
             }
             if !g.inflight.contains(&key) {
                 g.inflight.insert(key);
@@ -1768,29 +1837,36 @@ pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
             g = shared.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
+    let q4_lo = ((s.elem_base / 32) * 18) as usize;
+    let q4_hi = ((elem_end / 32) * 18) as usize;
+    if let Some(q4) = s.q4.get(q4_lo..q4_hi) {
+        if !q4.is_empty() && q4_file_range(s.q4.as_ptr() as usize + q4_lo, q4.len()).is_none() {
+            prefetch_ranges(vec![(q4.as_ptr() as usize, q4.len())]);
+        }
+    }
     let mut bytes = 0u64;
     let mut ops = 0u64;
     let mut span_bytes = 0u64;
-    if let Some((path, ranges)) = expert_span_ranges(s, len) {
-        span_bytes = ranges.iter().map(|&(_, n)| n).sum();
-        if span_bytes > 0 {
-            if let Ok(file) = std::fs::File::open(&path) {
-                WARM_SCRATCH.with(|c| {
-                    let mut buf = c.borrow_mut();
-                    for &(off, n) in &ranges {
-                        let mut done = 0u64;
-                        while done < n {
-                            let want = ((n - done) as usize).min(4 << 20);
-                            if buf.len() < want { buf.resize(want, 0); }
-                            ops += 1;
-                            let got = warm_read_at(&file, &mut buf[..want], off + done);
-                            if got == 0 { break; }
-                            bytes += got as u64;
-                            done += got as u64;
-                        }
+    for sf in expert_span_ranges(s, len) {
+        let n: u64 = sf.ranges.iter().map(|&(_, n)| n).sum();
+        if n == 0 { continue; }
+        span_bytes += n;
+        if let Ok(file) = std::fs::File::open(&sf.path) {
+            WARM_SCRATCH.with(|c| {
+                let mut buf = c.borrow_mut();
+                for &(off, n) in &sf.ranges {
+                    let mut done = 0u64;
+                    while done < n {
+                        let want = ((n - done) as usize).min(4 << 20);
+                        if buf.len() < want { buf.resize(want, 0); }
+                        ops += 1;
+                        let got = warm_read_at(&file, &mut buf[..want], off + done);
+                        if got == 0 { break; }
+                        bytes += got as u64;
+                        done += got as u64;
                     }
-                });
-            }
+                }
+            });
         }
     }
     if span_bytes > 0 {
@@ -1801,7 +1877,9 @@ pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
     {
         let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.inflight.remove(&key);
-        if span_bytes > 0 && budget > 0 && span_bytes <= budget && !g.warm.contains_key(&key) {
+        if budget == 0 {
+            g.note_recent(key, Instant::now());
+        } else if span_bytes > 0 && span_bytes <= budget && !g.warm.contains_key(&key) {
             g.seq = g.seq.wrapping_add(1).max(1);
             let seq = g.seq;
             g.warm.insert(key, (span_bytes, seq));
