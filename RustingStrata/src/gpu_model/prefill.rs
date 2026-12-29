@@ -531,6 +531,10 @@ fn engram_arena_init(m: &Model, g: &dyn Backend) -> Option<EngramArena> {
         let guard = ENGRAM_ARENA.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((k, a)) = guard.as_ref() && *k == key { return Some(a.clone()); }
     }
+    // Registering the host arena can itself lower the device's reported free memory
+    // (WDDM reserves device VA for the mapping), so only init it with a GiB to spare;
+    // the copy_file staging fallback below serves the same experts without it.
+    if g.mem_info().map_or(true, |(free, _)| free < (1 << 30)) { return None; }
     let budget = (*ENGRAM_ARENA_MB).map(|mb| mb.saturating_mul(1 << 20))
         .unwrap_or_else(|| crate::memory::reconciled_headroom_for(crate::memory::AnonCommit::Exact)
             .unwrap_or(0).min(3 << 30));
@@ -1662,7 +1666,7 @@ fn stage_active_rows_group_inner(g: &dyn Backend, m: &Model, il: usize, mats: &[
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, up: usize, hr: usize,
-             xn: usize, xnq: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize, hq: usize }
+             xn: usize, xnq: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize, hq: usize, attp: usize }
 
 pub struct Scratch {
     pub chunk: usize,
@@ -1752,9 +1756,11 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         (hg, mix, mo) = (take(md), take(ne), take(ne));
         total = at;
     }
+    let attp = if klsb { total.next_multiple_of(64) } else { total };
+    if klsb { total = attp + super::attn_part_bytes(c.n_head, c.head_dim, chunk) / 4; }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
     Plan {
-        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, up, hr, xn, xnq, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb, hq },
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, up, hr, xn, xnq, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb, hq, attp },
         total,
         feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
@@ -3159,8 +3165,7 @@ impl GpuModel<'_> {
                         g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
                                               1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
                     } else if rows.is_none() && exact_attn {
-                        let part = g.alloc(t * nh * crate::backend::ATT_SPLITS * (hd + 2) * 4)?;
-                        attn_grouped_exact(&**g, &self.step_buf, at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, nh * qs, at(l.d), part.addr(),
+                        attn_grouped_exact(&**g, &self.step_buf, at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, nh * qs, at(l.d), at(l.attp),
                             self.pos, self.kv_row(self.pos), t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), sink_addr, win, qsel.0, qsel.1)?;
                     } else if rows.is_none() {
                         exact_gate("attn_prefill_m_at")?;

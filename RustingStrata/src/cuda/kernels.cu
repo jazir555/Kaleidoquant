@@ -10598,7 +10598,8 @@ extern "C" __global__ void klsb_v6_wb_decode(const u64* __restrict__ tiles, u16*
         u32 p0 = (u32)(lane & 3) * 8u;
         u32 seg_off = p0 & 15u;
         u32 hi_seg = (p0 >> 4) & 1u;
-        u64 nibword = (u64)ld32(qb + 2 + seg_off) | ((u64)ld32(qb + 2 + seg_off + 4) << 32);
+        const u8* nb = qb + 2 + seg_off;
+        u64 nibword = (u64)((u32)nb[0] | ((u32)nb[1] << 8) | ((u32)nb[2] << 16) | ((u32)nb[3] << 24)) | ((u64)((u32)nb[4] | ((u32)nb[5] << 8) | ((u32)nb[6] << 16) | ((u32)nb[7] << 24)) << 32);
         u32 q0_byte = 0u;
         u32 qn8[8];
         #pragma unroll

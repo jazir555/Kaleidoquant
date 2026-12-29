@@ -3,13 +3,33 @@
     "**/target/**": true,
     "**/*.klsb": true,
     "**/*.gguf": true,
-    "**/*.packedtier": true,
-    "**/*.packedtier2": true,
-    "**/*.packedtier.big": true
+    "**/*.packedtier*": true,
+    "**/.git/**": true,
+    "**/.cache/**": true,
+    "**/__pycache__/**": true,
+    "**/Temp/**": true,
+    "**/tmp/**": true
   },
   "search.exclude": {
     "**/node_modules": true,
     "**/bower_components": true,
-    "**/target": true
-  }
+    "**/target/**": true,
+    "**/target": true,
+    "**/*.klsb": true,
+    "**/*.gguf": true,
+    "**/*.packedtier*": true,
+    "**/.git/**": true,
+    "**/.cache/**": true,
+    "**/__pycache__/**": true,
+    "**/Temp/**": true,
+    "**/tmp/**": true
+  },
+  "files.maxEditorFileSize": 5,
+  "css.validate": false,
+  "scss.validate": false,
+  "less.validate": false,
+  "javascript.validate.enable": false,
+  "javascript.implicitProjectConfig.checkJs": false,
+  "typescript.implicitProjectConfig.checkJs": false,
+  "git.autofetch": false
 }

@@ -36,3 +36,16 @@ CARGO_PROFILE_TEST_DEBUG = { value = "0", force = false }
 # BUILD_SPEED.md convention for the llama.cpp builds; opt-level-3 dep artifacts (cudarc,
 # ash, tokenizers, rustls, image) filled 5 GiB within days and eviction = recompile.
 # After changing it: sccache --stop-server (next build restarts the server).
+
+# Disk separation (2026-12-29): no build.target-dir is set in this repo file on
+# purpose (a hard-coded absolute path breaks other machines/CI). To keep cargo
+# writes off the C: NVMe that serves the .klsb/.gguf inference files, set a
+# per-machine USER env var instead (env CARGO_TARGET_DIR outranks config
+# build.target-dir and the default <crate>/target):
+#   setx CARGO_TARGET_DIR "E:\cargo-target\rustingstrata"
+# then open a NEW shell so cargo sees it. Fallback: unset CARGO_TARGET_DIR
+# (setx CARGO_TARGET_DIR /d) -> default RustingStrata\target on the workspace
+# drive. If a target-dir is ever set here, the env var above still overrides it.
+# sccache's own cache (%LOCALAPPDATA%\Mozilla\sccache) is a separate C: writer;
+# see BUILD_SPEED.md "Disk separation" before measured runs. Jobs/debug
+# protocol above (CARGO_BUILD_JOBS / *_DEBUG=0) unchanged.

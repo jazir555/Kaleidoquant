@@ -112,3 +112,59 @@ non-cacheable in sccache — measured: 2 rustc invocations, ~250 s each, 510 s w
   appear as 80+ s. All timings above were measured without contention.
 - `cargo check` remains the fastest type-check-only loop; `cargo build --release`
   after an edit is now the fast path for runnable binaries.
+
+## Disk separation — inference reads vs build/editor writes (2026-12-29)
+
+Live catch (editor idle, engine not running): C: write mean 1.29 MB/s (max 2.10),
+Process IO Write `code` avg 16.8 MB/s (max 30.4, cached — flushes as <1s spikes),
+total process writes avg 28.5 MB/s; avail 17,434 MB, pagefile 9.1%. Both
+inference files live on the C: SPCC NVMe (~3.0 GiB/s): `Qwen4-35B-A3B-engram.v4.klsb`
+(55 GiB) and `Qwen4-35B-A3B-Q4_0.gguf` (29 GiB). E: SATA ~0.43 GiB/s, D: HDD ~0.07 GiB/s.
+
+Rules:
+
+- **Inference stays on C:** — fastest read path; never move `.klsb`/`.gguf`/`.packedtier*`
+  to E:/D: for run speed.
+- **Builds off C: (recommended):** `setx CARGO_TARGET_DIR "E:\cargo-target\rustingstrata"`
+  (user env; new shell; see `RustingStrata/.cargo/config.toml`). No `build.target-dir`
+  is hard-set in the repo config. Fallback: unset it -> `RustingStrata\target`.
+  Verify in the build shell before building: `$env:CARGO_TARGET_DIR`.
+- **%TEMP% scratch off C: during runs:** engine temp/spill files (e.g. matrix-cache
+  scratch under `%TEMP%`) must not flush to C: while generating. In the launching
+  shell only: `$env:TEMP='E:\temp'; $env:TMP='E:\temp'` (create `E:\temp` first),
+  or close/delete scratch before a measured run. Do not change system TEMP globally
+  for this alone. (Workspace-local equivalents `.cache/`, `__pycache__/`, `Temp/`,
+  `tmp/` are watcher/search-excluded in `.vscode/settings.json`.)
+- **VS Code watcher state:** `.vscode/settings.json` excludes `target/`, `*.klsb`,
+  `*.gguf`, `*.packedtier*`, `.git/`, and temp/cache dirs from watcher+search and
+  turns off CSS/JS validation churn (`files.maxEditorFileSize` 5 MB also stops
+  accidental editor loads of the multi-GiB models). Code's own
+  `%APPDATA%\Code\User\workspaceStorage` DB still lives on C: and cannot be moved
+  by workspace settings — during measured runs, close the editor or leave the
+  workspace unopened.
+- **Serialize build vs generate:** never run `cargo build`, sccache-heavy dep
+  rebuilds, or editor indexing concurrently with generation/measurement. Finish
+  the build, let writes settle, then run. Concurrent flushes invalidate tok/s and
+  read-latency numbers. (Jobs/debug protocol unchanged: `CARGO_BUILD_JOBS=8`,
+  `CARGO_PROFILE_RELEASE_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0` in `.cargo/config.toml`.)
+
+### Manual Defender / Search exclusions (user-applied only — not executed here)
+
+Run PowerShell as Administrator. Scope exclusions narrowly to the model files
+and the active build output; re-check after moving `CARGO_TARGET_DIR`:
+
+```powershell
+Get-MpPreference | Select-Object ExclusionPath, ExclusionProcess   # current state (read-only)
+Add-MpPreference -ExclusionPath "C:\Users\mmeadow\Documents\Kaleidoscope quant\Qwen4-35B-A3B-engram.v4.klsb"
+Add-MpPreference -ExclusionPath "C:\Users\mmeadow\Documents\Kaleidoscope quant\Qwen4-35B-A3B-Q4_0.gguf"
+Add-MpPreference -ExclusionPath "E:\cargo-target\rustingstrata"
+# If CARGO_TARGET_DIR is unset (fallback target on C:), add instead/alternatively:
+Add-MpPreference -ExclusionPath "C:\Users\mmeadow\Documents\Kaleidoscope quant\RustingStrata\target"
+```
+
+Defender paths do not support `*.packedtier*` wildcards — exclude the folder or
+each sidecar file explicitly. Windows Search: Settings -> Privacy & security ->
+Searching Windows -> "Add an excluded folder" -> add `RustingStrata\target`
+(and `E:\cargo-target\rustingstrata` if used), or uncheck this workspace under
+Indexing Options -> Modify. There is no supported one-line PowerShell verb for
+Search exclusions; do not edit the indexer registry by hand.

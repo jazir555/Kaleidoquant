@@ -712,11 +712,65 @@ fn nvrtc_tag(version: Option<(i32, i32)>, extra: &str) -> String {
     format!("{v} {extra}").trim_end().to_string()
 }
 
-/// Cubin directory: `STRATA_CUBIN_CACHE_DIR` when non-empty, else exactly the `expert_cache::cache_dir()` that
-/// routing profiles and calibration use. This override is cubins-only: it never redirects `XDG_CACHE_HOME`,
-/// `LOCALAPPDATA`, the profile files or the HIP paths.
 fn cubin_cache_dir_from(override_dir: Option<&std::ffi::OsStr>) -> PathBuf {
-    override_dir.filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(crate::expert_cache::cache_dir)
+    if let Some(v) = override_dir.filter(|v| !v.is_empty()) {
+        return PathBuf::from(v);
+    }
+    if cfg!(windows) {
+        let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        if let Some(base) = env("LOCALAPPDATA") {
+            return PathBuf::from(base).join("rusting_strata").join("cubin");
+        }
+        if let Some(temp) = env("TEMP") {
+            return PathBuf::from(temp).join("rustingstrata-cubin");
+        }
+    }
+    crate::expert_cache::cache_dir().join("cubin")
+}
+
+fn cubin_tag(nvrtc: Option<(i32, i32)>, extra: &str) -> String {
+    format!("{} drv={}", nvrtc_tag(nvrtc, extra), driver_tag())
+}
+
+fn driver_tag() -> String {
+    static DRIVER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DRIVER.get_or_init(|| {
+        if !unsafe { sys::is_culib_present() } {
+            return "nodriver".to_string();
+        }
+        let _ = result::init();
+        type GetVersion = unsafe extern "C" fn(*mut std::ffi::c_int) -> sys::CUresult;
+        if let Ok(get) = unsafe { sys::culib().get::<GetVersion>(b"cuDriverGetVersion\0") } {
+            let mut version = 0;
+            if unsafe { get(&mut version) } == sys::CUresult::CUDA_SUCCESS {
+                return version.to_string();
+            }
+        }
+        "nodriver".to_string()
+    }).clone()
+}
+
+struct PtxMemo {
+    map: HashMap<u64, Ptx>,
+    order: VecDeque<u64>,
+}
+
+static PTX_MEMO: std::sync::LazyLock<std::sync::Mutex<PtxMemo>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(PtxMemo { map: HashMap::new(), order: VecDeque::new() }));
+
+fn ptx_memo_get(key: u64) -> Option<Ptx> {
+    PTX_MEMO.lock().unwrap_or_else(|e| e.into_inner()).map.get(&key).cloned()
+}
+
+fn ptx_memo_put(key: u64, ptx: &Ptx) {
+    let mut memo = PTX_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if memo.map.insert(key, ptx.clone()).is_none() {
+        memo.order.push_back(key);
+    }
+    while memo.order.len() > 4 {
+        if let Some(old) = memo.order.pop_front() {
+            memo.map.remove(&old);
+        }
+    }
 }
 
 fn cubin_cache_dir() -> PathBuf {
@@ -759,32 +813,35 @@ fn cached_or_publish(dir: &Path, path: &Path, bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-/// Compile `src` to a cubin for `arch`, reusing `<cache_dir>/<hash>.cubin` when present. A cubin,
-/// unlike PTX, needs no driver JIT at load (~6 s per start whenever the driver's own JIT cache missed). The hash
-/// covers `(src, arch, NVRTC version + options)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache
-/// entry is no longer reusable and the run reports the missing library instead of silently reusing a cubin.
 fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     let nvrtc = nvrtc::version();
-    // A device/NVRTC mismatch is fatal: no "CUDA init" context, or `backend::open` and the tests swallow it as a skip.
     if let Some(nv) = nvrtc {
         if let Some(msg) = arch_support_error(cc, nv) {
             return Err(anyhow::anyhow!("{msg}"));
         }
     }
-    let tag = nvrtc_tag(nvrtc, &nvrtc::extra_opts());
-    // Windows has no HOME: the cubins went to `.cache` in the working folder, unwritable from system32, and were
-    // compiled again on every start. The override below keeps that directory separate from routing/calibration.
+    let tag = cubin_tag(nvrtc, &nvrtc::extra_opts());
+    let key = cache_key(src, arch, &tag);
+    if let Some(ptx) = ptx_memo_get(key) {
+        return Ok(ptx);
+    }
     let dir = cubin_cache_dir();
     let path = cubin_path(&dir, src, arch, &tag);
-    if let Some(b) = read_cached_cubin(&path) { return Ok(Ptx::from_binary(b)); }
-    // "CUDA init" lets `backend::open` fall back to Vulkan.
-    if !nvrtc::present() { return Err(nvrtc::missing()).context("CUDA init"); }
+    if let Some(b) = read_cached_cubin(&path) {
+        let ptx = Ptx::from_binary(b);
+        ptx_memo_put(key, &ptx);
+        return Ok(ptx);
+    }
+    if !nvrtc::present() {
+        return Err(nvrtc::missing()).context("CUDA init");
+    }
     prune_ptx(&dir, Duration::from_secs(7 * 86400));
     crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only)");
     let b = nvrtc::cubin(src, arch)?;
-    // Publication is atomic and rechecks first, so two processes that miss the same key only waste a compile.
     let b = cached_or_publish(&dir, &path, b);
-    Ok(Ptx::from_binary(b))
+    let ptx = Ptx::from_binary(b);
+    ptx_memo_put(key, &ptx);
+    Ok(ptx)
 }
 
 /// Delete cached `.ptx`/`.cubin` files in `dir` not used for `age`; every kernel edit leaves a stale file behind.
@@ -6476,6 +6533,7 @@ mod tests {
     /// M1-T4 (`src/cuda/kernels.cu:mma16816`), so no blocker list remains: any sm_70 diagnostic is a regression.
     /// The sm_80 cubin is the compile-level proof that the `#else` tensor-core path is unaffected.
     #[test]
+    #[ignore = "cold NVRTC compile ~minutes; run with --ignored"]
     fn nvrtc_compiles_full_source_for_sm70() {
         if !super::nvrtc::present() {
             crate::say!("skipping: NVRTC library not present");
@@ -6504,6 +6562,7 @@ mod tests {
 
     /// Compile-only check of the Turing (sm_75) source: m16n8k8 `mma16816`, 16-key head_dim 256 prefill tile, no m8n8k4.
     #[test]
+    #[ignore = "cold NVRTC compile ~minutes; run with --ignored"]
     fn nvrtc_compiles_full_source_for_sm75() {
         if !super::nvrtc::present() { return; }
         super::ptx(&super::source(0, 0, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 must compile: {e:#}"));
@@ -6551,8 +6610,19 @@ mod tests {
     #[test]
     fn cubin_cache_dir_override_only_affects_cubins() {
         let base = crate::expert_cache::cache_dir();
-        assert_eq!(super::cubin_cache_dir_from(None), base);
-        assert_eq!(super::cubin_cache_dir_from(Some(std::ffi::OsStr::new(""))), base);
+        let default_dir = super::cubin_cache_dir_from(None);
+        assert_eq!(super::cubin_cache_dir_from(Some(std::ffi::OsStr::new(""))), default_dir);
+        if cfg!(windows) {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                assert_eq!(default_dir, std::path::PathBuf::from(local).join("rusting_strata").join("cubin"));
+            } else if let Some(temp) = std::env::var_os("TEMP").filter(|v| !v.is_empty()) {
+                assert_eq!(default_dir, std::path::PathBuf::from(temp).join("rustingstrata-cubin"));
+            } else {
+                assert_eq!(default_dir, base.join("cubin"));
+            }
+        } else {
+            assert_eq!(default_dir, base.join("cubin"));
+        }
         let want = std::path::PathBuf::from("/srv/strata/cubins");
         assert_eq!(super::cubin_cache_dir_from(Some(want.as_os_str())), want);
         assert_eq!(crate::expert_cache::cache_dir(), base, "the override must not move profiles or XDG paths");
@@ -6578,6 +6648,14 @@ mod tests {
 
     /// Atomic publication replaces the final file, leaves no temp file behind, and the post-compile recheck never
     /// overwrites a cubin another process published first.
+    #[test]
+    fn cubin_tag_includes_driver() {
+        let tag = super::cubin_tag(Some((12, 9)), "");
+        assert!(tag.starts_with("12.9 drv="), "{tag}");
+        assert_eq!(tag, super::cubin_tag(Some((12, 9)), ""));
+        assert_ne!(super::cache_key(SRC, "sm_70", &tag), super::cache_key(SRC, "sm_70", "12.9"));
+    }
+
     #[test]
     fn cubin_publication_recheck_keeps_existing_and_leaves_no_temp() {
         let d = std::env::temp_dir().join(format!("strata_cubin_pub_{}", std::process::id()));

@@ -23,6 +23,25 @@ fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
     LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) + (chunk_rows * c.n_embd * 11).div_ceil(8)
 }
 
+fn attn_part_bytes(n_head: usize, head_dim: usize, rows: usize) -> usize {
+    rows.saturating_mul(n_head).saturating_mul(ATT_SPLITS).saturating_mul(head_dim + 2).saturating_mul(4)
+}
+
+/// VRAM the pool allocation and its fill hold beyond the pool buffers' own bytes: per-pool
+/// allocator segment rounding plus the fill's retained staging (measured 384-467 MiB at a
+/// 4724 MiB pool on the RTX 4070 SUPER: free fell 5352 -> 244 MiB where the budget left
+/// 628). Charged in the fit reserve under an enforced margin; the post-fit trim in
+/// `load_part` re-measures and covers any excess over this allowance.
+const POOL_FILL_OVERHEAD: usize = 512 << 20;
+
+fn post_fit_reserve(lazy: usize, kv_peak: usize, pf_lazy: usize, slack: usize, overhead: usize) -> usize {
+    lazy.saturating_add(kv_peak)
+        .saturating_add(pf_lazy)
+        .saturating_add(slack)
+        .saturating_add(overhead)
+        .next_multiple_of(1 << 21)
+}
+
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
@@ -2337,7 +2356,9 @@ impl<'a> GpuModel<'a> {
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
-        let cache = if let Some(c) = arena_cache {
+        // The post-fit reserve's non-overhead terms, kept for the trim after the pools exist.
+        let (mut fit_lazy, mut fit_kv_peak, mut fit_pf_lazy, mut fit_slack) = (0usize, 0usize, 0usize, 0usize);
+        let mut cache = if let Some(c) = arena_cache {
             Some(c)
         } else if c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
@@ -2366,8 +2387,29 @@ impl<'a> GpuModel<'a> {
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
-                    let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
-                    free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
+                    let reserve_on = floor_on || wddm_reserve;
+                    let eff_rows = match &pf {
+                        Some(p) => p.chunk,
+                        None if lora_host || exact_seq_slab_skip || chunk == 0 => 0,
+                        None => pf_min,
+                    };
+                    let lazy = if reserve_on { lazy_scratch(c, eff_rows) } else { 0 };
+                    let pf_lazy = if reserve_on && pf.is_none() && eff_rows > 0 {
+                        prefill::Scratch::bytes_for(m, eff_rows)
+                    } else { 0 };
+                    let kv_peak = if reserve_on && grow {
+                        let kv_bytes = |pos: usize| (gpu.kv_words(pos * kv, c.head_dim) + gpu.kv_words_v(pos * kv, c.head_dim)).saturating_mul(2);
+                        let attn = range.clone().zip(&layers).filter(|(il, ly)| matches!(ly.mixer, Mixer::Attn { .. }) && !crate::host_attn::on_host(*il)).count();
+                        ns.saturating_mul(attn).saturating_mul(kv_bytes(ctx).saturating_sub(kv_bytes(kv0)))
+                    } else { 0 };
+                    let slack = slack.max(if floor_on { PROMPT_CACHE_VRAM_SLACK } else { 0 });
+                    fit_lazy = lazy;
+                    fit_kv_peak = kv_peak;
+                    fit_pf_lazy = pf_lazy;
+                    fit_slack = slack;
+                    let overhead = if reserve_on { POOL_FILL_OVERHEAD } else { 0 };
+                    let reserve = post_fit_reserve(lazy, kv_peak, pf_lazy, slack, overhead);
+                    free1.saturating_sub(vram_margin + reserve).saturating_sub(after_pools(&*gpu, m))
                 }
             };
             Some(ExpertCache::new(m, &*gpu, pool_override.unwrap_or_else(|| budget.saturating_sub(draft_pool.unwrap_or(0))), vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
@@ -2439,6 +2481,23 @@ impl<'a> GpuModel<'a> {
         let mb = |b: usize| b as f64 / 1048576.0;
         if let Some((chunks, bytes)) = arena.summary() {
             crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
+        }
+        // The fit reserve above carries a measured pool/fill overhead allowance, but the
+        // allocator's segment rounding varies with the transient pattern, so re-measure:
+        // while the free VRAM after the pools and the buffers above them is under the
+        // margin plus the reserve, shrink the pools by the shortfall (residency only).
+        if floor_on && fit_slack > 0 {
+            if let Some(cache) = cache.as_mut().filter(|cache| !cache.mapped()) {
+                let target = vram_margin.saturating_add(post_fit_reserve(fit_lazy, fit_kv_peak, fit_pf_lazy, fit_slack, 0));
+                for _ in 0..3 {
+                    let Ok((free, _)) = gpu.mem_info() else { break };
+                    if free >= target || cache.slots() == 0 { break }
+                    let per_slot = (cache.slot_bytes_total() / cache.slots().max(1)).max(1);
+                    let new_budget = cache.slot_bytes_total().saturating_sub(target - free + per_slot);
+                    if !cache.resize(m, &*gpu, new_budget)? { break }
+                    crate::say!("expert slots: trimmed to {} of {} to keep the {} MiB margin and post-fit reserve ({} MiB free)", cache.slots(), cache.full().1, vram_margin >> 20, free >> 20);
+                }
+            }
         }
         crate::say!(
             "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
@@ -8453,6 +8512,28 @@ mod tests {
         assert_eq!(free + short - cost, margin + super::PROMPT_CACHE_VRAM_SLACK);
         assert!(free + short - cost >= margin / 2 + super::PROMPT_CACHE_VRAM_SLACK);
         assert_eq!(super::prompt_cache_headroom(0, 4096 * mib, cost), (cost + super::PROMPT_CACHE_VRAM_SLACK, 0));
+    }
+
+    #[test]
+    fn post_fit_reserve_covers_part_lazy_kv_and_prompt_slack_above_margin() {
+        let mib = 1 << 20;
+        assert_eq!(super::attn_part_bytes(16, 256, 2048), 1032 * mib);
+        assert_eq!(super::attn_part_bytes(16, 256, 1024), 516 * mib);
+        assert_eq!(super::attn_part_bytes(16, 256, 256), 129 * mib);
+        assert_eq!(super::attn_part_bytes(16, 256, 0), 0);
+        let (margin, free) = (512 * mib, 12288 * mib);
+        let reserve = super::post_fit_reserve(60 * mib, 330 * mib, 0, super::PROMPT_CACHE_VRAM_SLACK, 0);
+        assert_eq!(reserve, (60 + 330 + 64) * mib);
+        let cap = free.saturating_sub(margin + reserve);
+        assert!(free - cap >= margin + reserve, "the whole reserve stays free above the margin");
+        let reserve1024 = super::post_fit_reserve(30 * mib, 0, 509 * mib, 64 * mib, 0);
+        assert_eq!(reserve1024, (30 + 509 + 65) * mib);
+        let cap1024 = free.saturating_sub(margin + reserve1024);
+        assert!(free - cap1024 >= margin + reserve1024);
+        assert_eq!(super::post_fit_reserve(0, 0, 0, 0, 0), 0);
+        assert_eq!(super::post_fit_reserve(1, 0, 0, 0, 0), 2 * mib);
+        // The pool/fill overhead allowance rides above the margin with the rest of the reserve.
+        assert_eq!(super::post_fit_reserve(45 * mib, 0, 0, 64 * mib, super::POOL_FILL_OVERHEAD), (45 + 64 + 512 + 1) * mib);
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the

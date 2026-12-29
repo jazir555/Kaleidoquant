@@ -4,9 +4,11 @@
 
 use anyhow::{Context, bail};
 use libloading::Library;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 type Prog = *mut c_void;
 
@@ -132,8 +134,51 @@ pub fn extra_opts() -> String {
     format!("{} --fmad=false", std::env::var("STRATA_NVRTC_OPTS").unwrap_or_default())
 }
 
-/// Compile `src` to a cubin for `arch`.
+struct Memo {
+    map: HashMap<u64, Arc<Vec<u8>>>,
+    order: VecDeque<u64>,
+}
+
+static MEMO: std::sync::LazyLock<Mutex<Memo>> = std::sync::LazyLock::new(|| Mutex::new(Memo { map: HashMap::new(), order: VecDeque::new() }));
+static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn memo_get(key: u64) -> Option<Arc<Vec<u8>>> {
+    MEMO.lock().unwrap_or_else(|e| e.into_inner()).map.get(&key).cloned()
+}
+
+fn memo_put(key: u64, bytes: Arc<Vec<u8>>) {
+    let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if memo.map.insert(key, bytes).is_none() {
+        memo.order.push_back(key);
+    }
+    while memo.order.len() > 4 {
+        if let Some(old) = memo.order.pop_front() {
+            memo.map.remove(&old);
+        }
+    }
+}
+
+fn compile_key(src: &str, arch: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (src, arch, extra_opts()).hash(&mut h);
+    h.finish()
+}
+
 pub fn cubin(src: &str, arch: &str) -> anyhow::Result<Vec<u8>> {
+    let key = compile_key(src, arch);
+    if let Some(bytes) = memo_get(key) {
+        return Ok((*bytes).clone());
+    }
+    let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = memo_get(key) {
+        return Ok((*bytes).clone());
+    }
+    let bytes = compile(src, arch)?;
+    memo_put(key, Arc::new(bytes.clone()));
+    Ok(bytes)
+}
+
+fn compile(src: &str, arch: &str) -> anyhow::Result<Vec<u8>> {
     let n = lib().ok_or_else(missing)?;
     let src = CString::new(src)?;
     let mut opts = vec![CString::new(format!("--gpu-architecture={arch}"))?, CString::new("-std=c++17")?];
