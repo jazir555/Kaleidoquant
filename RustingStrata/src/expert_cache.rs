@@ -206,6 +206,90 @@ impl KlsbUploadCache {
 
 static KLSB_UPLOAD_CACHE: LazyLock<Mutex<KlsbUploadCache>> = LazyLock::new(|| Mutex::new(KlsbUploadCache::new()));
 
+thread_local! {
+    static REBASED_IDX_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_validated_rebased_idx<R>(
+    ks: &crate::klsb::KlsbSlice<'_>,
+    block_start: u64,
+    block_count: u64,
+    f: impl FnOnce(usize, usize, &[u8]) -> anyhow::Result<R>,
+) -> anyhow::Result<Option<R>> {
+    let e = ks.entry;
+    if !ks.klsb.entry_range_validated(e, block_start, block_count) {
+        return Ok(None);
+    }
+    let out_width = if e.version == 4 || e.version == 6 { e.idx_width } else { 8 };
+    anyhow::ensure!(e.version == 2 || e.version == 4 || e.version == 6, "{}: KLSB tensor {}: KLSB v{} GPU sidecar upload is not supported by this build", ks.klsb.file_path().display(), e.name, e.version);
+    anyhow::ensure!(block_count > 0, "{}: KLSB tensor {}: empty block range at block {block_start}", ks.klsb.file_path().display(), e.name);
+    anyhow::ensure!(out_width == 8 || ((e.version == 4 || e.version == 6) && out_width == 4), "{}: KLSB tensor {}: unsupported rebased index width {out_width} for KLSB v{}", ks.klsb.file_path().display(), e.name, e.version);
+    let end_block = block_start.checked_add(block_count).with_context(|| format!("{}: KLSB tensor {}: block range {block_start}+{block_count} overflows", ks.klsb.file_path().display(), e.name))?;
+    anyhow::ensure!(block_start < e.nblocks && end_block <= e.nblocks, "{}: KLSB tensor {}: block range {block_start}..{end_block} outside entry ({} blocks)", ks.klsb.file_path().display(), e.name, e.nblocks);
+    let idx_s = ks.klsb.idx_slice(e).with_context(|| format!("{}: KLSB tensor {}: index slice unavailable (idx_off {}, nblocks {}, file len {})", ks.klsb.file_path().display(), e.name, e.idx_off, e.nblocks, ks.klsb.mapped_bytes()))?;
+    let rec_s = ks.klsb.rec_slice(e).with_context(|| format!("{}: KLSB tensor {}: record slice unavailable (rec_off {}, rec_bytes {}, file len {})", ks.klsb.file_path().display(), e.name, e.rec_off, e.rec_bytes, ks.klsb.mapped_bytes()))?;
+    let want_idx = usize::try_from(e.nblocks.checked_mul(e.idx_width as u64).context("KLSB index size overflow")?).context("KLSB index size overflow")?;
+    anyhow::ensure!(idx_s.len() == want_idx, "{}: KLSB tensor {}: index slice length {} != nblocks * {} ({want_idx})", ks.klsb.file_path().display(), e.name, idx_s.len(), e.idx_width);
+    anyhow::ensure!(rec_s.len() as u64 == e.rec_bytes, "{}: KLSB tensor {}: record slice length {} != rec_bytes {}", ks.klsb.file_path().display(), e.name, rec_s.len(), e.rec_bytes);
+    let width = e.idx_width as usize;
+    let read_idx = |b: u64| -> anyhow::Result<u64> {
+        let at = usize::try_from(b).ok().and_then(|b| b.checked_mul(width)).with_context(|| format!("{}: KLSB tensor {}: index offset overflow at block {b}", ks.klsb.file_path().display(), e.name))?;
+        let raw = idx_s.get(at..at.checked_add(width).context("KLSB index offset overflow")?).with_context(|| format!("{}: KLSB tensor {}: index entry for block {b} out of range (index slice {} bytes, nblocks {})", ks.klsb.file_path().display(), e.name, idx_s.len(), e.nblocks))?;
+        Ok(match e.idx_width { 4 => u32::from_le_bytes(raw.try_into().unwrap()) as u64, _ => u64::from_le_bytes(raw.try_into().unwrap()) })
+    };
+    let rec_start = read_idx(block_start)?;
+    if block_start == 0 {
+        anyhow::ensure!(rec_start == 0, "{}: KLSB tensor {}: malformed record index at block 0 (idx {rec_start}, expected 0, rec_bytes {})", ks.klsb.file_path().display(), e.name, e.rec_bytes);
+    }
+    let rec_end = if end_block < e.nblocks { read_idx(end_block)? } else { e.rec_bytes };
+    let cap = usize::try_from(block_count).ok().and_then(|n| n.checked_mul(out_width as usize)).context("KLSB index size overflow")?;
+    let idx_bytes = cap / (out_width as usize) * width;
+    let idx_at = usize::try_from(block_start).ok().and_then(|v| v.checked_mul(width)).and_then(|v| idx_s.get(v..v.checked_add(idx_bytes)?)).with_context(|| format!("{}: KLSB tensor {}: index range {block_start}..{end_block} out of bounds", ks.klsb.file_path().display(), e.name))?;
+    let sentinel_bytes = if e.version == 4 || e.version == 6 { out_width as usize } else { 0 };
+    let total = cap.checked_add(sentinel_bytes).context("KLSB index size overflow")?;
+    REBASED_IDX_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        scratch.resize(total, 0);
+        if width == 4 && out_width == 4 {
+            let base = u32::try_from(rec_start).with_context(|| format!("{}: KLSB tensor {}: record base {rec_start} exceeds u32", ks.klsb.file_path().display(), e.name))?;
+            for (i, chunk) in idx_at.chunks_exact(4).enumerate() {
+                let cur = u32::from_le_bytes(chunk.try_into().unwrap());
+                let v = cur.checked_sub(base).with_context(|| format!("{}: KLSB tensor {}: index below range base {rec_start}", ks.klsb.file_path().display(), e.name))?;
+                scratch[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        } else {
+            for (i, chunk) in idx_at.chunks_exact(width).enumerate() {
+                let cur = if width == 4 { u32::from_le_bytes(chunk.try_into().unwrap()) as u64 } else { u64::from_le_bytes(chunk.try_into().unwrap()) };
+                let rebased = cur.checked_sub(rec_start).with_context(|| format!("{}: KLSB tensor {}: index at block {} below range base {rec_start}", ks.klsb.file_path().display(), e.name, block_start + i as u64))?;
+                if out_width == 4 {
+                    let v = u32::try_from(rebased).with_context(|| format!("{}: KLSB tensor {}: rebased index offset {rebased} exceeds u32", ks.klsb.file_path().display(), e.name))?;
+                    scratch[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                } else {
+                    scratch[i * 8..i * 8 + 8].copy_from_slice(&rebased.to_le_bytes());
+                }
+            }
+        }
+        let rs = usize::try_from(rec_start).context("KLSB record offset overflow")?;
+        let re = usize::try_from(rec_end).context("KLSB record end overflow")?;
+        anyhow::ensure!(rs <= re && re <= rec_s.len(), "{}: KLSB tensor {}: record range {rec_start}..{rec_end} out of bounds (record slice {} bytes)", ks.klsb.file_path().display(), e.name, rec_s.len());
+        if sentinel_bytes > 0 {
+            let rec_len = (re - rs) as u64;
+            if out_width == 4 {
+                let v = u32::try_from(rec_len).context("klsb: v4 u32 index record slice exceeds u32")?;
+                scratch[cap..cap + 4].copy_from_slice(&v.to_le_bytes());
+            } else {
+                scratch[cap..cap + 8].copy_from_slice(&rec_len.to_le_bytes());
+            }
+        }
+        let r = f(rs, re, &scratch[..total])?;
+        if scratch.capacity() > (8 << 20) {
+            *scratch = Vec::new();
+        }
+        Ok(Some(r))
+    })
+}
+
 fn klsb_range_fingerprint(ks: &crate::klsb::KlsbSlice<'_>, idx_s: &[u8], rec_s: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -256,31 +340,18 @@ pub(crate) fn klsb_validated_upload_info(
     // rec/Q4 head/tail pages, which is exactly the double-touch this path exists to avoid.
     // `validated_block_range_with` then does bounds + rebasing arithmetic only and returns
     // byte-identical rec/idx (v4/v6 sentinel appended here, identical to the slow path).
-    if ks.klsb.entry_range_validated(e, block_start, block_count) {
-        let range = ks.klsb.validated_block_range_with(e, Some(ks.q4), block_start, block_count, Some(out_width))?;
-        let rec_start = usize::try_from(range.rec_start).context("klsb: record start offset overflow")?;
-        let rec_end = usize::try_from(range.rec_end).context("klsb: record end offset overflow")?;
-        anyhow::ensure!(rec_start <= rec_end && rec_end <= rec_s.len(), "klsb: validated record range out of bounds");
-        anyhow::ensure!(range.idx_width == e.idx_width && range.out_idx_width == out_width, "klsb: validated index width mismatch");
-        let mut raw_idx = range.idx;
-        if e.version == 4 || e.version == 6 {
-            let rec_len = (rec_end - rec_start) as u64;
-            if out_width == 4 {
-                let v = u32::try_from(rec_len).context("klsb: v4 u32 index record slice exceeds u32")?;
-                raw_idx.extend_from_slice(&v.to_le_bytes());
-            } else {
-                raw_idx.extend_from_slice(&rec_len.to_le_bytes());
-            }
-        }
-        return Ok(KlsbUpload {
+    if let Some(u) = with_validated_rebased_idx(ks, block_start, block_count, |rec_start, rec_end, idx| {
+        Ok(KlsbUpload {
             rec_start,
             rec_end,
-            idx: Arc::from(raw_idx),
+            idx: Arc::from(idx),
             version: e.version,
             idx_width: out_width,
             v4_bitmap_mode: e.v4_bitmap_mode,
             v4_compact_pool: e.v4_compact_pool,
-        });
+        })
+    })? {
+        return Ok(u);
     }
     let key = KlsbRangeKey {
         idx_ptr: idx_s.as_ptr() as usize,
@@ -450,6 +521,21 @@ pub(crate) fn upload_klsb_expert_at_staged(m: &Model, gpu: &dyn Backend, il: usi
             crate::backend::klsb_gpu_prof::add_sidecar_upload(hit.rec_s.len() + hit.idx_s.len());
             return Ok(());
         }
+    }
+    if let Some(()) = with_validated_rebased_idx(&ks, b0, blocks, |rec_start, rec_end, idx_buf| {
+        let rec_s = ks.klsb.rec_slice(ks.entry).context("klsb: record slice unavailable after validation")?;
+        let rec = &rec_s[rec_start..rec_end];
+        anyhow::ensure!(rec.len() <= mat.side_rec_cap, "klsb: expert record {} bytes exceeds capacity {}", rec.len(), mat.side_rec_cap);
+        anyhow::ensure!(idx_buf.len() <= mat.side_idx_bytes, "klsb: expert index exceeds capacity");
+        anyhow::ensure!(rec_off.checked_add(rec.len()).is_some_and(|x| x <= dst.len()), "klsb: expert record exceeds destination buffer");
+        anyhow::ensure!(idx_off.checked_add(idx_buf.len()).is_some_and(|x| x <= dst.len()), "klsb: expert index exceeds destination buffer");
+        let rec_file_off = ks.entry.rec_off.checked_add(rec_start as u64).context("klsb: record file offset overflow")?;
+        stage.copy_file_stage(gpu, rec, Some(ks.klsb.file_path()), rec_file_off, dst, rec_off)?;
+        stage.copy(gpu, idx_buf, dst, idx_off)?;
+        crate::backend::klsb_gpu_prof::add_sidecar_upload(rec.len() + idx_buf.len());
+        Ok(())
+    }).with_context(|| format!("klsb: malformed sidecar for expert {e} of blk.{il}.{name} (blocks {b0}..{})", b0 + blocks))? {
+        return Ok(());
     }
     let (rec_start, rec_end, idx_buf) = klsb_validated_upload(&ks, b0, blocks)
         .with_context(|| format!("klsb: malformed sidecar for expert {e} of blk.{il}.{name} (blocks {b0}..{})", b0 + blocks))?;
@@ -694,7 +780,7 @@ impl PfRing {
             let mut v: Vec<u8> = Vec::new();
             v.try_reserve_exact(slot_bytes)
                 .with_context(|| format!("allocate {} bytes prefill bounce buffer", slot_bytes))?;
-            v.resize(slot_bytes, 0);
+            unsafe { v.set_len(slot_bytes); }
             bufs.push(BounceSlot::Ram(v));
         }
         crate::memory::add_host_share_pinned((slots * slot_bytes) as u64);
@@ -929,6 +1015,18 @@ pub(crate) struct DmaStage {
 /// sustained rate before `pace_wait` sleeps (raised from 128 MiB in the
 /// 2026-12-25 root-cause fix so a single settle burst is not slept off).
 const PACE_BURST: f64 = 512.0 * 1024.0 * 1024.0;
+
+fn pace_rate_bounded() -> f64 {
+    static PACE_MIBPS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
+        let mibps = PACE_MIBPS.get_or_init(|| {
+            std::env::var("STRATA_PACE_MIBPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(768.0)
+        });
+        if *mibps > 0.0 { *mibps * 1024.0 * 1024.0 } else { f64::INFINITY }
+    } else {
+        f64::INFINITY
+    }
+}
 
 impl DmaStage {
     pub(crate) fn new() -> Self {
@@ -1192,7 +1290,7 @@ impl DmaStage {
                 let mut v: Vec<u8> = Vec::new();
                 v.try_reserve_exact(FILL_RING_SLOT_BYTES)
                     .with_context(|| format!("allocate {} MiB fill bounce buffer", FILL_RING_SLOT_BYTES >> 20))?;
-                v.resize(FILL_RING_SLOT_BYTES, 0);
+                unsafe { v.set_len(FILL_RING_SLOT_BYTES); }
                 slots.push(BounceSlot::Ram(v));
             }
             crate::say!("fill pread ring: pinned staging unavailable, bouncing through {} MiB of resident RAM (STRATA_FILL_PREAD=0 restores direct copies)", (FILL_RING_SLOTS * FILL_RING_SLOT_BYTES) >> 20);
@@ -1339,6 +1437,7 @@ impl DmaStage {
         let deadline = self.pf_deadline.unwrap_or_else(|| std::time::Instant::now() + crate::gpu_model::prefill::PF_PREAD_WAIT);
         let mut done = 0usize;
         while done < len {
+            self.pace_wait(pace_rate_bounded());
             let chunk = (len - done).min(slot_bytes);
             let key = (path.to_path_buf(), file_off + done as u64, chunk);
             let max_wait = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1375,6 +1474,7 @@ impl DmaStage {
             let queued = self.enqueue_bounce(gpu, &mut guard, chunk, dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
             drop(guard);
             ring.recycle(idx, queued);
+            self.pace_charge(chunk as u64);
             if queued {
                 self.used |= 1u64 << (PLE_OFFLOAD_SLOTS + idx);
                 self.note_queued();
@@ -2194,6 +2294,17 @@ fn pool_slot_counts_distribute_leftover_by_remainder() {
 /// something to say.
 fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+    if total > 0
+        && let Ok((free, _)) = gpu.mem_info()
+        && free > 0
+    {
+        let allowed = free.saturating_sub(margin);
+        let want_total = frac * total as f64;
+        if (allowed as f64) < want_total {
+            frac = (allowed as f64 / total as f64).clamp(0.0, 1.0);
+            crate::say!("expert slots: live free VRAM {} MiB clamps pools to {:.0} MiB (caller budget {:.0} MiB)", allowed >> 20, frac * total as f64 / 1048576.0, want_total / 1048576.0);
+        }
+    }
     loop {
         let counts = pool_slot_counts(specs, frac, min);
         let r = specs.iter().zip(&counts).map(|(&(slot_bytes, _), &slots)| {
@@ -3341,7 +3452,12 @@ impl ExpertCache {
                                     if let Some(ks) = m.klsb_slice(&whole) {
                                         let pinned = crate::klsb::is_v4_family(ks.entry.version)
                                             && crate::klsb::pin_lookup(ks.entry.entry_index, vj.b0).is_some();
-                                        if !pinned { klsb_validated_upload(&ks, vj.b0, vj.blocks)?; }
+                                        let validated = ks.klsb.entry_range_validated(&ks.entry, vj.b0, vj.blocks);
+                                        if !pinned && !validated {
+                                            let e = ks.entry;
+                                            let out_width = if e.version == 4 || e.version == 6 { e.idx_width } else { 8 };
+                                            ks.klsb.validated_block_range_with(e, Some(ks.q4), vj.b0, vj.blocks, Some(out_width))?;
+                                        }
                                     }
                                     Ok(())
                                 })();
@@ -3470,23 +3586,73 @@ impl ExpertCache {
         Ok(())
     }
 
-    /// Give the pools `budget` bytes, between one slot a pool and their size at the load, and fill them again with
-    /// the hottest experts by the routing counts; the others run on the CPU. The old pools are freed before the new
-    /// ones are allocated, so another program can have their VRAM. Graphs captured before hold the old addresses: the
-    /// caller clears them. Returns whether the slots changed.
+    /// Give the pools `budget` bytes, between one slot a pool and their size at the load. Resident experts are
+    /// preserved device-to-device into the new pools (permanent-bank first, then hottest by routing counts), so a
+    /// resize neither re-reads the sidecar nor re-fills from disk; experts that no longer fit run on the CPU.
+    /// Graphs captured before hold the old addresses: the caller clears them. Returns whether the slots changed.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
         if self.mapped || self.arena { return Ok(false); }
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
         let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
         if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
+        let shape_ok = self.pools.len() == self.specs.len()
+            && self.pools.iter().zip(&self.specs).all(|(p, &(b, _))| p.slot_bytes == b);
+        if !shape_ok {
+            for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
+            self.pools.clear();
+            gpu.sync_freed()?;
+            self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
+            self.placement_gen = self.placement_gen.wrapping_add(1);
+            self.fill(m, gpu, false)?;
+            return Ok(true);
+        }
+        let n = self.n_expert;
+        let heat = |il: usize, e: usize| self.counts[il * n + e] + 0.01 * self.long[il * n + e];
+        let old_pools = std::mem::take(&mut self.pools);
+        let mut new_pools: Vec<Pool> = Vec::with_capacity(old_pools.len());
+        let mut build = (|| -> anyhow::Result<Vec<Pool>> {
+            for (old, &want_p) in old_pools.iter().zip(&want) {
+                let stride = old.slot_bytes;
+                let mut ranked: Vec<usize> = (0..old.owner.len()).collect();
+                ranked.sort_by(|&a, &b| {
+                    let (ail, ae) = old.owner[a];
+                    let (bil, be) = old.owner[b];
+                    self.perm[bil * n + be].cmp(&self.perm[ail * n + ae])
+                        .then_with(|| heat(bil, be).total_cmp(&heat(ail, ae)))
+                        .then_with(|| a.cmp(&b))
+                });
+                let keep = ranked.len().min(want_p);
+                let buf = gpu.alloc(want_p * stride)?;
+                for (dst, &src) in ranked[..keep].iter().enumerate() {
+                    gpu.dtod(&old.buf, src * stride, &buf, dst * stride, stride)?;
+                }
+                let owner = ranked[..keep].iter().map(|&s| old.owner[s]).collect();
+                new_pools.push(Pool { buf, slot_bytes: stride, owner });
+            }
+            Ok(std::mem::take(&mut new_pools))
+        })();
+        match build {
+            Ok(pools) => {
+                drop(old_pools);
+                gpu.sync_freed()?;
+                self.pools = pools;
+            }
+            Err(e) => {
+                self.pools = old_pools;
+                return Err(e);
+            }
+        }
         for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
-        self.pools.clear();
-        // Queued work may still read the old pools; the backend frees them for good at this sync.
-        gpu.sync_freed()?;
-        self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
+        for pool in self.pools.iter() {
+            for (slot, &(il, e)) in pool.owner.iter().enumerate() {
+                if let Some(Some(l)) = self.layers.get_mut(il) { l.table[e] = slot as i32; }
+            }
+        }
+        self.dma.join(gpu)?;
+        for il in 0..self.layers.len() { sync_table_at(&self.layers, gpu, il)?; }
         self.placement_gen = self.placement_gen.wrapping_add(1);
-        self.fill(m, gpu, false)?;
+        let _ = m;
         Ok(true)
     }
 
@@ -3504,7 +3670,7 @@ impl ExpertCache {
         let t = std::time::Instant::now();
         let mut buf = Vec::new();
         if buf.try_reserve_exact(bytes).is_err() { return false }
-        buf.resize(bytes, 0);
+        unsafe { buf.set_len(bytes); }
         let pinned = match gpu.pin_host_rw(&buf) {
             Ok(p) => p,
             Err(e) => { crate::say!("prefill host cache: {e:#}; the copies stay through pageable memory"); false }
@@ -3670,15 +3836,7 @@ impl ExpertCache {
     /// available RAM in `pace_wait`. Latched-mode
     /// lookup keeps this cheap per call.
     fn pace_rate_bounded(&self) -> f64 {
-        static PACE_MIBPS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-        if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
-            let mibps = PACE_MIBPS.get_or_init(|| {
-                std::env::var("STRATA_PACE_MIBPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(768.0)
-            });
-            if *mibps > 0.0 { *mibps * 1024.0 * 1024.0 } else { f64::INFINITY }
-        } else {
-            f64::INFINITY
-        }
+        pace_rate_bounded()
     }
 
     /// Settle dtod (wave 3 (A): geometry/ranges via the shared `dtod_plan_ranges`, miss

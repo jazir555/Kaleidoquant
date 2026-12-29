@@ -4284,6 +4284,7 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
+    Watchdog,
     /// Print the tokens `serve` answered, by model and by API key name, over all runs. The totals are kept in
     /// usage.json next to the default models folder; delete that file to start again.
     #[command(alias = "statistics")]
@@ -4576,6 +4577,11 @@ enum CalibrateSub {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).and_then(|a| a.to_str().map(str::to_owned)).as_deref() == Some("watchdog") {
+        rusting_strata::memory::spawn_ram_watchdog_standalone();
+    } else {
+        rusting_strata::memory::spawn_ram_watchdog();
+    }
     // Startup self-ID (Pass 66): the build profile and the exact executable path, so every log says which binary
     // produced it. The release-only A/B protocol runs `target/release` and checks this line reads `profile=release`.
     say!("build: profile={} exe={}",
@@ -5000,9 +5006,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     if std::arch::is_x86_feature_detected!("avx2") {
         say!("warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with \
-                   RUSTFLAGS=\"-C target-cpu=native\" (or x86-64-v3), or use a release binary.");
+                    RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.");
+    }
+    if !matches!(&cmd, Cmd::Watchdog) {
+        rusting_strata::memory::spawn_ram_watchdog();
     }
     match cmd {
+        Cmd::Watchdog => {
+            rusting_strata::memory::run_standalone_watchdog();
+        }
         Cmd::Stats => {
             let f = usage_file();
             let u = serve::Usage::load(&f)?;

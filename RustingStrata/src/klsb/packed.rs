@@ -257,6 +257,7 @@ fn tier_cache_cap() -> u64 {
             }
         }
     };
+    let cap = cap.min(256 << 20);
     WS_PIN_CAP_CLAMPED_BYTES.store(((crate::memory::available_ram().unwrap_or(0) / 3).min(6u64 << 30)).saturating_sub(cap), Relaxed);
     crate::memory::set_anon_commit(crate::memory::AnonCommit::Matrix, cap);
     cap
@@ -870,12 +871,8 @@ fn warm_scratch_pool(entries: &HashMap<(usize, u64), (u64, u64, u64, u64, u64)>)
             break;
         }
         // SAFETY: capacity >= max_elems reserved above; contents are
-        // overwritten wholesale by `read_from` before any serve, and the
-        // zero-touch below only faults pages in at warmup.
+        // overwritten wholesale by `read_from` before any serve.
         unsafe { buf.set_len(max_elems); }
-        for i in (0..max_elems).step_by(2048) {
-            buf[i] = 0;
-        }
         buf.clear();
         made_bytes = made_bytes.saturating_add((buf.capacity() as u64) * 2);
         made.push(buf);
