@@ -1,10 +1,9 @@
 [build]
 # Cache rustc invocations in sccache (winget: Mozilla.sccache; Pass 35). Dep crates hit
 # the cache on rebuilds in every profile; first-party units bypass it where incremental
-# is on (release since 2026-12-28, see Cargo.toml; dev) — true edits miss sccache anyway
-# and reverts replay from the incremental session. The test profile stays non-
-# incremental, so its first-party units remain cache hits (Pass 45 design). Remove this
-# line if sccache is absent.
+# is on (dev, release since 2026-12-28 and test since 2026-12-29 — see Cargo.toml; true
+# edits miss sccache anyway and reverts replay from the incremental session). Remove
+# this line if sccache is absent.
 rustc-wrapper = "sccache"
 # Compile-time AVX2/AVX-512 kernel selection (fused KLSB dot, GEMMs) needs target-cpu=native;
 # without it a plain `cargo build --release` silently falls back to ~10x slower generic CPU

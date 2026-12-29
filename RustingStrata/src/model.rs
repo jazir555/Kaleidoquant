@@ -5972,6 +5972,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn sensenova_loop_mhc_cpu_matches_gpu() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if crate::cuda::kv_mode() != 0 { eprintln!("skipping: quantized KV caches change the numerics"); return; }
         let dir = std::env::temp_dir().join(format!("strata_snloop_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6199,6 +6200,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn standalone_external_draft_model_spec_step_matches_greedy() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata_extdraft_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6269,6 +6271,8 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn profiler_reports_cpu_cache_stats() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::klsb::experts::set_window_off_for_test(true);
         use crate::cpu_moe::klsb_test_util;
         use crate::quant::GgmlType;
         let dir = std::env::temp_dir().join(format!("strata-klsb-cache-prof-{}", std::process::id()));
@@ -6313,6 +6317,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
         assert!(!dump.contains("cache_hits=na"), "{dump}");
         assert!(dump.contains("cache_hits=1 cache_misses=2"), "{dump}");
         assert!(dump.contains("matrix_fills=1"), "{dump}");
+        crate::klsb::experts::set_window_off_for_test(false);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&kpath);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6352,6 +6357,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn klsb_moe_batch_prefill_matches_step_bits() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::cpu_moe::klsb_test_util;
         use crate::quant::GgmlType;
         let dir = std::env::temp_dir().join(format!("strata-klsb-moe-batch-{}", std::process::id()));
@@ -7055,6 +7061,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn verify_tokens_matches_step_bits_and_rollback() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata-batch-verify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7120,6 +7127,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
     }
     #[test]
     fn multi_ple_mhc_batched_prefill_matches_step_bits() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata-multi-ple-prefill-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7145,6 +7153,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn multi_ple_layouts_batched_verify_prefill_and_chunks_match_step_bits() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata-multi-ple-layouts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7204,6 +7213,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn verify_rollback_restores_recurrent_and_kv_state() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata-verify-rollback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7239,6 +7249,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
     #[test]
     #[ignore]
     fn bench_multi_ple_mhc_verify_weight_reuse() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata-bench-batch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7465,6 +7476,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn qwen4exp_ple_prefetch_is_a_hint_only() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata-ple-prefetch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7640,6 +7652,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn qwen4exp_ple_pinned_cache_fallback_limits_and_exact_parity() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata-ple-pin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7752,6 +7765,7 @@ fn make_qwen35_tiny(path: &Path, seed_off: usize) {
 
     #[test]
     fn qwen4exp_ple_pin_prewarm_and_candidate_hints_are_hint_only() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("strata-ple-prem-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

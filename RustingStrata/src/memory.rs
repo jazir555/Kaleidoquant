@@ -991,13 +991,20 @@ pub fn fill_retained_estimate() -> u64 {
 
 /// Fixed commitment order for the single reconciled anon budget: evict buffer
 /// first (predicted before `load_split_from`, reconciled via GOV_EVICT), then
-/// the tier's RAM arena and matrix cache, the anonymous pin arena, and the
-/// exact BF16 expert cache.
+/// the tier's RAM arena, matrix cache and persistent scratch pool, the
+/// anonymous pin arena, and the exact BF16 expert cache. The scratch pool
+/// (packed.rs `warm_scratch_pool`) is committed at tier open, BEFORE the
+/// matrix cache cap is sized, so matrix/pin/exact bookings subtract it as a
+/// prior commitment instead of double-booking the same headroom; its live
+/// pooled bytes are published on every pool push/pop and charged to the
+/// governor target through the tick's `arena` term. Watchdog thresholds are
+/// untouched — this only books already-committed pool bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnonCommit {
     Evict,
     TierArena,
     Matrix,
+    Scratch,
     Pin,
     Exact,
 }
@@ -1005,6 +1012,7 @@ pub enum AnonCommit {
 static ANON_COMMIT_EVICT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ANON_COMMIT_TIER_ARENA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ANON_COMMIT_MATRIX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ANON_COMMIT_SCRATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ANON_COMMIT_PIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ANON_COMMIT_EXACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Published remaining discretionary-anon headroom (u64::MAX until published,
@@ -1019,6 +1027,7 @@ fn commit_atomic(slot: AnonCommit) -> &'static std::sync::atomic::AtomicU64 {
         AnonCommit::Evict => &ANON_COMMIT_EVICT,
         AnonCommit::TierArena => &ANON_COMMIT_TIER_ARENA,
         AnonCommit::Matrix => &ANON_COMMIT_MATRIX,
+        AnonCommit::Scratch => &ANON_COMMIT_SCRATCH,
         AnonCommit::Pin => &ANON_COMMIT_PIN,
         AnonCommit::Exact => &ANON_COMMIT_EXACT,
     }
@@ -1083,6 +1092,7 @@ pub fn reconciled_headroom_for(slot: AnonCommit) -> Option<u64> {
     let budget = discretionary_anon_budget(h);
     let arena = anon_commit(AnonCommit::TierArena);
     let matrix = anon_commit(AnonCommit::Matrix);
+    let scratch = anon_commit(AnonCommit::Scratch);
     let pin = anon_commit(AnonCommit::Pin);
     let exact = anon_commit(AnonCommit::Exact);
     let reserve = (budget / 4).min(1 << 30);
@@ -1090,11 +1100,15 @@ pub fn reconciled_headroom_for(slot: AnonCommit) -> Option<u64> {
     match slot {
         AnonCommit::Evict | AnonCommit::TierArena => {}
         AnonCommit::Matrix => room = room.saturating_sub(arena).saturating_sub(matrix)
-            .saturating_sub(pin).saturating_sub(exact).saturating_sub(reserve),
+            .saturating_sub(scratch).saturating_sub(pin).saturating_sub(exact).saturating_sub(reserve),
+        // Sized once at tier open, before the matrix cap: prior commitments
+        // are arena+matrix (reserve kept); pin/exact book after it.
+        AnonCommit::Scratch => room = room.saturating_sub(arena).saturating_sub(matrix)
+            .saturating_sub(reserve),
         AnonCommit::Pin => room = room.saturating_sub(arena).saturating_sub(matrix)
-            .saturating_sub(exact).saturating_sub(reserve),
+            .saturating_sub(scratch).saturating_sub(exact).saturating_sub(reserve),
         AnonCommit::Exact => room = room.saturating_sub(arena).saturating_sub(matrix)
-            .saturating_sub(pin),
+            .saturating_sub(scratch).saturating_sub(pin),
     }
     Some(room)
 }
@@ -1117,6 +1131,7 @@ pub fn matrix_cache_admission_ok() -> bool {
     available_ram().is_some_and(|a| {
         note_window_avail(a);
         if a <= floor.saturating_add(512 << 20) { return false; }
+        if fill_active_now() && mat_kind() == MAT_KIND_DECODE && a < floor.saturating_add(1u64 << 30) { return false; }
         if fill_active_now() && mat_kind() == MAT_KIND_FILL
             && crate::weights::fill_projection_enabled() {
             let projected = crate::weights::fill_projection_clean_bytes();
@@ -1206,6 +1221,9 @@ pub fn matrix_insert_headroom_ok(nbytes: u64) -> bool {
         && crate::weights::fill_projection_enabled()
         && (mat_kind() == MAT_KIND_PREFILL || mat_kind() == MAT_KIND_DECODE)
     {
+        if mat_kind() == MAT_KIND_DECODE && avail < floor.saturating_add(1u64 << 30) {
+            return false;
+        }
         return window_projection_booking(avail, floor, nbytes);
     }
     matrix_cache_admission_ok()
@@ -1893,13 +1911,16 @@ fn wd_trip_report(trip: WdTrip, hist: &std::collections::VecDeque<WdPoint>, floo
         disks_seg.push_str(&format!("{}: r={:.1} w={:.1} busy={}% cumW={}MiB ", letter as char, dr, dw, db, cumw));
     }
     let disks_seg = disks_seg.trim_end().to_string();
+    let (tier_fb, tier_loads, tier_skips, tier_rereads, tier_pvm) = crate::klsb::packed::fault_stats();
+    let xs = crate::klsb::experts::exact_cache_stats();
     format!(
-        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% 1s-peak read={:.1} MiB/s write={:.1} MiB/s | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | governor trims={} shed={} MiB/trim rebounds={} | disks: {} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
+        "*** RAM WATCHDOG TRIP [{}] — DOMINANT SOURCE: {} | sys-disk read={:.1} MiB/s write={:.1} MiB/s busy={}% 1s-peak read={:.1} MiB/s write={:.1} MiB/s | RAM avail={} MiB floor={} MiB (2s drop={} MiB) | pagefile-in-use={} MiB (2s +{} MiB, 6s +{} MiB) | process read={:.1} MiB/s ({:.0} ops/s) write={:.1} MiB/s private-commit={} MiB (6s +{} MiB) | governor trims={} shed={} MiB/trim rebounds={} | tier fb={} loads={} skips={} rereads={} pvm={} | exact hits={} misses={} evict={} adm={} preloads={} res={}MiB | disks: {} | uptime={}s | STRATA_WATCHDOG=0 disables | EXIT-3 REPORT",
         trip.reason, trip.source, sys_read, sys_write, busy_pct, peak_read, peak_write,
         now.avail.unwrap_or(0) >> 20, floor_mb, avail_delta_2s,
         now.pf.unwrap_or(0) >> 20, pf_delta_2s, pf_delta_6s,
         proc_read, proc_ops, proc_write, now.private_commit >> 20, commit_delta_6s,
-        trims_6s, shed_per_trim, rebounds_6s, disks_seg, uptime_s,
+        trims_6s, shed_per_trim, rebounds_6s, tier_fb, tier_loads, tier_skips, tier_rereads, tier_pvm,
+        xs.hits, xs.misses, xs.evictions, xs.admissions, xs.preloads, xs.resident_bytes >> 20, disks_seg, uptime_s,
     )
 }
 
@@ -2262,6 +2283,10 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
             // avail-emergency soft surge above is NOT suppressed: it is the
             // last-resort recovery inside the watchdog grace, not quota shed.
             let mut suppress_until: Option<std::time::Instant> = None;
+            let mut decode_trim_fired = false;
+            let mut pf_prev: Option<u64> = None;
+            let mut prev_avail: Option<u64> = None;
+            let mut last_evict_log: Option<std::time::Instant> = None;
             // Current applied WS quota (gradual lowering state, disk-spike fix
             // 2026-12-25): 0 = not yet set by a trim. Reset to 0 on ANY surge
             // (wave 3): a quota carried across an emergency re-measure is stale
@@ -2280,7 +2305,20 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         pagefile_usage: 0, peak_pagefile: 0, private_usage: 0,
                     };
                     if K32GetProcessMemoryInfo(proc, &mut c, c.cb) != 0 {
-                        let arena = crate::klsb::arena_ram_bytes();
+                        // Packed-tier persistent scratch pool (packed.rs): free
+                        // pooled matrix buffers are committed anon disjoint from
+                        // the live matrix cache bytes inside `arena_ram_bytes`
+                        // (a buffer is either live-in-cache or free-in-pool),
+                        // so charge them here in the `arena` term — this flows
+                        // into both `governor_accounting` (target/private floor)
+                        // and `genuine_untrimmable` below, keeping the governor
+                        // from trimming pooled pages it must never shed. The
+                        // pool is bounded and pre-committed at warmup, so the
+                        // charge is flat in steady state; avail trough improves
+                        // from eliminated commit churn, not from any threshold
+                        // change (watchdog floor/gates untouched).
+                        let arena = crate::klsb::arena_ram_bytes()
+                            .saturating_add(crate::klsb::packed::SCRATCH_POOL_BYTES.load(std::sync::atomic::Ordering::Relaxed));
                         // Live extras (wave 2): runner publishes per load. The bus path's pinned host arena
                         // (Pass 66 item 5) is charged here too, so the governor never trims it into the pagefile.
                         // `locked` (Pass 66 R2) folds in the cuMemHostRegister/cudaHostAlloc bytes a trim cannot
@@ -2308,6 +2346,34 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         maybe_close_decode_window();
                         if MAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                             maybe_open_decode_window(avail_now);
+                        }
+                        {
+                            let pf_now = pagefile_current_bytes();
+                            let grew = match (pf_now, pf_prev) {
+                                (Some(n), Some(p)) => n.saturating_sub(p),
+                                _ => 0,
+                            };
+                            pf_prev = pf_now;
+                            let floor_b = floor_mb << 20;
+                            let avail_drop = match (avail_now, prev_avail) {
+                                (Some(a), Some(p)) => p.saturating_sub(a),
+                                _ => 0,
+                            };
+                            let shortfall = avail_now.map(|a| floor_b.saturating_add(1u64 << 30).saturating_sub(a)).unwrap_or(0);
+                            let low_avail = avail_now.is_some_and(|a| a < floor_b.saturating_add(4u64 << 30));
+                            let pf_pressure = grew > (8 << 20) && low_avail;
+                            let avail_pressure = avail_now.is_some_and(|a| a < floor_b.saturating_add(1u64 << 30)) && (avail_drop > (32 << 20) || shortfall > (512 << 20));
+                            if (fill_active_now() || decode_started()) && !bisect_off("STRATA_NO_PRESSURE_EVICT") && (pf_pressure || avail_pressure) {
+                                let want = grew.saturating_mul(4).saturating_add(avail_drop).saturating_add(shortfall / 2).clamp(128 << 20, 1u64 << 30);
+                                let freed_packed = crate::klsb::packed::evict_pressure(want);
+                                let freed_exp = if freed_packed < want { crate::expert_cache::evict_pressure(want - freed_packed) } else { 0 };
+                                let freed = freed_packed.saturating_add(freed_exp);
+                                if last_evict_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+                                    last_evict_log = Some(std::time::Instant::now());
+                                    eprintln!("working-set governor: pressure relief want {} MiB freed {} MiB (pf grew {} MiB/tick, avail {:?} MiB, drop {} MiB)", want >> 20, freed >> 20, grew >> 20, avail_now.map(|a| a >> 20), avail_drop >> 20);
+                                }
+                            }
+                            prev_avail = avail_now;
                         }
                         // Wave-4 projected prefill pin remainder: live cache bytes
                         // already ride inside `arena`, so charge only the
@@ -2515,12 +2581,21 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                         // post-window soft gate at floor+256 MiB).
                         let trim_suppressed = suppress_until.is_some_and(|t| std::time::Instant::now() < t)
                             && avail_now.is_some_and(|a| a < (floor_mb << 20) + (3u64 << 30));
+                        if !fill_active_now() { decode_trim_fired = false; }
+                        let decode_open_due = fill_active_now()
+                            && mat_kind() == MAT_KIND_DECODE
+                            && !decode_trim_fired
+                            && clean_excess >= (256 << 20)
+                            && c.ws + (512 << 20) > target;
                         if ((c.ws > target + target / 4
                             && avail_now.is_some_and(|a| a < (floor_mb << 20) + (256u64 << 20)))
-                            || fill_quota_due)
-                            && !trim_suppressed
-                            && anon_safe_shed_ok(c.ws as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
+                            || fill_quota_due
+                            || decode_open_due)
+                            && (decode_open_due || !trim_suppressed)
+                            && (anon_safe_shed_ok(c.ws as u64, private_commit, ANON_SAFE_CLEAN_ROOM, rebounds)
+                                || (decode_open_due && anon_safe_shed_ok(c.ws as u64, c.private_usage as u64, ANON_SAFE_CLEAN_ROOM, rebounds)))
                         {
+                            if decode_open_due { decode_trim_fired = true; }
                             // R2 (Pass 66): per-trim ws-delta + surge escalation. If the last soft trim did not
                             // shrink the WS (within 1/8 of target), count it ineffective; after a sustained storm
                             // (5 consecutive) AND a 30 s cooldown, lower the soft quota to `target` (or the legacy
@@ -2601,10 +2676,14 @@ pub fn spawn_ws_governor(extra_bytes: u64) -> bool {
                             // (capped at 1 GiB) sheds faster than faults arrive
                             // while still avoiding a one-shot cut's write/read
                             // spike pair. Raises apply immediately.
-                            let step = quota_step(
-                                c.ws.saturating_sub(target),
-                                avail_now.is_some_and(|a| a < (floor_mb << 20) + (2u64 << 30)),
-                            );
+                            let step = if decode_open_due {
+                                c.ws.saturating_sub(target).min(clean_excess)
+                            } else {
+                                quota_step(
+                                    c.ws.saturating_sub(target),
+                                    avail_now.is_some_and(|a| a < (floor_mb << 20) + (2u64 << 30)),
+                                )
+                            };
                             if quota_cur == 0 || quota_cur > target + step {
                                 quota_cur = (if quota_cur == 0 { c.ws } else { quota_cur }).saturating_sub(step).max(target);
                             } else if quota_cur < target {

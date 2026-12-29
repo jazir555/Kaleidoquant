@@ -128,12 +128,18 @@ fn default_klsb_cache_mb(available_bytes: u64, profile_exists: bool) -> u64 {
 }
 
 fn default_packed_klsb_cache_mb(available_bytes: u64, room_bytes: u64) -> u64 {
-    if memory::bounded_mode(0) {
-        return 0;
-    }
     let available_mb = available_bytes >> 20;
     if available_mb < KLSB_AUTO_CACHE_MIN_AVAIL_MB {
         return 0;
+    }
+    if memory::bounded_mode(0) {
+        let reconciled = memory::reconciled_headroom_for(memory::AnonCommit::Exact)
+            .unwrap_or(u64::MAX) >> 20;
+        let cap = (available_mb / 16)
+            .min(512)
+            .min(reconciled)
+            .min(room_bytes >> 20);
+        return if cap < 256 { 0 } else { cap };
     }
     let reconciled = memory::reconciled_headroom_for(memory::AnonCommit::Exact)
         .unwrap_or(u64::MAX) >> 20;

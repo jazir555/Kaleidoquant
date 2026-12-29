@@ -4267,6 +4267,7 @@ mod tests {
             (path.clone(), 0, 64 * 1024),
             (path.clone(), 128 * 1024, 64 * 1024),
         ];
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = super::pf_fix_counters();
         let (tok, enq) = super::pf_pread_enqueue(jobs.clone()).expect("default-on prefetch enqueues");
         assert_eq!(enq, 128 * 1024);
@@ -4411,6 +4412,7 @@ mod tests {
         let data: Vec<u8> = (0..total).map(|i| (i as u8).wrapping_mul(31)).collect();
         std::fs::write(&path, &data).unwrap();
         let ring = crate::expert_cache::PfRing::with_slots(None, 4, slot).unwrap();
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *super::PF_RING.write().unwrap_or_else(|e| e.into_inner()) = Some(ring.clone());
         let used0 = super::PF_STAGE_PREFETCH_USED_BYTES.load(Ordering::Relaxed);
         let timeout0 = super::PF_STAGE_PREFETCH_TIMEOUT_BYTES.load(Ordering::Relaxed);
@@ -4459,6 +4461,7 @@ mod tests {
         let staging = g.alloc(data.len()).unwrap();
         let mut stage = super::DmaStage::new();
         stage.attach_pf_ring(ring);
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let used0 = super::PF_STAGE_PREFETCH_USED_BYTES.load(Ordering::Relaxed);
         let timeout0 = super::PF_STAGE_PREFETCH_TIMEOUT_BYTES.load(Ordering::Relaxed);
         stage.set_pf_deadline(Some(std::time::Instant::now() + std::time::Duration::from_millis(30)));
@@ -4728,6 +4731,7 @@ mod tests {
 
     #[test]
     fn multi_chunk_stage_cache_reads_each_distinct_expert_once_exactly() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::expert_cache::pf_stage_cache_reset();
         let dir = std::env::temp_dir().join(format!("strata_pf_multichunk_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6470,6 +6474,7 @@ mod tests {
 
     #[test]
     fn prefill_hc_mtp_handles_single_token_trailing_and_initial_chunks() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = write_tiny_mtp_gguf("hc_mtp", 2);
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
@@ -6502,6 +6507,7 @@ mod tests {
 
     #[test]
     fn prefill_plain_mtp_handles_single_token_trailing_and_initial_chunks() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = write_tiny_mtp_gguf("plain_mtp", 0);
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
@@ -6556,6 +6562,7 @@ mod tests {
 
     #[test]
     fn prompt_cache_per_model_files_survive_model_switch_and_flush_kept_reply() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path_a = write_tiny_mtp_gguf("pc_model_a", 2);
         let path_b = write_tiny_mtp_gguf("pc_model_b", 0);
         let gg_a = Gguf::open(&path_a.0).unwrap();
@@ -6625,6 +6632,7 @@ mod tests {
 
     #[test]
     fn prompt_cache_keeps_the_history_before_a_kept_reply() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // A kept reply's state supersedes the state at the end of its history, but a next turn that renders the
         // reply differently (its reasoning dropped) continues only that history. In memory the stash serves it;
         // after a restart the prompt cache file must too.
@@ -6659,6 +6667,7 @@ mod tests {
 
     #[test]
     fn prompt_cache_keeps_the_reply_when_cache_ram_holds_one_state() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // `--cache-ram` room for the kept reply's state but not for it and the history before it as well: the reply
         // stays parked (and in the file), the history is left out, rather than the history pushing the reply out.
         let path = write_tiny_mtp_gguf("pc_evict", 0);
@@ -6691,6 +6700,7 @@ mod tests {
 
     #[test]
     fn prompt_cache_failed_validation_does_not_bind_or_overwrite_existing_file() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path_a = write_tiny_mtp_gguf("pc_nobind_a", 2);
         let path_b = write_tiny_mtp_gguf("pc_nobind_b", 0);
         let gg_a = Gguf::open(&path_a.0).unwrap();
@@ -6768,6 +6778,7 @@ mod tests {
 
     #[test]
     fn engram_arena_base_tile_matches_rebased_tile() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(gpu) = crate::cuda::Gpu::new(0) else { crate::say!("skipping engram arena parity: no CUDA device"); return; };
         let b: &dyn Backend = &gpu;
         let mut arena: Option<super::EngramArena> = None;

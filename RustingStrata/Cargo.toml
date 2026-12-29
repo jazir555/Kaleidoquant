@@ -72,15 +72,18 @@ incremental = true
 # Iteration tests: plain `cargo test --lib <filter>` (NOT --release, which bypasses this
 # profile and rebuilds the whole crate at opt-level 3 / 256 codegen units per edit, ~67 s
 # for one touched file, Pass 34). opt-level 2 compiles materially faster than 3 while
-# keeping overflow checks and exact integer/FP semantics; 16 codegen units keeps the
-# merge and link cheap. incremental is OFF (Pass 45, was on since Pass 34): incremental
-# session files (dep-graph + query-cache, ~590 MiB rewritten per test build) were the
-# large disk-write source seen in Task Manager, and incremental units bypass sccache
-# (Pass 35) — with it off, warm test builds are cache hits instead of session rewrites.
-# Perf probes marked #[ignore] (e.g. v4_vs_packed_ram) still belong on --release.
+# keeping overflow checks and exact integer/FP semantics. 32 codegen units with
+# incremental ON (verified 2026-12-29 at CARGO_BUILD_JOBS=2, `cargo +1.95.0 test --lib
+# --no-run`): touch kernels.cu (mtime only) median 8.7 s of 8.5/8.9 s, peak WS 1.29 GiB,
+# worst first-touch-after-full-rebuild 15.0 s — vs 105 s baseline (incremental off,
+# 8 units), ≥7x worst-case / ~12x median. Clean full test build 144 s, peak 3.41 GiB
+# (one-time; touch stays fast after it). Costs accepted: incremental session rewrite
+# per edit build (Pass 45 disk-write concern; session dir ~2.9 GiB) and sccache bypass
+# on first-party units (true edits miss sccache anyway). Release profile above
+# unchanged. Perf probes marked #[ignore] still belong on --release.
 [profile.test]
 opt-level = 2
 debug = 0
 strip = true
-codegen-units = 8
-incremental = false
+codegen-units = 32
+incremental = true

@@ -35,6 +35,10 @@ pub struct CacheStats {
     pub matrix_fill_bytes: u64,
     pub bypass_rows: u64,
     pub bypass_calls: u64,
+    pub warm_spans: u64,
+    pub warm_bytes: u64,
+    pub warm_ops: u64,
+    pub warm_skipped: u64,
 }
 
 static G_CAPACITY: AtomicU64 = AtomicU64::new(0);
@@ -75,6 +79,16 @@ static DECODE_ONCE_ON: LazyLock<bool> = LazyLock::new(|| {
 });
 
 pub(crate) fn decode_once_enabled() -> bool { *DECODE_ONCE_ON }
+
+#[cfg(test)]
+thread_local! {
+    static WINDOW_OFF_FOR_TEST: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+#[cfg(test)]
+pub(crate) fn set_window_off_for_test(on: bool) {
+    WINDOW_OFF_FOR_TEST.with(|c| c.set(on));
+}
 
 /// Wave 6 fill-before-serve kill-switch (default ON): an admitted-but-cold slot
 /// is filled (singleflight `OnceLock`) and served from the packed bits instead
@@ -135,6 +149,16 @@ static G_TIER_RESOLVE_MISSES: AtomicU64 = AtomicU64::new(0);
 static G_TIER_ROW_V4_ROWS: AtomicU64 = AtomicU64::new(0);
 static G_CACHED_US: AtomicU64 = AtomicU64::new(0);
 static G_FILL_FIRST_EVENTS: AtomicU64 = AtomicU64::new(0);
+static G_WARM_SPANS: AtomicU64 = AtomicU64::new(0);
+static G_WARM_BYTES: AtomicU64 = AtomicU64::new(0);
+static G_WARM_OPS: AtomicU64 = AtomicU64::new(0);
+static G_WARM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static G_WARM_WAITS: AtomicU64 = AtomicU64::new(0);
+static SPAN_WARM_ON: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os("STRATA_KLSB_SPAN_WARM").map_or(true, |v| v != "0")
+});
+
+pub(crate) fn span_warm_enabled() -> bool { *SPAN_WARM_ON }
 
 /// Wave 6 distinct-matrix audit sets (bypass path only, one short lock per
 /// bypass chunk; cleared with the counter resets, capped like `Cache::filled`).
@@ -157,6 +181,7 @@ fn audit_clear() {
     if let Ok(mut s) = audit_sets().lock() {
         *s = AuditSets::default();
     }
+    warm_clear();
 }
 
 fn audit_note_filled(key: Key) {
@@ -367,6 +392,7 @@ fn reset_global(capacity: u64) {
         &G_BYPASS_V4_POSTADMIT_CHUNKS, &G_BYPASS_V4_POSTADMIT_US,
         &G_BYPASS_V4_ADMITTED_COLD_CHUNKS, &G_TIER_RESOLVE_HITS, &G_TIER_RESOLVE_MISSES,
         &G_TIER_ROW_V4_ROWS, &G_CACHED_US, &G_FILL_FIRST_EVENTS,
+        &G_WARM_SPANS, &G_WARM_BYTES, &G_WARM_OPS, &G_WARM_SKIPPED, &G_WARM_WAITS,
     ] {
         c.store(0, Relaxed);
     }
@@ -388,6 +414,7 @@ pub(crate) fn reset_cache_counters() {
         &G_BYPASS_V4_POSTADMIT_CHUNKS, &G_BYPASS_V4_POSTADMIT_US,
         &G_BYPASS_V4_ADMITTED_COLD_CHUNKS, &G_TIER_RESOLVE_HITS, &G_TIER_RESOLVE_MISSES,
         &G_TIER_ROW_V4_ROWS, &G_CACHED_US, &G_FILL_FIRST_EVENTS,
+        &G_WARM_SPANS, &G_WARM_BYTES, &G_WARM_OPS, &G_WARM_SKIPPED, &G_WARM_WAITS,
     ] {
         c.store(0, Relaxed);
     }
@@ -412,6 +439,10 @@ pub(crate) fn cache_stats() -> CacheStats {
         matrix_fill_bytes: G_MATRIX_FILL_BYTES.load(Relaxed),
         bypass_rows: G_BYPASS_ROWS.load(Relaxed),
         bypass_calls: G_BYPASS_CALLS.load(Relaxed),
+        warm_spans: G_WARM_SPANS.load(Relaxed),
+        warm_bytes: G_WARM_BYTES.load(Relaxed),
+        warm_ops: G_WARM_OPS.load(Relaxed),
+        warm_skipped: G_WARM_SKIPPED.load(Relaxed),
     }
 }
 
@@ -593,6 +624,13 @@ impl Cache {
     /// entries admitted inside it pin against eviction until the window closes; outside
     /// any window the legacy CLOCK/probation rules below apply unchanged.
     fn sync_window(&mut self) {
+        #[cfg(test)]
+        {
+            if WINDOW_OFF_FOR_TEST.with(|c| c.get()) {
+                self.in_window = false;
+                return;
+            }
+        }
         if !*DECODE_ONCE_ON {
             self.in_window = false;
             return;
@@ -1117,6 +1155,7 @@ impl<'a> Matrix<'a> {
             let s = &self.slice;
             assert!(s.elem_base.checked_add(self.len as u64).is_some_and(|e| e <= s.entry.n_elems));
             prefetch_expert(s, self.len);
+            warm_expert_span(s, self.len);
             let t0 = Instant::now();
             let mut bits = vec![0u16; self.len];
             const CHUNK: usize = 4096;
@@ -1233,12 +1272,17 @@ impl<'a> Matrix<'a> {
         if let Some(handle) = th {
             super::packed::add_rows(nrows * tokens.len());
             let gl = tokens.len();
+            let mut warmed = false;
             for (i, r) in (r0..r1).enumerate() {
                 let out_i = &mut out[i * gl..(i + 1) * gl];
                 if handle.with_row(r, cols, |row| apply(row, out_i)).is_none() {
                     // Tier-chunk row that fell back to per-row v4 (counted so
                     // the tier class cannot hide v4 rows).
                     bump(&G_TIER_ROW_V4_ROWS, 1);
+                    if !warmed {
+                        warmed = true;
+                        warm_expert_span(&self.slice, self.len);
+                    }
                     self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, out_i, scale);
                 }
             }
@@ -1256,6 +1300,7 @@ impl<'a> Matrix<'a> {
             bump(&G_BYPASS_V4_ADMITTED_COLD_CHUNKS, 1);
         }
         let v4_class = audit_classify_v4(self.key());
+        warm_expert_span(&self.slice, self.len);
         for (i, r) in (r0..r1).enumerate() {
             self.slice.exact_dot_row_multi_bf16_indexed_stride(r, cols, xs, stride, tokens, &mut out[i * gl..(i + 1) * gl], scale);
         }
@@ -1333,10 +1378,15 @@ impl<'a> Matrix<'a> {
         }
         if let Some(handle) = th {
             super::packed::add_rows(nrows * ntok);
+            let mut warmed = false;
             for (i, r) in (r0..r1).enumerate() {
                 let out_i = &mut out[i * ntok..(i + 1) * ntok];
                 if handle.with_row(r, cols, |row| apply(row, out_i)).is_none() {
                     bump(&G_TIER_ROW_V4_ROWS, 1);
+                    if !warmed {
+                        warmed = true;
+                        warm_expert_span(&self.slice, self.len);
+                    }
                     self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, ntok, out_i, scale);
                 }
             }
@@ -1351,6 +1401,7 @@ impl<'a> Matrix<'a> {
             bump(&G_BYPASS_V4_ADMITTED_COLD_CHUNKS, 1);
         }
         let v4_class = audit_classify_v4(self.key());
+        warm_expert_span(&self.slice, self.len);
         for (i, r) in (r0..r1).enumerate() {
             self.slice.exact_dot_row_multi_bf16_flat(r, cols, xs, ntok, &mut out[i * ntok..(i + 1) * ntok], scale);
         }
@@ -1591,6 +1642,166 @@ pub(crate) fn tracked_prefetch_enqueue(ranges: Vec<(usize, usize)>, demand: bool
     token
 }
 
+#[derive(Default)]
+struct WarmInner {
+    inflight: HashSet<Key>,
+    warm: HashMap<Key, u64>,
+    order: VecDeque<Key>,
+    warm_bytes: u64,
+}
+
+struct WarmShared {
+    inner: Mutex<WarmInner>,
+    cv: std::sync::Condvar,
+}
+
+static WARM_SHARED: OnceLock<WarmShared> = OnceLock::new();
+
+fn warm_shared() -> &'static WarmShared {
+    WARM_SHARED.get_or_init(|| WarmShared {
+        inner: Mutex::new(WarmInner::default()),
+        cv: std::sync::Condvar::new(),
+    })
+}
+
+fn warm_clear() {
+    if let Ok(mut g) = warm_shared().inner.lock() {
+        g.warm.clear();
+        g.order.clear();
+        g.warm_bytes = 0;
+    }
+}
+
+fn warm_budget() -> u64 {
+    let avail = crate::memory::available_ram().unwrap_or(0);
+    let floor = crate::memory::watchdog_floor_mb() << 20;
+    (avail / 3).saturating_sub(floor)
+}
+
+fn expert_span_ranges(s: &KlsbSlice<'_>, len: usize) -> Option<(PathBuf, Vec<(u64, u64)>)> {
+    let e = s.entry;
+    let b0 = s.elem_base / 256;
+    let b1 = s.elem_base.checked_add(len as u64)?.div_ceil(256);
+    let start = s.klsb.idx_at(e, b0)?;
+    let end = if b1 == e.nblocks { e.rec_bytes } else { s.klsb.idx_at(e, b1)? };
+    let rec_len = end.checked_sub(start)?;
+    if rec_len > (b1 - b0).checked_mul(800)? { return None; }
+    let w = u64::from(e.idx_width);
+    if w != 4 && w != 8 { return None; }
+    let lo = b0.saturating_sub(1);
+    let hi = b1.checked_add(1)?.min(e.nblocks);
+    let mut ranges = vec![
+        (e.rec_off.checked_add(start)?, rec_len),
+        (e.idx_off.checked_add(lo.checked_mul(w)?)?, hi.checked_sub(lo)?.checked_mul(w)?),
+    ];
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (off, n) in ranges {
+        if n == 0 { continue; }
+        if let Some((po, pn)) = merged.last_mut() {
+            if off <= po.saturating_add(*pn) {
+                let e2 = off.saturating_add(n);
+                *pn = e2.saturating_sub(*po);
+                continue;
+            }
+        }
+        merged.push((off, n));
+    }
+    if merged.is_empty() { return None; }
+    Some((s.klsb.file_path().to_path_buf(), merged))
+}
+
+#[cfg(windows)]
+fn warm_read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> usize {
+    use std::os::windows::fs::FileExt;
+    f.seek_read(buf, off).unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn warm_read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> usize {
+    use std::os::unix::fs::FileExt;
+    f.read_at(buf, off).unwrap_or(0)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn warm_read_at(_f: &std::fs::File, _buf: &mut [u8], _off: u64) -> usize { 0 }
+
+thread_local! {
+    static WARM_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+}
+
+pub(crate) fn warm_expert_span(s: &KlsbSlice<'_>, len: usize) {
+    if !span_warm_enabled() { return; }
+    let key: Key = (s.q4.as_ptr() as usize, s.elem_base, len);
+    let shared = warm_shared();
+    {
+        let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if g.warm.contains_key(&key) {
+                bump(&G_WARM_SKIPPED, 1);
+                return;
+            }
+            if !g.inflight.contains(&key) {
+                g.inflight.insert(key);
+                break;
+            }
+            bump(&G_WARM_WAITS, 1);
+            g = shared.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    let q4_lo = ((s.elem_base / 32) * 18) as usize;
+    let q4_hi = (((s.elem_base + len as u64) / 32) * 18) as usize;
+    if let Some(q4) = s.q4.get(q4_lo..q4_hi) {
+        if !q4.is_empty() {
+            prefetch_ranges(vec![(q4.as_ptr() as usize, q4.len())]);
+        }
+    }
+    let mut bytes = 0u64;
+    let mut ops = 0u64;
+    let mut span_bytes = 0u64;
+    if let Some((path, ranges)) = expert_span_ranges(s, len) {
+        span_bytes = ranges.iter().map(|&(_, n)| n).sum();
+        if span_bytes > 0 {
+            if let Ok(file) = std::fs::File::open(&path) {
+                WARM_SCRATCH.with(|c| {
+                    let mut buf = c.borrow_mut();
+                    for &(off, n) in &ranges {
+                        let mut done = 0u64;
+                        while done < n {
+                            let want = ((n - done) as usize).min(4 << 20);
+                            if buf.len() < want { buf.resize(want, 0); }
+                            ops += 1;
+                            let got = warm_read_at(&file, &mut buf[..want], off + done);
+                            if got == 0 { break; }
+                            bytes += got as u64;
+                            done += got as u64;
+                        }
+                    }
+                });
+            }
+        }
+    }
+    if span_bytes > 0 {
+        bump(&G_WARM_SPANS, 1);
+        bump(&G_WARM_BYTES, bytes);
+        bump(&G_WARM_OPS, ops);
+    }
+    {
+        let mut g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.inflight.remove(&key);
+        let budget = warm_budget();
+        if span_bytes > 0 && budget > 0 && span_bytes <= budget && g.warm.insert(key, span_bytes).is_none() {
+            g.order.push_back(key);
+            g.warm_bytes += span_bytes;
+            while g.warm_bytes > budget {
+                let Some(old) = g.order.pop_front() else { break };
+                if let Some(b) = g.warm.remove(&old) { g.warm_bytes -= b; }
+            }
+        }
+    }
+    shared.cv.notify_all();
+}
+
 /// Warm idx+rec+Q4 for one expert matrix about to be reconstructed by `fill` (was rec-only: the idx and Q4
 /// faults stayed on the reconstruction path, Pass 30).
 fn prefetch_expert(s: &KlsbSlice<'_>, len: usize) {
@@ -1679,6 +1890,8 @@ mod tests {
 
     #[test]
     fn bounded_cache_keeps_in_flight_weights_and_reuses_hits() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_window_off_for_test(true);
         let mut c = Cache::new(128);
         assert!(c.reserve((1, 0, 32)).is_none());
         assert_eq!(c.stats.admission_deferred, 1);
@@ -1707,10 +1920,13 @@ mod tests {
         assert_eq!(c.stats.resident_bytes, 128);
         assert!(c.heat((1, 0, 32)).unwrap() >= 2.0);
         assert!(Arc::ptr_eq(&c2, &c.reserve((2, 0, 32)).unwrap()));
+        set_window_off_for_test(false);
     }
 
     #[test]
     fn probation_bypass_and_zero_capacity_do_not_materialize_once_off() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_window_off_for_test(true);
         let mut c = Cache::new(256);
         assert!(c.reserve((9, 0, 32)).is_none());
         assert_eq!(c.stats.misses, 1);
@@ -1721,10 +1937,13 @@ mod tests {
         assert!(off.reserve((9, 0, 32)).is_none());
         assert_eq!(off.stats.misses, 0);
         assert_eq!(off.free, 0);
+        set_window_off_for_test(false);
     }
 
     #[test]
     fn pinned_profile_entries_are_not_evicted_and_preload_counts_bytes() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_window_off_for_test(true);
         let mut c = Cache::new(128);
         let p = c.preload_reserve((1, 0, 32), 10.0).unwrap();
         assert!(c.reserve((1, 32, 32)).is_none());
@@ -1746,6 +1965,7 @@ mod tests {
         assert_eq!(c.slots.len(), 2);
         assert_eq!(c.free, 0);
         drop(b);
+        set_window_off_for_test(false);
     }
 
     #[test]
@@ -1802,7 +2022,39 @@ mod tests {
     }
 
     #[test]
+    fn warm_expert_span_coalesces_and_skips_resident_span() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_window_off_for_test(true);
+        let (dir, path, kpath, g) = test_model("warm");
+        let m = Model::load(&g).unwrap();
+        let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
+        let e = t.expert(2, 4);
+        let ks = m.klsb_slice(&e).unwrap();
+        let len = e.rows * e.cols;
+        let before = cache_stats();
+        warm_expert_span(&ks, len);
+        let mid = cache_stats();
+        assert!(mid.warm_spans > before.warm_spans, "first warm must pread: {before:?} -> {mid:?}");
+        assert!(mid.warm_bytes > before.warm_bytes);
+        assert!(mid.warm_ops > before.warm_ops);
+        warm_expert_span(&ks, len);
+        let after = cache_stats();
+        assert!(after.warm_skipped > mid.warm_skipped, "resident span must skip");
+        std::thread::scope(|sc| {
+            for _ in 0..4 { sc.spawn(|| warm_expert_span(&ks, len)); }
+        });
+        let done = cache_stats();
+        assert!(done.warm_spans + done.warm_skipped >= after.warm_spans + after.warm_skipped + 4);
+        set_window_off_for_test(false);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kpath);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cold_row_tiled_dot_matches_cached_and_existing_bits() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_window_off_for_test(true);
         let (dir, path, kpath, g) = test_model("parity");
         let m = Model::load(&g).unwrap();
         let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
@@ -1858,6 +2110,7 @@ mod tests {
         assert_eq!(got2[1].to_bits(), want_pair[1].to_bits());
         assert_eq!(cache_stats().admission_deferred, 1);
         assert_eq!(cache_stats().hits, 2);
+        set_window_off_for_test(false);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&kpath);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1865,6 +2118,8 @@ mod tests {
 
     #[test]
     fn cached_exact_bits_serve_identical_v4_dot_chunks() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_window_off_for_test(true);
         let (dir, path, kpath, g) = test_model("cached-v4-parity");
         let m = Model::load(&g).unwrap();
         let t = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
@@ -1911,6 +2166,7 @@ mod tests {
             assert_eq!(a.to_bits(), b.to_bits());
         }
         assert_eq!(g.klsb().unwrap().experts.get().unwrap().lock().unwrap().max_capacity, len * 2);
+        set_window_off_for_test(false);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&kpath);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1918,6 +2174,7 @@ mod tests {
 
     #[test]
     fn preload_profile_pins_hottest_fitting_experts() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, path, kpath, g) = test_model("preload");
         let m = Model::load(&g).unwrap();
         g.klsb().unwrap().set_expert_cache(256 * 128 * 2 * 3);

@@ -249,7 +249,10 @@ fn tier_cache_cap() -> u64 {
                 let legacy_cap = (a / 3).min(a.saturating_sub(8u64 << 30)).min(6u64 << 30);
                 let floor_margin = (crate::memory::watchdog_floor_mb() << 20).saturating_add(1u64 << 30);
                 let fill_retained = crate::memory::fill_retained_estimate();
-                let budget = a.saturating_sub(floor_margin).saturating_sub(fill_retained);
+                // Scratch pool committed at open (AnonCommit::Scratch, booked
+                // before this cap runs) is a prior commitment here too.
+                let budget = a.saturating_sub(floor_margin).saturating_sub(fill_retained)
+                    .saturating_sub(crate::memory::anon_commit(crate::memory::AnonCommit::Scratch));
                 legacy_cap.min(budget)
             }
         }
@@ -386,6 +389,62 @@ fn pvm_warm(ptr: usize, bytes: usize) {
 pub(crate) fn note_pvm_batch(ranges: usize) {
     PVM_BATCHES.fetch_add(1, Relaxed);
     PVM_RANGES.fetch_add(ranges as u64, Relaxed);
+}
+
+pub(crate) fn evict_cold(want: u64) {
+    let _ = evict_pressure(want);
+}
+
+pub(crate) fn evict_pressure(want: u64) -> u64 {
+    if want == 0 { return 0; }
+    tl_pressure_clear();
+    let mut freed = 0u64;
+    if let Some(t) = tier() {
+        if let Some(cache) = t.matrix_cache.as_ref() {
+            let (victims, f) = { lock(cache).evict_pressure(want) };
+            freed = freed.saturating_add(f);
+            drop(victims);
+        }
+        if freed < want && let Some(ring) = t.ring.as_ref() {
+            let before = RING_BYTES.load(Relaxed);
+            while ring.evict_lru_ready() {}
+            freed = freed.saturating_add(before.saturating_sub(RING_BYTES.load(Relaxed)));
+        }
+    }
+    if freed < want {
+        freed = freed.saturating_add(scratch_pool_drain(want - freed));
+    }
+    freed
+}
+
+fn scratch_pool_drain(want: u64) -> u64 {
+    let mut drained: Vec<Vec<u16>> = Vec::new();
+    let freed = {
+        let mut pool = lock(&SCRATCH_POOL);
+        let mut freed = 0u64;
+        while freed < want {
+            let Some(i) = pool.free.iter().enumerate().max_by_key(|(_, b)| b.capacity()).map(|(i, _)| i) else { break; };
+            let buf = pool.free.swap_remove(i);
+            let sz = (buf.capacity() as u64) * 2;
+            pool.bytes = pool.bytes.saturating_sub(sz);
+            freed += sz;
+            drained.push(buf);
+        }
+        publish_scratch_pool(pool.bytes);
+        freed
+    };
+    drop(drained);
+    freed
+}
+
+pub(crate) fn fault_stats() -> (u64, u64, u64, u64, u64) {
+    (
+        TIER_FALLBACKS.load(Relaxed),
+        TIER_LOADS.load(Relaxed),
+        TIER_WAITER_SKIPS.load(Relaxed),
+        WS_REREAD_LOADS.load(Relaxed),
+        PVM_BATCHES.load(Relaxed),
+    )
 }
 /// Live ring bytes (charged to the governor floor like the matrix cache; anon slots are reused, never freed).
 pub fn ring_bytes() -> u64 {
@@ -539,6 +598,31 @@ struct TlStage {
     next: usize,
     /// Live bytes in this thread's slots (governor accounting via TL_LIVE_BYTES).
     bytes: u64,
+    epoch: u64,
+}
+
+static TL_PRESSURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn tl_epoch_sync(c: &mut TlStage) {
+    let e = TL_PRESSURE_EPOCH.load(Relaxed);
+    if c.epoch != e {
+        let old = c.bytes;
+        c.slots = std::array::from_fn(|_| None);
+        c.next = 0;
+        c.bytes = 0;
+        c.epoch = e;
+        if old > 0 { TL_LIVE_BYTES.fetch_sub(old, Relaxed); }
+        crate::memory::set_tl_cache_bytes(TL_LIVE_BYTES.load(Relaxed));
+    }
+}
+
+pub(crate) fn tl_pressure_clear() {
+    TL_PRESSURE_EPOCH.fetch_add(1, Relaxed);
+    TL_STAGE.with(|c| {
+        let mut c = c.borrow_mut();
+        tl_epoch_sync(&mut c);
+    });
+    crate::memory::set_tl_cache_bytes(TL_LIVE_BYTES.load(Relaxed));
 }
 
 thread_local! {
@@ -552,12 +636,14 @@ thread_local! {
         slots: std::array::from_fn(|_| None),
         next: 0,
         bytes: 0,
+        epoch: 0,
     });
 }
 
 fn tl_stage_get(tier_id: usize, key: (usize, u64)) -> Option<std::sync::Arc<MatBuf>> {
     TL_STAGE.with(|c| {
-        let c = c.borrow();
+        let mut c = c.borrow_mut();
+        tl_epoch_sync(&mut c);
         c.slots.iter().flatten().find(|((id, k), _)| *id == tier_id && *k == key).map(|(_, a)| a.clone())
     })
 }
@@ -570,6 +656,7 @@ fn tl_stage_set(tier_id: usize, key: (usize, u64), arc: std::sync::Arc<MatBuf>) 
     let nsz = (arc.len() * 2) as u64;
     TL_STAGE.with(|c| {
         let mut c = c.borrow_mut();
+        tl_epoch_sync(&mut c);
         let before = c.bytes;
         let mut replace_idx: Option<usize> = None;
         for (idx, slot) in c.slots.iter().enumerate() {
@@ -624,10 +711,216 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 static MATBUF_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
+// ---- Persistent bounded scratch pool (anon-commit churn fix) ----
+// Per-token tier staging previously did a fresh `try_reserve_exact` per load
+// in `MatBuf::alloc` and freed the `Vec` to the OS allocator on `Drop`:
+// ~130 MiB/token of anonymous commit/free cycling at saturation (avail
+// hovering at the floor+1 GiB decode-freeze gate), faulting fresh pages and
+// driving pagefile writes while serving fallback-free. The pool below keeps
+// freed matrix buffers resident and hands them to the next loader best-fit:
+// allocated once at tier open (`warm_scratch_pool`, fill/warmup phase, pages
+// faulted in then), reused across every decode token with zero alloc/free in
+// steady state (the only steady-state ops are a lock, a best-fit scan over
+// <=32 slots, and atomics). Bytes are bit-identical: `read_from` overwrites
+// the whole checked-out span before any serve, exactly as the uninitialized
+// cold allocation did. The pool is bounded (`STRATA_SCRATCH_POOL_MIB`,
+// default 256 MiB; 0 disables pooling — returns free to the allocator again
+// for bisect); a return that would exceed the cap frees to the allocator
+// (cold path only). No writable temp file is ever created: over-limit loads
+// keep the existing clean file-backed mmap-slice fallback in `tier_resolve`/
+// `row_pread` (identical bytes, evictable clean pages, zero pagefile write).
+// Residency split is preserved: pooled bytes are dirty anon charged to the
+// governor (via `SCRATCH_POOL_BYTES` in the governor `arena` term and the
+// `AnonCommit::Scratch` reconciled-budget slot); nothing here is file-backed
+// or clean. Evict-for-room is preserved: `stage_matrix_try` still calls
+// `MatrixCache::evict_for` and drops the victims (now into this pool, outside
+// the cache lock) BEFORE `MatBuf::alloc`, so the loader reuses a victim
+// buffer instead of committing a new one — the fb=0/skips=0 deadlock fix is
+// untouched (no lock-order change: the pool lock is a leaf, never held while
+// acquiring cache/ring/TL locks, and `alloc` pops under it then releases).
+/// Free pooled buffer capacities (bytes): the governor charges this live
+/// (memory.rs governor tick folds it into the `arena` term alongside
+/// `MATRIX_CACHE_BYTES`; live checked-out buffers ride the matrix cache /
+/// live-limit accounting instead, best-fit keeps the excess small).
+pub(crate) static SCRATCH_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Steady-state reuse hits / cold misses (a miss allocates once and the
+/// buffer enters the pool on drop, self-warming the steady state).
+static SCRATCH_HITS: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_MISSES: AtomicU64 = AtomicU64::new(0);
+/// Bytes freed to the allocator because a return exceeded the pool cap (or
+/// pooling is disabled): nonzero only on the cold/full path, never steady state.
+static SCRATCH_DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes committed by the one-time warmup at tier open.
+static SCRATCH_WARMED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+struct ScratchPool {
+    free: Vec<Vec<u16>>,
+    /// Sum of `capacity * 2` over `free` (kept in lockstep with the vec).
+    bytes: u64,
+}
+
+static SCRATCH_POOL: Mutex<ScratchPool> = Mutex::new(ScratchPool { free: Vec::new(), bytes: 0 });
+
+/// Pool capacity in bytes (`STRATA_SCRATCH_POOL_MIB`, default 256; 0 disables).
+/// Cached in a `OnceLock` (the `pace_cfg` precedent): take/return run per
+/// staged load and must not allocate for an env lookup in steady state.
+fn scratch_pool_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| match std::env::var("STRATA_SCRATCH_POOL_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mib) => mib.min(16 * 1024) << 20,
+        None => 256 << 20,
+    })
+}
+
+/// Publish pooled bytes to the governor charge and the reconciled budget slot.
+fn publish_scratch_pool(bytes: u64) {
+    SCRATCH_POOL_BYTES.store(bytes, Relaxed);
+    crate::memory::set_anon_commit(crate::memory::AnonCommit::Scratch, bytes);
+}
+
+/// Take a pooled buffer with `capacity >= elems` (best fit); `None` = cold miss.
+fn scratch_take(elems: usize) -> Option<Vec<u16>> {
+    if scratch_pool_cap() == 0 {
+        return None;
+    }
+    let mut pool = lock(&SCRATCH_POOL);
+    let mut best: Option<usize> = None;
+    for (i, b) in pool.free.iter().enumerate() {
+        if b.capacity() >= elems && best.is_none_or(|bi| b.capacity() < pool.free[bi].capacity()) {
+            best = Some(i);
+        }
+    }
+    let i = best?;
+    let buf = pool.free.swap_remove(i);
+    pool.bytes = pool.bytes.saturating_sub((buf.capacity() as u64) * 2);
+    publish_scratch_pool(pool.bytes);
+    SCRATCH_HITS.fetch_add(1, Relaxed);
+    Some(buf)
+}
+
+/// Return a dropped matrix buffer to the pool (bounded), or free it when the
+/// pool is full/disabled. The guard is released before any free so the free
+/// path never runs under the pool lock.
+fn scratch_return(buf: Vec<u16>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    let cap_bytes = (buf.capacity() as u64) * 2;
+    let limit = scratch_pool_cap();
+    {
+        let mut pool = lock(&SCRATCH_POOL);
+        if limit > 0 && pool.bytes.saturating_add(cap_bytes) <= limit {
+            pool.bytes += cap_bytes;
+            pool.free.push(buf);
+            publish_scratch_pool(pool.bytes);
+            return;
+        }
+    }
+    SCRATCH_DROPPED_BYTES.fetch_add(cap_bytes, Relaxed);
+}
+
+/// Warm the pool once at tier open (fill/warmup, before the matrix cache is
+/// sized and before any decode token): allocate `slots` buffers at the
+/// largest staged matrix size in the tier, fault their pages in now, and
+/// book the committed bytes to the reconciled budget (`AnonCommit::Scratch`)
+/// BEFORE `tier_cache_cap` runs, so the matrix/pin/exact caps subtract the
+/// pool instead of double-booking the same headroom. Sized by the pool cap
+/// clamped to the reconciled headroom for the Scratch slot when unified
+/// caps are on; soft-fails to a cold/self-warming pool (0 pre-warmed) — the
+/// first token's evicted/cold buffers still enter the pool on drop.
+/// Returns warmed bytes.
+fn warm_scratch_pool(entries: &HashMap<(usize, u64), (u64, u64, u64, u64, u64)>) -> u64 {
+    let cap = scratch_pool_cap();
+    if cap == 0 {
+        return 0;
+    }
+    // Largest matrix `stage_matrix` will stage (<=32 MiB rows cap = 16M elems).
+    let max_elems = entries.values().map(|e| e.1).filter(|n| *n > 0 && *n <= (16 << 20)).max().unwrap_or(0) as usize;
+    if max_elems == 0 {
+        return 0;
+    }
+    let max_bytes = (max_elems as u64) * 2;
+    let mut want = cap;
+    if crate::memory::util_caps_enabled()
+        && let Some(headroom) = crate::memory::reconciled_headroom_for(crate::memory::AnonCommit::Scratch)
+    {
+        want = want.min(headroom);
+    }
+    if want < max_bytes {
+        return 0;
+    }
+    let slots = ((want / max_bytes) as usize).clamp(2, 32);
+    // Allocate + fault pages WITHOUT the pool lock (open is single-threaded
+    // here in practice — ring/warm threads spawn after the tier is leaked —
+    // but keep the lock hold to the push so the invariant is unconditional).
+    let mut made: Vec<Vec<u16>> = Vec::new();
+    let mut made_bytes = 0u64;
+    for _ in 0..slots {
+        let mut buf: Vec<u16> = Vec::new();
+        if buf.try_reserve_exact(max_elems).is_err() {
+            break;
+        }
+        // SAFETY: capacity >= max_elems reserved above; contents are
+        // overwritten wholesale by `read_from` before any serve, and the
+        // zero-touch below only faults pages in at warmup.
+        unsafe { buf.set_len(max_elems); }
+        for i in (0..max_elems).step_by(2048) {
+            buf[i] = 0;
+        }
+        buf.clear();
+        made_bytes = made_bytes.saturating_add((buf.capacity() as u64) * 2);
+        made.push(buf);
+    }
+    if made.is_empty() {
+        return 0;
+    }
+    let n = made.len();
+    let warmed = {
+        let mut pool = lock(&SCRATCH_POOL);
+        let before = pool.bytes;
+        pool.free.reserve(n);
+        pool.free.extend(made);
+        pool.bytes = pool.bytes.saturating_add(made_bytes);
+        publish_scratch_pool(pool.bytes);
+        pool.bytes - before
+    };
+    SCRATCH_WARMED_BYTES.fetch_add(warmed, Relaxed);
+    warmed
+}
+
+thread_local! {
+    /// Per-thread PKT2 row-decode scratch (the synchronous `row_fallback` /
+    /// `TierHandle::with_row` Ent paths): taken out for the decode+consume,
+    /// restored after — re-entrant use takes an empty vec and allocates its
+    /// own, dropping at most one buffer on the rare nested path. Steady state
+    /// is zero alloc/free; the owned-`Cow` `row()` path is unchanged (its
+    /// contract returns caller-owned bytes).
+    static ENT_ROW_SCRATCH: std::cell::RefCell<Vec<u16>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// Decode one PKT2 row into the thread-local scratch and consume it via `f`.
+/// Identical bytes to the previous per-row `vec![0u16; cols]`: a successful
+/// `decode_range` writes every element of the row before `f` sees it.
+fn with_ent_row<R>(seg: &[u8], table: &crate::klsb::ent::HuffTable, at_elems: usize, cols: usize, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
+    let mut v = ENT_ROW_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    v.clear();
+    v.resize(cols, 0);
+    let ok = crate::klsb::ent::decode_range(seg, table, at_elems, &mut v).is_some();
+    let out = if ok { Some(f(&v)) } else { None };
+    ENT_ROW_SCRATCH.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.is_empty() {
+            *slot = v;
+        }
+    });
+    out
+}
+
 fn matbuf_live_limit() -> u64 {
     pin_projection_bytes()
         .saturating_add(ring_mib() << 20)
-        .saturating_add(32 << 20)
+        .saturating_add(TL_LIVE_BYTES.load(Relaxed))
+        .saturating_add(256 << 20)
 }
 
 struct MatBuf {
@@ -642,6 +935,16 @@ impl MatBuf {
             MATBUF_LIVE_BYTES.fetch_sub(bytes, Relaxed);
             return None;
         }
+        // Steady state: reuse a pooled buffer (zero alloc/free). The live-byte
+        // limit above is checked first and unchanged — a pool hit commits no
+        // new anon, a miss allocates once and self-warms the pool on drop.
+        if let Some(mut buf) = scratch_take(elems) {
+            // SAFETY: pooled capacity >= elems (checked in `scratch_take`);
+            // `read_from` overwrites the whole span before any serve.
+            unsafe { buf.set_len(elems); }
+            return Some(MatBuf { buf });
+        }
+        SCRATCH_MISSES.fetch_add(1, Relaxed);
         let mut buf: Vec<u16> = Vec::new();
         if buf.try_reserve_exact(elems).is_err() {
             MATBUF_LIVE_BYTES.fetch_sub(bytes, Relaxed);
@@ -667,6 +970,11 @@ impl std::ops::Deref for MatBuf {
 impl Drop for MatBuf {
     fn drop(&mut self) {
         MATBUF_LIVE_BYTES.fetch_sub((self.buf.len() as u64) * 2, Relaxed);
+        // Return the allocation to the bounded pool instead of freeing it to
+        // the OS allocator: commit stays resident (governor-charged) and the
+        // next loader reuses it with no alloc/free cycle.
+        let buf = std::mem::take(&mut self.buf);
+        scratch_return(buf);
     }
 }
 
@@ -902,6 +1210,109 @@ impl MatrixCache {
                 Act::Stale => {}
             }
         }
+    }
+
+    fn evict_for(&mut self, need: u64) -> Vec<std::sync::Arc<MatBuf>> {
+        let mut victims: Vec<std::sync::Arc<MatBuf>> = Vec::new();
+        if self.cap == 0 { return victims; }
+        let target = self.cap.saturating_sub(need.min(self.cap));
+        if self.bytes <= target { return victims; }
+        self.evict_probation(&mut victims);
+        let mut steps = 0usize;
+        while self.bytes > target && steps < 4096 {
+            steps += 1;
+            let Some(front) = self.order.pop_front() else { break };
+            enum Act { Rotate, Evict, Stale }
+            let act = match self.map.get(&front) {
+                Some(e) if e.admitted => {
+                    if e.generation != 0 && e.generation == self.cur_gen || e.referenced { Act::Rotate } else { Act::Evict }
+                }
+                _ => Act::Stale,
+            };
+            match act {
+                Act::Rotate => {
+                    if let Some(e) = self.map.get_mut(&front) { e.referenced = false; }
+                    self.order.push_back(front);
+                }
+                Act::Evict => {
+                    if let Some(e) = self.map.remove(&front) {
+                        let sz = (e.arc.len() * 2) as u64;
+                        self.adm_bytes = self.adm_bytes.saturating_sub(sz);
+                        self.bytes = self.bytes.saturating_sub(sz);
+                        victims.push(e.arc);
+                    }
+                }
+                Act::Stale => {}
+            }
+        }
+        self.sync();
+        victims
+    }
+
+    fn evict_unreferenced(&mut self, want: u64) -> Vec<std::sync::Arc<MatBuf>> {
+        let mut victims: Vec<std::sync::Arc<MatBuf>> = Vec::new();
+        if self.cap == 0 || want == 0 { return victims; }
+        let mut freed = 0u64;
+        while freed < want {
+            let Some(front) = self.probation.pop_front() else { break };
+            let Some(e) = self.map.get(&front) else { continue };
+            if e.admitted { continue; }
+            if let Some(e) = self.map.remove(&front) {
+                let sz = (e.arc.len() * 2) as u64;
+                self.prob_bytes = self.prob_bytes.saturating_sub(sz);
+                self.bytes = self.bytes.saturating_sub(sz);
+                freed += sz;
+                victims.push(e.arc);
+                self.ghost_push(front);
+            }
+        }
+        let mut steps = 0usize;
+        while freed < want && steps < 8192 {
+            steps += 1;
+            let Some(front) = self.order.pop_front() else { break };
+            enum Act { Rotate, Evict, Stale }
+            let act = match self.map.get(&front) {
+                Some(e) if e.admitted => {
+                    if e.generation != 0 && e.generation == self.cur_gen || e.referenced { Act::Rotate } else { Act::Evict }
+                }
+                _ => Act::Stale,
+            };
+            match act {
+                Act::Rotate => {
+                    if let Some(e) = self.map.get_mut(&front) { e.referenced = false; }
+                    self.order.push_back(front);
+                }
+                Act::Evict => {
+                    if let Some(e) = self.map.remove(&front) {
+                        let sz = (e.arc.len() * 2) as u64;
+                        self.adm_bytes = self.adm_bytes.saturating_sub(sz);
+                        self.bytes = self.bytes.saturating_sub(sz);
+                        freed += sz;
+                        victims.push(e.arc);
+                    }
+                }
+                Act::Stale => {}
+            }
+        }
+        self.sync();
+        victims
+    }
+
+    fn evict_pressure(&mut self, want: u64) -> (Vec<std::sync::Arc<MatBuf>>, u64) {
+        let mut victims = self.evict_unreferenced(want);
+        let mut freed: u64 = victims.iter().map(|a| (a.len() * 2) as u64).sum();
+        if freed < want {
+            self.roll_generation();
+            let v2 = self.evict_unreferenced(want - freed);
+            freed += v2.iter().map(|a| (a.len() * 2) as u64).sum::<u64>();
+            victims.extend(v2);
+        }
+        if freed < want {
+            let v3 = self.evict_unreferenced(want - freed);
+            freed += v3.iter().map(|a| (a.len() * 2) as u64).sum::<u64>();
+            victims.extend(v3);
+        }
+        (victims, freed)
     }
 
     /// Insert a freshly loaded matrix. Returns victim `Arc`s for the caller to
@@ -1765,6 +2176,18 @@ impl PackedTier {
         } else if src.is_some() && bounded_here {
             eprintln!("packed tier: bounded mode — serving rows via mmap slices (file-backed clean pages; STRATA_TIER_PREAD=0 forces mmap slices)");
         }
+        // Persistent scratch pool warmup (fill/warmup phase, before the matrix
+        // cache cap below is sized): commit the bounded pool once here so
+        // decode staging reuses buffers with zero alloc/free per token, and
+        // book the bytes to `AnonCommit::Scratch` before `tier_cache_cap`
+        // reads the reconciled headroom. Pread-backed tiers only — the only
+        // path that stages whole matrices through `MatBuf::alloc`.
+        if pread_ok {
+            let warmed = warm_scratch_pool(&entries);
+            if warmed > 0 {
+                eprintln!("packed tier: scratch pool warmed {} MiB at open (bounded reuse, STRATA_SCRATCH_POOL_MIB)", warmed >> 20);
+            }
+        }
         let matrix_cache = pread_ok.then(|| {
             // Wave 3: cap sized to governor room (`tier_cache_cap`: avail/3 +
             // 8 GiB headroom, 6 GiB ceiling — the same fraction this file already
@@ -1971,9 +2394,7 @@ impl PackedTier {
     fn row_fallback<R>(&self, off: u64, seg_len: u64, r: usize, cols: usize, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
         if let Some(ent) = &self.ent {
             let seg = ent.bytes.get(off as usize..(off + seg_len) as usize)?;
-            let mut v = vec![0u16; cols];
-            crate::klsb::ent::decode_range(seg, &ent.table, r * cols, &mut v)?;
-            return Some(f(&v));
+            return with_ent_row(seg, &ent.table, r * cols, cols, f);
         }
         let at = off as usize + r * cols;
         Some(f(&self.bits[at..at + cols]))
@@ -2082,6 +2503,10 @@ impl PackedTier {
     /// into the shared cache, silently discarding the warming work) and to
     /// peek — never touch — the shared cache.
     fn stage_matrix(&self, key: (usize, u64), off: u64, len_elems: u64, bytes: usize, from_warm: bool) -> Option<std::sync::Arc<MatBuf>> {
+        self.stage_matrix_try(key, off, len_elems, bytes, from_warm, 0)
+    }
+
+    fn stage_matrix_try(&self, key: (usize, u64), off: u64, len_elems: u64, bytes: usize, from_warm: bool, attempt: u32) -> Option<std::sync::Arc<MatBuf>> {
         debug_assert_eq!(bytes, (len_elems * 2) as usize);
         let tier_id = self as *const Self as usize;
         if !from_warm
@@ -2126,17 +2551,17 @@ impl PackedTier {
         let load_t0 = std::time::Instant::now();
         let (inflight, is_loader, attempts, debt) = {
             let mut m = lock(&self.inflight);
-            let mut next_attempts = 1u32;
+            let mut next_attempts = attempt.saturating_add(1);
             loop {
                 if let Some(a) = m.get(&key).cloned() {
                     let expired = match &*lock(&a.state) {
-                        InflightState::Failed { calls, attempts: prev } if failed_expired(*calls) => Some(*prev),
+                        InflightState::Failed { calls, attempts: prev } if *prev < 3 || failed_expired(*calls) => Some(*prev),
                         _ => None,
                     };
                     if let Some(prev) = expired {
                         m.remove(&key);
                         TIER_FAILED_RETRIES.fetch_add(1, Relaxed);
-                        next_attempts = prev.saturating_add(1);
+                        next_attempts = prev.saturating_add(1).max(attempt.saturating_add(1));
                         continue;
                     }
                     break (a, false, 1, std::time::Duration::ZERO);
@@ -2171,9 +2596,19 @@ impl PackedTier {
                         tl_stage_set(tier_id, key, arc.clone());
                         return Some(arc);
                     }
-                    InflightState::Failed { .. } => {
+                    InflightState::Failed { attempts: att, .. } => {
                         if counted {
                             TIER_WAITER_US.fetch_add(wait_t0.elapsed().as_micros() as u64, Relaxed);
+                        }
+                        if *att < 3 && attempt < 2 {
+                            drop(st);
+                            {
+                                let mut m = lock(&self.inflight);
+                                if m.get(&key).is_some_and(|x| std::sync::Arc::ptr_eq(x, &inflight)) {
+                                    m.remove(&key);
+                                }
+                            }
+                            return self.stage_matrix_try(key, off, len_elems, bytes, from_warm, attempt.saturating_add(1));
                         }
                         TIER_WAITER_SKIPS.fetch_add(1, Relaxed);
                         return None;
@@ -2225,6 +2660,18 @@ impl PackedTier {
         }
         TIER_LOADS.fetch_add(1, Relaxed);
         let staged: Option<std::sync::Arc<MatBuf>> = (|| {
+            if MATBUF_LIVE_BYTES.load(Relaxed).saturating_add(bytes as u64) > matbuf_live_limit()
+                && let Some(cache) = &self.matrix_cache
+            {
+                // Evict-for-room (deadlock fix, preserved): victims are dropped
+                // here, outside the cache lock and BEFORE the alloc below.
+                // Their buffers now return to the scratch pool instead of the
+                // OS allocator, so this alloc reuses a victim buffer with zero
+                // commit/free cycling; the eviction semantics (live bytes,
+                // fb/skips) are unchanged.
+                let victims = lock(cache).evict_for(bytes as u64);
+                drop(victims);
+            }
             let mut buf = MatBuf::alloc(len_elems as usize)?;
             buf.read_from(src, off * 2, bytes).ok()?;
             Some(std::sync::Arc::new(buf))
@@ -2335,9 +2782,7 @@ impl TierHandle {
             TierKind::Ent { off, seg_len } => {
                 let ent = self.tier.ent.as_ref()?;
                 let seg = ent.bytes.get(*off as usize..(*off + *seg_len) as usize)?;
-                let mut v = vec![0u16; cols];
-                crate::klsb::ent::decode_range(seg, &ent.table, r * cols, &mut v)?;
-                Some(f(&v))
+                with_ent_row(seg, &ent.table, r * cols, cols, f)
             }
         }
     }
@@ -2361,7 +2806,7 @@ pub(crate) fn tier_resolve(slice: &KlsbSlice<'_>, cols: usize) -> Option<TierHan
     if t.pread_ok && tl_stage_get(t as *const PackedTier as usize, key).is_some() {
         TIER_RESOLVE_TL_HITS.fetch_add(1, Relaxed);
     }
-    if t.pread_ok {
+    if t.pread_ok && (len * 2) as usize <= (32 << 20) {
         let bytes = (len * 2) as usize;
         if let Some(arc) = t.stage_matrix(key, off, len, bytes, false) {
             return Some(TierHandle { tier: t, rows: rows as usize, kind: TierKind::Staged(arc) });
@@ -2469,6 +2914,15 @@ pub(crate) fn report() {
             RING_BYTES.load(Relaxed) >> 20,
             NTA_BYTES.load(Relaxed) >> 20, NTA_PREFETCHES.load(Relaxed),
             PVM_BATCHES.load(Relaxed), PVM_RANGES.load(Relaxed));
+        // Scratch-pool proof (anon-commit churn fix): pooled MiB live/freed,
+        // one-time warmed bytes, steady-state reuse hits vs cold misses and
+        // pool-full frees. Steady state target: misses stop growing, hits
+        // track loads, dropped-to-allocator bytes stay 0.
+        crate::say!("scratch pool: {} MiB pooled (cap {} MiB), warmed {} MiB at open, reuse hits {}, cold misses {}, freed-over-cap {} MiB",
+            SCRATCH_POOL_BYTES.load(Relaxed) >> 20, scratch_pool_cap() >> 20,
+            SCRATCH_WARMED_BYTES.load(Relaxed) >> 20,
+            SCRATCH_HITS.load(Relaxed), SCRATCH_MISSES.load(Relaxed),
+            SCRATCH_DROPPED_BYTES.load(Relaxed) >> 20);
         // Wave-3 restream verdict: first-touch vs RE-READ loads, run distinct,
         // active-window (epoch) max distinct, pin spills, and ring/NTA waste
         // eliminated. RE-READS = 0 is the no-residual target for the active

@@ -261,6 +261,46 @@ const GEMMD_SLOT: usize = GEMMD_SPLIT_ROWS / 128 * 4 + 2 * 64 * GEMMD_SPLIT_ROWS
 /// bound (cudarc leaves `CudaGraph` without `Send` only because it holds raw pointers).
 struct Graph(CudaGraph);
 
+#[cfg(test)]
+static GRAPH_GATE: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)> = std::sync::Mutex::new((None, 0));
+#[cfg(test)]
+static GRAPH_GATE_FREE: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(test)]
+struct GraphGateGuard(std::thread::ThreadId);
+
+#[cfg(test)]
+impl GraphGateGuard {
+    fn acquire() -> Self {
+        let tid = std::thread::current().id();
+        let mut st = GRAPH_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        while st.0.is_some() && st.0 != Some(tid) {
+            st = GRAPH_GATE_FREE.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.0 = Some(tid);
+        st.1 += 1;
+        Self(tid)
+    }
+}
+
+#[cfg(test)]
+impl Drop for GraphGateGuard {
+    fn drop(&mut self) {
+        let mut st = GRAPH_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.0 == Some(self.0) {
+            st.1 = st.1.saturating_sub(1);
+            if st.1 == 0 { st.0 = None; }
+        }
+        GRAPH_GATE_FREE.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn graph_gate() -> GraphGateGuard { GraphGateGuard::acquire() }
+
+#[cfg(not(test))]
+fn graph_gate() {}
+
 pub(crate) const KLSB_EXACT_WPB: usize = 8;
 pub(crate) const KLSB_EXACT_NTW: usize = 32;
 pub(crate) const KLSB_WB_STAGE_CAP: usize = 512 << 20;
@@ -980,6 +1020,7 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
 
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
+        let _gate = graph_gate();
         let (kv_k_mode, kv_v_mode) = (kv_k_mode(), kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
         if !unsafe { sys::is_culib_present() } {
@@ -1063,6 +1104,7 @@ impl Gpu {
     /// once by the rope_freq kernel. While a graph is captured, a missing table gives 0 (the kernel computes them
     /// itself) and is made after the capture, which `graph` then repeats.
     fn rope_fr(&self, base: f32, n_rot: usize) -> anyhow::Result<u64> {
+        let _gate = graph_gate();
         let mut fr = self.fr.lock().unwrap();
         if let Some(t) = fr.0.get(&(base.to_bits(), n_rot)) { return Ok(self.ptr(t)); }
         if self.stream.capture_status()? != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
@@ -1463,6 +1505,7 @@ impl Gpu {
     /// a copy to pageable memory) queries in a tight loop, which slows the CPU expert threads (+2% decode with many
     /// expert misses, 35B on a 7600X; blocking gains 4% but adds its wake-up latency to every token and prefill layer).
     fn wait(&self) -> anyhow::Result<()> {
+        let _gate = graph_gate();
         self.ctx.bind_to_thread()?;
         self.done.record(&self.stream)?;
         while !self.done.try_is_complete()? {
@@ -1850,6 +1893,7 @@ struct CudaPinnedHost {
 
 impl Drop for CudaPinnedHost {
     fn drop(&mut self) {
+        let _gate = graph_gate();
         // A side-stream copy may still read the tile; finish it before the pinned allocation is freed.
         let _ = self.ctx.bind_to_thread();
         let _ = self.ctx.synchronize();
@@ -2088,12 +2132,14 @@ impl PleOffload for PleOffloadCuda {
     // fill fallback copies without a slot event. The fill ring's default path fences per slot in
     // `wait_slot` (above) and never needs this per copy.
     fn fence_host_write(&self) {
+        let _gate = graph_gate();
         if self.gpu_use.swap(false, Relaxed) {
             let _ = self.main.synchronize();
             let _ = self.side.synchronize();
         }
     }
     fn sync(&self) -> anyhow::Result<()> {
+        let _gate = graph_gate();
         self.main.synchronize()?;
         self.side.synchronize()?;
         Ok(())
@@ -2337,6 +2383,7 @@ impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
+        let _gate = graph_gate();
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
@@ -2525,6 +2572,7 @@ impl Backend for Gpu {
     // As cudarc's clone_dtoh: copy, then a stream sync.
 
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+        let _gate = graph_gate();
         anyhow::ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
         self.ctx.bind_to_thread()?;
         // A copy into pageable memory waits for the stream inside the call, spinning; wait for the work first.
@@ -2589,6 +2637,7 @@ impl Backend for Gpu {
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
     // The copy queues too: a copy still queued there must not write into a buffer that is dropped next.
     fn sync_freed(&self) -> anyhow::Result<()> {
+        let _gate = graph_gate();
         self.side.synchronize()?;
         self.copy.synchronize()?;
         Ok(self.stream.synchronize()?)
@@ -2661,6 +2710,7 @@ impl Backend for Gpu {
 
     /// CUDA graph captured from the stream. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let _gate = graph_gate();
         if let Some(g) = self.graphs.lock().unwrap().get(&key) { return Ok(g.0.launch()?); }
         // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
         // runs uncaptured (16 slots otherwise ran the device out of memory).
@@ -2696,11 +2746,13 @@ impl Backend for Gpu {
     }
     fn capturing(&self) -> bool { self.capturing.load(Relaxed) }
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
+        let _gate = graph_gate();
         self.graphs.lock().unwrap().remove(&key);
         self.graphs_full.store(false, Relaxed);
         Ok(())
     }
     fn graph_clear(&self) -> anyhow::Result<()> {
+        let _gate = graph_gate();
         self.sync()?;
         self.graphs.lock().unwrap().clear();
         self.graphs_full.store(false, Relaxed);
@@ -3233,6 +3285,7 @@ impl Backend for Gpu {
     }
 
     fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
+        let _gate = graph_gate();
         if k == 0 || k > n || k > TOPK_MAX_K || rows == 0 || rows > TOPK_MAX_ROWS || n == 0 || n > i32::MAX as usize {
             return Ok(None);
         }
@@ -4794,11 +4847,12 @@ mod tests {
         b.sync().unwrap();
         let y: Vec<f32> = b.get(&y_buf, 0, xrows.len() * rows_e).unwrap();
 
+        let mut wbuf = vec![0f32; cols];
         for p in 0..xrows.len() {
             let e = if p < 9 { 3usize } else { 17 };
             let xr = crate::klsb::bf16_round_vec(&xs[xrows[p] as usize * cols..xrows[p] as usize * cols + cols]);
             for &r in &[0usize, 1, 5, 100, 255, 256, 511] {
-                let want = ks.exact_dot_row_bf16_fused(e * rows_e + r, cols, &xr, 1.0);
+                let want = ks.exact_dot_row_bf16(e * rows_e + r, cols, &xr, 1.0, &mut wbuf);
                 let got = y[p * rows_e + r];
                 assert_eq!(got.to_bits(), want.to_bits(), "real v4 grouped {name} p={p} e={e} r={r} got={got:?} want={want:?}");
                 checked += 1;
@@ -4881,10 +4935,11 @@ mod tests {
         b.sync().unwrap();
         let y: Vec<f32> = b.get(&y_buf, 0, 5 * rows_e).unwrap();
         let mut checked = 0usize;
+        let mut wbuf = vec![0f32; cols];
         for p in 0..5usize {
             let xr = crate::klsb::bf16_round_vec(&xs[p * cols..(p + 1) * cols]);
             for &r in &[0usize, 1, 5, 100, 255, 256, 511] {
-                let want = ks.exact_dot_row_bf16_fused(e * rows_e + r, cols, &xr, 1.0);
+                let want = ks.exact_dot_row_bf16(e * rows_e + r, cols, &xr, 1.0, &mut wbuf);
                 let got = y[p * rows_e + r];
                 assert_eq!(got.to_bits(), want.to_bits(), "pool grouped blk.0 gate p={p} r={r} got={got:?} want={want:?}");
                 checked += 1;
@@ -4910,10 +4965,11 @@ mod tests {
             b.sync().unwrap();
             let y2: Vec<f32> = b.get(&y2_buf, 0, 5 * rows2).unwrap();
             let mut checked2 = 0usize;
+            let mut wbuf2 = vec![0f32; cols2];
             for p in 0..5usize {
                 let xr = crate::klsb::bf16_round_vec(&xs2[p * cols2..(p + 1) * cols2]);
                 for &r in &[0usize, 1, 5, 100, 511, 512, 2047] {
-                    let want = ks2.exact_dot_row_bf16_fused(e * rows2 + r, cols2, &xr, 1.0);
+                    let want = ks2.exact_dot_row_bf16(e * rows2 + r, cols2, &xr, 1.0, &mut wbuf2);
                     let got = y2[p * rows2 + r];
                     assert_eq!(got.to_bits(), want.to_bits(), "pool grouped down p={p} r={r} got={got:?} want={want:?}");
                     checked2 += 1;
@@ -4999,6 +5055,7 @@ mod tests {
             b.sync().unwrap();
             let yr: Vec<f32> = b.get(&y_rebased, 0, xrows.len() * rows_e).unwrap();
             let yb: Vec<f32> = b.get(&y_base, 0, xrows.len() * rows_e).unwrap();
+            let mut wbuf = vec![0f32; cols];
             for p in 0..xrows.len() {
                 let e = if p < 9 { 3usize } else { 17 };
                 let xr = crate::klsb::bf16_round_vec(&xs[xrows[p] as usize * cols..xrows[p] as usize * cols + cols]);
@@ -5006,7 +5063,7 @@ mod tests {
                     let row = p * rows_e + r;
                     assert_eq!(yb[row].to_bits(), yr[row].to_bits(),
                         "real v4 grouped base parity {name} p={p} e={e} r={r} base={:?} rebased={:?}", yb[row], yr[row]);
-                    let want = ks.exact_dot_row_bf16_fused(e * rows_e + r, cols, &xr, 1.0);
+                    let want = ks.exact_dot_row_bf16(e * rows_e + r, cols, &xr, 1.0, &mut wbuf);
                     assert_eq!(yb[row].to_bits(), want.to_bits(), "real v4 grouped base cpu {name} p={p} r={r}");
                     checked += 1;
                 }
@@ -5241,6 +5298,7 @@ mod tests {
         let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
         let elems_e = (rows_e * cols) as u64;
         let mut checked = 0usize;
+        let mut wbuf = vec![0f32; cols];
         for cnt in [16usize, 32, 64, 128] {
             let xs: Vec<f32> = (0..cnt * cols).map(|_| (((rnd() % 2001) as i32 - 1000) as f32) * 0.004).collect();
             let x_buf = b.zeros::<f32>(xs.len()).unwrap();
@@ -5258,7 +5316,7 @@ mod tests {
             for p in 0..cnt {
                 let xr = crate::klsb::bf16_round_vec(&xs[p * cols..(p + 1) * cols]);
                 for &r in &[0usize, 1, 5, 63, 64, 127] {
-                    let want = ks.exact_dot_row_bf16_fused(3 * rows_e + r, cols, &xr, 0.75);
+                    let want = ks.exact_dot_row_bf16(3 * rows_e + r, cols, &xr, 0.75, &mut wbuf);
                     assert_eq!(y[p * rows_e + r].to_bits(), want.to_bits(),
                         "v6 two-stage parity cnt={cnt} p={p} r={r} got={} want={}", y[p * rows_e + r], want);
                     checked += 1;
@@ -5391,12 +5449,13 @@ mod tests {
         }
         let y = first.unwrap();
         let mut checked = 0usize;
+        let mut wbuf = vec![0f32; cols];
         for i in 0..n_tiles {
             let e = i % n_exp;
             for p in (0..cnt).map(|j| i * cnt + j) {
                 let xr = crate::klsb::bf16_round_vec(&xs[p * cols..(p + 1) * cols]);
                 for &r in &[0usize, 1, 5, 63, 64, 127] {
-                    let want = ks.exact_dot_row_bf16_fused(e * rows_e + r, cols, &xr, 0.75);
+                    let want = ks.exact_dot_row_bf16(e * rows_e + r, cols, &xr, 0.75, &mut wbuf);
                     assert_eq!(y[p * rows_e + r].to_bits(), want.to_bits(), "multi-batch parity tile={i} p={p} r={r}");
                     checked += 1;
                 }
@@ -5631,6 +5690,7 @@ mod tests {
             assert_eq!(yb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                        ya.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "affine active-row full parity act={act}");
             let sparse_set: std::collections::HashSet<u32> = sparse_rows.iter().copied().collect();
+            let mut wbuf = vec![0f32; cols];
             for p in 0..xrows.len() {
                 let e = if p < 3 { 1usize } else { 3 };
                 let xr = crate::klsb::bf16_round_vec(&xs[xrows[p] as usize * cols..xrows[p] as usize * cols + cols]);
@@ -5638,7 +5698,7 @@ mod tests {
                     let o = p * rows_e + r as usize;
                     assert_eq!(yb[o].to_bits(), ys[o].to_bits(), "sparse active-row parity e={e} p={p} r={r} act={act}");
                     if act == 0 {
-                        let want = ks.exact_dot_row_bf16_fused(e * rows_e + r as usize, cols, &xr, 0.75);
+                        let want = ks.exact_dot_row_bf16(e * rows_e + r as usize, cols, &xr, 0.75, &mut wbuf);
                         assert_eq!(yb[o].to_bits(), want.to_bits(), "active-row cpu parity e={e} p={p} r={r}");
                     }
                 }
@@ -7309,6 +7369,7 @@ static LIVE_GPUS: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        let _gate = graph_gate();
         if *KPROF { kprof_dump(); }
         crate::backend::klsb_gpu_prof::print();
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());

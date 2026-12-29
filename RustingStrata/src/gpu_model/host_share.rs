@@ -307,6 +307,7 @@ mod tests {
 
     #[test]
     fn klsb_host_share_stages_sidecar_and_runs_exact_kernel() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(gpu) = crate::cuda::Gpu::new(0) else { crate::say!("skipping KLSB host-share test: no CUDA device"); return; };
         let dir = std::env::temp_dir().join(format!("strata-klsb-host-share-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -361,6 +362,7 @@ mod tests {
 
     #[test]
     fn klsb_v4_host_share_stages_sidecar_and_runs_exact_kernel() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::backend::Backend;
         for (ci, (bitmap, compact, force_w)) in [(false, false, 4u8), (true, true, 8u8)].into_iter().enumerate() {
             let Ok(gpu) = crate::cuda::Gpu::new(0) else { crate::say!("skipping KLSB v4 host-share test: no CUDA device"); return; };
@@ -416,6 +418,7 @@ mod tests {
 
     #[test]
     fn staged_sidecar_pinned_buffer_registers_for_cuda() {
+        let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(gpu) = crate::cuda::Gpu::new(0) else { crate::say!("skipping host-share staging test: no CUDA device"); return; };
         let bytes: Vec<u8> = (0..8192).map(|i| (i * 37 % 251) as u8).collect();
         if let Some((dev, backing)) = stage_pinned(&gpu, &bytes).unwrap() {

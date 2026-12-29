@@ -1536,6 +1536,29 @@ pub(crate) fn pf_stage_cache_reset() {
     }
 }
 
+pub(crate) fn evict_pressure(want: u64) -> u64 {
+    if want == 0 { return 0; }
+    let mut freed = 0u64;
+    {
+        let mut cache = KLSB_UPLOAD_CACHE.lock().unwrap();
+        while freed < want {
+            let Some((key, tick)) = cache.order.pop_front() else { break };
+            if cache.map.get(&key).is_some_and(|v| v.tick == tick)
+                && let Some(old) = cache.map.remove(&key) {
+                cache.bytes = cache.bytes.saturating_sub(old.idx.len());
+                freed += old.idx.len() as u64;
+            }
+        }
+        crate::memory::set_upload_cache_bytes(cache.bytes as u64);
+    }
+    if freed < want && let Some(c) = pf_stage_cache() {
+        let mut regions = c.regions.lock().unwrap_or_else(|e| e.into_inner());
+        regions.clear();
+        c.bytes.store(0, Relaxed);
+    }
+    freed
+}
+
 pub(crate) fn pf_stage_cache_stats() -> (u64, u64, u64, u64) {
     match pf_stage_cache() {
         Some(c) => (c.bytes.load(Relaxed), c.hits.load(Relaxed), c.misses.load(Relaxed),
