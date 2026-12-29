@@ -1759,6 +1759,29 @@ fn wd_rate_exceeds_us<F: Fn(&WdPoint) -> Option<u64>>(hist: &std::collections::V
     }
 }
 
+fn wd_peak_delta_us<F: Fn(&WdPoint) -> Option<u64>>(hist: &std::collections::VecDeque<WdPoint>, window_us: u64, f: F) -> Option<(u64, u64)> {
+    if hist.len() < 3 { return None; }
+    let (idx, span) = wd_start_idx(hist, window_us)?;
+    if hist[idx].sys_elapsed.is_none() || hist.get(idx.checked_sub(1)?).and_then(|p| p.sys_elapsed).is_none() { return None; }
+    let now = f(hist.back()?)?;
+    let then = f(&hist[idx])?;
+    Some((now.saturating_sub(then), span))
+}
+
+fn wd_peak_rate_exceeds_us<F: Fn(&WdPoint) -> Option<u64>>(hist: &std::collections::VecDeque<WdPoint>, window_us: u64, f: F, rate_bps: u64) -> bool {
+    match wd_peak_delta_us(hist, window_us, f) {
+        Some((d, span)) if span > 0 => (d as u128) * 1_000_000 > (rate_bps as u128) * (span as u128),
+        _ => false,
+    }
+}
+
+fn wd_peak_busy_pct<F: Fn(&WdPoint) -> Option<u64>>(hist: &std::collections::VecDeque<WdPoint>, window_us: u64, f: F) -> u64 {
+    match wd_peak_delta_us(hist, window_us, f) {
+        Some((b, span)) if span > 0 => b.saturating_mul(100) / span,
+        _ => 0,
+    }
+}
+
 fn wd_rate_mibps_us(delta: u64, span_us: u64) -> f64 {
     if span_us == 0 { 0.0 } else { delta as f64 / (span_us as f64 / 1_000_000.0) / (1 << 20) as f64 }
 }
@@ -1868,8 +1891,10 @@ fn wd_evaluate(hist: &std::collections::VecDeque<WdPoint>, floor: u64, fail_us: 
     {
         return trip("system-disk-read-storm", "system disk read storm");
     }
-    if wd_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.sys_read, WD_READ_PEAK_BPS)
-        && (decode_started() || wd_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.proc_read_ops, WD_READ_OPS_BPS))
+    if wd_peak_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.sys_read, WD_READ_PEAK_BPS)
+        && (decode_started()
+            || wd_peak_busy_pct(hist, WD_READ_PEAK_US, |p| p.sys_busy) > WD_READ_STORM_BUSY_PCT
+            || wd_peak_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.proc_read_ops, WD_READ_OPS_BPS))
     {
         return trip("system-disk-read-storm", "system disk read storm");
     }
@@ -1901,15 +1926,17 @@ fn wd_evaluate(hist: &std::collections::VecDeque<WdPoint>, floor: u64, fail_us: 
             let rate = wd_window_rate(hist, WD_SUSTAINED_US, |p| p.disks[slot].read);
             return Some(WdTrip { reason: "system-disk-read-storm", source: format!("{} read-storm {:.1} MiB/s busy {}%", label, rate, b2.min(100)) });
         }
-        if wd_rate_exceeds_us(hist, WD_BURST_US, |p| p.disks[slot].write, WD_WRITE_RATE_BPS) {
+        if wd_peak_rate_exceeds_us(hist, WD_BURST_US, |p| p.disks[slot].write, WD_WRITE_RATE_BPS)
+            && wd_peak_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.disks[slot].write, WD_WRITE_RATE_BPS / 2)
+        {
             let rate = wd_window_rate(hist, WD_BURST_US, |p| p.disks[slot].write);
             return Some(WdTrip { reason: "system-disk-write-storm", source: format!("{} write-storm(300ms-burst) {:.1} MiB/s busy {}%", label, rate, dbusy(WD_BURST_US).min(100)) });
         }
-        if wd_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.disks[slot].read, WD_READ_PEAK_BPS)
+        if wd_peak_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.disks[slot].read, WD_READ_PEAK_BPS)
             && (decode_started()
-                || dbusy(WD_READ_PEAK_US) > WD_READ_STORM_BUSY_PCT
-                || wd_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.disks[slot].read_ops, WD_READ_OPS_BPS)
-                || wd_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.proc_read_ops, WD_READ_OPS_BPS))
+                || wd_peak_busy_pct(hist, WD_READ_PEAK_US, |p| p.disks[slot].busy) > WD_READ_STORM_BUSY_PCT
+                || wd_peak_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.disks[slot].read_ops, WD_READ_OPS_BPS)
+                || wd_peak_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.proc_read_ops, WD_READ_OPS_BPS))
         {
             let rate = wd_window_rate(hist, WD_READ_PEAK_US, |p| p.disks[slot].read);
             return Some(WdTrip { reason: "system-disk-read-storm", source: format!("{} read-storm(1s-peak) {:.1} MiB/s busy {}%", label, rate, dbusy(WD_READ_PEAK_US).min(100)) });
@@ -1919,7 +1946,9 @@ fn wd_evaluate(hist: &std::collections::VecDeque<WdPoint>, floor: u64, fail_us: 
         let rate = wd_window_rate(hist, WD_SUSTAINED_US, |p| p.sys_write);
         return Some(WdTrip { reason: "system-disk-write-storm", source: format!("system disk write-storm {:.1} MiB/s/2s", rate) });
     }
-    if wd_rate_exceeds_us(hist, WD_BURST_US, |p| p.sys_write, WD_WRITE_RATE_BPS) {
+    if wd_peak_rate_exceeds_us(hist, WD_BURST_US, |p| p.sys_write, WD_WRITE_RATE_BPS)
+        && wd_peak_rate_exceeds_us(hist, WD_READ_PEAK_US, |p| p.sys_write, WD_WRITE_RATE_BPS / 2)
+    {
         let rate = wd_window_rate(hist, WD_BURST_US, |p| p.sys_write);
         return Some(WdTrip { reason: "system-disk-write-storm", source: format!("system disk write-storm(300ms-burst) {:.1} MiB/s", rate) });
     }
@@ -1972,8 +2001,12 @@ fn wd_trip_report(trip: WdTrip, hist: &std::collections::VecDeque<WdPoint>, floo
         disks_seg.push_str(&format!("{}: r={:.1} w={:.1} busy={}% cumW={}MiB wb300={:.1} ", letter as char, dr, dw, db, cumw, wb));
     }
     let disks_seg = disks_seg.trim_end().to_string();
-    let (top_name, _top_bps) = top_writer();
-    let top_mibps = wd_window_rate(hist, WD_SUSTAINED_US, |p| Some(p.top_write));
+    let (top_name, top_bps) = top_writer();
+    let top_mibps = if wd_start_idx(hist, WD_SUSTAINED_US).is_some() {
+        wd_window_rate(hist, WD_SUSTAINED_US, |p| Some(p.top_write))
+    } else {
+        top_bps as f64 / (1 << 20) as f64
+    };
     let self_share = if sys_write > 0.0 { (proc_write / sys_write * 100.0).min(999.0) } else { 0.0 };
     let top_share = if sys_write > 0.0 { (top_mibps / sys_write * 100.0).min(999.0) } else { 0.0 };
     let (tier_fb, tier_loads, tier_skips, tier_rereads, tier_pvm) = crate::klsb::packed::fault_stats();
@@ -2047,6 +2080,7 @@ fn system_disk_sample() -> Option<((u64, u64, u64, u64), Vec<(u8, f64, f64, f64,
     }
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
     static PDH: OnceLock<Mutex<Option<Pdh>>> = OnceLock::new();
+    static LAST_COLLECT: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
     let mut guard = PDH.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         let mut q: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -2091,7 +2125,11 @@ fn system_disk_sample() -> Option<((u64, u64, u64, u64), Vec<(u8, f64, f64, f64,
             }
             p.disks.sort_by_key(|(l, _, _, _, _)| *l);
             *guard = Some(p);
+            let q = guard.as_ref().unwrap().query;
+            if PdhCollectQueryData(q) != 0 { *guard = None; return None; }
         }
+        *LAST_COLLECT.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        return None;
     }
     let p = guard.as_ref()?;
     // Measured collect interval: PDH rates are averaged over the interval
@@ -2099,7 +2137,6 @@ fn system_disk_sample() -> Option<((u64, u64, u64, u64), Vec<(u8, f64, f64, f64,
     // undercounts cumulatives whenever the poll thread is delayed (decode
     // saturates every core) — exactly when storms peak. Scale by real dt
     // (clamped against clock jumps); identical math at the nominal cadence.
-    static LAST_COLLECT: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
     let dt_us: u64 = {
         let now = std::time::Instant::now();
         let mut last = LAST_COLLECT.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
@@ -2148,6 +2185,27 @@ fn top_writer_cum_bytes() -> u64 {
 }
 
 #[cfg(windows)]
+fn wd_top_writer_base_name(inst: &str) -> String {
+    let base = inst.split('#').next().unwrap_or(inst);
+    let trimmed = if base.len() >= 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    trimmed.chars().take(64).collect()
+}
+
+#[cfg(windows)]
+fn wd_top_writer_record(name: String, val: f64, dt_us: u64) {
+    use std::sync::Mutex;
+    TOP_WRITER_BPS.store(val as u64, std::sync::atomic::Ordering::Relaxed);
+    TOP_WRITE_CUM_BYTES.fetch_add((val * dt_us as f64 / 1_000_000.0) as u64, std::sync::atomic::Ordering::Relaxed);
+    let lock = TOP_WRITER_NAME.get_or_init(|| Mutex::new("unknown".to_string()));
+    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = name;
+}
+
+#[cfg(windows)]
 fn top_writer_sample() {
     use std::sync::{Mutex, OnceLock};
     struct ProcPdh {
@@ -2159,43 +2217,51 @@ fn top_writer_sample() {
     #[link(name = "pdh")]
     unsafe extern "system" {
         fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut *mut std::ffi::c_void) -> i32;
+        fn PdhCloseQuery(query: *mut std::ffi::c_void) -> i32;
         fn PdhAddEnglishCounterW(query: *mut std::ffi::c_void, path: *const u16, user: usize, counter: *mut *mut std::ffi::c_void) -> i32;
-        fn PdhExpandWildCardPathW(wildcard: *const u16, buffer: *mut u16, length: *mut u32, flags: u32) -> i32;
+        fn PdhExpandWildCardPathW(source: *const u16, wildcard: *const u16, buffer: *mut u16, length: *mut u32, flags: u32) -> i32;
         fn PdhCollectQueryData(query: *mut std::ffi::c_void) -> i32;
         fn PdhGetFormattedCounterValue(counter: *mut std::ffi::c_void, format: u32, ty: *mut u32, value: *mut [u64; 2]) -> i32;
     }
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
     static PDH_PROC: OnceLock<Mutex<Option<ProcPdh>>> = OnceLock::new();
+    static LAST_TOP_SAMPLE: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
     let mut guard = PDH_PROC.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         let mut q: *mut std::ffi::c_void = std::ptr::null_mut();
         unsafe {
-            if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 { return; }
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 { top_writer_sample_iocounters(); return; }
             let wild = wide(r"\Process(*)\IO Write Bytes/sec");
             let mut cap: u32 = 4096;
             let mut buf: Vec<u16> = vec![0u16; cap as usize];
             let mut len: u32 = cap;
-            let mut rc = PdhExpandWildCardPathW(wild.as_ptr(), buf.as_mut_ptr(), &mut len, 0);
-            if rc != 0 {
-                cap = len.max(4096);
-                if cap > 1 << 20 { return; }
+            let more_data = 0x800007D2u32 as i32;
+            let mut rc = PdhExpandWildCardPathW(std::ptr::null(), wild.as_ptr(), buf.as_mut_ptr(), &mut len, 0);
+            for _ in 0..3 {
+                if rc != more_data { break; }
+                cap = len.max(4096).saturating_add(256);
+                if cap > 1 << 20 { break; }
                 buf.resize(cap as usize, 0);
                 len = cap;
-                rc = PdhExpandWildCardPathW(wild.as_ptr(), buf.as_mut_ptr(), &mut len, 0);
+                rc = PdhExpandWildCardPathW(std::ptr::null(), wild.as_ptr(), buf.as_mut_ptr(), &mut len, 0);
             }
-            if rc != 0 { return; }
+            if rc != 0 {
+                PdhCloseQuery(q);
+                top_writer_sample_iocounters();
+                return;
+            }
             let mut counters: Vec<(String, *mut std::ffi::c_void)> = Vec::new();
             let mut off = 0usize;
-            while off < buf.len() && buf[off] != 0 {
+            while off + 1 < buf.len() && buf[off] != 0 {
                 let end = buf[off..].iter().position(|&c| c == 0).map(|p| off + p).unwrap_or(buf.len());
                 if let Ok(s) = String::from_utf16(&buf[off..end]) {
                     if let Some(open) = s.find('(') && let Some(close) = s[open..].find(')') {
-                        let inst = s[open + 1..open + close].to_string();
+                        let inst = &s[open + 1..open + close];
                         if inst != "_Total" && !inst.is_empty() {
                             let path: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
                             let mut c: *mut std::ffi::c_void = std::ptr::null_mut();
                             if PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut c) == 0 && !c.is_null() {
-                                counters.push((inst, c));
+                                counters.push((wd_top_writer_base_name(inst), c));
                                 if counters.len() >= 512 { break; }
                             }
                         }
@@ -2203,12 +2269,21 @@ fn top_writer_sample() {
                 }
                 off = end + 1;
             }
-            if counters.is_empty() { return; }
+            if counters.is_empty() {
+                PdhCloseQuery(q);
+                top_writer_sample_iocounters();
+                return;
+            }
+            if PdhCollectQueryData(q) != 0 {
+                PdhCloseQuery(q);
+                top_writer_sample_iocounters();
+                return;
+            }
+            *LAST_TOP_SAMPLE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             *guard = Some(ProcPdh { query: q, counters });
         }
     }
-    let p = guard.as_ref().unwrap();
-    static LAST_TOP_SAMPLE: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let p = match guard.as_ref() { Some(p) => p, None => { top_writer_sample_iocounters(); return; } };
     let dt_us: u64 = {
         let now = std::time::Instant::now();
         let mut last = LAST_TOP_SAMPLE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
@@ -2216,23 +2291,99 @@ fn top_writer_sample() {
         *last = Some(now);
         dt.clamp(50_000, 30_000_000)
     };
+    let mut top: Option<(String, f64)> = None;
     unsafe {
-        if PdhCollectQueryData(p.query) != 0 { return; }
-        let mut best_name: Option<String> = None;
-        let mut best_val = 0.0f64;
-        for (name, c) in &p.counters {
-            let mut v = [0u64; 2];
-            if PdhGetFormattedCounterValue(*c, 0x00000200, std::ptr::null_mut(), &mut v) != 0 { continue; }
-            let val = f64::from_bits(v[1]).max(0.0);
-            if val > best_val { best_val = val; best_name = Some(name.clone()); }
+        if PdhCollectQueryData(p.query) == 0 {
+            let mut agg: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+            for (name, c) in &p.counters {
+                let mut v = [0u64; 2];
+                if PdhGetFormattedCounterValue(*c, 0x00000200, std::ptr::null_mut(), &mut v) != 0 { continue; }
+                let val = f64::from_bits(v[1]).max(0.0);
+                if val > 0.0 { *agg.entry(name.clone()).or_insert(0.0) += val; }
+            }
+            top = agg.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
         }
-        if let Some(n) = best_name {
-            TOP_WRITER_BPS.store(best_val as u64, std::sync::atomic::Ordering::Relaxed);
-            TOP_WRITE_CUM_BYTES.fetch_add((best_val * dt_us as f64 / 1_000_000.0) as u64, std::sync::atomic::Ordering::Relaxed);
-            let lock = TOP_WRITER_NAME.get_or_init(|| Mutex::new("unknown".to_string()));
-            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = n.chars().take(64).collect();
+    }
+    if let Some((name, val)) = top && val > 0.0 {
+        wd_top_writer_record(name, val, dt_us);
+    } else {
+        top_writer_sample_iocounters();
+    }
+}
+
+#[cfg(windows)]
+fn top_writer_sample_iocounters() {
+    use std::sync::{Mutex, OnceLock};
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_ops: u64, write_ops: u64, other_ops: u64,
+        read_bytes: u64, write_bytes: u64, other_bytes: u64,
+    }
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dwSize: u32, cnt_usage: u32, th32_process_id: u32, th32_default_heap_id: usize,
+        th32_module_id: u32, cnt_threads: u32, th32_parent_process_id: u32,
+        pc_pri_class_base: i32, dw_flags: u32, sz_exe_file: [u16; 260],
+    }
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut std::ffi::c_void;
+        fn Process32FirstW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(desired_access: u32, inherit: i32, process_id: u32) -> *mut std::ffi::c_void;
+        fn GetProcessIoCounters(process: *mut std::ffi::c_void, counters: *mut IoCounters) -> i32;
+        fn GetCurrentProcessId() -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    static PREV: OnceLock<Mutex<std::collections::HashMap<u32, (String, u64)>>> = OnceLock::new();
+    static LAST: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let now = std::time::Instant::now();
+    let dt_us: u64 = {
+        let mut last = LAST.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+        let dt = last.map_or(WD_POLL_US * 10, |t| now.duration_since(t).as_micros() as u64);
+        *last = Some(now);
+        dt.clamp(50_000, 30_000_000)
+    };
+    let mut prev = PREV.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    let mut agg: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut live: std::collections::HashMap<u32, (String, u64)> = std::collections::HashMap::new();
+    unsafe {
+        let self_pid = GetCurrentProcessId();
+        let snap = CreateToolhelp32Snapshot(2, 0);
+        if snap.is_null() || snap as isize == -1 { return; }
+        let mut e = ProcessEntry32W {
+            dwSize: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0, th32_process_id: 0, th32_default_heap_id: 0,
+            th32_module_id: 0, cnt_threads: 0, th32_parent_process_id: 0,
+            pc_pri_class_base: 0, dw_flags: 0, sz_exe_file: [0; 260],
+        };
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let pid = e.th32_process_id;
+                let nul = e.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+                let name = wd_top_writer_base_name(&String::from_utf16_lossy(&e.sz_exe_file[..nul]));
+                let h = OpenProcess(0x1000, 0, pid);
+                if !h.is_null() {
+                    let mut io = IoCounters::default();
+                    if GetProcessIoCounters(h, &mut io) != 0 {
+                        live.insert(pid, (name.clone(), io.write_bytes));
+                        if pid != self_pid {
+                            if let Some((_, before)) = prev.get(&pid) {
+                                let d = io.write_bytes.saturating_sub(*before);
+                                if d > 0 { *agg.entry(name).or_insert(0.0) += d as f64 * 1_000_000.0 / dt_us as f64; }
+                            }
+                        }
+                    }
+                    CloseHandle(h);
+                }
+                if Process32NextW(snap, &mut e) == 0 { break; }
+            }
         }
+        CloseHandle(snap);
+    }
+    *prev = live;
+    if let Some((name, val)) = agg.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) && val > 0.0 {
+        wd_top_writer_record(name, val, dt_us);
     }
 }
 
@@ -2413,7 +2564,7 @@ fn wd_worker_loop(floor_mb: u64, floor_bytes: u64) {
                 if disk_missing_now { if disk_missing_since.is_none() { disk_missing_since = Some(t_i); } } else { disk_missing_since = None; }
             }
             let _ = (disk_none_now, disk_empty_now, disk_missing_now);
-            if watchdog_poll_count() % 10 == 0 { top_writer_sample(); }
+            if watchdog_poll_count() % 2 == 0 { top_writer_sample(); }
             let (sys_read, sys_write, sys_busy, sys_elapsed, disk_points, disk_letters) = match sampled {
                 Some(((r, w, b, e), per)) => {
                     sys_cum.0 = sys_cum.0.saturating_add(r.saturating_mul(e) / 1_000_000);
@@ -3594,6 +3745,23 @@ mod tests {
         }).collect();
         let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
         assert_eq!(t.reason, "system-disk-read-storm");
+
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
+            let mut p = point(sat);
+            p.sys_elapsed = Some((i as u64) * WD_POLL_US);
+            p.sys_read = Some((i as u64) * 729 * mib / 10);
+            p.sys_busy = Some((i as u64) * 63 * 1_000);
+            p.proc_read_ops = Some((i as u64) * 100);
+            p.disks[0] = PerDiskPoint {
+                read: Some((i as u64) * 729 * mib / 10),
+                write: Some(0),
+                busy: Some((i as u64) * 63 * 1_000),
+                read_ops: Some((i as u64) * 100),
+            };
+            p.disk_letters[0] = b'C';
+            p
+        }).collect();
+        assert!(wd_evaluate(&h, floor, 0, 0, false).is_none());
 
         let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| {
             let mut p = point(sat);

@@ -5006,7 +5006,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     if std::arch::is_x86_feature_detected!("avx2") {
         say!("warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with \
-                    RUSTFLAGS="-C target-cpu=native" (or x86-64-v3), or use a release binary.");
+                    RUSTFLAGS=\"-C target-cpu=native\" (or x86-64-v3), or use a release binary.");
     }
     if !matches!(&cmd, Cmd::Watchdog) {
         rusting_strata::memory::spawn_ram_watchdog();
