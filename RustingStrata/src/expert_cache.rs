@@ -1020,28 +1020,86 @@ pub(crate) struct DmaStage {
     max_window_outstanding: u64,
     /// Actual bytes driven through `copy` (pace charge source, wave 2).
     copied: u64,
-    /// Token-bucket pacing state (wave 2): persists across fill/swap calls so
-    /// bursts are bounded globally, not per call. Tokens may go negative
-    /// (debt); `pace_wait` sleeps the debt off before the next placement.
-    pace_tokens: f64,
-    pace_last: std::time::Instant,
 }
 
-/// Pace-bucket burst allowance: 64 MiB of placements may run ahead of the
+/// Pace-bucket burst allowance: 768 MiB of placements may run ahead of the
 /// sustained rate before `pace_wait` sleeps (bounded below the watchdog's
 /// read-storm peak so a cold fill/prefill burst cannot trip it).
-const PACE_BURST: f64 = 64.0 * 1024.0 * 1024.0;
+const PACE_BURST: f64 = 768.0 * 1024.0 * 1024.0;
+
+struct GlobalPace {
+    tokens: Mutex<(f64, std::time::Instant)>,
+}
+
+static GLOBAL_PACE: OnceLock<GlobalPace> = OnceLock::new();
+
+fn global_pace() -> &'static GlobalPace {
+    GLOBAL_PACE.get_or_init(|| GlobalPace { tokens: Mutex::new((PACE_BURST, std::time::Instant::now())) })
+}
+
+pub(crate) fn global_pace_cfg() -> (f64, f64) {
+    static CFG: OnceLock<(f64, f64)> = OnceLock::new();
+    if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
+        *CFG.get_or_init(|| {
+            let mib = |a: &str, b: &str, d: f64| std::env::var(a).or_else(|_| std::env::var(b)).ok()
+                .and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(d);
+            let rate = mib("STRATA_PACE_MIBPS", "STRATA_LOADER_PACE_MIBPS", 3072.0);
+            let burst = mib("STRATA_PACE_BURST_MIB", "STRATA_LOADER_BURST_MIB", 1024.0);
+            (if rate > 0.0 { rate * 1048576.0 } else { f64::INFINITY },
+             if burst > 0.0 { burst * 1048576.0 } else { f64::INFINITY })
+        })
+    } else {
+        (f64::INFINITY, f64::INFINITY)
+    }
+}
+
+fn pace_burst_cap(burst: f64) -> f64 {
+    let avail = crate::memory::available_ram().unwrap_or(u64::MAX);
+    let scale = if avail > (10u64 << 30) { 1.0 }
+        else if avail > (6u64 << 30) { 0.5 }
+        else if avail > (4u64 << 30) { 0.25 }
+        else { 0.125 };
+    (burst * scale).max(32.0 * 1048576.0).min(burst)
+}
+
+pub(crate) fn global_pace_reserve(bytes: u64, rate: f64, burst: f64) -> std::time::Duration {
+    if !rate.is_finite() { return std::time::Duration::ZERO; }
+    let mut p = global_pace().tokens.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let elapsed = now.duration_since(p.1).as_secs_f64();
+    p.1 = now;
+    p.0 = (p.0 + elapsed * rate).min(pace_burst_cap(burst)) - bytes as f64;
+    if p.0 < 0.0 { std::time::Duration::from_secs_f64(-p.0 / rate) } else { std::time::Duration::ZERO }
+}
+
+pub(crate) fn global_pace_charge(bytes: u64) {
+    if bytes == 0 || !global_pace_cfg().0.is_finite() { return; }
+    let mut p = global_pace().tokens.lock().unwrap_or_else(|e| e.into_inner());
+    p.0 -= bytes as f64;
+}
+
+pub(crate) fn global_pace_refund(bytes: u64, burst: f64) {
+    if bytes == 0 { return; }
+    let mut p = global_pace().tokens.lock().unwrap_or_else(|e| e.into_inner());
+    p.0 = (p.0 + bytes as f64).min(pace_burst_cap(burst));
+}
+
+pub(crate) fn global_pace_wait(rate: f64) -> std::time::Duration {
+    let (_, burst) = global_pace_cfg();
+    if !rate.is_finite() { return std::time::Duration::ZERO; }
+    let mut slept = std::time::Duration::ZERO;
+    loop {
+        let debt = global_pace_reserve(0, rate, burst);
+        if debt.is_zero() { break; }
+        let nap = debt.min(std::time::Duration::from_millis(250));
+        slept += nap;
+        std::thread::sleep(nap);
+    }
+    slept
+}
 
 fn pace_rate_bounded() -> f64 {
-    static PACE_MIBPS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    if crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes()) {
-        let mibps = PACE_MIBPS.get_or_init(|| {
-            std::env::var("STRATA_PACE_MIBPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(24.0)
-        });
-        if *mibps > 0.0 { *mibps * 1024.0 * 1024.0 } else { f64::INFINITY }
-    } else {
-        f64::INFINITY
-    }
+    global_pace_cfg().0
 }
 
 impl DmaStage {
@@ -1060,8 +1118,6 @@ impl DmaStage {
             htod_sync_ns: 0, htod_sync_calls: 0, async_enqueued: 0, async_enqueue_ns: 0,
             join_wait_ns: 0, join_waits: 0, window_outstanding: 0, max_window_outstanding: 0,
             copied: 0,
-            pace_tokens: PACE_BURST,
-            pace_last: std::time::Instant::now(),
         }
     }
 
@@ -1076,53 +1132,20 @@ impl DmaStage {
             async_htod_on: false,
             htod_sync_ns: 0, htod_sync_calls: 0, async_enqueued: 0, async_enqueue_ns: 0,
             join_wait_ns: 0, join_waits: 0, window_outstanding: 0, max_window_outstanding: 0,
-            copied: 0, pace_tokens: PACE_BURST, pace_last: std::time::Instant::now(),
+            copied: 0,
         }
     }
 
-    /// Sleep until the token bucket covers the next placement (wave 2).
-    /// `rate` bytes/sec; non-finite rate (unbounded mode) is a no-op besides
-    /// refreshing the refill timestamp. Sleep-before-place: no trailing sleep
-    /// after the last placement of a fill/settle.
+    /// Sleep until the shared global token bucket covers the next placement.
+    /// `rate` bytes/sec; non-finite rate (unbounded mode) is a no-op.
+    /// Sleep-before-place: no trailing sleep after the last placement of a fill/settle.
     fn pace_wait(&mut self, rate: f64) {
-        if !rate.is_finite() {
-            self.pace_last = std::time::Instant::now();
-            return;
-        }
-        // Pressure-aware bucket (root-cause fix 2026-12-25): the burst cap shrinks
-        // as available RAM falls toward the watchdog floor, and debt is slept off in
-        // <=250 ms slices that re-check headroom. A fixed 512 MiB burst at a high
-        // sustained rate raced the load-time fill ahead of governor trims and the
-        // watchdog aborted (avail 2009 MiB < 2048 floor); with headroom the full
-        // burst still absorbs a settle's first placements without sleeping.
-        loop {
-            let now = std::time::Instant::now();
-            let elapsed = now.duration_since(self.pace_last).as_secs_f64();
-            self.pace_last = now;
-            let avail = crate::memory::available_ram().unwrap_or(u64::MAX);
-            let cap = if avail > (10u64 << 30) {
-                PACE_BURST
-            } else if avail > (6u64 << 30) {
-                PACE_BURST / 2.0
-            } else if avail > (4u64 << 30) {
-                PACE_BURST / 4.0
-            } else {
-                32.0 * 1024.0 * 1024.0
-            };
-            self.pace_tokens = (self.pace_tokens + elapsed * rate).min(cap);
-            if self.pace_tokens >= 0.0 {
-                break;
-            }
-            let debt = -self.pace_tokens / rate;
-            let nap = std::time::Duration::from_secs_f64(debt.min(0.25));
-            self.pace_sleep_ns += nap.as_nanos();
-            std::thread::sleep(nap);
-        }
+        self.pace_sleep_ns += global_pace_wait(rate).as_nanos();
     }
 
-    /// Charge one placement's actual copied bytes against the bucket (wave 2).
+    /// Charge one placement's actual copied bytes against the global bucket.
     fn pace_charge(&mut self, bytes: u64) {
-        self.pace_tokens -= bytes as f64;
+        global_pace_charge(bytes);
     }
 
     fn resolve(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
@@ -1240,7 +1263,10 @@ impl DmaStage {
                     continue;
                 }
                 self.copy_file_sink(gpu, &src[delta..delta + n], Some(path), fo, dst, off + delta, None)?;
-                if !cached {
+                if !cached
+                    && crate::memory::available_ram().is_some_and(|a| a > (crate::memory::watchdog_floor_mb() << 20).saturating_add(6u64 << 30))
+                    && crate::memory::ws_over_target() == 0
+                {
                     cache.insert(path, fo, n);
                     arena.note(n);
                 }
@@ -1460,7 +1486,6 @@ impl DmaStage {
         let deadline = self.pf_deadline.unwrap_or_else(|| std::time::Instant::now() + crate::gpu_model::prefill::PF_PREAD_WAIT);
         let mut done = 0usize;
         while done < len {
-            self.pace_wait(pace_rate_bounded());
             let chunk = (len - done).min(slot_bytes);
             let key = (path.to_path_buf(), file_off + done as u64, chunk);
             let max_wait = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1480,6 +1505,7 @@ impl DmaStage {
                 None => {
                     crate::gpu_model::prefill::PF_STAGE_PREFETCH_TIMEOUT_BYTES.fetch_add(chunk as u64, Relaxed);
                     ring.forget_key(&key);
+                    self.pace_wait(pace_rate_bounded());
                     let (_, idx, mut guard) = ring.take_inline_slot()?;
                     let t0 = std::time::Instant::now();
                     file.read(file_off + done as u64, &mut guard.as_mut_buf()[..chunk])
@@ -1491,6 +1517,7 @@ impl DmaStage {
                     G_DIAG_FILL_BYTES.fetch_add(chunk as u64, Relaxed);
                     G_DIAG_FILL_CALLS.fetch_add(1, Relaxed);
                     self.pf_ring_misses += chunk as u64;
+                    self.pace_charge(chunk as u64);
                     (idx, guard)
                 }
             };
@@ -1500,7 +1527,6 @@ impl DmaStage {
             let queued = self.enqueue_bounce(gpu, &mut guard, chunk, dst, off + done, PLE_OFFLOAD_SLOTS + idx)?;
             drop(guard);
             ring.recycle(idx, queued);
-            self.pace_charge(chunk as u64);
             if queued {
                 self.used |= 1u64 << (PLE_OFFLOAD_SLOTS + idx);
                 self.note_queued();
@@ -1637,7 +1663,8 @@ static PF_STAGE_CACHE: OnceLock<Option<PfStageCache>> = OnceLock::new();
 static PF_PREAD_ENQUEUED: OnceLock<Mutex<HashSet<(PathBuf, u64, usize)>>> = OnceLock::new();
 const PF_PREAD_DEDUP_CAP: usize = 1 << 20;
 
-static PREAD_WARMED: OnceLock<Mutex<HashSet<(PathBuf, u64, usize)>>> = OnceLock::new();
+static PREAD_WARMED: OnceLock<Mutex<HashMap<PathBuf, Vec<PfRegion>>>> = OnceLock::new();
+const PREAD_WARMED_CAP: usize = 1 << 16;
 
 pub(crate) fn pf_pread_dedup(jobs: Vec<(PathBuf, u64, usize)>) -> Vec<(PathBuf, u64, usize)> {
     let mut seen = PF_PREAD_ENQUEUED.get_or_init(|| Mutex::new(HashSet::new()))
@@ -1647,12 +1674,34 @@ pub(crate) fn pf_pread_dedup(jobs: Vec<(PathBuf, u64, usize)>) -> Vec<(PathBuf, 
 }
 
 pub(crate) fn pread_once(path: &Path, off: u64, len: usize) -> bool {
-    let mut seen = PREAD_WARMED.get_or_init(|| Mutex::new(HashSet::new()))
+    if len == 0 { return false; }
+    let end = off + len as u64;
+    let mut seen = PREAD_WARMED.get_or_init(|| Mutex::new(HashMap::new()))
         .lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() > PF_PREAD_DEDUP_CAP { seen.clear(); }
-    seen.insert((path.to_path_buf(), off, len))
+    if seen.len() > PREAD_WARMED_CAP { seen.clear(); }
+    let rs = seen.entry(path.to_path_buf()).or_default();
+    let idx = rs.partition_point(|r| r.off < off);
+    let mut lo = idx;
+    while lo > 0 && rs[lo - 1].off + rs[lo - 1].len as u64 >= off { lo -= 1; }
+    let mut covered = off;
+    let mut hi = lo;
+    while hi < rs.len() && rs[hi].off <= covered {
+        let r_end = rs[hi].off + rs[hi].len as u64;
+        if r_end > covered { covered = r_end; }
+        if covered >= end { return false; }
+        hi += 1;
+    }
+    let mut start = off;
+    let mut stop = end;
+    for r in &rs[lo..hi] {
+        start = start.min(r.off);
+        stop = stop.max(r.off + r.len as u64);
+    }
+    rs.splice(lo..hi, [PfRegion { off: start, len: (stop - start) as usize }]);
+    true
 }
 
+#[cfg(test)]
 pub(crate) fn pf_pread_dedup_reset() {
     if let Some(s) = PF_PREAD_ENQUEUED.get() {
         s.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1669,6 +1718,7 @@ pub(crate) fn pf_stage_cache() -> Option<&'static PfStageCache> {
     }).as_ref()
 }
 
+#[cfg(test)]
 pub(crate) fn pf_stage_cache_reset() {
     pf_pread_dedup_reset();
     if let Some(c) = pf_stage_cache() {
@@ -1691,17 +1741,6 @@ pub(crate) fn evict_pressure(want: u64) -> u64 {
             }
         }
         crate::memory::set_upload_cache_bytes(cache.bytes as u64);
-    }
-    if freed < want && let Some(c) = pf_stage_cache() {
-        {
-            let mut regions = c.regions.lock().unwrap_or_else(|e| e.into_inner());
-            regions.clear();
-            c.bytes.store(0, Relaxed);
-        }
-        // Return arena occupancy too (clearing region metadata alone left the
-        // arena exhausted while reporting 0 bytes — same reset as
-        // `pf_stage_cache_reset`; views re-plan from the file, bytes identical).
-        if let Some(arena) = crate::klsb::packed::pf_stage_arena() { arena.reset(); }
     }
     freed
 }
@@ -1743,11 +1782,28 @@ impl PfStageCache {
 
     pub(crate) fn insert(&self, path: &Path, off: u64, len: usize) {
         if len == 0 { return; }
+        let end = off + len as u64;
         let mut regions = self.regions.lock().unwrap_or_else(|e| e.into_inner());
         let rs = regions.entry(path.to_path_buf()).or_default();
         let idx = rs.partition_point(|r| r.off < off);
-        rs.insert(idx, PfRegion { off, len });
-        self.bytes.fetch_add(len as u64, Relaxed);
+        let mut start = off;
+        let mut stop = end;
+        let mut hi = idx;
+        while hi < rs.len() && rs[hi].off <= stop {
+            start = start.min(rs[hi].off);
+            stop = stop.max(rs[hi].off + rs[hi].len as u64);
+            hi += 1;
+        }
+        let mut lo = idx;
+        while lo > 0 && rs[lo - 1].off + rs[lo - 1].len as u64 >= start {
+            start = start.min(rs[lo - 1].off);
+            stop = stop.max(rs[lo - 1].off + rs[lo - 1].len as u64);
+            lo -= 1;
+        }
+        let removed: u64 = rs[lo..hi].iter().map(|r| r.len as u64).sum();
+        rs.splice(lo..hi, [PfRegion { off: start, len: (stop - start) as usize }]);
+        self.bytes.fetch_add(stop - start, Relaxed);
+        self.bytes.fetch_sub(removed, Relaxed);
     }
 }
 
@@ -2252,9 +2308,9 @@ fn place_mat(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: 
         match pin_q4 {
             Some(q4s) => stage.copy(gpu, q4s, &pool.buf, o)?,
             None => match span {
-                Some((path, file_off)) => stage.copy_file(gpu, t.data, Some(path), *file_off, &pool.buf, o)?,
+                Some((path, file_off)) => stage.copy_file_stage(gpu, t.data, Some(path), *file_off, &pool.buf, o)?,
                 None => match gguf_span_file(m, t.data) {
-                    Some((path, file_off)) => stage.copy_file(gpu, t.data, Some(&path), file_off, &pool.buf, o)?,
+                    Some((path, file_off)) => stage.copy_file_stage(gpu, t.data, Some(&path), file_off, &pool.buf, o)?,
                     None => stage.copy(gpu, t.data, &pool.buf, o)?,
                 },
             },
@@ -3173,6 +3229,13 @@ impl ExpertCache {
         let mut pool_specs: Vec<(usize, usize)> = pool_protos.iter().map(|p| (p.slot_bytes, p.count)).collect();
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget as f64 / total.max(1) as f64).min(1.0);
+        let frac = if arena.is_none() && std::env::var_os("STRATA_EXPERT_MB").is_none() {
+            let eager_mib = std::env::var("STRATA_FILL_EAGER_MIB").ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|&v| v > 0.0)
+                .unwrap_or(4092.0);
+            frac.min((eager_mib * 1048576.0) / total.max(1) as f64)
+        } else { frac };
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() >= 4 * c.n_layer * n)
@@ -3247,7 +3310,7 @@ impl ExpertCache {
         // 64 MiB/token, called with prefill-shaped pressure) is bounded by the fixes in `oracle_step`: decode-only
         // observation, a 32 MiB budget charged on BOTH warming paths, a trim-RATE (not any-trim) headroom gate,
         // and a windowed precision cooldown with continued learning instead of a permanent cold-start suspend.
-        let oracle_on = std::env::var("STRATA_ORACLE_PREFETCH").map_or(true, |v| v.trim() != "0") && !mapped;
+        let oracle_on = std::env::var("STRATA_ORACLE_PREFETCH").is_ok_and(|v| v.trim() != "0") && !mapped;
         // Per-token speculative byte budget, default 32 MiB; `STRATA_PREFETCH_MAX` overrides in MiB (0 = stands down).
         let pf_max_bytes = std::env::var("STRATA_PREFETCH_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(32) .saturating_mul(1 << 20);
@@ -3885,8 +3948,8 @@ impl ExpertCache {
     /// (~600 swaps ≈ 3 GiB) and throttled decode adapt rounds the same way —
     /// TTFT and hit-rate both paid for a rate chosen when the WS governor could
     /// not yet hold its quota (Pass 65 locked accounting + hard trim + watchdog
-    /// floor now bound the burst instead). Default is 768 MiB/s bounded
-    /// (`STRATA_PACE_MIBPS` overrides; 0 = unpaced), burst up to 64 MiB scaled by
+    /// floor now bound the burst instead). Default is 2560 MiB/s bounded
+    /// (`STRATA_PACE_MIBPS` overrides; 0 = unpaced), burst up to 768 MiB scaled by
     /// available RAM in `pace_wait`. Latched-mode
     /// lookup keeps this cheap per call.
     fn pace_rate_bounded(&self) -> f64 {

@@ -263,7 +263,7 @@ fn tier_cache_cap() -> u64 {
             }
         }
     };
-    let cap = cap.min(256 << 20);
+    let cap = cap.min(2048 << 20);
     WS_PIN_CAP_CLAMPED_BYTES.store(((crate::memory::available_ram().unwrap_or(0) / 3).min(6u64 << 30)).saturating_sub(cap), Relaxed);
     crate::memory::set_anon_commit(crate::memory::AnonCommit::Matrix, cap);
     cap
@@ -374,7 +374,7 @@ fn pvm_has_headroom() -> bool {
     let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let last = LAST_MS.load(Ordering::Relaxed);
     if last != u64::MAX && now_ms.saturating_sub(last) < 250 { return OK.load(Ordering::Relaxed); }
-    let headroom = (crate::memory::watchdog_floor_mb() << 20).saturating_add(4u64 << 30);
+    let headroom = (crate::memory::watchdog_floor_mb() << 20).saturating_add(8u64 << 30);
     let ok = crate::memory::available_ram().is_some_and(|a| a > headroom) && crate::memory::ws_over_target() == 0;
     OK.store(ok, Ordering::Relaxed);
     LAST_MS.store(now_ms, Ordering::Relaxed);
@@ -549,9 +549,6 @@ pub(crate) struct PackedTier {
     /// one cold matrix coalesces onto a single `pread` instead of every claiming
     /// thread staging its own copy (thundering herd on cold experts).
     inflight: std::sync::Mutex<std::collections::HashMap<(usize, u64), std::sync::Arc<Inflight>>>,
-    /// Tier loader pace bucket (wave 2 refined): (tokens, last refill) bounding
-    /// aggregate loader `pread` rate — see `pace_reserve`/`pace_refund`.
-    pace: std::sync::Mutex<(f64, std::time::Instant)>,
     /// Tier file length in bytes (footprint accounting; `bits.len()` counts u16
     /// elements for PKT1 and is empty for PKT2 — never use it for footprints).
     file_len: u64,
@@ -2451,7 +2448,6 @@ impl PackedTier {
         let tier: &'static PackedTier = Box::leak(Box::new(PackedTier {
             entries, bits, ent: ent_data, arena_len: if ram { len } else { 0 }, src, pread_ok, matrix_cache,
             inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
-            pace: std::sync::Mutex::new((256.0 * 1024.0 * 1024.0, std::time::Instant::now())),
             seen: std::sync::Mutex::new(SeenSet::new()),
             file_len: len,
             warm: std::sync::Mutex::new((std::collections::VecDeque::new(), std::collections::HashSet::new())),
@@ -2634,46 +2630,22 @@ impl PackedTier {
     /// Background stagers repay their own debt in `stage_matrix`; demand
     /// waiters block on the singleflight instead.
     fn pace_cfg() -> (f64, f64) {
-        static PACE_CFG: OnceLock<(f64, f64)> = OnceLock::new();
-        *PACE_CFG.get_or_init(|| {
-            let mib = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(d);
-            let bounded = crate::memory::bounded_mode(crate::weights::total_mapped_bytes() + crate::klsb::packed_tier_bytes());
-            let rate = mib("STRATA_LOADER_PACE_MIBPS", if bounded { 24.0 } else { 3072.0 }) * 1024.0 * 1024.0;
-            let burst = mib("STRATA_LOADER_BURST_MIB", if bounded { 64.0 } else { 256.0 }) * 1024.0 * 1024.0;
-            (if rate > 0.0 { rate } else { f64::INFINITY }, if burst > 0.0 { burst } else { f64::INFINITY })
-        })
+        crate::expert_cache::global_pace_cfg()
     }
 
-    /// Reserve `bytes` of pace tokens; returns the debt to repay, never sleeps.
+    /// Reserve `bytes` of shared global pace tokens; returns the debt to repay, never sleeps.
     /// Called before registering `Loading` (see `stage_matrix`): the charge is
     /// taken exactly once per true miss, and a post-registration re-check hit
     /// refunds it via `pace_refund`.
     fn pace_reserve(&self, bytes: usize) -> std::time::Duration {
         let (rate, burst) = Self::pace_cfg();
-        if !rate.is_finite() {
-            return std::time::Duration::ZERO;
-        }
-        let mut p = lock(&self.pace);
-        let now = std::time::Instant::now();
-        let elapsed = now.duration_since(p.1).as_secs_f64();
-        p.1 = now;
-        p.0 = (p.0 + elapsed * rate).min(burst);
-        p.0 -= bytes as f64;
-        if p.0 < 0.0 {
-            std::time::Duration::from_secs_f64(-p.0 / rate)
-        } else {
-            std::time::Duration::ZERO
-        }
+        crate::expert_cache::global_pace_reserve(bytes as u64, rate, burst)
     }
 
     /// Return a reservation (post-registration re-check hit: no load happened).
     fn pace_refund(&self, bytes: usize) {
-        let (rate, burst) = Self::pace_cfg();
-        if !rate.is_finite() {
-            return;
-        }
-        let mut p = lock(&self.pace);
-        p.0 = (p.0 + bytes as f64).min(burst);
+        let (_, burst) = Self::pace_cfg();
+        crate::expert_cache::global_pace_refund(bytes as u64, burst);
     }
 
     /// Bounded-mode row source: whole-matrix `pread` into the shared matrix cache.

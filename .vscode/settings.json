@@ -8,7 +8,10 @@
     "**/.cache/**": true,
     "**/__pycache__/**": true,
     "**/Temp/**": true,
-    "**/tmp/**": true
+    "**/tmp/**": true,
+    "**/cargo-target/**": true,
+    "E:/cargo-target/**": true,
+    "E:\\cargo-target\\**": true
   },
   "search.exclude": {
     "**/node_modules": true,
@@ -22,8 +25,20 @@
     "**/.cache/**": true,
     "**/__pycache__/**": true,
     "**/Temp/**": true,
-    "**/tmp/**": true
+    "**/tmp/**": true,
+    "**/cargo-target/**": true,
+    "E:/cargo-target/**": true,
+    "E:\\cargo-target\\**": true
   },
+  "files.exclude": {
+    "**/cargo-target/**": true,
+    "E:/cargo-target/**": true,
+    "E:\\cargo-target\\**": true
+  },
+  "rust-analyzer.cargo.buildScripts.enable": false,
+  "rust-analyzer.cargo.autoreload": false,
+  "rust-analyzer.files.watcher": "disabled",
+  "rust-analyzer.checkOnSave": false,
   "files.maxEditorFileSize": 5,
   "css.validate": false,
   "scss.validate": false,

@@ -162,7 +162,8 @@ static PF_STAGE_DMA: std::sync::Mutex<Option<(usize, DmaStage)>> = std::sync::Mu
 const PF_PREAD_AHEAD_CAP_BYTES: u64 = 96 << 20;
 static PF_AHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PF_AHEAD").is_some_and(|v| v == "1"));
 static PF_PREAD_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("STRATA_PF_PREAD_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).clamp(1, 4)
+    std::env::var("STRATA_PF_PREAD_WORKERS").ok().and_then(|v|
+        v.trim().parse().ok()).unwrap_or(4).clamp(1, 4)
 });
 pub(crate) const PF_PREAD_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 type PfPreadJob = (std::path::PathBuf, u64, usize);
@@ -261,7 +262,11 @@ fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condva
         };
         match ring.take_slot(chunk.seq) {
             Ok(Some((idx, mut guard))) => {
-                ok = f.is_some_and(|f| f.read(*off, &mut guard.as_mut_buf()[..*n]).is_ok());
+                if let Some(f) = &f {
+                    crate::expert_cache::global_pace_wait(crate::expert_cache::global_pace_cfg().0);
+                    ok = f.read(*off, &mut guard.as_mut_buf()[..*n]).is_ok();
+                    if ok { crate::expert_cache::global_pace_charge(*n as u64); }
+                }
                 drop(guard);
                 if ok { ring.publish(chunk.seq, chunk.key.clone(), idx); }
                 else { ring.fail_key(chunk.key.clone()); ring.recycle(idx, false); }
@@ -1953,7 +1958,6 @@ impl GpuModel<'_> {
         // cached prefill start at pos > 0 and skip this, so no segment settles the routing its own earlier
         // segments just recorded).
         if self.pos == 0 {
-            crate::expert_cache::pf_stage_cache_reset();
             self.settle_at_entry();
         }
         // Exact sidecar and canonical-BF16 modes: chunked prefill runs the step kernels per
