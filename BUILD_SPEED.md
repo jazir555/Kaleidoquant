@@ -280,3 +280,185 @@ Caveats: (1) PDH totals are device-write integrals over sampled windows;
 retained-file deltas are the wear floor — both are reported, neither is
 extrapolated to cold builds. (2) Get-MpPreference needs admin; exclusion
 state unverified from this shell.
+
+## Release write-storm fix (measured 2026-12-30)
+
+Root cause of the multi-hundred-MB instantaneous write bursts: `[profile.release]
+incremental = true` with 256 CGUs rewrote a ~551 MB incremental session directory
+every build on top of ~219 MB of artifacts and PDBs (770 MB total per build.rs
+mtime touch), and duplicate target dirs multiplied full-rebuild writes (~725 MB
+per new dir).
+
+Exact changes:
+- `RustingStrata/Cargo.toml:75` `[profile.release] incremental = false` (was `true`).
+- `RustingStrata/Cargo.toml:77-78` `[profile.release.package.rusting_strata]`
+  `codegen-units = 16` (scoped to first-party crate so dependency sccache hashes stay valid;
+  rlib 95.34 -> 87.76 MB, exe 46.28 -> 44.94 MB).
+- `RustingStrata/.cargo/config.toml:16` `[target.x86_64-pc-windows-msvc]`
+  `rustflags = ["-C", "link-arg=/DEBUG:NONE"]` (suppresses rustingstrata.pdb 10.10 MB
+  and klsb_tool.pdb 2.43 MB; `-Csplit-debuginfo=off` is unstable on MSVC).
+  One-time migration: 143 dep crates recompiled / 725 MB written once to warm
+  sccache under the new rustflags; subsequent builds are warm.
+- `%TEMP%\kilo\cargo-paced-build.ps1`: build wrapper pinning ONE canonical release
+  target (`E:\cargo-target\rustingstrata`), `CARGO_BUILD_JOBS=1`, stopping the
+  sccache server so its replacement is spawned under a Windows Job Object with
+  `SetIoRateControlInformationJobObject(MaxBandwidth = CapMiBs * 1MB,
+  ControlFlags = 1)` (kernel `storqosflt` throttling, default 0.75 MiB/s < the
+  watchdog's 1 MiB/s write-storm threshold), optional `-BackgroundCode` (calls
+  `set-io-priority.ps1 1`, does NOT kill VS Code), optional `-TouchBuildRs`.
+  Covers nested child processes (rustc, lld). Rejects non-canonical target dirs
+  unless `-AllowAltDir`.
+
+Measured with PDH at 100 ms + retained-file delta, `cargo +1.95.0 build --release
+--bins`, forced by `build.rs` mtime touch, `CARGO_BUILD_JOBS=1`, warm sccache:
+
+| Config (E: canonical target) | Wall | Files written | PDH E: mean / max / 300ms / 2s (MiB/s) |
+|---|---|---|---|
+| Before (inc=true, CGU256, PDB on) | 8.17 s | 770.01 MB (551.4 MB inc churn) | 20.89 / 56.78 / 43.45 / 20.89 |
+| After config only (inc=false, CGU16, /DEBUG:NONE) | 38.30 s | 201.88 MB | 4.07 / 46.43 / 16.14 / 3.74 |
+| After config + paced 0.75 MiB/s + `-BackgroundCode` | 105.75 s | 201.88 MB | 1.63 / 18.42 / 6.72 / 3.51 |
+
+C: warm incremental baseline (duplicate `C:\cargo-target\rustingstrata-release`):
+9.34 s, 770.08 MB, PDH C: mean 23.91 / max 67.66 / 300ms 48.59 / 2s 23.91 MiB/s
+(the user-reported ~150 MB/s instantaneous NVMe burst is absorbed partly by
+page cache and shows as multi-tens-of-MiB/s in 100-200 ms physical-disk PDH).
+Same config with `incremental=false` / CGU256 on C: warm: 135.62 s, 238.14 MB,
+PDH C: mean 2.84 / max 31.00 / 300ms 19.59 / 2s 6.67 MiB/s. A paced build on
+a cold/migrated C: dir wrote 725.22 MB in 483.96 s with PDH C: max 82.94 MiB/s
+from buffered writeback — evidence that fresh target dirs are the worst burst.
+
+Honest limits:
+- `incremental=false` costs ~4.7x wall on this touch and ~5.1x on a true content
+  edit (~99 s -> ~510 s measured earlier), but removes 551 MB of session churn
+  and 74% of total bytes written.
+- The Job Object cap enforces ≤0.75 MiB/s on the build tree's own synchronous
+  writes (steady 0.740-0.749 MiB/s tail; verified 12 MB in 12.29 s vs 1.56 s
+  uncapped), including child processes. It cannot cap buffered writes flushed
+  later by the kernel lazy writer outside the job, nor the pre-existing VS Code
+  writer; that is why residual 300ms peaks of 6.7 MiB/s remain on E:. Background
+  IO priority on Code cut C: co-writes from 74.4 MB / 8.18 MiB/s mean to 3.3 MB /
+  0.352 MiB/s mean. A true hardware ≤1 MiB/s physical-disk cap for an entire
+  cargo build is not achievable in user mode alone without a filter driver.
+- `NtSetInformationProcess(ProcessIoPriority=1)` (background class) alone did NOT
+  cap throughput (E: 300ms 16.37 vs 16.14 MiB/s unpaced, wall 63.74 vs 38.30 s).
+
+Canonical build protocol (ONE release dir, no new dirs):
+- ONE canonical release target: `E:\cargo-target\rustingstrata` (user
+  `CARGO_TARGET_DIR` already set to it). ONE check/test/dev target:
+  `C:\cargo-target\rustingstrata-dev`. Do NOT use `C:\cargo-target\rustingstrata-release`
+  or `<crate>\target` for release; `build-release.ps1 -OnC`/`-SeedFromE` creates a
+  duplicate that forces a ~725 MB full dep rebuild on first use.
+- Prefer the paced wrapper for release builds; never run it concurrently with
+  generation or an armed engine watchdog:
+  `& "$env:TEMP\kilo\cargo-paced-build.ps1" -CapMiBs 0.75 -BackgroundCode [-TouchBuildRs]`
+  (use `-CapMiBs 2` for faster iteration when no engine/watchdog is running and
+  write bursts are tolerable; engine runs must be serialized with builds).
+- Lower-risk option if E: wear is the priority: build on C: with the same config
+  and paced wrapper (`-AllowAltDir -TargetDir C:\cargo-target\rustingstrata-release`),
+  accepting the one-time ~725 MB migration there; C: is a healthy NVMe with
+  350+ GB free, but building on C: moves the burst to C: rather than eliminating it,
+  so pacing + serialization is still required on both disks.
+
+## Build-time regression fix (measured 2026-12-30)
+
+Key hypothesis tested and DISPROVEN: `[profile.release] incremental = true` with
+`codegen-units = 16` does NOT cut the ~551 MB incremental session churn. The
+session's `dep-graph.bin` (~172 MB) + `query-cache.bin` (~130 MB) = ~302 MB are
+CGU-independent; only `.o` + `.pre-lto.bc` shrink slightly (142 -> 128 MB).
+Measured at CGU16: cold session 327.56 s / 732.68 MB written (530.52 MB inc churn,
+E: mean 1.88 / max 48.96 / 300ms 18.68 MiB/s); warm touch 23.97 s / 649.52 MB
+(515.34 MB inc churn, E: mean 10.91 / max 60.33 / 300ms 32.87 / 2s 11.39 MiB/s).
+Incremental also makes sccache bypass first-party units, so a true content edit
+does not get the sccache hit that `incremental = false` gets on an mtime touch.
+Cargo's own `-C incremental=<target>/release/incremental` overrides config
+`rustflags` and `.cargo/config.toml [env] RUSTFLAGS`, so relocating the session
+off E: cannot be done from committed config (only from process-env `RUSTFLAGS`).
+
+Final changes (keeping the write-storm reduction intact):
+- `RustingStrata/Cargo.toml:62` `[profile.release] codegen-units = 256` and
+  `:66` `incremental = false` (removed `[profile.release.package.rusting_strata]`
+  CGU16 override; one-time sccache migration 235.90 s / 206.19 MB).
+- `RustingStrata/.cargo/config.toml:16` `-C link-arg=/DEBUG:NONE` kept.
+- `%TEMP%\kilo\cargo-paced-build.ps1:2` default `$CapMiBs = 2` (was `0.75`);
+  still pass `-CapMiBs 0.75` if an engine run must stay serialized with builds.
+
+Measured (PDH 100 ms + retained-file delta, `cargo +1.95.0 build --release
+--bins`, `build.rs` mtime touch, `CARGO_BUILD_JOBS=1`, warm sccache, E: canonical):
+
+| Config | Wall | E: files | E: mean / max / 300ms / 2s (MiB/s) | C: mean / max / 300ms / 2s (MiB/s) |
+|---|---|---|---|---|
+| Regression (inc=false, CGU16, /DEBUG:NONE, unpaced) | 32.71-38.30 s | 201.88 MB | 4.07-4.12 / 46.43-47.80 / 16.14-17.31 / 3.74-4.74 | 1.25 / 18.71 / 7.40 / 1.60 |
+| Regression + paced 0.75 MiB/s (CGU16) | 105.75 s | 201.88 MB | 1.63 / 18.42 / 6.72 / 3.51 | 0.352 mean |
+| Fix: inc=false, CGU256, unpaced | 29.44 s | 206.19 MB | 4.95 / 48.31 / 18.09 / 5.29 | 1.17 / 18.49 / 6.18 / 1.34 |
+| Fix + paced 0.75 MiB/s (same config reference) | 94.37 s | 206.19 MB | 1.861 / 17.487 / 6.453 / 3.543 | 0.170 / 1.532 / 0.813 / 0.295 |
+| Fix + paced 2 MiB/s (new default) | 43.03 s | 206.19 MB | 3.653 / 26.666 / 10.722 / 4.068 | 0.361 / 2.765 / 1.691 / 0.445 |
+
+Honest tradeoff: paced wall drops 105.75 -> 43.03 s (2.46x; 94.37 -> 43.03 s
+on identical CGU256 config, 2.19x) and unpaced touch 38.30 -> 29.44 s (23%),
+while E: bytes stay 206.19 MB (73.2% below the 770.01 MB baseline), PDBs 0 MB,
+and E: mean 3.653 MiB/s stays 5.7x below the 20.89 MiB/s baseline. The original
+8.17 s was incremental session replay of 551 MB of writes; with ~206 MB written
+that replay is impossible without reintroducing the write storm. E: 2s peak
+4.068 MiB/s and 300ms peak 10.722 MiB/s are far below the watchdog's
+disk-saturation trip, and its 1 MiB/s `system-disk-write-storm` trip is
+engine-gated (`src/memory.rs:1963,1987`), so external cargo writes do not trip
+it (test `watchdog_external_only_writes_do_not_trip`, `src/memory.rs:4242`);
+still serialize builds with generation/watchdog per protocol. A true content
+edit (sccache miss) costs ~236 s / 206 MB unpaced, ~132 s / 202 MB paced at
+2 MiB/s.
+
+## C: write-storm root cause and fix (measured 2026-12-30)
+
+Diagnosis of the profile's ~6-8 MiB/s continuous / ~150 MB/s burst C: writes
+(PDH 100 ms + per-process IO counters + `\Memory\Modified Page List Bytes` +
+sccache/target dir deltas):
+
+- `pm_c_paced075_bg.csv` (`-AllowAltDir -TargetDir C:\cargo-target\rustingstrata-release`,
+  CapMiBs=0.75, 483.8 s): C: mean 2.252 / max 82.94 / 300ms 35.38 / 2s 10.41
+  MiB/s, ~1.09 GB C: physical writes. That run created/wrote the non-canonical
+  7.65 GB `C:\cargo-target\rustingstrata-release` (12/29 23:10-23:59), plus
+  `C:\cargo-target\rustingstrata-inc` (2.34 GB, 12/30 00:36) from a second
+  inline target override. Both are retired; no helper script references them.
+- sccache cache was at 6.75 / 20 GiB — no eviction churn. `sccache --show-stats`
+  in paced builds shows ~29 MB single cache writes (one first-party rlib entry),
+  not mass cache rewrites.
+- `cargo-paced-build.ps1` already calls `sccache --stop-server` before each
+  build; the replacement server is spawned by `rustc-wrapper` inside the
+  unnamed Job Object (no breakaway allowed) and `IsProcessInJob` confirms
+  `inJob=True` (e.g. sccache pid 18412 / 21676). So the Job Object cap DOES
+  cover rustc, lld AND sccache. The gap was NOT job membership: buffered writes
+  to C: (target artifacts + ~29 MB sccache cache entries) accumulated in the
+  system modified page list (spiked to 143.9 MiB) and were flushed by the
+  kernel lazy writer outside the job at 18 MiB/s periodic bursts and a 144.96
+  MiB/s single flush. External Code PIDs 5340/7428 emit ~30 MB/s of
+  process-global IO (mostly non-disk IPC) but only ~0.09-0.22 MiB/s physical
+  C: writes at rest; Defender/SearchIndexer absent from top IO writers.
+
+Fix (all build-related writers pinned to E:, zero C: buffered writes):
+- `RustingStrata/.cargo/config.toml`: `SCCACHE_DIR` moved from
+  `C:\Users\mmeadow\AppData\Local\Mozilla\sccache\cache` to
+  `E:\cargo-target\sccache-cache` (one-time robocopy of the 6.78 GiB cache;
+  C: cache left untouched). Cargo release target stays canonical
+  `E:\cargo-target\rustingstrata`; dev/test `C:\cargo-target\rustingstrata-dev`.
+- `%TEMP%\kilo\cargo-paced-build.ps1`: default `$CapMiBs` 2 -> 0.75;
+  explicitly exports `SCCACHE_DIR=E:\cargo-target\sccache-cache` and
+  `SCCACHE_CACHE_SIZE=8G` before `sccache --stop-server` so the job-spawned
+  server inherits both; hard-rejects retired `C:\cargo-target\rustingstrata-release`
+  and `C:\cargo-target\rustingstrata-inc` even with `-AllowAltDir`.
+
+Verified (PDH `PhysicalDisk(2 c:)` at 100 ms via PerformanceCounter,
+`-BackgroundCode` = low IO priority on Code/firefox, no kill):
+
+| Run | Wall | C: mean / max / 300ms / 2s (MiB/s) | C: sccache delta | E: sccache delta |
+|---|---|---|---|---|
+| Exact `-BackgroundCode` (warm) | 2.88 s | 0.159 / 7.762 / 2.599 / 0.495 | 0 MB | 0 MB |
+| `-BackgroundCode -TouchBuildRs` | 104.85 s | 0.180 / 12.99 / 4.677 / 1.503 | 0 MB | 28.5 MB (1 entry) |
+| 15 s at rest | — | 0.093 / 2.274 / 0.892 / 0.213 | 0 MB | 0 MB |
+
+Build-related C: writes are 0 MB (all 206.19 MB of touched artifacts + the
+28.5 MB sccache entry land on E:; sccache server `inJob=True`, 8 GiB cap).
+Residual C: 2s peak 1.503 MiB/s at 23.6-24.5 s is kernel lazy-writer flushing
+of external Code/browser dirty pages (Code 3.02 GB / firefox 73 MB process IO
+over the window), not build output; `-BackgroundCode` already lowers their IO
+priority without killing VS Code. No 150 MB/s burst and no 6-8 MiB/s
+continuous writer remain.

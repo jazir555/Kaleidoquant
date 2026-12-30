@@ -736,15 +736,18 @@ unsafe fn activations_plain_ok_avx2(xp: *const f32, n: usize) -> bool {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn block_dot_plain_ok_avx2(
+unsafe fn block_dot_plain_ok_avx2_x(
     qb: *const u8,
     poolp: *const u8,
     pool_bytes: usize,
-    xp: *const f32,
+    x_plain: bool,
 ) -> bool {
     unsafe {
         #[cfg(test)]
         if KLSB_TEST_FORCE_SAFE.with(|c| c.get()) {
+            return false;
+        }
+        if !x_plain {
             return false;
         }
         for gi in 0..8usize {
@@ -754,8 +757,20 @@ unsafe fn block_dot_plain_ok_avx2(
                 return false;
             }
         }
-        pool_plain_ok_avx2(poolp, pool_bytes) && activations_plain_ok_avx2(xp, 256)
+        pool_plain_ok_avx2(poolp, pool_bytes)
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn block_dot_plain_ok_avx2(
+    qb: *const u8,
+    poolp: *const u8,
+    pool_bytes: usize,
+    xp: *const f32,
+) -> bool {
+    unsafe { block_dot_plain_ok_avx2_x(qb, poolp, pool_bytes, activations_plain_ok_avx2(xp, 256)) }
 }
 
 /// AVX-512 helper for zero-scale groups: delegate each 16-lane half to the AVX2
@@ -1853,6 +1868,11 @@ fn v4_q0_mask_count(q4: &[u8], n_elems: u64, blk: u64) -> Result<([u8; 32], usiz
     if need > q4.len() {
         return Err(format!("Q4_0 data too short (need {need} bytes, have {})", q4.len()));
     }
+    #[cfg(target_arch = "x86_64")]
+    if v6_fast() && is_x86_feature_detected!("avx2") {
+        let (bmp, count) = unsafe { v4_q0_mask_count_avx2(q4, base, real_groups) };
+        return Ok((bmp, count, real_in_block));
+    }
     let mut bmp = [0u8; 32];
     let mut count = 0usize;
     for g in 0..real_groups {
@@ -1871,6 +1891,130 @@ fn v4_q0_mask_count(q4: &[u8], n_elems: u64, blk: u64) -> Result<([u8; 32], usiz
         }
     }
     Ok((bmp, count, real_in_block))
+}
+
+static V6_FAST: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn v6_fast() -> bool {
+    *V6_FAST.get_or_init(|| std::env::var_os("STRATA_V6_FAST").map_or(true, |v| v != "0"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn v4_q0_mask_count_avx2(q4: &[u8], base: usize, real_groups: usize) -> ([u8; 32], usize) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut bmp = [0u8; 32];
+        let msk = _mm_set1_epi8(0x0f);
+        let eight = _mm_set1_epi8(8);
+        let mut count = 0usize;
+        for g in 0..real_groups {
+            let qb = base + g * Q4_0_BLOCK_BYTES;
+            let v = _mm_loadu_si128(q4.as_ptr().add(qb + 2) as *const __m128i);
+            let lo = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v, msk), eight)) as u32;
+            let hi = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(_mm_srli_epi16(v, 4), msk), eight)) as u32;
+            let word = lo | (hi << 16);
+            count += word.count_ones() as usize;
+            let rev = word.reverse_bits();
+            std::ptr::copy_nonoverlapping(rev.to_be_bytes().as_ptr(), bmp.as_mut_ptr().add(g * 4), 4);
+        }
+        (bmp, count)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+static BMP_SPREAD: OnceLock<[[u8; 8]; 256]> = OnceLock::new();
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn v6_widths_avx2(qblk: *const u8, esc_bmp: *const u8, widths: &mut [u8; 256]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let qw: [u8; 16] = std::array::from_fn(|i| V6_QWIDTH[i] as u8);
+        let tbl = _mm_loadu_si128(qw.as_ptr() as *const __m128i);
+        let spread = BMP_SPREAD.get_or_init(|| {
+            let mut t = [[0u8; 8]; 256];
+            for (v, row) in t.iter_mut().enumerate() {
+                for j in 0..8usize {
+                    row[j] = if (v >> (7 - j)) & 1 != 0 { 0xff } else { 0 };
+                }
+            }
+            t
+        });
+        let msk = _mm_set1_epi8(0x0f);
+        for g in 0..8usize {
+            let v = _mm_loadu_si128(qblk.add(g * Q4_0_BLOCK_BYTES + 2) as *const __m128i);
+            let lo = _mm_and_si128(v, msk);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), msk);
+            let wv = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(tbl, lo)),
+                _mm_shuffle_epi8(tbl, hi),
+                1,
+            );
+            let e = esc_bmp.add(g * 4);
+            let b0 = _mm_loadl_epi64(spread[*e as usize].as_ptr() as *const __m128i);
+            let b1 = _mm_loadl_epi64(spread[*e.add(1) as usize].as_ptr() as *const __m128i);
+            let b2 = _mm_loadl_epi64(spread[*e.add(2) as usize].as_ptr() as *const __m128i);
+            let b3 = _mm_loadl_epi64(spread[*e.add(3) as usize].as_ptr() as *const __m128i);
+            let lo128 = _mm_unpacklo_epi64(b0, b1);
+            let hi128 = _mm_unpacklo_epi64(b2, b3);
+            let mask = _mm256_inserti128_si256(_mm256_castsi128_si256(lo128), hi128, 1);
+            let wv = _mm256_andnot_si256(mask, wv);
+            _mm256_storeu_si256(widths.as_mut_ptr().add(g * 32) as *mut __m256i, wv);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn v6_unpack8_avx2(
+    packed_ptr: *const u8,
+    widths: &[u8; 8],
+    bit_in: u32,
+    out: *mut u8,
+) -> (usize, u32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut idx = [0u8; 8];
+        let mut sh = [0u32; 8];
+        let mut mask = [0u32; 8];
+        let mut off = bit_in;
+        let mut cnt = 0usize;
+        for i in 0..8usize {
+            let w = widths[i] as u32;
+            idx[i] = (off >> 3) as u8;
+            sh[i] = off & 7;
+            mask[i] = (1u32 << w) - 1;
+            cnt += (w != 0) as usize;
+            off += w;
+        }
+        let win = _mm_loadu_si128(packed_ptr as *const __m128i);
+        let idxv = _mm_loadl_epi64(idx.as_ptr() as *const __m128i);
+        let g0 = _mm_shuffle_epi8(win, idxv);
+        let g1 = _mm_shuffle_epi8(win, _mm_add_epi8(idxv, _mm_set1_epi8(1)));
+        let w16 = _mm_or_si128(_mm_cvtepu8_epi16(g0), _mm_slli_epi16(_mm_cvtepu8_epi16(g1), 8));
+        let b32 = _mm256_cvtepu16_epi32(w16);
+        let vals = _mm256_and_si256(
+            _mm256_srlv_epi32(b32, _mm256_loadu_si256(sh.as_ptr() as *const __m256i)),
+            _mm256_loadu_si256(mask.as_ptr() as *const __m256i),
+        );
+        let p16 = _mm_packs_epi32(
+            _mm256_castsi256_si128(vals),
+            _mm256_extracti128_si256(vals, 1),
+        );
+        let bytes = _mm_packus_epi16(p16, p16);
+        let mut tmp = [0u8; 16];
+        _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, bytes);
+        let mut k = 0usize;
+        for i in 0..8usize {
+            if widths[i] != 0 {
+                *out.add(k) = tmp[i];
+                k += 1;
+            }
+        }
+        (cnt, off - bit_in)
+    }
 }
 
 /// Compact v4 escape-pool payload (entry flag bit1), deterministic and lossless.
@@ -2060,11 +2204,6 @@ fn validate_v6_record(
         *w = u32::from_le_bytes(esc_bmp[i * 4..i * 4 + 4].try_into().unwrap());
     }
     let real_groups = real_in_block / 32;
-    // Single-pass unpack (Pass 61): Q4 nibbles live in two u64s per group; escapes tested
-    // from the bitmap word; fields extracted through a u64 accumulator refilled a byte at
-    // a time. (Replaces the widths-array + prefix + PDEP-segment machinery: measured
-    // prepare cost is dominated by per-element scalar work in every variant tried, and
-    // this form has the shortest dependency chains and no array indexing in the hot loop.)
     let packed_ptr = packed.as_ptr();
     let packed_len = packed.len();
     let lo_ptr = lo_scratch.as_mut_ptr();
@@ -2073,52 +2212,82 @@ fn validate_v6_record(
     let mut bytepos = 0usize;
     let mut lo_off = 0usize;
     let mut bitpos = 0usize;
-    for g in 0..8usize {
-        let (qlo, qhi) = if g < real_groups {
-            // SAFETY: qblk bounds-checked above covers g < real_groups (18 bytes/group from +2).
-            unsafe {
-                (
-                    (qblk.as_ptr().add(g * Q4_0_BLOCK_BYTES + 2) as *const u64).read_unaligned(),
-                    (qblk.as_ptr().add(g * Q4_0_BLOCK_BYTES + 10) as *const u64).read_unaligned(),
-                )
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = v6_fast() && is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    let mut widths = [8u8; 256];
+    if use_avx2 && real_groups == 8 {
+        unsafe { v6_widths_avx2(qblk.as_ptr(), esc_bmp.as_ptr(), &mut widths) };
+    } else {
+        if real_groups < 8 {
+            for g in 0..real_groups {
+                let qb = &qblk[g * Q4_0_BLOCK_BYTES + 2..g * Q4_0_BLOCK_BYTES + 18];
+                for j in 0..16usize {
+                    widths[g * 32 + j] = V6_QWIDTH[(qb[j] & 0x0f) as usize] as u8;
+                    widths[g * 32 + 16 + j] = V6_QWIDTH[(qb[j] >> 4) as usize] as u8;
+                }
             }
-        } else {
-            (0, 0)
-        };
-        let esc_word = esc_words[g];
-        for p in 0..32usize {
-            // Branchless escape handling (Pass 61): escapes extract nothing (width 0 via
-            // cmov) and do not advance lo_off — the garbage byte written at lo_off is
-            // overwritten by the next non-escape. Avoids ~40 mispredicted branches/block.
-            let esc = (esc_word >> (8 * (p >> 3) + (7 - (p & 7)))) & 1;
-            let w_full = if g < real_groups {
-                // Q4 byte j holds lo nibble = element j, hi nibble = element 16+j;
-                // qlo/qhi are bytes 0..8 / 8..16 of the group.
-                let nib = if p < 8 {
-                    (qlo >> (8 * p)) & 0xF
-                } else if p < 16 {
-                    (qhi >> (8 * (p - 8))) & 0xF
-                } else if p < 24 {
-                    (qlo >> (8 * (p - 16) + 4)) & 0xF
-                } else {
-                    (qhi >> (8 * (p - 24) + 4)) & 0xF
-                };
-                V6_QWIDTH[nib as usize] as u32
-            } else {
-                8
+        }
+        for g in 0..8usize {
+            let esc_word = esc_words[g];
+            for p in 0..32usize {
+                if (esc_word >> (8 * (p >> 3) + (7 - (p & 7)))) & 1 != 0 {
+                    widths[g * 32 + p] = 0;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        let mut bit_in: u32 = 0;
+        let mut p = 0usize;
+        while p + 8 <= 256 && bytepos + 16 <= packed_len {
+            let w8: [u8; 8] = widths[p..p + 8].try_into().unwrap();
+            let (cnt, consumed) = unsafe {
+                v6_unpack8_avx2(packed_ptr.add(bytepos), &w8, bit_in, lo_ptr.add(lo_off))
             };
-            let w = w_full & !(0u32.wrapping_sub(esc));
-            while acc_bits < w {
+            lo_off += cnt;
+            let total = bit_in + consumed;
+            bytepos += (total >> 3) as usize;
+            bit_in = total & 7;
+            bitpos += consumed as usize;
+            p += 8;
+        }
+        if p < 256 && bytepos < packed_len {
+            acc = (unsafe { *packed_ptr.add(bytepos) } >> bit_in) as u64;
+            acc_bits = 8 - bit_in;
+        }
+        while p < 256 {
+            let w = widths[p] as u32;
+            if acc_bits < w {
                 if bytepos >= packed_len {
-                    return Err(err(format!("packed lo stream truncated at element {}", g * 32 + p)));
+                    return Err(err(format!("packed lo stream truncated at element {p}")));
                 }
                 acc |= (unsafe { *packed_ptr.add(bytepos) } as u64) << acc_bits;
                 bytepos += 1;
                 acc_bits += 8;
             }
-            // SAFETY: lo_off <= 256 - esc_count <= 256 by esc_count validation above.
             unsafe { *lo_ptr.add(lo_off) = (acc & ((1u64 << w) - 1)) as u8; }
-            lo_off += (1 - esc) as usize;
+            lo_off += (w != 0) as usize;
+            acc >>= w;
+            acc_bits -= w;
+            bitpos += w as usize;
+            p += 1;
+        }
+    } else {
+        for &w8 in &widths {
+            let w = w8 as u32;
+            if acc_bits < w {
+                if bytepos >= packed_len {
+                    return Err(err(format!("packed lo stream truncated")));
+                }
+                acc |= (unsafe { *packed_ptr.add(bytepos) } as u64) << acc_bits;
+                bytepos += 1;
+                acc_bits += 8;
+            }
+            unsafe { *lo_ptr.add(lo_off) = (acc & ((1u64 << w) - 1)) as u8; }
+            lo_off += (w != 0) as usize;
             acc >>= w;
             acc_bits -= w;
             bitpos += w as usize;
@@ -2185,42 +2354,76 @@ fn decode_v6_record_trusted(
     let mut bytepos = 0usize;
     let mut lo_off = 0usize;
     let mut bitpos = 0usize;
-    for g in 0..8usize {
-        let (qlo, qhi) = if g < real_groups {
-            unsafe {
-                (
-                    (qblk.as_ptr().add(g * Q4_0_BLOCK_BYTES + 2) as *const u64).read_unaligned(),
-                    (qblk.as_ptr().add(g * Q4_0_BLOCK_BYTES + 10) as *const u64).read_unaligned(),
-                )
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = v6_fast() && is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    let mut widths = [8u8; 256];
+    if use_avx2 && real_groups == 8 {
+        unsafe { v6_widths_avx2(qblk.as_ptr(), esc_bmp.as_ptr(), &mut widths) };
+    } else {
+        if real_groups < 8 {
+            for g in 0..real_groups {
+                let qb = &qblk[g * Q4_0_BLOCK_BYTES + 2..g * Q4_0_BLOCK_BYTES + 18];
+                for j in 0..16usize {
+                    widths[g * 32 + j] = V6_QWIDTH[(qb[j] & 0x0f) as usize] as u8;
+                    widths[g * 32 + 16 + j] = V6_QWIDTH[(qb[j] >> 4) as usize] as u8;
+                }
             }
-        } else {
-            (0, 0)
-        };
-        let esc_word = esc_words[g];
-        for p in 0..32usize {
-            let esc = (esc_word >> (8 * (p >> 3) + (7 - (p & 7)))) & 1;
-            let w_full = if g < real_groups {
-                let nib = if p < 8 {
-                    (qlo >> (8 * p)) & 0xF
-                } else if p < 16 {
-                    (qhi >> (8 * (p - 8))) & 0xF
-                } else if p < 24 {
-                    (qlo >> (8 * (p - 16) + 4)) & 0xF
-                } else {
-                    (qhi >> (8 * (p - 24) + 4)) & 0xF
-                };
-                V6_QWIDTH[nib as usize] as u32
-            } else {
-                8
+        }
+        for g in 0..8usize {
+            let esc_word = esc_words[g];
+            for p in 0..32usize {
+                if (esc_word >> (8 * (p >> 3) + (7 - (p & 7)))) & 1 != 0 {
+                    widths[g * 32 + p] = 0;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        let mut bit_in: u32 = 0;
+        let mut p = 0usize;
+        while p + 8 <= 256 && bytepos + 16 <= packed.len() {
+            let w8: [u8; 8] = widths[p..p + 8].try_into().unwrap();
+            let (cnt, consumed) = unsafe {
+                v6_unpack8_avx2(packed_ptr.add(bytepos), &w8, bit_in, lo_ptr.add(lo_off))
             };
-            let w = w_full & !(0u32.wrapping_sub(esc));
-            while acc_bits < w {
+            lo_off += cnt;
+            let total = bit_in + consumed;
+            bytepos += (total >> 3) as usize;
+            bit_in = total & 7;
+            bitpos += consumed as usize;
+            p += 8;
+        }
+        if p < 256 && bytepos < packed.len() {
+            acc = (unsafe { *packed_ptr.add(bytepos) } >> bit_in) as u64;
+            acc_bits = 8 - bit_in;
+        }
+        while p < 256 {
+            let w = widths[p] as u32;
+            if acc_bits < w {
                 acc |= (unsafe { *packed_ptr.add(bytepos) } as u64) << acc_bits;
                 bytepos += 1;
                 acc_bits += 8;
             }
             unsafe { *lo_ptr.add(lo_off) = (acc & ((1u64 << w) - 1)) as u8; }
-            lo_off += (1 - esc) as usize;
+            lo_off += (w != 0) as usize;
+            acc >>= w;
+            acc_bits -= w;
+            bitpos += w as usize;
+            p += 1;
+        }
+    } else {
+        for &w8 in &widths {
+            let w = w8 as u32;
+            if acc_bits < w {
+                acc |= (unsafe { *packed_ptr.add(bytepos) } as u64) << acc_bits;
+                bytepos += 1;
+                acc_bits += 8;
+            }
+            unsafe { *lo_ptr.add(lo_off) = (acc & ((1u64 << w) - 1)) as u8; }
+            lo_off += (w != 0) as usize;
             acc >>= w;
             acc_bits -= w;
             bitpos += w as usize;
@@ -9928,6 +10131,45 @@ pub(crate) mod tests {
 
             let _ = std::fs::remove_file(&fx.klsb_path);
             let _ = std::fs::remove_file(&fx.gguf_path);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn v6_unpack8_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") { return; }
+        for bit_in in 0..8u32 {
+            for seed in 0..20u64 {
+                let mut packed = [0u8; 32];
+                for (i, b) in packed.iter_mut().enumerate() {
+                    *b = ((i as u64 * 37 + seed * 13 + 7) & 0xff) as u8;
+                }
+                let mut widths = [0u8; 8];
+                let mut want = [0u8; 8];
+                let mut off = bit_in;
+                for i in 0..8usize {
+                    let w = (((seed + i as u64 * 3) % 4) + 5) as u32;
+                    widths[i] = if i == 3 { 0 } else { w as u8 };
+                }
+                let mut wcnt = 0usize;
+                for i in 0..8usize {
+                    let w = widths[i] as u32;
+                    if w == 0 { continue; }
+                    let start = off as usize;
+                    let mut bits = 0u64;
+                    for k in 0..((start % 8 + w as usize + 7) / 8) {
+                        bits |= (packed[start / 8 + k] as u64) << (8 * k);
+                    }
+                    want[wcnt] = ((bits >> (start % 8)) & ((1u64 << w) - 1)) as u8;
+                    wcnt += 1;
+                    off += w;
+                }
+                let mut got = [0u8; 8];
+                let (cnt, consumed) = unsafe { super::v6_unpack8_avx2(packed.as_ptr(), &widths, bit_in, got.as_mut_ptr()) };
+                assert_eq!(cnt, wcnt, "bit_in {bit_in} seed {seed}");
+                assert_eq!(consumed, off - bit_in, "consumed bit_in {bit_in} seed {seed}");
+                assert_eq!(&got[..cnt], &want[..cnt], "vals bit_in {bit_in} seed {seed} widths {widths:?} packed {:?}", &packed[..16]);
+            }
         }
     }
 }

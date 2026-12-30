@@ -116,3 +116,17 @@ ai_studio_code.txt
 To implement.txt
 Qwen4-35B-A3B-engram.v4.klsb.packedtier.small.rebuilt
 Qwen4-35B-A3B-engram.v4.klsb.packedtier.small.stale
+
+# Model weights — local only, never commit (any name, any depth).
+# The exact-name lines above are kept for history; these globs cover future exports.
+*.gguf
+*.klsb
+*.klsb.*
+*.packedtier*
+*.kal7
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.bin

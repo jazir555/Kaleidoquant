@@ -13,6 +13,7 @@ rustflags = ["-C", "target-cpu=native"]
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
+rustflags = ["-C", "link-arg=/DEBUG:NONE"]
 
 # Pagefile-thrash guard (wave 11): cap parallel rustc/lld memory and drop debug
 # info from optimized/test builds. A `cargo test --release --lib` with default
@@ -26,13 +27,14 @@ linker = "rust-lld"
 CARGO_BUILD_JOBS = { value = "2", force = false }
 CARGO_PROFILE_RELEASE_DEBUG = { value = "0", force = false }
 CARGO_PROFILE_TEST_DEBUG = { value = "0", force = false }
-# sccache cache pinned to the healthy C: NVMe (its current default location;
-# 6.2 GB of 20 GiB used 2026-12-29). Cache churn belongs on C:, not the worn
-# E: target disk; dep hits also avoid recompile writes on either disk.
+# sccache cache pinned to E: (canonical release target volume). C: writes from
+# the sccache server's ~29 MB cache entries were flushing via the kernel lazy
+# writer outside the Job Object IO cap, causing 6-8 MiB/s continuous and ~145 MB/s
+# bursts on C:; keeping all build writers on E: removes build-related C: writes.
 # force=false so a user SCCACHE_DIR still wins; if the server is already
 # running with another dir, `sccache --stop-server` to apply (next build
 # respawns it under the new env).
-SCCACHE_DIR = { value = 'C:\Users\mmeadow\AppData\Local\Mozilla\sccache\cache', force = false }
+SCCACHE_DIR = { value = 'E:\cargo-target\sccache-cache', force = false }
 # sccache server max cache: set via USER env (setx SCCACHE_CACHE_SIZE 20G), NOT here —
 # cargo [env] does not reach the sccache server process (verified 2026-12-28: server
 # stayed at its 10 GiB default through cargo-spawned builds). 20 GiB matches the
@@ -48,5 +50,5 @@ SCCACHE_DIR = { value = 'C:\Users\mmeadow\AppData\Local\Mozilla\sccache\cache', 
 #   setx CARGO_TARGET_DIR "E:\cargo-target\rustingstrata"
 # then open a NEW shell. Check/test/dev runs override per-shell to
 # C:\cargo-target\rustingstrata-dev (protocol + rationale in BUILD_SPEED.md).
-# sccache cache is pinned on C: via SCCACHE_DIR above. Jobs/debug protocol
+# sccache cache is pinned on E: via SCCACHE_DIR above. Jobs/debug protocol
 # (CARGO_BUILD_JOBS=2, *_DEBUG=0) unchanged.

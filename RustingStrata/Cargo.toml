@@ -55,15 +55,6 @@ incremental = true
 # so the perf impact is negligible.
 panic = "unwind"
 
-# incremental ON for release (measured 2026-12-28): a true content edit previously
-# recompiled the whole 8.4 MB lib + 740 KB main.rs bin at opt-level 3 (~510 s wall,
-# both sccache misses — the bin crate is non-cacheable, "crate-type (bin)"). Incremental
-# recompiles only the dirty codegen units per edit (256 CGUs over the crate), which is
-# the 5x+ lever on the edit loop. Trade-offs accepted deliberately: first-party units
-# bypass sccache here (true edits miss sccache anyway; reverts replay from the session),
-# and a wiped target/ pays the full compile once more. Unlike [profile.test] (Pass 45),
-# the win here is minutes-per-edit vs seconds-per-edit; session disk cost is measured
-# in BUILD_SPEED.md. Codegen semantics are unchanged: same flags, same 256-CGU split.
 [profile.release]
 opt-level = 3
 debug = 0
@@ -72,7 +63,7 @@ codegen-units = 256
 lto = false
 # unwind for watchdog catch_unwind/respawn — rationale in [profile.dev].
 panic = "unwind"
-incremental = true
+incremental = false
 
 # Iteration tests: plain `cargo test --lib <filter>` (NOT --release, which bypasses this
 # profile and rebuilds the whole crate at opt-level 3 / 256 codegen units per edit, ~67 s
