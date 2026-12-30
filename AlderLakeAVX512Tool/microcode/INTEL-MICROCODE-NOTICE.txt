@@ -1,0 +1,23 @@
+m_03_90672_00000015.pdb
+Intel microcode update, CPU signature 0x90672 (Alder Lake-S), revision 0x15,
+date 2021-10-21. Source: the file linked in the Overclock.net thread
+"(12900k) Patching older ucode to restore AVX512" (thread 1796070).
+
+SHA-256 (pinned in avx512_tool.py, verified before every use):
+655f45dc10f54d99d1330c226d09ac557603a66e20503b123a690afc64530eb4
+
+Intel distributes microcode updates for redistribution with its processor
+microcode data files under the Intel Microcode License; the blob is
+self-authenticating (RSA signature inside, dword checksum sums to zero)
+and the CPU verifies that signature when the BIOS loader applies it.
+
+m_03_90672_000000FF.pdb
+Intel microcode update, CPU signature 0x90672 (Alder Lake-S), revision
+0xFF, date 2021-11-11 -- MSI's signed "AVX-512 Trial" microcode,
+extracted byte-for-byte from the official MSI BIOS 7D46v11 release
+(E7D46IMS.110 @ file offset 0x17E0400, inside the signed capsule).
+SHA-256 (pinned in avx512_tool.py):
+026cbde4b850fee9d18488a97c6dc9ffe9f7bec5f97af5476f0fb917c9386213
+This is the donor for the Windows-only mcupdate path: revision 0xFF is
+numerically newer than the loaded 0x3E, so the newer-only loader gate
+passes while the blob remains the AVX-512-capable build.

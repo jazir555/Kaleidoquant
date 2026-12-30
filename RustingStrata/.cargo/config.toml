@@ -35,20 +35,19 @@ CARGO_PROFILE_TEST_DEBUG = { value = "0", force = false }
 # running with another dir, `sccache --stop-server` to apply (next build
 # respawns it under the new env).
 SCCACHE_DIR = { value = 'E:\cargo-target\sccache-cache', force = false }
-# sccache server max cache: set via USER env (setx SCCACHE_CACHE_SIZE 20G), NOT here —
-# cargo [env] does not reach the sccache server process (verified 2026-12-28: server
-# stayed at its 10 GiB default through cargo-spawned builds). 20 GiB matches the
-# BUILD_SPEED.md convention for the llama.cpp builds; opt-level-3 dep artifacts (cudarc,
-# ash, tokenizers, rustls, image) filled 5 GiB within days and eviction = recompile.
-# After changing it: sccache --stop-server (next build restarts the server).
+# sccache server max cache: exported as 8G by cargo-paced-build.ps1 before
+# sccache --stop-server (cargo [env] does not reach the sccache server process,
+# verified 2026-12-28). Unpaced sccache server keeps its 10 GiB default.
 
-# Disk placement (2026-12-29, supersedes the keep-off-C: rule): verification
-# churn (check/test/dev iterations) goes to the healthy C: NVMe; release (rare)
-# stays on E:. No build.target-dir is hard-set here (breaks other machines/CI);
-# placement is per-invocation env (CARGO_TARGET_DIR outranks config and the
-# default <crate>/target). User env default keeps release on E::
+# Disk placement (2026-12-30, supersedes the C: dev-target rule): ALL cargo
+# commands (build, test, check) go through `%TEMP%\kilo\cargo-paced-build.ps1`,
+# which pins CARGO_TARGET_DIR=E:\cargo-target\rustingstrata, exports SCCACHE_DIR
+# and SCCACHE_CACHE_SIZE=8G, stops/respawns sccache inside a 0.75 MiB/s Job Object,
+# and samples C: physical writes for storm guardrails. C: target dirs are retired
+# (query-cache.bin / .pre-lto.bc incremental churn caused C: write storms).
+# No build.target-dir is hard-set here (breaks other machines/CI); the user env
+# default keeps even unpaced commands on E::
 #   setx CARGO_TARGET_DIR "E:\cargo-target\rustingstrata"
-# then open a NEW shell. Check/test/dev runs override per-shell to
-# C:\cargo-target\rustingstrata-dev (protocol + rationale in BUILD_SPEED.md).
-# sccache cache is pinned on E: via SCCACHE_DIR above. Jobs/debug protocol
+# then open a NEW shell. Incremental is off in all Cargo.toml profiles so neither
+# paced nor unpaced runs rewrite incremental sessions. Jobs/debug protocol
 # (CARGO_BUILD_JOBS=2, *_DEBUG=0) unchanged.

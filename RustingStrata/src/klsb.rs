@@ -2109,6 +2109,12 @@ fn decode_compact_pool(
     let sign = &payload[COMPACT_POOL_HDR_BYTES..COMPACT_POOL_HDR_BYTES + sign_len];
     let hi = &payload[COMPACT_POOL_HDR_BYTES + sign_len..COMPACT_POOL_HDR_BYTES + sign_len + hi_len];
     let low = &payload[COMPACT_POOL_HDR_BYTES + sign_len + hi_len..];
+    #[cfg(target_arch = "x86_64")]
+    if v6_fast() && width > 0 && hi_len >= 2 && is_x86_feature_detected!("avx2") {
+        let e = unsafe { decode_compact_pool_avx2(hi.as_ptr(), sign.as_ptr(), low.as_ptr(), n_esc, width, base_hi7, scratch) };
+        if let Err(msg) = e { return Err(msg); }
+        return Ok(n_esc);
+    }
     for i in 0..n_esc {
         let s = ((sign[i >> 3] >> (i & 7)) & 1) as u16;
         let delta = if width == 0 { 0 } else { bitpack_get_le(hi, i * width, width) };
@@ -2121,6 +2127,54 @@ fn decode_compact_pool(
         scratch[i] = (s << 15) | ((hi7 as u16) << 8) | low[i] as u16;
     }
     Ok(n_esc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_compact_pool_avx2(
+    hi: *const u8,
+    sign: *const u8,
+    low: *const u8,
+    n_esc: usize,
+    width: usize,
+    base_hi7: u8,
+    scratch: &mut [u16; 256],
+) -> Result<(), String> {
+    unsafe {
+        let w8 = [width as u8; 8];
+        let mut deltas = [0u8; 8];
+        let mut bit_in = 0u32;
+        let mut bytepos = 0usize;
+        let mut i = 0usize;
+        while i + 8 <= n_esc {
+            let (_, consumed) = v6_unpack8_avx2(hi.add(bytepos), &w8, bit_in, deltas.as_mut_ptr());
+            let sb = *sign.add(i >> 3);
+            for k in 0..8usize {
+                let delta = deltas[k] as u32;
+                let hi7 = base_hi7 as u32 + delta;
+                if hi7 > 0x7f {
+                    return Err(format!("compact pool decoded hi7 {hi7} out of range at escape {}", i + k));
+                }
+                let s = ((sb >> k) & 1) as u16;
+                *scratch.get_unchecked_mut(i + k) = (s << 15) | ((hi7 as u16) << 8) | (*low.add(i + k) as u16);
+            }
+            let total = bit_in + consumed;
+            bytepos += (total >> 3) as usize;
+            bit_in = total & 7;
+            i += 8;
+        }
+        while i < n_esc {
+            let delta = if width == 0 { 0 } else { bitpack_get_le(std::slice::from_raw_parts(hi, (n_esc * width).div_ceil(8)), i * width, width) };
+            let hi7 = base_hi7 as u32 + delta;
+            if hi7 > 0x7f {
+                return Err(format!("compact pool decoded hi7 {hi7} out of range at escape {i}"));
+            }
+            let s = ((*sign.add(i >> 3) >> (i & 7)) & 1) as u16;
+            *scratch.get_unchecked_mut(i) = (s << 15) | ((hi7 as u16) << 8) | (*low.add(i) as u16);
+            i += 1;
+        }
+        Ok(())
+    }
 }
 
 /// Per-q lo bit width for one element of a real (non-padding) block position.

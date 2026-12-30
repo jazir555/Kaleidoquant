@@ -240,41 +240,33 @@ runs, so C: write bursts never overlap `.klsb`/`.gguf` reads.
   `rustc-wrapper = "sccache"` (0.22.0, winget) was already set; `*_DEBUG=0`
   unchanged. No `build.target-dir` hard-set (breaks other machines/CI).
 
-### Protocol (every verification build)
+### Protocol (every cargo command: build, test, check)
 
 ```powershell
-# 0. Serialize: confirm nothing is building, and start ONE build at a time.
-Get-Process cargo, rustc -ErrorAction SilentlyContinue   # must print nothing
-# Watchdog standalone observing during the build (build-time trips are
-# expected data: even this paced warm check averaged 1.29 MiB/s on E:).
-# Finish the build, let writes settle, THEN run the engine/watchdog clean.
+# 0. Serialize: confirm nothing is building, and start ONE cargo command at a time.
+Get-Process cargo, rustc, lld-link -ErrorAction SilentlyContinue   # must print nothing
 
-# 1. Check (C: target; plain dev-profile check, no --profile check — reserved name):
-$env:CARGO_TARGET_DIR = 'C:\cargo-target\rustingstrata-dev'
-$env:CARGO_BUILD_JOBS = '2'
-cargo +1.95.0 check --lib
-
-# 2. Test iterations (C: target; [profile.test] CGU32/incremental kept):
-$env:CARGO_TARGET_DIR = 'C:\cargo-target\rustingstrata-dev'
-$env:CARGO_BUILD_JOBS = '2'
-cargo +1.95.0 test --lib <filter>
-
-# 3. Release (E: target = user-env default; unset the per-shell override):
-Remove-Item Env:CARGO_TARGET_DIR   # falls back to user E:\cargo-target\rustingstrata
-$env:CARGO_BUILD_JOBS = '2'
-cargo +1.95.0 build --release
+# 1. ALL commands go through the single paced entry point (canonical E: target,
+#    0.75 MiB/s Job Object cap, SCCACHE_DIR/SCCACHE_CACHE_SIZE, sccache --stop-server,
+#    -BackgroundCode, C: physical-write storm guard):
+& "$env:TEMP\kilo\cargo-paced-build.ps1" -BackgroundCode                          # build --release --bins
+& "$env:TEMP\kilo\cargo-paced-build.ps1" -Test -Args '<filter>' -BackgroundCode   # cargo +1.95.0 test --lib <filter>
+& "$env:TEMP\kilo\cargo-paced-build.ps1" -Check -BackgroundCode                   # cargo +1.95.0 check --lib
+#    -Args also accepts full cargo args after '+1.95.0', e.g. -Args 'test','--lib','--no-run'
 ```
 
-Rules: always `cargo +1.95.0` (alternating stable/nightly flips every
-fingerprint = full rebuild + GBs of writes; a nightly toolchain is installed
-— do not use it for this crate); never two cargo processes (target-lock
-contention masquerades as slowness and doubles write bursts); never build
-concurrently with generation/measurement. Expected writes per run: warm
-check ~tens of MB on C: / 0 on E:; touch build 167-233 MB on C:; cold build
-per target dir GBs once. Defender: add exclusion
-`C:\cargo-target\rustingstrata-dev` (admin PowerShell, narrow path only)
-alongside the E: release path above. First C:-target run pays a one-time
-dep rmeta build there — budget minutes at jobs=2.
+Rules: never invoke `cargo` directly (`cargo test --lib` with a per-shell
+`CARGO_TARGET_DIR=C:\cargo-target\rustingstrata-dev` bypassed the Job Object cap
+and produced the ETW-diagnosed C: storms); always `+1.95.0` (alternating
+stable/nightly flips every fingerprint = full rebuild + GBs of writes); never
+two cargo processes (target-lock contention masquerades as slowness and doubles
+write bursts); never build concurrently with generation/measurement. The wrapper
+rejects any C: target dir even with `-AllowAltDir`, pins `CARGO_TARGET_DIR` to
+`E:\cargo-target\rustingstrata`, forces `CARGO_INCREMENTAL=0`, and reports C:
+physical writes with `C_GUARD=... VERDICT=PASS/WARN/STORM` (fatal only on
+sustained storm: mean ≥1 MiB/s AND 2s ≥10 MiB/s over ≥30 100ms samples;
+a single external Code/browser lazy-writer flush yields WARN, non-fatal).
+Defender: keep the exclusion on the E: release path only.
 
 Caveats: (1) PDH totals are device-write integrals over sampled windows;
 retained-file deltas are the wear floor — both are reported, neither is
@@ -342,22 +334,19 @@ Honest limits:
 - `NtSetInformationProcess(ProcessIoPriority=1)` (background class) alone did NOT
   cap throughput (E: 300ms 16.37 vs 16.14 MiB/s unpaced, wall 63.74 vs 38.30 s).
 
-Canonical build protocol (ONE release dir, no new dirs):
-- ONE canonical release target: `E:\cargo-target\rustingstrata` (user
-  `CARGO_TARGET_DIR` already set to it). ONE check/test/dev target:
-  `C:\cargo-target\rustingstrata-dev`. Do NOT use `C:\cargo-target\rustingstrata-release`
-  or `<crate>\target` for release; `build-release.ps1 -OnC`/`-SeedFromE` creates a
-  duplicate that forces a ~725 MB full dep rebuild on first use.
-- Prefer the paced wrapper for release builds; never run it concurrently with
-  generation or an armed engine watchdog:
-  `& "$env:TEMP\kilo\cargo-paced-build.ps1" -CapMiBs 0.75 -BackgroundCode [-TouchBuildRs]`
-  (use `-CapMiBs 2` for faster iteration when no engine/watchdog is running and
-  write bursts are tolerable; engine runs must be serialized with builds).
-- Lower-risk option if E: wear is the priority: build on C: with the same config
-  and paced wrapper (`-AllowAltDir -TargetDir C:\cargo-target\rustingstrata-release`),
-  accepting the one-time ~725 MB migration there; C: is a healthy NVMe with
-  350+ GB free, but building on C: moves the burst to C: rather than eliminating it,
-  so pacing + serialization is still required on both disks.
+Canonical build protocol (ONE target dir, single entry point):
+- ONE canonical target for all commands (build, test, check):
+  `E:\cargo-target\rustingstrata` (user `CARGO_TARGET_DIR` already set to it;
+  the wrapper pins it too). All `C:\cargo-target\*` dirs are retired — do NOT use
+  `C:\cargo-target\rustingstrata-dev`, `C:\cargo-target\rustingstrata-release`,
+  `C:\cargo-target\rustingstrata-inc`, or `<crate>\target`.
+- EVERY cargo command goes through the paced wrapper, serialized with
+  generation/watchdog:
+  `& "$env:TEMP\kilo\cargo-paced-build.ps1" -BackgroundCode [-TouchBuildRs]`
+  for release, `-Test -Args '<filter>'` for tests, `-Check` for check
+  (optional `-CapMiBs 2` for faster iteration when no engine/watchdog is running
+  and E: write bursts are tolerable). The wrapper samples C: write storms after
+  the build and throws on sustained storm.
 
 ## Build-time regression fix (measured 2026-12-30)
 
@@ -379,8 +368,9 @@ Final changes (keeping the write-storm reduction intact):
   `:66` `incremental = false` (removed `[profile.release.package.rusting_strata]`
   CGU16 override; one-time sccache migration 235.90 s / 206.19 MB).
 - `RustingStrata/.cargo/config.toml:16` `-C link-arg=/DEBUG:NONE` kept.
-- `%TEMP%\kilo\cargo-paced-build.ps1:2` default `$CapMiBs = 2` (was `0.75`);
-  still pass `-CapMiBs 0.75` if an engine run must stay serialized with builds.
+- `%TEMP%\kilo\cargo-paced-build.ps1:2` default `$CapMiBs = 0.75` (restored
+  2026-12-30 as the single-entry-point default; pass `-CapMiBs 2` only for
+  faster iteration when no engine/watchdog is running).
 
 Measured (PDH 100 ms + retained-file delta, `cargo +1.95.0 build --release
 --bins`, `build.rs` mtime touch, `CARGO_BUILD_JOBS=1`, warm sccache, E: canonical):
@@ -391,7 +381,7 @@ Measured (PDH 100 ms + retained-file delta, `cargo +1.95.0 build --release
 | Regression + paced 0.75 MiB/s (CGU16) | 105.75 s | 201.88 MB | 1.63 / 18.42 / 6.72 / 3.51 | 0.352 mean |
 | Fix: inc=false, CGU256, unpaced | 29.44 s | 206.19 MB | 4.95 / 48.31 / 18.09 / 5.29 | 1.17 / 18.49 / 6.18 / 1.34 |
 | Fix + paced 0.75 MiB/s (same config reference) | 94.37 s | 206.19 MB | 1.861 / 17.487 / 6.453 / 3.543 | 0.170 / 1.532 / 0.813 / 0.295 |
-| Fix + paced 2 MiB/s (new default) | 43.03 s | 206.19 MB | 3.653 / 26.666 / 10.722 / 4.068 | 0.361 / 2.765 / 1.691 / 0.445 |
+| Fix + paced 2 MiB/s (optional faster cap) | 43.03 s | 206.19 MB | 3.653 / 26.666 / 10.722 / 4.068 | 0.361 / 2.765 / 1.691 / 0.445 |
 
 Honest tradeoff: paced wall drops 105.75 -> 43.03 s (2.46x; 94.37 -> 43.03 s
 on identical CGU256 config, 2.19x) and unpaced touch 38.30 -> 29.44 s (23%),
@@ -462,3 +452,58 @@ of external Code/browser dirty pages (Code 3.02 GB / firefox 73 MB process IO
 over the window), not build output; `-BackgroundCode` already lowers their IO
 priority without killing VS Code. No 150 MB/s burst and no 6-8 MiB/s
 continuous writer remain.
+## Single-entry-point cargo guardrail (measured 2026-12-30)
+
+ETW verification (`%TEMP%\kilo\fileio.csv` + on-disk inventory) confirmed the
+unpaced `cargo test --lib profile_v6_substeps` bypass: `CARGO_TARGET_DIR=C:\cargo-target\rustingstrata-dev`
+with `CARGO_BUILD_JOBS=1` overrode the paced wrapper, and the `[profile.test]`
+incremental session rewrote `query-cache.bin` (142.7 + 141.7 MB) and ~10 MB
+`.pre-lto.bc` files under `debug\incremental\rusting_strata-*\s-*-working\`
+(671.6 MB of churn files, 3.05 GB dev target total). Physical C: 8.81 MB/s
+avg / 48 MB/s peak during compile, 0.71 MB/s after exit; VS Code's 10-14 MB/s
+WriteTransferCount is Mojo named-pipe IPC, not disk.
+
+Choice: **(a) all targets on E: canonical with cap + `incremental=false` in all
+profiles**, not (b) C: dev target through the wrapper. (b) was rejected because
+even paced on C:, buffered writes flushed by the kernel lazy writer outside the
+Job Object produced 82.94 MiB/s max / 35.38 MiB/s 300ms / 10.41 MiB/s 2s on C:
+(`pm_c_paced075_bg.csv`), and it depends on 100% wrapper discipline — the exact
+discipline that already failed. (a) gives zero build-related C: writes for
+paced AND unpaced cargo commands (user env `CARGO_TARGET_DIR` is E:; the wrapper
+rejects any C: target dir even with `-AllowAltDir`); `incremental=false` cuts
+770 -> 238 MB writes and 23.9 -> 2.84 MiB/s mean on E: as well, accepting ~238 MB
+per test touch of extra wear on the 65%-health E: drive to eliminate C: system-disk
+storms. Release speed is unchanged (`/DEBUG:NONE`, CGU256, `incremental=false`,
+`CARGO_BUILD_JOBS=2`, `*_DEBUG=0`, 0.75 MiB/s cap by default).
+
+Changes:
+- `%TEMP%\kilo\cargo-paced-build.ps1`: SINGLE entry point for build/test/check;
+  `-Test` / `-Check` / `-Args` (alias of `-CargoArgs`, accepts filter or full
+  cargo args), `+1.95.0` enforced, C: target dirs hard-rejected, canonical
+  `E:\cargo-target\rustingstrata`, `$Jobs=2`, `$CapMiBs=0.75`,
+  `CARGO_INCREMENTAL=0`, `*_INCREMENTAL=false`, `*_DEBUG=0`,
+  `SCCACHE_DIR=E:\cargo-target\sccache-cache`, `SCCACHE_CACHE_SIZE=8G`,
+  `sccache --stop-server`, `-BackgroundCode`, Job Object cap. Post-build
+  `C_GUARD` samples `\PhysicalDisk(2 c:)\Disk Write Bytes/sec` at 100 ms
+  (+1.5 s tail) via PowerShell `PerformanceCounter`, reporting mean / max /
+  300ms / 2s and `VERDICT=PASS/WARN/STORM` (assert <1 MiB/s mean, no >10 MiB/s
+  bursts; WARN non-fatal for single external Code/browser flushes, STORM fatal
+  only when mean ≥1 AND 2s ≥10 over ≥30 samples).
+- `RustingStrata/Cargo.toml`: `[profile.dev]` and `[profile.test]`
+  `incremental = false` (all profiles non-incremental; release unchanged).
+- `RustingStrata/.cargo/config.toml` and `BUILD_SPEED.md`: retired the C: dev
+  target protocol; single-entry-point wrapper for all cargo commands.
+
+Verified (PDH 100 ms on `\PhysicalDisk(2 c:)`, `-Test -Args 'profile_v6_substeps'
+-BackgroundCode`, warm E: test binary, serialized):
+
+| Run | Test wall | C: mean / max / 300ms / 2s (MiB/s) | Wrapper `C_GUARD` | C: cargo writes |
+|---|---|---|---|---|
+| Warm `profile_v6_substeps` | 1.42 s | 0.678 / 1.118 / 0.766 / <1 | mean 0.638 / max 9.172 / 300ms 3.057 / 2s 0.670 PASS | 0 MB |
+| `klsb::tests::sha256_matches_known_vectors` (1 passed) | 0.45 s | — | mean 0.098 / max 0.726 / 300ms 0.326 / 2s 0.098 PASS | 0 MB |
+| Cold first-party test recompile (11m 44s, 0.75 cap) | 704 s | 0.461 mean (gen-agent engine runs concurrent) | WARN on external bursts | 0 MB; 0 `query-cache.bin` / `.pre-lto.bc` on C: or E: |
+
+Retired C: target dirs listed for USER DECISION (no automatic deletion):
+`C:\cargo-target\rustingstrata-release` 7.47 GB,
+`C:\cargo-target\rustingstrata-inc` 2.29 GB,
+`C:\cargo-target\rustingstrata-dev` 3.05 GB (~12.81 GB reclaimable on C:).

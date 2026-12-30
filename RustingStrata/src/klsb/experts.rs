@@ -155,10 +155,25 @@ static G_WARM_OPS: AtomicU64 = AtomicU64::new(0);
 static G_WARM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static G_WARM_WAITS: AtomicU64 = AtomicU64::new(0);
 static SPAN_WARM_ON: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var_os("STRATA_KLSB_SPAN_WARM").map_or(true, |v| v != "0")
+    std::env::var_os("STRATA_KLSB_SPAN_WARM").map_or(false, |v| v != "0")
 });
 
-pub(crate) fn span_warm_enabled() -> bool { *SPAN_WARM_ON }
+#[cfg(test)]
+static SPAN_WARM_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub(crate) fn span_warm_enabled() -> bool {
+    #[cfg(test)]
+    {
+        let o = SPAN_WARM_TEST.load(Relaxed);
+        if o != 2 { return o == 1; }
+    }
+    *SPAN_WARM_ON
+}
+
+#[cfg(test)]
+pub(crate) fn set_span_warm_for_test(on: bool) {
+    SPAN_WARM_TEST.store(if on { 1 } else { 0 }, Relaxed);
+}
 
 /// Wave 6 distinct-matrix audit sets (bypass path only, one short lock per
 /// bypass chunk; cleared with the counter resets, capped like `Cache::filled`).
@@ -2161,6 +2176,7 @@ mod tests {
     #[test]
     fn warm_expert_span_coalesces_and_skips_resident_span() {
         let _guard = crate::gpu_model::PREFILL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_span_warm_for_test(true);
         set_window_off_for_test(true);
         let (dir, path, kpath, g) = test_model("warm");
         let m = Model::load(&g).unwrap();
@@ -2183,6 +2199,7 @@ mod tests {
         let done = cache_stats();
         assert!(done.warm_spans + done.warm_skipped >= after.warm_spans + after.warm_skipped + 4);
         set_window_off_for_test(false);
+        set_span_warm_for_test(false);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&kpath);
         let _ = std::fs::remove_dir_all(&dir);
