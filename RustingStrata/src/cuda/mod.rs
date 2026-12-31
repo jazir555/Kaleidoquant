@@ -933,11 +933,17 @@ static KPROF_T: std::sync::Mutex<BTreeMap<String, (f64, u64)>> = std::sync::Mute
 
 fn kprof_dump() {
     let t = KPROF_T.lock().unwrap();
-    let mut v: Vec<_> = t.iter().collect();
+    let mut fam: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+    for (k, (ms, c)) in t.iter() {
+        let name = k.split(" g").next().unwrap_or(k);
+        let e = fam.entry(name.to_string()).or_insert((0.0, 0));
+        e.0 += *ms; e.1 += *c;
+    }
+    let mut v: Vec<_> = fam.iter().collect();
     v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
     let tot: f64 = v.iter().map(|e| e.1.0).sum();
     eprintln!("kprof: {:<44} {:>10} {:>8} {:>9} {:>6}", "kernel", "total ms", "calls", "avg us", "%");
-    for (n, (ms, c)) in v.iter().take(30) {
+    for (n, (ms, c)) in v.iter() {
         eprintln!("kprof: {:<44} {:>10.2} {:>8} {:>9.2} {:>5.1}%", n, ms, c, ms * 1000.0 / *c as f64, 100.0 * ms / tot);
     }
     eprintln!("kprof: all kernels {:.2} ms over {} launches", tot, v.iter().map(|e| e.1.1).sum::<u64>());
@@ -1056,7 +1062,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string(), "klsb_v6_wb_decode".to_string(), "klsb_bf16_exact_gemm".to_string(), "klsb_gemm_grouped_base_legacy".to_string(), "klsb_gemm_grouped_active_rows_legacy".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_mt4".to_string(), "klsb_bf16_mt8".to_string(), "klsb_bf16_mt16".to_string(), "klsb_bf16_mt32".to_string(), "klsb_bf16_pair_mt4".to_string(), "klsb_bf16_pair_mt8".to_string(), "klsb_bf16_pair_mt16".to_string(), "klsb_bf16_pair_mt32".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string(), "klsb_v6_wb_decode".to_string(), "klsb_bf16_exact_gemm".to_string(), "klsb_gemm_grouped_base_legacy".to_string(), "klsb_gemm_grouped_active_rows_legacy".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1577,11 +1583,27 @@ impl Gpu {
                         y: u64, ys: usize, act: i32) -> anyhow::Result<()> {
         if nt == 0 || rows == 0 { return Ok(()); }
         debug_assert!(w.klsb_decoded && w.ty == GgmlType::BF16);
+        static MT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            std::env::var("STRATA_BF16_MT").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(32, |v| match v { 4 | 8 | 16 | 32 => v, _ => 32 })
+        });
+        let mt = *MT;
         for t in (0..nt).step_by(65535) {
-            let grid = (rows.div_ceil(16) as u32, (nt - t).min(65535) as u32);
-            launch!(self, "klsb_bf16", cfg(grid, 256, 0),
-                w.ptr, ids, x + (t * xs * 4) as u64, xs as i32, y + (t * ys * 4) as u64, ys as i32,
-                rows as i32, w.cols as i32, w.scale, act & 3);
+            let n = (nt - t).min(65535);
+            let grid = (rows.div_ceil(16) as u32, n as u32);
+            let (name, m) = if n >= mt { (format!("klsb_bf16_mt{mt}"), mt) }
+                else if n >= 16 { ("klsb_bf16_mt16".to_string(), 16) }
+                else if n >= 8 { ("klsb_bf16_mt8".to_string(), 8) }
+                else if n >= 4 { ("klsb_bf16_mt4".to_string(), 4) }
+                else { ("klsb_bf16".to_string(), 1) };
+            if m == 1 {
+                launch!(self, &name, cfg(grid, 256, 0),
+                    w.ptr, ids, x + (t * xs * 4) as u64, xs as i32, y + (t * ys * 4) as u64, ys as i32,
+                    rows as i32, w.cols as i32, w.scale, act & 3);
+            } else {
+                launch!(self, &name, cfg((grid.0, n.div_ceil(m) as u32), 256, 0),
+                    w.ptr, ids, x + (t * xs * 4) as u64, xs as i32, y + (t * ys * 4) as u64, ys as i32,
+                    rows as i32, w.cols as i32, w.scale, act & 3, n as i32);
+            }
         }
         crate::backend::klsb_gpu_prof::add_exact_kernel(rows as u64 * w.cols as u64 * nt as u64);
         Ok(())
@@ -1595,14 +1617,31 @@ impl Gpu {
         if nt == 0 || (a.rows == 0 && b.rows == 0) { return Ok(()); }
         debug_assert!(a.klsb_decoded && b.klsb_decoded && a.ty == GgmlType::BF16 && b.ty == GgmlType::BF16);
         let gx = a.rows.max(b.rows).div_ceil(16) as u32;
+        static MT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            std::env::var("STRATA_BF16_MT").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(32, |v| match v { 4 | 8 | 16 | 32 => v, _ => 32 })
+        });
+        let mt = *MT;
         for t in (0..nt).step_by(65535) {
             let n = (nt - t).min(65535);
-            let lc = LaunchConfig { grid_dim: (gx, n as u32, 2), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            launch!(self, "klsb_bf16_pair", lc,
-                a.ptr, b.ptr, x + (t * x_stride * 4) as u64, x_stride as i32,
-                ya + (t * ys_a * 4) as u64, ys_a as i32, a.rows as i32,
-                yb + (t * ys_b * 4) as u64, ys_b as i32, b.rows as i32,
-                a.cols as i32, sc_a, sc_b, i32::from(silu_on), silu_sc);
+            let (name, m) = if n >= mt { (format!("klsb_bf16_pair_mt{mt}"), mt) }
+                else if n >= 16 { ("klsb_bf16_pair_mt16".to_string(), 16) }
+                else if n >= 8 { ("klsb_bf16_pair_mt8".to_string(), 8) }
+                else if n >= 4 { ("klsb_bf16_pair_mt4".to_string(), 4) }
+                else { ("klsb_bf16_pair".to_string(), 1) };
+            let lc = LaunchConfig { grid_dim: (gx, if m == 1 { n } else { n.div_ceil(m) } as u32, 2), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            if m == 1 {
+                launch!(self, &name, lc,
+                    a.ptr, b.ptr, x + (t * x_stride * 4) as u64, x_stride as i32,
+                    ya + (t * ys_a * 4) as u64, ys_a as i32, a.rows as i32,
+                    yb + (t * ys_b * 4) as u64, ys_b as i32, b.rows as i32,
+                    a.cols as i32, sc_a, sc_b, i32::from(silu_on), silu_sc);
+            } else {
+                launch!(self, &name, lc,
+                    a.ptr, b.ptr, x + (t * x_stride * 4) as u64, x_stride as i32,
+                    ya + (t * ys_a * 4) as u64, ys_a as i32, a.rows as i32,
+                    yb + (t * ys_b * 4) as u64, ys_b as i32, b.rows as i32,
+                    a.cols as i32, sc_a, sc_b, i32::from(silu_on), silu_sc, n as i32);
+            }
         }
         crate::backend::klsb_gpu_prof::add_exact_kernel((a.rows as u64 + b.rows as u64) * a.cols as u64 * nt as u64);
         Ok(())
@@ -4057,6 +4096,14 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn precompile_cubin_for_a1() {
+        let src = device_source(kv_k_mode(), kv_v_mode(), false, false);
+        let _ = ptx(&src, "sm_89", (8, 9));
+    }
+
 
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).

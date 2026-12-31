@@ -14,6 +14,8 @@ pub fn step_rows_max() -> usize {
 /// Lazily grown scratch that does not depend on the model's shapes: the CUDA gemmd slot (16 MiB) and split-K slot (16 MiB).
 const LAZY_FIXED: usize = 32 << 20;
 
+static AUTO_RESERVE_EXACT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_AUTO_RESERVE_EXACT").is_none_or(|v| v != "0"));
+
 /// VRAM the expert slots leave beyond `--vram-margin` for scratch the backend allocates lazily after them: the fixed
 /// slots plus the int8 activation buffer of `q8_x`, which holds `rows x cols x 11/8` bytes for the widest GEMM input
 /// (the hyper-connection read of Qwen4-35B-A3B takes its `hc_n * n_embd` = 8192 columns: 44 MiB at a 4096-token chunk),
@@ -2125,11 +2127,6 @@ impl<'a> GpuModel<'a> {
         let pf_min = chunk.min(ctx);
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
         let auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) });
-        let qsa_rows = auto_cap.max(pf_min).next_multiple_of(64);
-        let qsa_reserve = if qsa_on {
-            4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
-        } else { 0 };
-        let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
         let pf_extras = prefill::Scratch::extra_bytes(m, auto_cap.min(ctx));
         // Under an enforced margin the arena leaves room on top of it for the buffers made after it (a margin above
         // `att_reserve` used to hide them there, and the check after the load then halved the chunk): the QSA scratch
@@ -2137,13 +2134,6 @@ impl<'a> GpuModel<'a> {
         // activation scratch the first prompt grows at the largest chunk (`lazy_scratch`, two buffers) and the prefill
         // buffers outside the slab (`pf_extras`, up to six). Each rounds up to a 2 MiB granule on HIP; on the other
         // backends that over-reserves a few MB.
-        let post_arena = if floor_on {
-            let (qsa, qsa_bufs) = if qsa_on {
-                (qsa_reserve + 4 * QSA_ROWS.max(row_cap) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
-            } else { (0, 0) };
-            qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
-        } else { 0 };
-        let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
             let d = &dm.cfg;
             let nattn = d.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
@@ -2151,17 +2141,46 @@ impl<'a> GpuModel<'a> {
                 .map(|t| dm.w.g.bytes(t).len()).sum();
             dense + 2 * nattn * ctx * d.n_head_kv * d.head_dim * 2 + prefill::Scratch::bytes_for(dm, 4096.min(ctx))
         });
-        let arena_bytes = if auto.is_some() && c.is_moe() && m.loras.is_empty() {
-            (&*gpu).mem_info()?.0.saturating_sub(held).saturating_sub(pf_extras).saturating_sub(draft_reserve)
-        } else {
-            0
+        let free_before_arena = (&*gpu).mem_info()?.0;
+        let exact_reserve = *AUTO_RESERVE_EXACT;
+        let reserve_for = |rows: usize| -> usize {
+            let qsa_reserve = if qsa_on {
+                4 * rows * (c.idx_top_k + QSA_POOL + 1) + 4 * rows * (ctx / QSA_POOL + 1).div_ceil(32)
+            } else { 0 };
+            let ple_reserve = if c.n_embd_ple > 0 { 8 * rows * c.n_embd } else { 0 };
+            let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20) + ple_reserve;
+            let post_arena = if floor_on {
+                let (qsa, qsa_bufs) = if qsa_on {
+                    (qsa_reserve + 4 * QSA_ROWS.max(row_cap) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
+                } else { (0, 0) };
+                qsa + lazy_scratch(c, if exact_reserve { rows } else { auto_cap }) + ((qsa_bufs + 2 + 6) << 21) + ple_reserve
+            } else { 0 };
+            (vram_margin + post_arena).max(1536 << 20).max(att_reserve)
         };
-        let pf_max = match auto {
-            Some(_) if arena_bytes > pf_slab_rest + (64 << 20) => {
-                prefill::Scratch::fit_chunk(m, arena_bytes - pf_slab_rest, pf_min, auto_cap.max(pf_min))
+        let fit_arena = |held: usize| -> (usize, usize) {
+            let arena = if auto.is_some() && c.is_moe() && m.loras.is_empty() {
+                free_before_arena.saturating_sub(held).saturating_sub(pf_extras).saturating_sub(draft_reserve)
+            } else { 0 };
+            let max = match auto {
+                Some(_) if arena > pf_slab_rest + (64 << 20) => {
+                    prefill::Scratch::fit_chunk(m, arena - pf_slab_rest, pf_min, auto_cap.max(pf_min))
+                }
+                _ => pf_min,
+            };
+            (arena, max)
+        };
+        let mut qsa_rows = if exact_reserve { pf_min.next_multiple_of(64) } else { auto_cap.max(pf_min).next_multiple_of(64) };
+        let mut held = reserve_for(qsa_rows);
+        if exact_reserve {
+            for _ in 0..4 {
+                let (_, fit) = fit_arena(held);
+                let next = fit.next_multiple_of(64);
+                if next <= qsa_rows { break; }
+                qsa_rows = next;
+                held = reserve_for(qsa_rows);
             }
-            _ => pf_min,
-        };
+        }
+        let (arena_bytes, pf_max) = fit_arena(held);
         // Hyper-connection prefill scratch is ~4x larger a token, so a large chunk leaves fewer expert slots: qwen4exp at
         // 943 tokens (warm) prefills 447 tok/s with 1024, 347 with 4096. Long prompts gain (each chunk restages the experts
         // not resident: Flash-Next at 4764 tokens 132 -> 158 tok/s on a 3060), so `calibrate` picks per machine.
@@ -2333,10 +2352,10 @@ impl<'a> GpuModel<'a> {
                 let mut slots = vec![bufs["emb"].clone()];
                 if one_part { slots.push(gpu.zeros::<f32>(row_cap * c.n_embd)?); }
                 let pf_slots = match &pf {
-                    Some(p) if p.chunk > 0 => vec![
-                        gpu.zeros::<f32>(p.chunk * c.n_embd)?,
-                        gpu.zeros::<f32>(p.chunk * c.n_embd)?,
-                    ],
+                    Some(p) if p.chunk > 0 => {
+                        let cap = pf_max.max(p.chunk);
+                        vec![gpu.zeros::<f32>(cap * c.n_embd)?, gpu.zeros::<f32>(cap * c.n_embd)?]
+                    }
                     _ => Vec::new(),
                 };
                 let stage = off.alloc_pinned((row_cap * c.n_embd).saturating_mul(4).max(4)).ok().flatten();

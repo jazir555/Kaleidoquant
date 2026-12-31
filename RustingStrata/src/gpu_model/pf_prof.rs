@@ -5,7 +5,20 @@
 
 use std::cell::Cell;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
+
+pub(crate) static STAGE_MMAP_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGE_PREAD_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGE_ENQ_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGE_MARK_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGE_JOIN_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGE_DEDUP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stage_breakdown() -> (u64, u64, u64, u64, u64, u64) {
+    (STAGE_MMAP_US.load(Relaxed), STAGE_PREAD_US.load(Relaxed), STAGE_ENQ_US.load(Relaxed),
+     STAGE_MARK_US.load(Relaxed), STAGE_JOIN_US.load(Relaxed), STAGE_DEDUP_BYTES.load(Relaxed))
+}
 
 static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_PF_PROF").is_ok_and(|v| !v.is_empty() && v != "0"));
 

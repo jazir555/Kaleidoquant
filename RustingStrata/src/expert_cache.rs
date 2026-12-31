@@ -6,6 +6,7 @@ use crate::backend::{Backend, Buf, GpuTensor, KlsbSide, PinnedHost, PleOffload, 
 use crate::model::Model;
 use crate::quant::GgmlType;
 use anyhow::Context;
+use memmap2::Mmap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1020,6 +1021,7 @@ pub(crate) struct DmaStage {
     max_window_outstanding: u64,
     /// Actual bytes driven through `copy` (pace charge source, wave 2).
     copied: u64,
+    prefill: bool,
 }
 
 /// Pace-bucket burst allowance: 768 MiB of placements may run ahead of the
@@ -1117,9 +1119,11 @@ impl DmaStage {
             async_htod_on: std::env::var_os("STRATA_FILL_ASYNC_HTOD").is_none_or(|v| v != "0"),
             htod_sync_ns: 0, htod_sync_calls: 0, async_enqueued: 0, async_enqueue_ns: 0,
             join_wait_ns: 0, join_waits: 0, window_outstanding: 0, max_window_outstanding: 0,
-            copied: 0,
+            copied: 0, prefill: false,
         }
     }
+
+    pub(crate) fn note_prefill(&mut self) { self.prefill = true; }
 
     pub(crate) fn disabled() -> Self {
         Self {
@@ -1132,7 +1136,7 @@ impl DmaStage {
             async_htod_on: false,
             htod_sync_ns: 0, htod_sync_calls: 0, async_enqueued: 0, async_enqueue_ns: 0,
             join_wait_ns: 0, join_waits: 0, window_outstanding: 0, max_window_outstanding: 0,
-            copied: 0,
+            copied: 0, prefill: false,
         }
     }
 
@@ -1249,26 +1253,27 @@ impl DmaStage {
     pub(crate) fn copy_file_stage(&mut self, gpu: &dyn Backend, src: &[u8], path: Option<&Path>, file_off: u64,
                                   dst: &Buf, off: usize) -> anyhow::Result<()> {
         if let (Some(path), Some(cache)) = (path, pf_stage_cache())
-            && let Some(arena) = crate::klsb::packed::pf_stage_arena()
             && !src.is_empty()
         {
-            let view = arena.view(path);
+            let view = cache.view(path);
             for (fo, n, cached) in cache.plan(path, file_off, src.len()) {
                 let delta = (fo - file_off) as usize;
-                if cached && crate::klsb::packed::pvm_enabled() && let Some(m) = &view {
+                if cached && let Some(m) = &view {
                     cache.hits.fetch_add(n as u64, Relaxed);
                     self.copied += n as u64;
                     self.direct_bytes += n as u64;
-                    self.copy_direct(gpu, &m[fo as usize..fo as usize + n], dst, off + delta)?;
+                    let t0 = std::time::Instant::now();
+                    let r = self.copy_direct(gpu, &m[fo as usize..fo as usize + n], dst, off + delta);
+                    if self.prefill {
+                        crate::gpu_model::pf_prof::STAGE_MMAP_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                    }
+                    r?;
                     continue;
                 }
                 self.copy_file_sink(gpu, &src[delta..delta + n], Some(path), fo, dst, off + delta, None)?;
-                if !cached
-                    && crate::memory::available_ram().is_some_and(|a| a > (crate::memory::watchdog_floor_mb() << 20).saturating_add(6u64 << 30))
-                    && crate::memory::ws_over_target() == 0
-                {
+                if !cached && view.is_some() {
                     cache.insert(path, fo, n);
-                    arena.note(n);
+                    cache.note(n);
                 }
                 cache.misses.fetch_add(n as u64, Relaxed);
             }
@@ -1393,6 +1398,16 @@ impl DmaStage {
     /// window runs ahead of DMA completion at ring depth and `pread` overlaps DMA.
     fn enqueue_bounce(&mut self, gpu: &dyn Backend, slot: &mut BounceSlot, chunk: usize,
                       dst: &Buf, dst_off: usize, event_slot: usize) -> anyhow::Result<bool> {
+        let t0 = std::time::Instant::now();
+        let r = self.enqueue_bounce_inner(gpu, slot, chunk, dst, dst_off, event_slot);
+        if self.prefill {
+            crate::gpu_model::pf_prof::STAGE_ENQ_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+        }
+        r
+    }
+
+    fn enqueue_bounce_inner(&mut self, gpu: &dyn Backend, slot: &mut BounceSlot, chunk: usize,
+                      dst: &Buf, dst_off: usize, event_slot: usize) -> anyhow::Result<bool> {
         let offload = self.offload.clone();
         let async_on = self.async_htod_on;
         match slot {
@@ -1511,6 +1526,9 @@ impl DmaStage {
                     file.read(file_off + done as u64, &mut guard.as_mut_buf()[..chunk])
                         .with_context(|| format!(
                             "pread fill: read {} bytes at {}+{} from {} failed", chunk, file_off, done, path.display()))?;
+                    if self.prefill {
+                        crate::gpu_model::pf_prof::STAGE_PREAD_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                    }
                     self.pread_ns += t0.elapsed().as_nanos();
                     self.pread_bytes += chunk as u64;
                     self.pread_calls += 1;
@@ -1539,11 +1557,15 @@ impl DmaStage {
     /// Record main-queue events on every event slot: staged fills wait them on the side stream, so a fill can
     /// never overwrite a pool slot the main queue is still reading.
     pub(crate) fn mark(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        let t0 = std::time::Instant::now();
         if self.enabled && !self.released && !gpu.capturing() {
             self.resolve(gpu)?;
             if let Some(p) = &self.offload {
                 for s in 0..RING_EVENT_SLOTS { p.mark_slot_read(s)?; }
             }
+        }
+        if self.prefill {
+            crate::gpu_model::pf_prof::STAGE_MARK_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
         }
         Ok(())
     }
@@ -1557,19 +1579,23 @@ impl DmaStage {
     /// the window is complete (main queue waits each slot event, enqueued after
     /// its copy) before placement is published.
     pub(crate) fn join(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        let t0 = std::time::Instant::now();
         if self.used != 0 && !self.released && !gpu.capturing() {
             if let Some(p) = &self.offload {
                 for s in 0..RING_EVENT_SLOTS {
                     if self.used & (1u64 << s) != 0 {
-                        let t0 = std::time::Instant::now();
+                        let ts = std::time::Instant::now();
                         p.wait_slot(s)?;
-                        self.join_wait_ns += t0.elapsed().as_nanos();
+                        self.join_wait_ns += ts.elapsed().as_nanos();
                         self.join_waits += 1;
                     }
                 }
             }
             self.used = 0;
             self.window_outstanding = 0;
+        }
+        if self.prefill {
+            crate::gpu_model::pf_prof::STAGE_JOIN_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
         }
         Ok(())
     }
@@ -1654,9 +1680,11 @@ struct PfRegion { off: u64, len: usize }
 
 pub(crate) struct PfStageCache {
     regions: Mutex<HashMap<PathBuf, Vec<PfRegion>>>,
+    views: Mutex<HashMap<PathBuf, Arc<Mmap>>>,
     hits: AtomicU64,
     misses: AtomicU64,
     bytes: AtomicU64,
+    used: AtomicU64,
 }
 
 static PF_STAGE_CACHE: OnceLock<Option<PfStageCache>> = OnceLock::new();
@@ -1670,7 +1698,12 @@ pub(crate) fn pf_pread_dedup(jobs: Vec<(PathBuf, u64, usize)>) -> Vec<(PathBuf, 
     let mut seen = PF_PREAD_ENQUEUED.get_or_init(|| Mutex::new(HashSet::new()))
         .lock().unwrap_or_else(|e| e.into_inner());
     if seen.len() > PF_PREAD_DEDUP_CAP { seen.clear(); }
-    jobs.into_iter().filter(|j| seen.insert(j.clone())).collect()
+    let mut dedup = 0u64;
+    let out: Vec<_> = jobs.into_iter().filter(|j| {
+        if seen.insert(j.clone()) { true } else { dedup += j.2 as u64; false }
+    }).collect();
+    if dedup > 0 { crate::gpu_model::pf_prof::STAGE_DEDUP_BYTES.fetch_add(dedup, Relaxed); }
+    out
 }
 
 pub(crate) fn pread_once(path: &Path, off: u64, len: usize) -> bool {
@@ -1710,10 +1743,12 @@ pub(crate) fn pf_pread_dedup_reset() {
 
 pub(crate) fn pf_stage_cache() -> Option<&'static PfStageCache> {
     PF_STAGE_CACHE.get_or_init(|| {
-        if crate::klsb::packed::pf_stage_arena().is_none() { return None; }
+        if std::env::var("STRATA_PF_STAGE_CACHE_MB").is_ok_and(|v| v.trim() == "0") { return None; }
         Some(PfStageCache {
             regions: Mutex::new(HashMap::new()),
+            views: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0), misses: AtomicU64::new(0), bytes: AtomicU64::new(0),
+            used: AtomicU64::new(0),
         })
     }).as_ref()
 }
@@ -1721,10 +1756,7 @@ pub(crate) fn pf_stage_cache() -> Option<&'static PfStageCache> {
 #[cfg(test)]
 pub(crate) fn pf_stage_cache_reset() {
     pf_pread_dedup_reset();
-    if let Some(c) = pf_stage_cache() {
-        c.regions.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        if let Some(arena) = crate::klsb::packed::pf_stage_arena() { arena.reset(); }
-    }
+    if let Some(c) = pf_stage_cache() { c.reset(); }
 }
 
 pub(crate) fn evict_pressure(want: u64) -> u64 {
@@ -1747,13 +1779,33 @@ pub(crate) fn evict_pressure(want: u64) -> u64 {
 
 pub(crate) fn pf_stage_cache_stats() -> (u64, u64, u64, u64) {
     match pf_stage_cache() {
-        Some(c) => (c.bytes.load(Relaxed), c.hits.load(Relaxed), c.misses.load(Relaxed),
-                    crate::klsb::packed::pf_stage_arena().map_or(0, |a| a.used())),
+        Some(c) => (c.bytes.load(Relaxed), c.hits.load(Relaxed), c.misses.load(Relaxed), c.used()),
         None => (0, 0, 0, 0),
     }
 }
 
 impl PfStageCache {
+    pub(crate) fn view(&self, path: &Path) -> Option<Arc<Mmap>> {
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = views.get(path) { return Some(m.clone()); }
+        let f = std::fs::File::open(path).ok()?;
+        let m = Arc::new(unsafe { Mmap::map(&f) }.ok()?);
+        views.insert(path.to_path_buf(), m.clone());
+        Some(m)
+    }
+
+    pub(crate) fn used(&self) -> u64 { self.used.load(Relaxed) }
+
+    pub(crate) fn note(&self, len: usize) { self.used.fetch_add(len as u64, Relaxed); }
+
+    pub(crate) fn reset(&self) {
+        self.regions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.hits.store(0, Relaxed);
+        self.misses.store(0, Relaxed);
+        self.bytes.store(0, Relaxed);
+        self.used.store(0, Relaxed);
+    }
+
     pub(crate) fn plan(&self, path: &Path, off: u64, len: usize) -> Vec<(u64, usize, bool)> {
         let mut out = Vec::new();
         if len == 0 { return out; }
@@ -1800,10 +1852,9 @@ impl PfStageCache {
             stop = stop.max(rs[lo - 1].off + rs[lo - 1].len as u64);
             lo -= 1;
         }
-        let removed: u64 = rs[lo..hi].iter().map(|r| r.len as u64).sum();
+        let old: u64 = rs[lo..hi].iter().map(|r| r.len as u64).sum();
         rs.splice(lo..hi, [PfRegion { off: start, len: (stop - start) as usize }]);
-        self.bytes.fetch_add(stop - start, Relaxed);
-        self.bytes.fetch_sub(removed, Relaxed);
+        self.bytes.fetch_add((stop - start) - old, Relaxed);
     }
 }
 

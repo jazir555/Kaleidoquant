@@ -9937,6 +9937,197 @@ extern "C" __global__ void klsb_bf16_pair(const u16* __restrict__ w0, const u16*
         }
     }
 }
+
+template <int MT, int TILE>
+__device__ __forceinline__ void klsb_bf16_mt_inner(const u16* __restrict__ wr[KLSB_BF16_RPW],
+                                                   const int oi[KLSB_BF16_RPW], const bool ok[KLSB_BF16_RPW],
+                                                   const float* __restrict__ x, int xs, float* __restrict__ y, int ys,
+                                                   int cols, float scale, int act, int t0, int num) {
+    __shared__ float xsh[MT][TILE];
+    int lane = threadIdx.x & 31;
+    float acc[KLSB_BF16_RPW][MT];
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++)
+#pragma unroll
+        for (int t = 0; t < MT; t++) acc[r][t] = 0.0f;
+    for (int c0 = 0; c0 < cols; c0 += TILE) {
+        int n = min(TILE, cols - c0);
+#pragma unroll
+        for (int t = 0; t < MT; t++) {
+            if (t < num) {
+                const float* xr = x + (size_t)(t0 + t) * (size_t)xs + c0;
+                for (int e = threadIdx.x; e < n; e += blockDim.x) xsh[t][e] = klsb_round_f32_to_bf16(xr[e]);
+            }
+        }
+        __syncthreads();
+        for (int c = lane; c < n; c += 32) {
+            float xv[MT];
+#pragma unroll
+            for (int t = 0; t < MT; t++) xv[t] = xsh[t][c];
+#pragma unroll
+            for (int r = 0; r < KLSB_BF16_RPW; r++) {
+                float v = __uint_as_float((u32)wr[r][c0 + c] << 16);
+#pragma unroll
+                for (int t = 0; t < MT; t++) acc[r][t] = klsb_fadd(klsb_fmul(v, xv[t]), acc[r][t]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+#pragma unroll
+        for (int t = 0; t < MT; t++) {
+            float res = klsb_reduce_tree(acc[r][t]);
+            if (ok[r] && lane == 0 && t < num) {
+                float* dst = y + (size_t)(t0 + t) * (size_t)ys + oi[r];
+                float v = klsb_fmul(res, scale);
+                if (act == 0) *dst = v;
+                else if (act == 1) *dst = klsb_fmul(silu(*dst), v);
+                else *dst = klsb_fadd(*dst, v);
+            }
+        }
+    }
+}
+
+template <int MT, int TILE>
+__device__ __forceinline__ void klsb_bf16_mt(const u16* __restrict__ w, const int* __restrict__ ids,
+                                        const float* __restrict__ x, int xs, float* __restrict__ y,
+                                        int ys, int rows, int cols, float scale, int act, int nt) {
+    int warp = threadIdx.x >> 5;
+    int i0 = (int)blockIdx.x * (KLSB_WPB * KLSB_BF16_RPW) + warp;
+    int t0 = (int)blockIdx.y * MT;
+    int num = min(MT, nt - t0);
+    const u16* wr[KLSB_BF16_RPW];
+    int oi[KLSB_BF16_RPW];
+    bool ok[KLSB_BF16_RPW];
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        int i = i0 + r * KLSB_WPB;
+        int row = i < rows ? (ids ? ids[i] : i) : -1;
+        oi[r] = i;
+        ok[r] = row >= 0;
+        wr[r] = w + (size_t)(row >= 0 ? row : 0) * (size_t)cols;
+    }
+    klsb_bf16_mt_inner<MT, TILE>(wr, oi, ok, x, xs, y, ys, cols, scale, act, t0, num);
+}
+
+template <int MT, int TILE>
+__device__ __forceinline__ void klsb_bf16_pair_mt(const u16* __restrict__ w0, const u16* __restrict__ w1,
+                                             const float* __restrict__ x, int xs,
+                                             float* __restrict__ y0, int ys0, int rows0,
+                                             float* __restrict__ y1, int ys1, int rows1,
+                                             int cols, float sc0, float sc1, int silu_on, float silu_sc, int nt) {
+    __shared__ float xsh[MT][TILE];
+    int z = (int)blockIdx.z;
+    const u16* w = z ? w1 : w0;
+    float* y = z ? y1 : y0;
+    int ys = z ? ys1 : ys0;
+    int rows = z ? rows1 : rows0;
+    float scale = z ? sc1 : sc0;
+    bool do_silu = silu_on && z == 0;
+    if (rows <= 0) return;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int i0 = (int)blockIdx.x * (KLSB_WPB * KLSB_BF16_RPW) + warp;
+    int t0 = (int)blockIdx.y * MT;
+    int num = min(MT, nt - t0);
+    const u16* wr[KLSB_BF16_RPW];
+    int oi[KLSB_BF16_RPW];
+    bool ok[KLSB_BF16_RPW];
+    float acc[KLSB_BF16_RPW][MT];
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+        int i = i0 + r * KLSB_WPB;
+        oi[r] = i;
+        ok[r] = i < rows;
+        wr[r] = w + (size_t)(ok[r] ? i : 0) * (size_t)cols;
+#pragma unroll
+        for (int c = 0; c < MT; c++) acc[r][c] = 0.0f;
+    }
+    for (int c0 = 0; c0 < cols; c0 += TILE) {
+        int n = min(TILE, cols - c0);
+#pragma unroll
+        for (int t = 0; t < MT; t++) {
+            if (t < num) {
+                const float* xr = x + (size_t)(t0 + t) * (size_t)xs + c0;
+                for (int e = threadIdx.x; e < n; e += blockDim.x) xsh[t][e] = klsb_round_f32_to_bf16(xr[e]);
+            }
+        }
+        __syncthreads();
+        for (int c = lane; c < n; c += 32) {
+            float xv[MT];
+#pragma unroll
+            for (int t = 0; t < MT; t++) xv[t] = xsh[t][c];
+#pragma unroll
+            for (int r = 0; r < KLSB_BF16_RPW; r++) {
+                float v = __uint_as_float((u32)wr[r][c0 + c] << 16);
+#pragma unroll
+                for (int t = 0; t < MT; t++) acc[r][t] = klsb_fadd(klsb_fmul(v, xv[t]), acc[r][t]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < KLSB_BF16_RPW; r++) {
+#pragma unroll
+        for (int t = 0; t < MT; t++) {
+            float res = klsb_reduce_tree(acc[r][t]);
+            if (ok[r] && lane == 0 && t < num) {
+                float v = klsb_fmul(res, scale);
+                if (do_silu) v = silu(klsb_fmul(v, silu_sc));
+                y[(size_t)(t0 + t) * (size_t)ys + oi[r]] = v;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void klsb_bf16_mt4(const u16* __restrict__ w, const int* __restrict__ ids,
+                                         const float* __restrict__ x, int xs, float* __restrict__ y,
+                                         int ys, int rows, int cols, float scale, int act, int nt) {
+    klsb_bf16_mt<4, 1024>(w, ids, x, xs, y, ys, rows, cols, scale, act, nt);
+}
+extern "C" __global__ void klsb_bf16_mt8(const u16* __restrict__ w, const int* __restrict__ ids,
+                                         const float* __restrict__ x, int xs, float* __restrict__ y,
+                                         int ys, int rows, int cols, float scale, int act, int nt) {
+    klsb_bf16_mt<8, 512>(w, ids, x, xs, y, ys, rows, cols, scale, act, nt);
+}
+extern "C" __global__ void klsb_bf16_mt16(const u16* __restrict__ w, const int* __restrict__ ids,
+                                          const float* __restrict__ x, int xs, float* __restrict__ y,
+                                          int ys, int rows, int cols, float scale, int act, int nt) {
+    klsb_bf16_mt<16, 256>(w, ids, x, xs, y, ys, rows, cols, scale, act, nt);
+}
+extern "C" __global__ void klsb_bf16_mt32(const u16* __restrict__ w, const int* __restrict__ ids,
+                                          const float* __restrict__ x, int xs, float* __restrict__ y,
+                                          int ys, int rows, int cols, float scale, int act, int nt) {
+    klsb_bf16_mt<32, 128>(w, ids, x, xs, y, ys, rows, cols, scale, act, nt);
+}
+extern "C" __global__ void klsb_bf16_pair_mt4(const u16* __restrict__ w0, const u16* __restrict__ w1,
+                                              const float* __restrict__ x, int xs,
+                                              float* __restrict__ y0, int ys0, int rows0,
+                                              float* __restrict__ y1, int ys1, int rows1,
+                                              int cols, float sc0, float sc1, int silu_on, float silu_sc, int nt) {
+    klsb_bf16_pair_mt<4, 1024>(w0, w1, x, xs, y0, ys0, rows0, y1, ys1, rows1, cols, sc0, sc1, silu_on, silu_sc, nt);
+}
+extern "C" __global__ void klsb_bf16_pair_mt8(const u16* __restrict__ w0, const u16* __restrict__ w1,
+                                              const float* __restrict__ x, int xs,
+                                              float* __restrict__ y0, int ys0, int rows0,
+                                              float* __restrict__ y1, int ys1, int rows1,
+                                              int cols, float sc0, float sc1, int silu_on, float silu_sc, int nt) {
+    klsb_bf16_pair_mt<8, 512>(w0, w1, x, xs, y0, ys0, rows0, y1, ys1, rows1, cols, sc0, sc1, silu_on, silu_sc, nt);
+}
+extern "C" __global__ void klsb_bf16_pair_mt16(const u16* __restrict__ w0, const u16* __restrict__ w1,
+                                               const float* __restrict__ x, int xs,
+                                               float* __restrict__ y0, int ys0, int rows0,
+                                               float* __restrict__ y1, int ys1, int rows1,
+                                               int cols, float sc0, float sc1, int silu_on, float silu_sc, int nt) {
+    klsb_bf16_pair_mt<16, 256>(w0, w1, x, xs, y0, ys0, rows0, y1, ys1, rows1, cols, sc0, sc1, silu_on, silu_sc, nt);
+}
+extern "C" __global__ void klsb_bf16_pair_mt32(const u16* __restrict__ w0, const u16* __restrict__ w1,
+                                               const float* __restrict__ x, int xs,
+                                               float* __restrict__ y0, int ys0, int rows0,
+                                               float* __restrict__ y1, int ys1, int rows1,
+                                               int cols, float sc0, float sc1, int silu_on, float silu_sc, int nt) {
+    klsb_bf16_pair_mt<32, 128>(w0, w1, x, xs, y0, ys0, rows0, y1, ys1, rows1, cols, sc0, sc1, silu_on, silu_sc, nt);
+}
 #endif
 
 // Dense exact matvec/matmul: y[t * y_stride + row] = dot(row, x[t]) * scale, with gemm_q's act 0/1/2.

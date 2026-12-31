@@ -12,7 +12,7 @@ rustc-wrapper = "sccache"
 rustflags = ["-C", "target-cpu=native"]
 
 [target.x86_64-pc-windows-msvc]
-linker = "rust-lld"
+linker = "C:\\Users\\mmeadow\\AppData\\Local\\Temp\\kilo\\paced-link.exe"
 rustflags = ["-C", "link-arg=/DEBUG:NONE"]
 
 # Pagefile-thrash guard (wave 11): cap parallel rustc/lld memory and drop debug
@@ -51,3 +51,21 @@ SCCACHE_DIR = { value = 'E:\cargo-target\sccache-cache', force = false }
 # then open a NEW shell. Incremental is off in all Cargo.toml profiles so neither
 # paced nor unpaced runs rewrite incremental sessions. Jobs/debug protocol
 # (CARGO_BUILD_JOBS=2, *_DEBUG=0) unchanged.
+#
+# Concurrent slot protocol (2026-12-31, see BUILD_SPEED.md):
+#   `%TEMP%\kilo\cargo-slot-build.ps1 -Slot A1|A2|A3|A4|main -BackgroundCode`
+# claims an atomic lease via `%TEMP%\kilo\build-slot-lease.ps1`, sets
+# CARGO_TARGET_DIR=E:\cargo-target\slots\<slot> (E: only, isolated .cargo-lock),
+# and shares the warm sccache server at SCCACHE_DIR=E:\cargo-target\sccache-cache
+# (SCCACHE_CACHE_SIZE=8G) WITHOUT per-build `sccache --stop-server`. Per-slot IO
+# Job Object cap = clamp(TotalCapMiBs(2.25) / active_lease_count, 0.75, 0.75)
+# (floor raised from 0.25 to 0.75 to prevent rust-lld os error 87)
+# MiB/s scoped to E:'s NT device name. A global governor
+# (`%TEMP%\kilo\e-write-governor.ps1`, auto-started) samples physical E: writes
+# at 100 ms via PDH and freezes/resumes ONLY registered build/sccache Job
+# Objects (JobObjectFreezeInformation) to keep sustained E: writes under
+# BudgetMiBs(1.8) / BurstMiBs(8) — never touching the watchdog, VS Code, or
+# system processes. Per-slot C: guard files are
+# `cargo-paced-guard-c-<slot>.csv` / `.stop`.
+# The canonical E:\cargo-target\rustingstrata dir is reserved for final single
+# shipping/A-B verification; promote a winning slot with `-Promote`.

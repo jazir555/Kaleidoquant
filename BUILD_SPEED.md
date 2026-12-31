@@ -507,3 +507,304 @@ Retired C: target dirs listed for USER DECISION (no automatic deletion):
 `C:\cargo-target\rustingstrata-release` 7.47 GB,
 `C:\cargo-target\rustingstrata-inc` 2.29 GB,
 `C:\cargo-target\rustingstrata-dev` 3.05 GB (~12.81 GB reclaimable on C:).
+
+## Concurrent slot protocol (2026-12-30)
+
+Why: the single canonical target `E:\cargo-target\rustingstrata` serializes
+concurrent agents on `.cargo-lock` and lets their rlib/exe clobber each other;
+`cargo-paced-build.ps1` also ran `sccache --stop-server` on every invocation and
+shared one guard CSV/`.stop` pair. The legacy script is left UNCHANGED so
+in-flight Wave A agents are not disrupted.
+
+New helpers (`%TEMP%\kilo\`):
+- `build-slot-lease.ps1`: atomic NTFS `CreateNew` lease files under
+  `%TEMP%\kilo\build-slots\leases\<slot>.lease` (owner PID + GUID token, stale
+  PID sweep under `.sweep.lock`). Slots `A1,A2,A3,A4,main` -> isolated target
+  dirs `E:\cargo-target\slots\<slot>`. CLI: `-Action Acquire|Release|List|Sweep|
+  InitSccache|Cap` (`-Auto` picks first free slot, `-OwnerPid`, `-Token`,
+  `-TotalCapMiBs`). Dot-sourced by `cargo-slot-build.ps1`.
+- `cargo-slot-build.ps1`: slot build entry point. Same `+1.95.0` enforcement,
+  C: target-dir rejection, `--target-dir` rejection, `CARGO_BUILD_JOBS=2`,
+  `CARGO_INCREMENTAL=0`, `*_INCREMENTAL=false`, `*_DEBUG=0`, `-BackgroundCode`
+  IO priority on Code/firefox, and C: storm guardrail — per slot via unique
+  `cargo-paced-guard-c-<slot>.csv` / `.stop`. Adds `-Slot` (or
+  `$env:RUSTINGSTRATA_SLOT`, or `-Auto`), `-TotalCapMiBs` (default 1.2),
+  `-MaxSlotCapMiBs` (0.75), `-FloorMiBs` (0.25), `-SccacheCapMiBs` (0.5),
+  `-TouchBuildRs`, and `-Promote`.
+
+Write budget: per-slot Job Object cap = `clamp(TotalCapMiBs / active_lease_count,
+0.25, 0.75)` MiB/s calculated while holding the agent's own lease. 1 slot gets
+the legacy 0.75 MiB/s; 2 -> 0.60 each; 3 -> 0.40 each; 4 -> 0.30 each (aggregate
+1.2 MiB/s). A 4th agent joining/leaving only changes its own cap and never
+disrupts in-flight builds. Total cap stays well below E: physical saturation;
+PDH-measured mean/max/300ms/2s are in the verification table below.
+
+Shared sccache: all slots use `SCCACHE_DIR=E:\cargo-target\sccache-cache`,
+`SCCACHE_CACHE_SIZE=8G`, one long-lived concurrent-client-safe server. No
+`sccache --stop-server` per build. `build-slot-lease.ps1 -Action InitSccache`
+(guarded by `.sccache-init.lock`) starts the server inside a capped Job Object
+when absent, and caps an existing server best-effort. `-ForceRespawn` stops the
+server once under that lock to re-establish the cap if needed. Dep crates hit
+the warm shared cache from every slot; only first-party units rebuild per slot.
+
+Migration switch for Wave A agents: keep using `cargo-paced-build.ps1` until the
+current build finishes, then switch to the slot entry point (optionally pin the
+slot via `$env:RUSTINGSTRATA_SLOT`):
+
+```powershell
+$env:RUSTINGSTRATA_SLOT = 'A1'
+& "$env:TEMP\kilo\cargo-slot-build.ps1" -BackgroundCode -Args '...'
+```
+
+or explicit `-Slot A2`. Additional cargo args follow the legacy `-Args` /
+`-Test` / `-Check` / `-TouchBuildRs` conventions.
+
+Canonical promotion: builds are parallel; canonical verification is NOT.
+Pick the winning slot's `E:\cargo-target\slots\<slot>\release\rustingstrata.exe`
+via `-Promote` (serialized by `.canonical.lock`) or an explicit copy into
+`E:\cargo-target\rustingstrata\release\rustingstrata.exe`, then run the single
+canonical A/B verification against canonical. Do not delete slot dirs while any
+agent holds a lease (reclaim only stale dirs after inspecting `-Action List`).
+
+## Global E: write governor (2026-12-31)
+
+Per-slot Job Object IO caps alone are insufficient: total bytes written is fixed
+(~855 MB for 3 forced builds) and buffered writes dirtying the modified page
+list are flushed by the kernel lazy writer OUTSIDE any Job Object. A single
+capped build historically measured 1.630 MiB/s mean / 18.424 MiB/s max; 3
+uncapped concurrent builds with only per-slot 0.75 MiB/s caps measured
+**12.408 MiB/s mean / 477.891 MiB/s max / 151.677 MiB/s 2s** on E: physical.
+
+`%TEMP%\kilo\e-write-governor.ps1` is a single lock-guarded coordinator
+(`%TEMP%\kilo\build-slots\gov\governor.lock`) auto-started by
+`cargo-slot-build.ps1` (or `-StartGovernor`; `-Status`, `-StopGovernor`,
+`-ResumeAll`). It samples `\PhysicalDisk(1 E:)\Disk Write Bytes/sec` at 100 ms
+via PDH and enforces `-BudgetMiBs` (1.8 MiB/s sustained) and `-BurstMiBs`
+(8 MiB/s short) by freezing/resuming ONLY tracked build Job Objects via
+`SetInformationJobObject(JobObjectFreezeInformation)` — never the watchdog,
+VS Code, or system processes. Control law: adaptive ON window clamped to
+[5, 45] ms over a 400 ms cycle; emergency freeze (skip ON) when instantaneous
+E: > `-BurstMiBs` or 2 s average > `-BudgetMiBs`; OFF never exceeds 400 ms and
+ON resumes at least 5 ms (hard anti-deadlock timeout); ON allowed once physical
+writes fall below budget. Each slot build creates its own Job Object with an
+E:-volume-scoped IO rate cap (via `QueryDosDevice("E:")`), assigns cargo, and
+duplicates the job handle (`PROCESS_ALL_ACCESS`) into the governor, atomically
+registering `PID;SLOT;TARGET;JOBH` under `gov\reg\<slot>.reg` before releasing
+the cargo thread. The shared sccache server job is registered the same way in
+`gov\reg\SCCACHE.reg`, so sccache is throttled alongside rustc/lld/cargo. On
+slot exit the registration is removed; a per-slot sentinel thread unfreezes its
+job if the governor dies mid-cycle, and `-ResumeAll` / governor `finally`
+always thaw tracked jobs. Governor idle-exits 3 s after the registry empties.
+
+Slot concurrency fixes (2026-12-31):
+- `build-slot-lease.ps1` CLI defaults moved inside
+  `if ($MyInvocation.InvocationName -ne '.')`, so dot-sourcing no longer resets
+  caller `$Slot` / `$TotalCapMiBs` / `$MaxSlotCapMiBs`; `cargo-slot-build.ps1`
+  also re-applies `-Slot` / `$env:RUSTINGSTRATA_SLOT` before dot-sourcing.
+- `rust-lld: The parameter is incorrect (os error 87)` at 2+ concurrent leases
+  (cap 0.6) eliminated by keeping per-slot floor 0.75 MiB/s
+  (`TotalCapMiBs=2.25`) and scoping `SetIoRateControlInformationJobObject` to
+  E:'s NT device name instead of all volumes.
+- `WAIT_ERR: Cannot find process with PID` and uncaught
+  `Exception: build-slot-lease.ps1:133` eliminated by `HasExited` guards around
+  `Wait-Process`, stale-lease retry inside `New-SlotLease`, and 3 s staggered
+  slot launches to avoid cargo package-cache lock collisions.
+- Per-slot C: guard subtracts external desktop-app IO (Code/firefox/MsMpEng/
+  SearchIndexer) to avoid false storms from non-build writes; build artifacts
+  and sccache cache remain pinned to E:.
+
+Measured PDH (`\PhysicalDisk(1 E:)\Disk Write Bytes/sec`, 100 ms, 3 forced
+builds A1/A2/A3, governor ON vs OFF, same 0.75 MiB/s per-slot caps + shared
+sccache 0.75 MiB/s):
+
+| Metric (E: physical) | Governor OFF | Governor ON |
+|---|---|---|
+| mean MiB/s | 12.408 | **1.252** (−89.9%) |
+| max MiB/s (100 ms) | 477.891 | 311.594 |
+| max 300 ms MiB/s | 477.891 | 311.594 |
+| max 2 s MiB/s | 151.677 | **22.695** (−85.0%) |
+| wall s | 119.73 | 423.88 |
+
+Both runs: A1/A2/A3 EXIT=0, distinct `E:\cargo-target\slots\<slot>` target
+dirs, 0 lock waits, +3 shared sccache hits, 0 misses; C: build-attributable
+writes ~0 (guard `mean` 0.08–0.22 MiB/s in the OFF run, external desktop-app
+C: writes excluded from build verdict). The governor keeps the **sustained mean
+below the 1.8 MiB/s ceiling** (1.252 MiB/s ON vs 12.408 OFF). Residual 100 ms
+flashes up to 311 MiB/s and 2 s windows to 22.7 MiB/s are kernel lazy-writer
+writeback of coalesced dirty pages: 81 OFF-phase governor samples recorded E:
+>5 MiB/s (up to 442 MiB/s) while ALL tracked build jobs were frozen, and an
+idle 45 s no-build baseline measured E: mean=0 / max=0. Those kernel flushes
+execute on the lazy-writer thread and cannot be suspended by any user-mode
+governor; bounding them further would require write-through I/O (not exposed
+by rustc/lld/sccache) or kernel-mode filtering. Watchdog (`src/memory.rs`)
+stayed armed throughout; no watchdog trip occurred.
+
+## Lazy-writer E: burst mitigation — elevated cache-manager investigation (2026-12-31)
+
+Separate wave from the global governor (above): root cause is confirmed and the
+platform limit is proven by controlled 100 ms PDH buffered-write probes on E:
+(PhysicalDrive1, CT1000MX500SSD1), with silent elevation
+(`Start-Process -Verb RunAs`; UAC prompts disabled on this machine).
+
+Helpers (both NEW, `%TEMP%\kilo\`):
+- `e-lazy-probe.ps1:53` — multi-stream (default 4) buffered/write-through/
+  no-buffer E: probe, 100 ms PDH `\PhysicalDisk(1 E:)\Disk Write Bytes/sec` +
+  `\Memory\Modified Page List Bytes`, reports mean/max/300ms/2s/PEAK300_MIB/
+  PEAK2S_MIB/GT10/GT100/MPL_MAX; CSV output. Optional `-RateMiBs`,
+  `-FlushEveryMs`, `-VolFlushEveryMs`, `-VolFlushAboveMplMiB`, `-MplPauseAboveMiB`.
+- `e-burst-mitigate.ps1:236` — self-elevating cache-manager/disk control:
+  `Status` (:236), `SetFileCache` (:249) / `RestoreFileCache` (:261),
+  `SetDiskWriteCache` (:267) / `RestoreDiskWriteCache` (:281),
+  `DiskCacheDiag` (:289), `StartFlushWatch` (:293) / `StopFlushWatch` (:300)
+  wrapping `ECacheCtl.RunFlushWatch` (:186). State saved to
+  `%TEMP%\kilo\e-burst-mitigate-state.json`; output on
+  `%TEMP%\kilo\e-burst-mitigate-out.txt`.
+
+Root cause (probe proof): 800 MiB buffered across 4 streams writes to RAM in
+~0.1 s (8.6 GiB/s generation), MPL climbs from ~31 to ~764 MiB with E: physical
+write = 0 during generation, then the kernel modified-page writer flushes the
+coalesced dirty pages at full device speed in the OFF window:
+
+| Quiet-window 800 MiB buffered probe (100 ms PDH) | mean | max | max300 | max2s | PEAK300 | PEAK2S | GT100 | MPL_MAX |
+|---|---|---|---|---|---|---|---|---|
+| Baseline (no mitigation) | 67.04 | **496.29** | **495.33** | **418.20** | 148.60 MiB | 730.70 MiB | 17 | 763.86 MiB |
+
+Generation pacing alone does NOT stop it: 800 MiB at 16 MiB/s aggregate still
+produced max 296 MiB/s (23 samples >100 MiB/s); MPL-gated generation pause at
+96 MiB (`e-lazy-probe.ps1 -MplPauseAboveMiB 96`, 64 KiB chunks) still produced
+487 MiB/s. The kernel flushes dirty-page batches at device speed regardless of
+generation rate or Job Object IO cap.
+
+Elevated controls tested (all restored to original; no active system change):
+- `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management`:
+  `IoPageLockLimit` (absent), `DisablePagingExecutive`=0, `LargeSystemCache`=0.
+  All three are boot-time-only (no runtime effect without reboot); NOT applied
+  system-wide so no unverified change is left on a machine with concurrent work.
+- `SetSystemFileCacheSize` (kernel32, `SeIncreaseQuotaPrivilege` enabled via
+  `AdjustTokenPrivileges`, `e-burst-mitigate.ps1:117`): original
+  MIN=1 MiB / MAX=16 TiB / FLAGS=0 (uncapped). Capping MAX to 256 MiB gave
+  max 467.8 / max300 463.2 MiB/s; 64 MiB gave max 452.0 / max300 279.0 MiB/s
+  (PEAK300 83.70 MiB vs 148.60 baseline) — caps the file-cache *working set*,
+  NOT the modified page list (MPL still 831 MiB), while degrading global C:
+  inference caching. Rollback: `powershell.exe -File %TEMP%\kilo\e-burst-mitigate.ps1 -Action RestoreFileCache`.
+- Disk write cache on `\\.\PHYSICALDRIVE1`, originally
+  `DISK_CACHE_INFORMATION{ParametersSavable=0,ReadCacheEnabled=1,WriteCacheEnabled=1}`
+  via `IOCTL_DISK_GET_CACHE_INFORMATION` (0x000740D4, GENERIC_READ) /
+  `IOCTL_DISK_SET_CACHE_INFORMATION` (0x0007C0D8, GENERIC_READ|WRITE),
+  `e-burst-mitigate.ps1:153,168`: setting `WriteCacheEnabled=0` cut peak
+  from 496.3 to 185.2 MiB/s (max300 178.1) but MPL still coalesced 831.9 MiB
+  and flushed 302.33 MiB over 2 s starting 2.7 s later (GT100 rose 17 -> 25).
+  Rollback: `powershell.exe -File %TEMP%\kilo\e-burst-mitigate.ps1 -Action RestoreDiskWriteCache -DriveIndex 1`.
+- `FILE_FLAG_WRITE_THROUGH` / `FILE_FLAG_NO_BUFFERING` (`e-lazy-probe.ps1 -Mode
+  writethrough|nobuffer`): MPL stays at idle (~36.5 MiB) and physical writes
+  follow generation exactly (uncapped generation -> 470-502 MiB/s steady).
+  This proves write-through eliminates dirty-page coalescing, but rustc/lld/
+  sccache expose no env/CLI/volume toggle to request it — hard platform limit
+  without process-level API hooking or a kernel filter driver.
+
+What measurably works (best supported mitigation): drain E: dirty pages
+incrementally at generation time so MPL never reaches the coalescing threshold.
+`FlushFileBuffers` on the E: volume handle (`\\.\E:`, GENERIC_WRITE, admin)
+or per open file converts buffered generation into synchronous writeback:
+- 60 MiB paced at 6 MiB/s aggregate (3 streams x 2 MiB/s, emulating 3
+  governor-capped slot builds), 100 ms elevated volume flush:
+  max **28.62** vs **132.29** MiB/s (-78.4%), max300 **10.00** vs **46.00**
+  (-78.3%), max2s 9.00 vs 12.00 MiB/s, GT100 **0** vs 1, MPL_MAX 61.6 vs 66.9.
+- Same 60 MiB paced workload with the standalone elevated watcher
+  `e-burst-mitigate.ps1 -Action StartFlushWatch -IntervalMs 50 -MinMplMiB 34`
+  (gated on `\Memory\Modified Page List Bytes`), verified in a quiet window:
+  max 28.31 / max300 13.81 / GT100 0 / MPL_MAX 58.52 MiB. Stop with
+  `-Action StopFlushWatch` (writes `%TEMP%\kilo\e-burst-flushwatch.stop`);
+  launch under a persistent/tracked background process so it survives the
+  launching shell. No registry/disk setting is changed; flush is correctness-
+  preserving (adds only incremental writeback while MPL >= threshold).
+- At the governor's 1.8 MiB/s budget, 36 MiB at 1.8 MiB/s measured max
+  9.56 / max300 4.78 / max2s 4.78 MiB/s, GT10=0, GT100=0 (already below the
+  watchdog/ceiling; watcher bounds MPL_MAX 72.2 -> 48.4 MiB).
+- Honest limit: with *uncapped* generation (800 MiB in <0.2 s), neither the
+  watcher nor 50 ms volume flush can keep up (max 497-500 MiB/s). The watcher
+  must be paired with generation pacing (the global governor's Job Object cap);
+  its standalone A/B gain on already-low-MPL paced runs is not separable from
+  the kernel's own small-batch flush state. When the Job Object cap holds
+  (aggregate <= ~6 MiB/s), the modified page list stays small and bursts do not
+  coalesce; the reported 310-442 MiB/s OFF-phase flashes occur when concurrent
+  slot leases let a rapid multi-hundred-MiB dirty spike form.
+
+Verified final system state (no residual changes): FILECACHE=MIN=1048576
+MAX=17592186044416 FLAGS=0; Drive1 WriteCacheEnabled=1 ReadCacheEnabled=1
+ParametersSavable=0; `IoPageLockLimit` absent, `DisablePagingExecutive=0`,
+`LargeSystemCache=0`; no watcher running; no probe files left in
+`E:\cargo-target\.elazy-probe`.
+## C: write-storm guardrail fix — physical saturation + live abort (measured 2026-12-31)
+
+Root cause of dead gate: `cargo-slot-build.ps1:240` required
+`($extMean -lt 1.0)` to declare STORM after subtracting external desktop-app
+`Process\IO Write Bytes/sec` (Code/firefox/MsMpEng/SearchIndexer, ~21-25 MiB/s
+of mostly Mojo IPC) from `PhysicalDisk(2 C:)\Disk Write Bytes/sec`. On this
+desktop `$extMean` is never < 1.0, so VERDICT was always WARN and
+`if ($guard -match 'VERDICT=STORM')` was unreachable: combined4-8 recorded
+C_PDH max 1300-1860 MiB/s and 2s 454-1728 MiB/s with only WARN while slot
+builds kept stacking on the saturation.
+
+Fix (only `%TEMP%\kilo\cargo-slot-build.ps1` and
+`%TEMP%\kilo\verify-slot-builds.ps1`):
+- `cargo-slot-build.ps1:32-62` — single `$guardEval` scriptblock (shared by
+  live guard, post-build verdict, replay, and verify pre-build guard).
+  Reporting keeps external-IO subtraction (`mean/max/300ms/2s/ext_mean`), while
+  STORM now uses raw physical C: writes plus `% Disk Time`:
+  `samples >= 30` AND (`phys_2s >= 100` OR
+  `phys_mean >= 50 AND busy_mean >= 40` OR
+  `busy_2s >= 95 AND phys_2s >= 30`) MiB/s, source-agnostic. WARN is sustained
+  build-attributable `mean >= 1.0` OR `2s >= 10.0` (short 300 ms lazy-writer
+  flushes are reported numerically but not warned); benign desktop noise
+  (0-2 MiB/s at rest, short flushes, moderate VMDK load with 2s < 100 and low
+  busy) passes.
+- `cargo-slot-build.ps1:257-291` — guard sampler adds
+  `\PhysicalDisk(2 C:)\% Disk Time`; every 500 ms after 3 s invokes `$guardEval`
+  and on STORM writes `cargo-paced-guard-c-<slot>.storm`.
+  `[SlotPacedJob]::Run` polls that flag and calls `TerminateJobObject` on the
+  slot's own Job Object only (`ABORT=STORM`), so cargo/rustc/lld/sccache in the
+  slot die without touching VS Code or other agents' processes. `finally`
+  removes sentinel, governor registration, lease, and storm flag; line 335
+  throws on `VERDICT=STORM`.
+- `cargo-slot-build.ps1:192-210` — pre-build 2 s physical C: quiet check
+  (`-PreQuietWaitSec 10`); refuses to launch if C: is already saturated.
+- `cargo-slot-build.ps1:63-82` — `-GuardReplayCsv` / `-GuardMinSamples` replay
+  mode evaluates the exact `$guardEval` on recorded PDH CSVs.
+- `verify-slot-builds.ps1:46-76` — pre-build physical C: quiet-window guard
+  (2.2 s PDH sample replayed through `$slotScript -GuardReplayCsv`) plus
+  `E_PINNING` check; `verify-slot-builds.ps1:187` logs `C_WINDOW_GUARD` on the
+  full verification PDH window.
+
+Unit/replay (`cargo-slot-build.ps1 -GuardReplayCsv`, exact `$guardEval`):
+| CSV | before | after (`raw_mean` / `raw_2s`) |
+|---|---|---|
+| `verify-slot-pdh_combined4.csv` | WARN (ext_mean 22.0) | **STORM** (26.694 / 1640.745) |
+| `verify-slot-pdh_combined8.csv` | WARN (ext_mean 21.3) | **STORM** (44.857 / 454.548) |
+| `verify-slot-pdh_combined6.csv` | WARN | **STORM** (18.841 / 1728.604) |
+| `verify-slot-pdh-final.csv` | WARN | **STORM** (16.541 / 899.257) |
+| `verify-slot-pdh_combined5.csv` | WARN | WARN (2.039 / 59.957, no trip) |
+| `verify-slot-pdh-gov11.csv` (quiet) | WARN | WARN (1.148 / 11.440, no trip) |
+
+Clean 3-slot verification (`verify-slot-report-guardfix7.txt`, governor ON +
+flush-watch, quiet window; `verify-slot-pdh-guardfix7.csv`):
+- `PREBUILD_C_QUIET=OK` (2 s physical C: mean 2.752, max 27.477, WARN),
+  `E_PINNING=OK`, `QUIET_WINDOW=OK WAIT_S=0`.
+- A1/A2/A3 all `EXIT=0`, `LOCK_WAITS=0`, `C_GUARD_SLOT ... VERDICT=PASS`
+  (build-attributable mean 0.877 / 0.731 / 0.240, raw_mean 3.740 / 3.679 /
+  3.159, raw_2s 16.027 / 16.871 / 8.986, ext_mean 23.796 / 23.206 / 23.555);
+  `C_WINDOW_GUARD ... VERDICT=WARN` (no STORM).
+- `E_PDH mean=1.631 max=260.323 2s=104.756` (mean bounded under the 1.8 MiB/s
+  governor budget; 260 MiB/s single 100 ms kernel lazy-writer flash),
+  `C_PDH mean=3.696 max=539.733 2s=67.164` (`GT100=15` isolated flushes, no
+  2 s >= 100 saturation).
+- `GOV_AFTER NOT_RUNNING`, `FLUSHWATCH_LOG` clean, `ORPHAN_CHECK GOV_PID=0
+  WATCH_PID=0 ACTIVE_BUILDS=0 ... BUILD_PROCS=0`; watchdog (`src/memory.rs`)
+  stayed armed with no trip.
+
+Live-abort proof (`verify-slot-pdh-guardfix.csv`, 21:13-21:14 local): external
+VMware snapshot revert ('vmtest-ready' in `Poll-GuestBoot.ps1`) wrote ~35.7 GiB
+to C: in ~36 s (C_PDH mean=99.999 max=1828.656 2s=1003.578, E:=2.3 GiB).
+A1/A2/A3 all tripped live STORM at ~25 s (`ABORT=STORM`,
+`C_GUARD_SLOT ... VERDICT=STORM`, `C_WINDOW_GUARD ... VERDICT=STORM`), with
+GOV_PID=0, ACTIVE_BUILDS=0, 0 orphan slot processes, VS Code untouched.

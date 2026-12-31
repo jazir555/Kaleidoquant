@@ -165,7 +165,7 @@ static PF_PREAD_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|
     std::env::var("STRATA_PF_PREAD_WORKERS").ok().and_then(|v|
         v.trim().parse().ok()).unwrap_or(4).clamp(1, 4)
 });
-pub(crate) const PF_PREAD_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+pub(crate) const PF_PREAD_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 type PfPreadJob = (std::path::PathBuf, u64, usize);
 
 static PF_RING: std::sync::RwLock<Option<std::sync::Arc<crate::expert_cache::PfRing>>> = std::sync::RwLock::new(None);
@@ -1050,8 +1050,11 @@ pub fn pf_fix_counters_report() -> String {
          c.engram_arena_pread_bytes >> 20, c.engram_arena_skipped_rebase_bytes >> 20,
          c.engram_arena_experts, c.engram_arena_init_fail,
          c.active_rows_bytes, c.active_rows_groups, c.active_rows_tiles, c.active_rows_fallback);
-    format!("{base}; stage cache: {} B ({} hits, {} misses, {} used)",
-        c.pf_stage_cache_bytes, c.pf_stage_cache_hits, c.pf_stage_cache_misses, c.pf_stage_cache_used)
+    let (mmap_us, pread_us, enq_us, mark_us, join_us, dedup_bytes) = pf_prof::stage_breakdown();
+    format!("{base}; stage cache: {} B ({} hits, {} misses, {} used); \
+             stage breakdown: mmap {} us, pread {} us, enq {} us, mark {} us, join {} us, dedup {} B",
+        c.pf_stage_cache_bytes, c.pf_stage_cache_hits, c.pf_stage_cache_misses, c.pf_stage_cache_used,
+        mmap_us, pread_us, enq_us, mark_us, join_us, dedup_bytes)
 }
 
 /// Number of staging sections rotated by the copy and compute pipeline. The step loop runs grouped GEMMs `lag`
@@ -2570,7 +2573,9 @@ impl GpuModel<'_> {
         let mut pf_dma_guard = PF_STAGE_DMA.lock().unwrap_or_else(|e| e.into_inner());
         let pf_dma_key = &**g as *const dyn Backend as *const u8 as usize;
         if pf_dma_guard.as_ref().map_or(true, |&(k, _)| k != pf_dma_key) {
-            *pf_dma_guard = Some((pf_dma_key, DmaStage::new()));
+            let mut s = DmaStage::new();
+            s.note_prefill();
+            *pf_dma_guard = Some((pf_dma_key, s));
         }
         let stage = &mut pf_dma_guard.as_mut().unwrap().1;
         if *PF_STAGE_PREFETCH {
