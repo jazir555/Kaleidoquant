@@ -640,6 +640,20 @@ pub fn pagefile_bytes() -> u64 {
     0
 }
 
+pub fn rc_diag_spawn() {
+    if std::env::var("STRATA_RC_DIAG").ok().as_deref() != Some("1") { return; }
+    let t0 = std::time::Instant::now();
+    std::thread::spawn(move || loop {
+        let pc = process_private_commit_bytes() >> 20;
+        let pf = pagefile_bytes() >> 20;
+        let av = available_ram().unwrap_or(0) >> 20;
+        let mc = crate::klsb::packed::MATRIX_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed) >> 20;
+        let ar = crate::klsb::arena_ram_bytes() >> 20;
+        eprintln!("RC_DIAG t={}ms pc={} pf={} av={} mc={} ar={}", t0.elapsed().as_millis(), pc, pf, av, mc, ar);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
+}
+
 fn process_private_commit_bytes() -> u64 {
     #[cfg(windows)]
     {
@@ -1613,22 +1627,24 @@ pub fn pagefile_current_bytes() -> Option<u64> {
         const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
         const STATUS_BUFFER_TOO_SMALL: i32 = 0xC0000023u32 as i32;
         let mut cap: u32 = 4096;
-        let mut buf: Vec<u8> = vec![0u8; cap as usize];
+        let mut stack = [0u8; 4096];
+        let mut heap: Vec<u8> = Vec::new();
         loop {
             let mut out = 0u32;
             let st = unsafe {
                 NtQuerySystemInformation(
                     SYSTEM_PAGEFILE_INFORMATION,
-                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    if cap as usize <= stack.len() { stack.as_mut_ptr() } else { heap.as_mut_ptr() } as *mut std::ffi::c_void,
                     cap,
                     &mut out,
                 )
             };
             if st == 0 {
+                let ptr = if cap as usize <= stack.len() { stack.as_ptr() } else { heap.as_ptr() };
                 let mut total_in_use_pages = 0u64;
                 let mut off = 0usize;
                 while off + size_of::<SystemPagefileInformation>() <= out as usize {
-                    let p = unsafe { &*(buf.as_ptr().add(off) as *const SystemPagefileInformation) };
+                    let p = unsafe { &*(ptr.add(off) as *const SystemPagefileInformation) };
                     total_in_use_pages += p.total_in_use as u64;
                     if p.next_entry_offset == 0 { break; }
                     off += p.next_entry_offset as usize;
@@ -1641,7 +1657,9 @@ pub fn pagefile_current_bytes() -> Option<u64> {
             }
             cap = if out > cap { out } else { cap.saturating_mul(2) };
             if cap > 1 << 20 { return None; }
-            buf.resize(cap as usize, 0);
+            if cap as usize > stack.len() {
+                if heap.len() < cap as usize { heap.resize(cap as usize, 0); }
+            }
         }
     }
     #[cfg(target_os = "linux")]
@@ -1668,6 +1686,8 @@ const WD_HISTORY_POLLS: usize = 128;
 
 const WD_SPILL_GROWTH_MAX: u64 = 96 << 20;
 const WD_PAGEFILE_SUSTAINED_MAX: u64 = 192 << 20;
+const WD_SPILL_ACUTE_2S: u64 = 768 << 20;
+const WD_SPILL_ACUTE_6S: u64 = 1536 << 20;
 const WD_WRITE_RATE_BPS: u64 = 1 << 20;
 const WD_READ_SUSTAINED_BPS: u64 = 1500 << 20;
 const WD_READ_PEAK_BPS: u64 = 2500 << 20;
@@ -1686,6 +1706,7 @@ const WD_THRASH_REBOUNDS_MIN: u64 = 3;
 const WD_ENGINE_PROC_WRITE_MIN_BPS: u64 = 64 << 10;
 const WD_C_SAT_WRITE_BPS: u64 = 256 << 20;
 const WD_C_SAT_BURST_WRITE_BPS: u64 = 512 << 20;
+const WD_C_READ_SAT_BPS: u64 = 512 << 20;
 
 fn watchdog_disabled() -> bool {
     std::env::var("STRATA_WATCHDOG").ok().as_deref().map(str::trim) == Some("0")
@@ -1915,6 +1936,11 @@ fn wd_evaluate(hist: &std::collections::VecDeque<WdPoint>, floor: u64, fail_us: 
     if unhealthy_us >= WD_FAIL_US { return trip("ram-floor-breach", "RAM floor breach"); }
     let now = hist.back().copied().unwrap_or_default();
     let engine_burst = wd_engine_write_burst(hist);
+    if wd_delta_us(hist, WD_SUSTAINED_US, |p| p.pf).is_some_and(|(d, _)| d > WD_SPILL_ACUTE_2S)
+        || wd_delta_us(hist, WD_THRASH_US, |p| p.pf).is_some_and(|(d, _)| d > WD_SPILL_ACUTE_6S)
+    {
+        return trip("pagefile-spill", "acute pagefile spill");
+    }
     if wd_near_floor(now.avail, floor) {
         if wd_delta_us(hist, WD_SUSTAINED_US, |p| p.pf).is_some_and(|(d, _)| d > WD_SPILL_GROWTH_MAX)
             || wd_delta_us(hist, WD_THRASH_US, |p| p.pf).is_some_and(|(d, _)| d > WD_PAGEFILE_SUSTAINED_MAX)
@@ -1959,6 +1985,14 @@ fn wd_evaluate(hist: &std::collections::VecDeque<WdPoint>, floor: u64, fail_us: 
         let label = disk_label(letter);
         let dbusy = |w: u64| wd_busy_pct(hist, w, |p| p.disks[slot].busy);
         let b2 = dbusy(WD_SUSTAINED_US);
+        if letter == b'C'
+            && (saturated || wd_delta_us(hist, WD_SUSTAINED_US, |p| p.pf).is_some_and(|(d, _)| d > (1024 << 20)))
+            && wd_rate_exceeds_us(hist, WD_SUSTAINED_US, |p| p.disks[slot].read, WD_C_READ_SAT_BPS)
+            && b2 > WD_DISK_SATURATED_BUSY_PCT
+        {
+            let rate = wd_window_rate(hist, WD_SUSTAINED_US, |p| p.disks[slot].read);
+            return Some(WdTrip { reason: "disk-saturation", source: format!("{} read-saturation {:.1} MiB/s/2s busy {}%", label, rate, b2.min(100)) });
+        }
         if sustained_gated && b2 > WD_DISK_SATURATED_BUSY_PCT {
             return Some(WdTrip { reason: "disk-saturation", source: format!("{} busy-storm {}%", label, b2.min(100)) });
         }
@@ -2575,13 +2609,15 @@ fn wd_worker_loop(floor_mb: u64, floor_bytes: u64) {
         #[cfg(windows)]
         {
             // Best-effort priority bump: decode saturates every core, and a
-            // starved 500 ms poll stretches every rate window. Failure ignored.
+            // starved poll stretches every rate window. THREAD_PRIORITY_HIGHEST
+            // keeps the trip-critical path ahead of compute and IO workers;
+            // failure ignored.
             #[link(name = "kernel32")]
             unsafe extern "system" {
                 fn GetCurrentThread() -> *mut std::ffi::c_void;
                 fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
             }
-            unsafe { let _ = SetThreadPriority(GetCurrentThread(), 1); }
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), 2); }
         }
         let started = std::time::Instant::now();
         let mut unhealthy_since: Option<std::time::Instant> = None;
@@ -2631,7 +2667,6 @@ fn wd_worker_loop(floor_mb: u64, floor_bytes: u64) {
                 if disk_missing_now { if disk_missing_since.is_none() { disk_missing_since = Some(t_i); } } else { disk_missing_since = None; }
             }
             let _ = (disk_none_now, disk_empty_now, disk_missing_now);
-            if watchdog_poll_count() % 2 == 0 { top_writer_sample(); }
             let (sys_read, sys_write, sys_busy, sys_elapsed, disk_points, disk_letters) = match sampled {
                 Some(((r, w, b, e), per)) => {
                     sys_cum.0 = sys_cum.0.saturating_add(r.saturating_mul(e) / 1_000_000);
@@ -2706,6 +2741,7 @@ fn wd_worker_loop(floor_mb: u64, floor_bytes: u64) {
             }));
             match evaluated { Ok(t) => (t, true), Err(_) => (None, false) }
             });
+            if trip_opt.is_none() && watchdog_poll_count() % 10 == 0 { top_writer_sample(); }
             if let Some(trip) = trip_opt {
                 match trip.reason {
                     "ram-floor-breach" | "telemetry-unavailable" | "ram-collapse" => &WATCHDOG_TRIP_BELOW_FLOOR,
@@ -5008,5 +5044,53 @@ mod tests {
             }
         }).collect();
         assert_eq!(wd_evaluate(&read_storm, floor, 0, 0, false).unwrap().reason, "system-disk-read-storm");
+    }
+
+    #[test]
+    fn watchdog_acute_pagefile_spill_trips_ungated_with_healthy_ram() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 512 * mib;
+        let h: std::collections::VecDeque<WdPoint> = (0..21).map(|i| WdPoint {
+            avail: Some(14 * gib),
+            pf: Some(if i == 0 { 1000 * mib } else { 1800 * mib }),
+            sys_elapsed: Some((i as u64) * WD_POLL_US),
+            private_commit: 10 * gib,
+            ..Default::default()
+        }).collect();
+        let t = wd_evaluate(&h, floor, 0, 0, false).unwrap();
+        assert_eq!(t.reason, "pagefile-spill");
+        assert_eq!(t.source, "acute pagefile spill");
+        let report = wd_trip_report(t, &h, floor >> 20, 3);
+        assert!(report.contains("*** RAM WATCHDOG TRIP [pagefile-spill]"), "report: {report}");
+        assert!(report.contains("EXIT-3 REPORT"), "report: {report}");
+    }
+
+    #[test]
+    fn watchdog_c_read_saturation_trips_under_saturation_and_not_when_healthy() {
+        let mib: u64 = 1 << 20;
+        let gib: u64 = 1 << 30;
+        let floor = 512 * mib;
+        let make = |avail: u64| -> std::collections::VecDeque<WdPoint> {
+            (0..21).map(|i| {
+                let mut d = [PerDiskPoint::default(); WD_MAX_DISKS];
+                d[0] = PerDiskPoint { read: Some((i as u64) * 60 * mib), write: Some(0), busy: Some((i as u64) * WD_POLL_US), _read_ops: Some(0) };
+                let mut l = [0u8; WD_MAX_DISKS];
+                l[0] = b'C';
+                WdPoint {
+                    avail: Some(avail),
+                    pf: Some(1000 * mib),
+                    sys_elapsed: Some((i as u64) * WD_POLL_US),
+                    private_commit: 10 * gib,
+                    disks: d,
+                    disk_letters: l,
+                    ..Default::default()
+                }
+            }).collect()
+        };
+        let t = wd_evaluate(&make(floor + 256 * mib), floor, 0, 0, false).unwrap();
+        assert_eq!(t.reason, "disk-saturation");
+        assert!(t.source.contains("C:") && t.source.contains("read-saturation 600.0 MiB/s/2s busy 100%"), "source: {}", t.source);
+        assert!(wd_evaluate(&make(14 * gib), floor, 0, 0, false).is_none());
     }
 }

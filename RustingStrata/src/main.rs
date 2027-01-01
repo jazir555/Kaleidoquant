@@ -2325,6 +2325,7 @@ impl Engine {
         // generate-class entry point (generate/chat/serve/bench) funnels
         // through here; spawn is once-per-process.
         rusting_strata::memory::spawn_ram_watchdog();
+        rusting_strata::memory::rc_diag_spawn();
         if rusting_strata::model::klsb_prof::enabled() { rusting_strata::model::klsb_prof_reset(); }
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;

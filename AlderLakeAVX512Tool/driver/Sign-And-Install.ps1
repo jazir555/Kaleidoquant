@@ -21,6 +21,13 @@ $ErrorActionPreference = 'Stop'
 $svc = 'AldAvx512'
 $sys = Join-Path $PSScriptRoot 'AldAvx512Drv.sys'
 $signtool = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe'
+if (-not (Test-Path $signtool)) {
+    # Fallback for guests/machines without the WDK: bundled signtool.exe
+    # (vmtest\tools\ next to this script's parent folder, or beside it).
+    foreach ($cand in @("$PSScriptRoot\..\tools\signtool.exe", "$PSScriptRoot\signtool.exe")) {
+        if (Test-Path $cand) { $signtool = $cand; break }
+    }
+}
 $subj = 'CN=AlderLakeAVX512Tool Test'
 
 function Assert-Admin {
@@ -72,6 +79,10 @@ if ($LASTEXITCODE -ne 0) {
 }
 sc.exe stop $svc 2>$null | Out-Null
 sc.exe delete $svc 2>$null | Out-Null
-sc.exe create $svc type= kernel start= demand binPath= $sys | Out-Null
+sc.exe create $svc type= kernel start= demand binPath= "`"$sys`""
+if ($LASTEXITCODE -ne 0) { throw "sc.exe create $svc failed (exit $LASTEXITCODE)" }
+Write-Host "Verified service configuration (sc.exe qc $svc):"
+sc.exe qc $svc
+if ($LASTEXITCODE -ne 0) { throw "sc.exe qc $svc failed (exit $LASTEXITCODE)" }
 Write-Host 'Service created (demand start). Reboot with Secure Boot OFF and Memory'
 Write-Host 'Integrity OFF, then:  sc start AldAvx512   and   py msr_client.py survey'

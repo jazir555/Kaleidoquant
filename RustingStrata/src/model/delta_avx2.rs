@@ -28,13 +28,15 @@ fn transpose(v: [__m256; 8]) -> [__m256; 8] {
 /// Xor-tree over 8 lane partials (offsets 4, 2, 1; snapshot per step, like the warp shuffles).
 #[inline(always)]
 unsafe fn xor_tree8(mut v: [__m256; 8]) -> __m256 {
-    for off in [4usize, 2, 1] {
-        let snap = v;
-        for s in 0..8 {
-            v[s] = _mm256_add_ps(snap[s], snap[s ^ off]);
+    unsafe {
+        for off in [4usize, 2, 1] {
+            let snap = v;
+            for s in 0..8 {
+                v[s] = _mm256_add_ps(snap[s], snap[s ^ off]);
+            }
         }
+        v[0]
     }
-    v[0]
 }
 
 /// One DeltaNet head (dk = dv = 128) in `deltanet_seq` order: decay, per-row GPU-order

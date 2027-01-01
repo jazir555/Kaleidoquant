@@ -3,6 +3,7 @@ Engines with optimizations for examination/
 Unsloth reference quant/
 .kilo/
 .cache/
+AlderLakeAVX512Tool/
 q12h/patches/0001-vulkan-two-device-all-reduce-for-split-mode-tensor-m.patch
 q12h/patches/0002-vulkan-two-device-all-reduce-without-a-CPU-stop-rela.patch
 q12h/patches/0003-vulkan-two-device-all-reduce-ordered-by-host-counter.patch
@@ -278,3 +279,26 @@ AlderLakeAVX512Tool/avx512_test.c
 AlderLakeAVX512Tool/driver/README.md
 lptune-1.4.4.tar.gz
 .vscode/settings.json
+.vscode/settings.json
+AlderLakeAVX512Tool/avx512_test.c
+AlderLakeAVX512Tool/avx512_test.exe
+AlderLakeAVX512Tool/avx512_tool.py
+AlderLakeAVX512Tool/README.md
+AlderLakeAVX512Tool/__pycache__/avx512_tool.cpython-314.pyc
+AlderLakeAVX512Tool/driver/AldAvx512Drv.c
+AlderLakeAVX512Tool/driver/AldAvx512Drv.sys
+AlderLakeAVX512Tool/driver/msr_client.py
+AlderLakeAVX512Tool/driver/README.md
+AlderLakeAVX512Tool/driver/Sign-And-Install.ps1
+AlderLakeAVX512Tool/driver/zmm_probe.asm
+AlderLakeAVX512Tool/avx512_test.c
+AlderLakeAVX512Tool/avx512_test.exe
+AlderLakeAVX512Tool/avx512_tool.py
+AlderLakeAVX512Tool/README.md
+AlderLakeAVX512Tool/__pycache__/avx512_tool.cpython-314.pyc
+AlderLakeAVX512Tool/driver/AldAvx512Drv.c
+AlderLakeAVX512Tool/driver/AldAvx512Drv.sys
+AlderLakeAVX512Tool/driver/msr_client.py
+AlderLakeAVX512Tool/driver/README.md
+AlderLakeAVX512Tool/driver/Sign-And-Install.ps1
+AlderLakeAVX512Tool/driver/zmm_probe.asm

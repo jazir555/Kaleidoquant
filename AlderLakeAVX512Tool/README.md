@@ -8,6 +8,15 @@ applies to the BSP (and passes to APs) **before** the kernel enumerates
 CPUID/XCR0. Early load is what makes the result sound — correct XSAVE
 sizing, correct instruction-state enablement.
 
+**Scope framing:** the `mcupdate` path is the known *unfused-chip* enable
+recipe, **not** a fuse-bypass research harness. Signed `0xFF` microcode
+honours fuse state — it enables the datapath only where silicon permits —
+and a patched System32 dll additionally carries signature, BitLocker, and
+anti-cheat costs, so it is the wrong instrument for asking fuse questions.
+Fuse research belongs to the experimental driver's staged probe (see
+`driver/README.md`), and is ideally iterated on Linux/UEFI, where the same
+experiments can be repeated without Windows boot-chain side effects.
+
 `RunTool.bat` opens the GUI. CLI:
 
 ```
@@ -99,9 +108,12 @@ Two refinements over the folklore, built into this tool:
 - **Definitive per-chip test:** after the FF load, `doctor` reports
   rev `0xFF` but AVX-512 still absent ⇒ fuse or MSR 0xAF gate.
   `driver\msr_client.py survey` shows MSR 0xAF per CPU; `probe-zmm`
-  (P-core pinned) executes one forced ZMM op in-kernel under SEH:
-  verified execution ⇒ mask-only (runtime force possible, with the
-  limits in `driver/README.md`); illegal instruction ⇒ datapath gone.
+  (P-core pinned) runs the staged in-kernel probe under SEH
+  (`wrmsrAF`/`xsetbv`/`kmov`/`zmmLow`/`zmmHigh`): bits 2–4 all set ⇒
+  datapath executes despite masking; stage 3–5 illegal-instruction
+  with `xsetbv` ok ⇒ EVEX datapath gated/fused; stage 2 failure ⇒
+  XCR0 enablement blocked and the datapath is not judged. See
+  `driver/README.md` for the full staged-probe contract and limits.
 
 If your chip is fused, the remaining real options are hardware ones:
 swap/buy a circle-logo (pre-202) Alder Lake chip, or stay on AVX2.

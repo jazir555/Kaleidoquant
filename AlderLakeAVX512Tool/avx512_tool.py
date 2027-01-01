@@ -448,7 +448,11 @@ class McupdateError(PatchError):
     pass
 
 
-def parse_mcupdate(data):
+def parse_mcupdate(data, strict=True):
+    # strict=True enforces entry_len==36+blob_total and the sequential
+    # chain-walk landing exactly on used_size (stock invariant). Variant
+    # builds (zero-pad / table-cover) intentionally break one of these;
+    # parse them with strict=False and consult the returned chain_ok.
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise McupdateError("not a PE file (no MZ header)")
     pe = struct.unpack_from("<I", data, 0x3C)[0]
@@ -499,21 +503,51 @@ def parse_mcupdate(data):
         if btotal == 0:      # legacy convention: 2000 data + 48 header
             btotal = 2048
         if e["entry_len"] != UCODE_ENTRY_HDR + btotal:
-            raise McupdateError(
-                f"entry {e['index']}: entry_len {e['entry_len']} != 36+blob_total {btotal}")
+            if strict:
+                raise McupdateError(
+                    f"entry {e['index']}: entry_len {e['entry_len']} != 36+blob_total {btotal}")
+            e["entry_len_mismatch"] = True
         if boff + btotal > base + used:
             raise McupdateError(f"entry {e['index']} blob exceeds .drt used size")
         if dword_sum(data[boff:boff + btotal]) != 0:
             raise McupdateError(f"entry {e['index']} blob checksum invalid")
         e.update({"blob_file_off": boff, "blob_total": btotal, "blob_flags": bflags,
                   "blob_sha256": hashlib.sha256(data[boff:boff + btotal]).hexdigest()})
+    # Sequential-walk invariant (verified on stock dlls): following the
+    # 36-byte entry headers back-to-back from the first data entry must
+    # land EXACTLY on used_size. Boot loaders that walk the chain fail
+    # the whole file when this breaks (zero-filled remainder did).
+    _chain_ok = True
+    _first = next((e for e in entries if not e.get("empty")), None)
+    if _first is not None:
+        _cur = _first["data_off"]
+        _steps = 0
+        while _cur < used:
+            _hoff = base + _cur
+            if _hoff + UCODE_ENTRY_HDR > len(data):
+                _chain_ok = False
+                break
+            _bt = struct.unpack_from("<I", data, _hoff + 8)[0] or 2048
+            _cur += UCODE_ENTRY_HDR + _bt
+            _steps += 1
+            if _steps > count + 2:
+                _chain_ok = False
+                break
+        else:
+            _chain_ok = (_cur == used)
+        if not _chain_ok and strict:
+            raise McupdateError(
+                f"entry chain walk ends at .drt+{_cur:#x}, used_size is {used:#x} "
+                "(sequential loaders would fail this file)")
     return {"sections": sections, "drt": sec, "drt_base": base,
-            "used_size": used, "count": count, "entries": entries}
+            "used_size": used, "count": count, "entries": entries,
+            "chain_ok": _chain_ok}
 
 
 def mcupdate_report(parsed):
     adl = [e for e in parsed["entries"] if e["sig"] == CPUID_ADL]
     return {
+        "chain_ok": parsed.get("chain_ok", True),
         "entry_count": parsed["count"],
         "drt_used_size": hex(parsed["used_size"]),
         "adl_90672_entries": [{"index": e["index"], "revision": hex(e["rev"]),
@@ -526,7 +560,12 @@ def mcupdate_report(parsed):
 
 
 def build_patched_mcupdate(dll_path, donor_path, out_path,
-                           allow_unpinned=False, log=print):
+                           allow_unpinned=False, pad_mode="terminator", log=print):
+    # pad_mode: "terminator" (dummy entry lands walk exactly on used_size),
+    # "zero" (zero-fill remainder; header-walkers overshoot), "cover"
+    # (table entry_len spans the whole tail region; header-walkers overshoot,
+    # table-walkers land exact). Variants exist to isolate which invariant
+    # the boot loader actually enforces -- see VM boot-test results.
     """Build a patched mcupdate copy carrying the FF (or given) donor.
 
     Never touches dll_path. Returns a report dict. The output is a full
@@ -609,20 +648,47 @@ def build_patched_mcupdate(dll_path, donor_path, out_path,
         region_end = base + used
         buf[region_start:region_end] = b"\x00" * (region_end - region_start)
         write_data_entry(region_start, donor_len, donor["flags"])
-        write_table_entry(first["index"], CPUID_ADL, donor["rev"], need, first["data_off"])
+        tbl_len = total if pad_mode == "cover" else need
+        write_table_entry(first["index"], CPUID_ADL, donor["rev"], tbl_len, first["data_off"])
         for e in tail[1:]:
             write_table_entry(e["index"], 0, 0, 0, 0)
+        # Sequential loaders walk entry headers back-to-back and must land
+        # exactly on used_size (stock dll does, in 127 steps). A zero-filled
+        # remainder breaks that walk (type-0 headers, overshoot) and the
+        # boot loader fails the file. Fill the remainder with one dummy
+        # terminator entry (unmatched sig, zero blob: dword sum 0) whose
+        # size lands the walk exactly on the section end.
+        remainder = total - need
+        if pad_mode == "terminator" and remainder >= UCODE_ENTRY_HDR:
+            dummy_off = region_start + need
+            struct.pack_into("<9I", buf, dummy_off, 2, 0,
+                             remainder - UCODE_ENTRY_HDR, 0,
+                             UCODE_ENTRY_HDR, 0, 0, 1, 0xDEADF00D)
         actions.append(
             f"no 90672 entry existed: replaced tail entries "
             f"{[e['index'] for e in tail]} (sigs {[hex(e['sig']) for e in tail]}) "
             f"with one 90672 rev {donor['rev']:#x} entry ({need} B) at .drt+{first['data_off']:#x}; "
-            f"remaining {total - need} B zero-filled")
+            f"remaining {remainder} B pad_mode={pad_mode}")
+
+    # Recompute the PE header checksum (signing tools update it again
+    # later; keep the unsigned patched file self-consistent regardless).
+    _pe = struct.unpack_from("<I", buf, 0x3C)[0]
+    _cs_off = _pe + 24 + 64
+    struct.pack_into("<I", buf, _cs_off, 0)
+    _sum = 0
+    _n = len(buf) & ~1
+    for _i in range(0, _n, 2):
+        _sum += struct.unpack_from("<H", buf, _i)[0]
+    _sum = (_sum & 0xFFFF) + (_sum >> 16)
+    _sum = (_sum & 0xFFFF) + (_sum >> 16)
+    _sum += len(buf)
+    struct.pack_into("<I", buf, _cs_off, _sum & 0xFFFFFFFF)
 
     out = bytes(buf)
     if len(out) != len(data):
         raise McupdateError("internal error: output size changed")
     # verify: re-parse and confirm untouched entries are byte-identical
-    reparsed = parse_mcupdate(out)
+    reparsed = parse_mcupdate(out, strict=(pad_mode == "terminator"))
     before = {e["index"]: e["blob_sha256"] for e in entries}
     replaced_idx = {e["index"] for e in entries if e["sig"] == CPUID_ADL} | \
                    {e["index"] for e in entries[-3:]}
@@ -643,7 +709,7 @@ def build_patched_mcupdate(dll_path, donor_path, out_path,
         "input_dll": abspath(dll_path), "input_sha256": in_sha,
         "output_dll": abspath(out_path), "output_sha256": hashlib.sha256(out).hexdigest(),
         "donor_sha256": donor["sha256"], "donor_revision": hex(donor["rev"]),
-        "actions": actions,
+        "actions": actions, "pad_mode": pad_mode,
         "post_build": mcupdate_report(reparsed),
     }
     with open(out_path + ".report.json", "w") as fh:
@@ -717,13 +783,17 @@ def _elevated_powershell(script_path, args, log=print):
 
 
 def mcupdate_prep(dll_path, donor_path, out_dir, apply=False,
-                  allow_unpinned=False, log=print):
+                  allow_unpinned=False, pad_mode="terminator", log=print):
+    if pad_mode != "terminator":
+        log(f"WARNING: pad_mode={pad_mode} intentionally breaks the sequential "
+            "chain invariant (variant isolation test only)")
     os.makedirs(out_dir, exist_ok=True)
     patched = os.path.join(out_dir, "mcupdate_GenuineIntel.patched.dll")
     if os.path.exists(patched):
         raise McupdateError(f"{patched} already exists; move it aside or pick another --out dir")
     report = build_patched_mcupdate(dll_path, donor_path, patched,
-                                    allow_unpinned=allow_unpinned, log=log)
+                                    allow_unpinned=allow_unpinned,
+                                    pad_mode=pad_mode, log=log)
     apply_ps1 = os.path.join(out_dir, "apply_mcupdate.ps1")
     restore_ps1 = os.path.join(out_dir, "restore_mcupdate.ps1")
     open(apply_ps1, "w").write(APPLY_PS1)
@@ -845,6 +915,9 @@ def windows_doctor():
     info["processor_identifier"] = os.environ.get("PROCESSOR_IDENTIFIER", "")
     cpu = _reg_read(0x80000002, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
     upd = cpu.get("Update Revision")
+    # Registry "Update Revision" is a lone revision dword (verified len>=4
+    # on this machine, dword0 == BIOS microcode rev), unlike MSR 0x8B
+    # where the revision is bits 63:32. Reading dword0 is correct here.
     if isinstance(upd, (bytes, bytearray)) and len(upd) >= 4:
         info["loaded_microcode_revision"] = hex(struct.unpack_from("<I", bytes(upd), 0)[0])
     info["cpu_name"] = cpu.get("ProcessorNameString", "")
@@ -859,9 +932,11 @@ def windows_doctor():
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.IsProcessorFeaturePresent.argtypes = [ctypes.c_uint]
         k32.IsProcessorFeaturePresent.restype = ctypes.c_bool
+        # PF_AVX=39, PF_AVX2=40, PF_AVX512F=41 (winnt.h in Windows Kits
+        # 10.0.26100.0: PF_AVX512F_INSTRUCTIONS_AVAILABLE = 41)
         info["IsProcessorFeaturePresent"] = {
             f"PF_{n}": bool(k32.IsProcessorFeaturePresent(c))
-            for n, c in (("AVX", 39), ("AVX512F", 48))}
+            for n, c in (("AVX", 39), ("AVX2", 40), ("AVX512F", 41))}
     except OSError:
         pass
     # What will Windows' early loader do next boot? Parse mcupdate payload.
@@ -1272,6 +1347,9 @@ def main(argv=None):
     p.add_argument("--out", default=os.path.join(TOOL_DIR, "mcupdate_work"))
     p.add_argument("--apply", action="store_true",
                    help="also install via elevated PowerShell (backs up stock dll first)")
+    p.add_argument("--pad-mode", choices=["terminator", "zero", "cover"],
+                   default="terminator",
+                   help="tail-fill variant for boot-loader isolation tests")
     p.add_argument("--allow-unpinned-donor", action="store_true")
 
     p = sub.add_parser("mcupdate-restore", help="restore stock mcupdate from tool backup (elevated)")
@@ -1320,7 +1398,8 @@ def main(argv=None):
             print(json.dumps(rep, indent=2) if args.json else render_mcupdate(rep))
         elif args.cmd == "mcupdate-prep":
             mcupdate_prep(args.dll, args.microcode, args.out, apply=args.apply,
-                          allow_unpinned=args.allow_unpinned_donor)
+                          allow_unpinned=args.allow_unpinned_donor,
+                          pad_mode=args.pad_mode)
         elif args.cmd == "mcupdate-restore":
             mcupdate_restore(args.dll)
         elif args.cmd == "scan":

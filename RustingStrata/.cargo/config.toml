@@ -5,15 +5,15 @@
 # edits miss sccache anyway and reverts replay from the incremental session). Remove
 # this line if sccache is absent.
 rustc-wrapper = "sccache"
-# Compile-time AVX2/AVX-512 kernel selection (fused KLSB dot, GEMMs) needs target-cpu=native;
-# without it a plain `cargo build --release` silently falls back to ~10x slower generic CPU
-# paths while generation faults the sidecar for minutes (Pass 29). An env RUSTFLAGS overrides
-# this, so measured and plain builds stay identical when the values match.
-rustflags = ["-C", "target-cpu=native"]
-
 [target.x86_64-pc-windows-msvc]
 linker = "C:\\Users\\mmeadow\\AppData\\Local\\Temp\\kilo\\paced-link.exe"
-rustflags = ["-C", "link-arg=/DEBUG:NONE"]
+# Cargo target-specific rustflags REPLACE [build] rustflags rather than append.
+# Both flags must live in this one list: target-cpu=native enables compile-time
+# AVX2/AVX-512 kernel selection (fused KLSB dot, GEMMs) — without it a plain
+# release build silently falls back to ~10x slower generic CPU paths while
+# generation faults the sidecar for minutes (Pass 29) — and link-arg=/DEBUG:NONE
+# suppresses the ~10 MB PDB. An env RUSTFLAGS overrides this list.
+rustflags = ["-C", "target-cpu=native", "-C", "link-arg=/DEBUG:NONE"]
 
 # Pagefile-thrash guard (wave 11): cap parallel rustc/lld memory and drop debug
 # info from optimized/test builds. A `cargo test --release --lib` with default

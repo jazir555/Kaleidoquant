@@ -808,3 +808,51 @@ to C: in ~36 s (C_PDH mean=99.999 max=1828.656 2s=1003.578, E:=2.3 GiB).
 A1/A2/A3 all tripped live STORM at ~25 s (`ABORT=STORM`,
 `C_GUARD_SLOT ... VERDICT=STORM`, `C_WINDOW_GUARD ... VERDICT=STORM`), with
 GOV_PID=0, ACTIVE_BUILDS=0, 0 orphan slot processes, VS Code untouched.
+
+## Permanent C: write-saturation / freeze elimination (measured 2026-12-31)
+
+Root causes (verified from `a1_mt8c.err`, `a2_canon_default_armed.err`, PDH, and staged binary diagnostics):
+1. `RustingStrata/.cargo/config.toml` `[build] rustflags = ["-C","target-cpu=native"]` was
+   REPLACED (not appended) by `[target.x86_64-pc-windows-msvc] rustflags =
+   ["-C","link-arg=/DEBUG:NONE"]`. Shipping release binaries had no AVX2/AVX-512
+   (`src/main.rs:5006` printed `without AVX2 ... 10x slower`). Fix: both flags now
+   live in the single target rustflags list (`.cargo/config.toml:16`).
+   Enabling `target-cpu=native` surfaced a latent E0133 in
+   `src/model/delta_avx2.rs:30` (`xor_tree8` called `#[target_feature]` intrinsics
+   outside an `unsafe` block); wrapped in `unsafe`.
+2. Unbounded clean-page fault + pread rate on C: (the OS/pagefile volume): the
+   engine's shared token bucket defaulted to 3072 MiB/s / 1024 MiB burst
+   (`src/expert_cache.rs:1048`), driving 1478 MiB/s C: reads + 263 MiB/s pagefile
+   writes = 99% C: busy during fill/prefill. Fix: default 2048 MiB/s / 256 MiB
+   burst (`src/expert_cache.rs:1048-1049`), plus 0.4x decode-phase scaling in
+   `global_pace_reserve` (`src/expert_cache.rs:1069`) to cut decode read
+   contention on C: (selfW=0). Exactness unchanged (pace sleeps are residency-only).
+3. Watchdog poll latency: `top_writer_sample()` (Toolhelp32Snapshot + ~500-counter
+   PDH) ran synchronously every 200 ms inside the trip-critical path, and
+   `pagefile_current_bytes()` heap-allocated a 4 KiB Vec every 100 ms. Fix
+   (`src/memory.rs`): poll thread THREAD_PRIORITY_HIGHEST (2) at :2606;
+   `top_writer_sample()` moved after evaluation to every 1 s (:2730);
+   stack buffer in `pagefile_current_bytes()` (:1616). Added earlier systemic
+   trips (coverage only, none removed): acute ungated `pagefile-spill`
+   (`WD_SPILL_ACUTE_2S/6S`, :1675) and C: `read-saturation` gated on
+   `saturated || pagefile>1GiB/2s` (`WD_C_READ_SAT_BPS`, :1695).
+   `WD_C_READ_SAT_BPS` = 512 MiB/s (`memory.rs:1695`).
+
+Model files stay on C: NVMe. Benchmarked relocation: D: MX500 random 768 KiB
+read = 34.5 MiB/s vs C: NVMe 1236.7 MiB/s (36x slower), E: is a worn HDD.
+Abandoned D: copy/junction removed (no residuals).
+
+Verification (AVX2 release, watchdog armed, STRATA_RAM_FLOOR_MB=512, no
+STRATA_WATCHDOG=0):
+- Full lib serial tests (`cargo-paced-build.ps1 -Test`, `--test-threads=1`):
+  677 passed, 0 failed, 28 ignored, cargo EXIT=0.
+- Armed canonical n64 (exact tokens vs p78_unfrozen64.json, h16 637b06dbe620cfbf,
+  STRATA_RAM_FLOOR_MB=512, watchdog armed, pure compiled defaults): EXIT=0,
+  0 trips, avx2warn=0, exact=True, fitted=863, prompt 5.35 tok/s, gen 1.46 tok/s,
+  wall 57.8 s; C: read 556.85 mean/1836.74 max MiB/s, C: write 3.10 mean/118.84
+  max MiB/s (external), selfW 0.00 mean/0.01 max MiB/s, pfpc 5.43->5.71 (no spill).
+  With explicit STRATA_PACE_MIBPS=2048: prompt 6.15 tok/s, gen 1.57 tok/s,
+  0 trips, wall 53.3 s.
+- Synthetic reversible WriteThrough 512 MiB C: write storm (`verify_storm.ps1`):
+  watchdog tripped `[c-write-saturation]` at 763.5 MiB/s 300ms burst, busy 100%,
+  full EXIT-3 REPORT, EXIT=3 in 6.71 s, PowerShell responsive (no hitch).
