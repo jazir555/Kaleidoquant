@@ -9960,6 +9960,7 @@ __device__ __forceinline__ void klsb_bf16_mt_inner(const u16* __restrict__ wr[KL
             }
         }
         __syncthreads();
+#pragma unroll 4
         for (int c = lane; c < n; c += 32) {
             float xv[MT];
 #pragma unroll
@@ -10053,6 +10054,7 @@ __device__ __forceinline__ void klsb_bf16_pair_mt(const u16* __restrict__ w0, co
             }
         }
         __syncthreads();
+#pragma unroll 4
         for (int c = lane; c < n; c += 32) {
             float xv[MT];
 #pragma unroll
@@ -10090,6 +10092,16 @@ extern "C" __global__ void klsb_bf16_mt8(const u16* __restrict__ w, const int* _
                                          int ys, int rows, int cols, float scale, int act, int nt) {
     klsb_bf16_mt<8, 512>(w, ids, x, xs, y, ys, rows, cols, scale, act, nt);
 }
+extern "C" __global__ void klsb_bf16_mt8_t256(const u16* __restrict__ w, const int* __restrict__ ids,
+                                              const float* __restrict__ x, int xs, float* __restrict__ y,
+                                              int ys, int rows, int cols, float scale, int act, int nt) {
+    klsb_bf16_mt<8, 256>(w, ids, x, xs, y, ys, rows, cols, scale, act, nt);
+}
+extern "C" __global__ void klsb_bf16_mt8_t1024(const u16* __restrict__ w, const int* __restrict__ ids,
+                                               const float* __restrict__ x, int xs, float* __restrict__ y,
+                                               int ys, int rows, int cols, float scale, int act, int nt) {
+    klsb_bf16_mt<8, 1024>(w, ids, x, xs, y, ys, rows, cols, scale, act, nt);
+}
 extern "C" __global__ void klsb_bf16_mt16(const u16* __restrict__ w, const int* __restrict__ ids,
                                           const float* __restrict__ x, int xs, float* __restrict__ y,
                                           int ys, int rows, int cols, float scale, int act, int nt) {
@@ -10113,6 +10125,20 @@ extern "C" __global__ void klsb_bf16_pair_mt8(const u16* __restrict__ w0, const 
                                               float* __restrict__ y1, int ys1, int rows1,
                                               int cols, float sc0, float sc1, int silu_on, float silu_sc, int nt) {
     klsb_bf16_pair_mt<8, 512>(w0, w1, x, xs, y0, ys0, rows0, y1, ys1, rows1, cols, sc0, sc1, silu_on, silu_sc, nt);
+}
+extern "C" __global__ void klsb_bf16_pair_mt8_t256(const u16* __restrict__ w0, const u16* __restrict__ w1,
+                                                   const float* __restrict__ x, int xs,
+                                                   float* __restrict__ y0, int ys0, int rows0,
+                                                   float* __restrict__ y1, int ys1, int rows1,
+                                                   int cols, float sc0, float sc1, int silu_on, float silu_sc, int nt) {
+    klsb_bf16_pair_mt<8, 256>(w0, w1, x, xs, y0, ys0, rows0, y1, ys1, rows1, cols, sc0, sc1, silu_on, silu_sc, nt);
+}
+extern "C" __global__ void klsb_bf16_pair_mt8_t1024(const u16* __restrict__ w0, const u16* __restrict__ w1,
+                                                    const float* __restrict__ x, int xs,
+                                                    float* __restrict__ y0, int ys0, int rows0,
+                                                    float* __restrict__ y1, int ys1, int rows1,
+                                                    int cols, float sc0, float sc1, int silu_on, float silu_sc, int nt) {
+    klsb_bf16_pair_mt<8, 1024>(w0, w1, x, xs, y0, ys0, rows0, y1, ys1, rows1, cols, sc0, sc1, silu_on, silu_sc, nt);
 }
 extern "C" __global__ void klsb_bf16_pair_mt16(const u16* __restrict__ w0, const u16* __restrict__ w1,
                                                const float* __restrict__ x, int xs,

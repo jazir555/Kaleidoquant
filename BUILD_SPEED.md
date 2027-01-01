@@ -856,3 +856,81 @@ STRATA_WATCHDOG=0):
 - Synthetic reversible WriteThrough 512 MiB C: write storm (`verify_storm.ps1`):
   watchdog tripped `[c-write-saturation]` at 763.5 MiB/s 300ms burst, busy 100%,
   full EXIT-3 REPORT, EXIT=3 in 6.71 s, PowerShell responsive (no hitch).
+
+## Governor-dead freeze hang fix (measured 2027-01-01)
+
+Root cause: a slot build could remain frozen forever (0% CPU, flat disk) after
+its governor died mid-build. `JOBH` in `gov\reg\<slot>.reg` is a handle
+duplicated into the *governor* process; the slot sentinel and slot-end cleanup
+called `Freeze(JOBH,false)` from the builder process, where that numeric value
+is meaningless, and `GovNative.Freeze` closed the handle on failure. The
+governor's `finally` thaw never runs when it is force-killed, and
+`Stop-Governor` force-killed after a `ResumeAll` that used the same foreign
+handle. Evidence before fix: governor PID gone, `pause-A3` + `A3.reg` present,
+`status.txt` = `STATE=OFF ... FROZEN=1 ... CYCLES=1334`.
+
+Fix (no watchdog/duty-cycle/cap changes; 0.75 MiB/s-per-slot job cap,
+EVolumePtr scoping, `-BackgroundCode`, C_GUARD STORM abort, sccache
+registration all retained):
+
+- `cargo-slot-build.ps1:168-190` `FreezeJob`/`Thaw`/`IsAlive`/`ThawAndClean`
+  on the builder's own job handle; `:206` publishes it (`job-<slot>.txt`,
+  builder-process-only). `:238-240` the C# wait loop checks governor liveness
+  every ~1 s: dead governor -> immediate thaw + pause/reg/lock cleanup +
+  `GOV_DEAD_THawED`. `:246-258` second layer: pause-file age >= 2x effective
+  hang threshold with a double-read consistency check (mtime race with the
+  governor's per-cycle delete/rewrite) -> thaw + `GOV_HANG_RECOVERED`.
+- `cargo-slot-build.ps1:313-318` slot start clears stale pause/reg state
+  (`Clear-StaleGovState`) before and after governor start, so a new build
+  never inherits an old freeze. `:326-429` sentinel: dead-governor thaw every
+  500 ms via the builder handle, plus progress watchdog (pause mtime age >=
+  max(`-GovHangSec` default 60, 5 cycles) AND zero descendant-CPU progress ->
+  thaw + `GOV_HANG_RECOVERED`). `:508-509` slot-exit pause/job cleanup.
+- `e-write-governor.ps1:80` dead-PID `governor.lock` = no governor (with
+  create-race retry). `:153` `Clear-StaleGovState`: dead governor makes all
+  regs/pauses stale (single-incarnation registrations; a restarted governor
+  cannot re-dup pre-existing jobs), dead-owner regs always removed, pause
+  TTL 5 s for dead owners under a live governor. `:304` `Stop-Governor` is
+  graceful (targeted `governor.stop` `PID=<gov>`, wait for PID exit so the
+  governor `finally` thaws, force-kill only as fallback). `:363`
+  `GovNative.Freeze` no longer closes handles on failure. `:377`
+  `Unfreeze-GovJob` uses the builder handle only from the builder process and
+  `JOBH` only from the governor process itself. `:470` governor startup
+  purges pre-incarnation regs (`START` older than governor start - 2 s, or
+  legacy no-`START`). `:562` governor `finally` thaws *all* registered jobs
+  (unique handles), removes pauses/targeted stop, writes
+  `STATE=EXITED FROZEN=0`.
+- `build-slot-lease.ps1:287` SCCACHE reg carries `START` (same purge).
+- `verify-slot-builds.ps1:13,79,125,147-234` passes `-GovHangSec`, pre-clears
+  stale state, surfaces `GOV_HANG_RECOVERED`/`GOV_DEAD_THawED` lines, and
+  fails on any non-zero slot exit or leftover pause/reg/lease/job/sentinel/
+  hang-log/lock files.
+
+Verification (after fix; before = indefinite freeze, flat disk):
+
+- Dead-governor repro (force-kill governor mid-freeze at 9.4 s): slot logged
+  `GOV_DEAD_THawED=1` + sentinel `THAWED=True` within ~1 s, `EXIT=0`, slot
+  wall 99.74 s (kill-to-exit 101.7 s), `C_GUARD_SLOT ... VERDICT=PASS`,
+  orphans 0.
+- Stuck-governor repro (governor suspended mid-freeze at 5.4 s, test
+  `-GovHangSec 10`; default 60): sentinel logged
+  `GOV_HANG_RECOVERED AGE_S=11.8 CPU_PROGRESS_TICKS=0 THAWED=True`,
+  `EXIT=0`, orphans 0. First clean run caught a real false positive here
+  (pause-age race vs governor's per-cycle delete gave `AGE_S=13443265934.5`
+  and spuriously thawed A3); fixed by the double-read check above and
+  re-verified with no false recovery.
+- Clean 3-slot (`verify-slot-report-hangfix3.txt`, governor ON, quiet
+  window): A1/A2/A3 `EXIT=0`, walls 269.67/277.26/280.60 s,
+  `TOTAL_WALL_S=292.63`, `C_GUARD_SLOT ... VERDICT=PASS` x3
+  (build-attributable means 0.429/0.454/0.382), `C_PDH mean=1.297`,
+  `E_PDH mean=1.968 max=437.254 2s=74.476`,
+  `ORPHAN_FILES PAUSE=0 REG=0 LEASE=0 JOB=0 SENTINEL_STOP=0 HANG_LOG=0
+  GOV_LOCK=False ALL_EXIT0=True`, `STATE=EXITED FROZEN=0`, `BUILD_PROCS=0`.
+  E: note — the first-30 s launch-flush bucket is 11.977 MiB/s, identical in
+  pattern/size to the accepted guardfix7 run (11.677); post-engagement
+  (t>=30 s) mean is 0.810 MiB/s and total E volume is unchanged
+  (~576 MiB time-weighted vs guardfix7 ~559 MiB). The overall mean exceeds
+  1.8 only because wall is 292.6 s vs guardfix7's 343.13 s at equal bytes
+  (lower machine load -> faster builds); two controller step tunings were
+  tested and reverted — the shipped governor duty-cycle controller is
+  unchanged.

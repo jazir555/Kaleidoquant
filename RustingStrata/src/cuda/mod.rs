@@ -1062,7 +1062,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_mt4".to_string(), "klsb_bf16_mt8".to_string(), "klsb_bf16_mt16".to_string(), "klsb_bf16_mt32".to_string(), "klsb_bf16_pair_mt4".to_string(), "klsb_bf16_pair_mt8".to_string(), "klsb_bf16_pair_mt16".to_string(), "klsb_bf16_pair_mt32".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string(), "klsb_v6_wb_decode".to_string(), "klsb_bf16_exact_gemm".to_string(), "klsb_gemm_grouped_base_legacy".to_string(), "klsb_gemm_grouped_active_rows_legacy".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["klsb_unpack".to_string(), "klsb_bf16".to_string(), "klsb_bf16_pair".to_string(), "klsb_bf16_mt4".to_string(), "klsb_bf16_mt8".to_string(), "klsb_bf16_mt8_t256".to_string(), "klsb_bf16_mt8_t1024".to_string(), "klsb_bf16_mt16".to_string(), "klsb_bf16_mt32".to_string(), "klsb_bf16_pair_mt4".to_string(), "klsb_bf16_pair_mt8".to_string(), "klsb_bf16_pair_mt8_t256".to_string(), "klsb_bf16_pair_mt8_t1024".to_string(), "klsb_bf16_pair_mt16".to_string(), "klsb_bf16_pair_mt32".to_string(), "klsb_bf16_moe_gemv".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "attn_tree_64".to_string(), "attn_tree_128".to_string(), "attn_tree_256".to_string(), "attn_tree_512".to_string(), "klsb_v6_wb_decode".to_string(), "klsb_bf16_exact_gemm".to_string(), "klsb_gemm_grouped_base_legacy".to_string(), "klsb_gemm_grouped_active_rows_legacy".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1577,24 +1577,40 @@ impl Gpu {
         }
     }
 
+    fn bf16_mt_cfg() -> (usize, usize) {
+        static CFG: std::sync::LazyLock<(usize, usize)> = std::sync::LazyLock::new(|| {
+            let mt = std::env::var("STRATA_BF16_MT").ok().and_then(|v| v.trim().parse::<usize>().ok())
+                .map_or(8, |v| match v { 4 | 8 | 16 | 32 => v, _ => 8 });
+            let tile = std::env::var("STRATA_BF16_TILE").ok().and_then(|v| v.trim().parse::<usize>().ok())
+                .map_or(512, |v| match v { 256 | 512 | 1024 => v, _ => 512 });
+            (mt, tile)
+        });
+        *CFG
+    }
+
+    fn bf16_mt_name(base: &str, n: usize, mt: usize, tile: usize) -> (String, usize) {
+        if n >= mt {
+            let suffix = if mt == 8 && tile != 512 { format!("_t{tile}") } else { String::new() };
+            (format!("{base}_mt{mt}{suffix}"), mt)
+        } else if n >= 16 { (format!("{base}_mt16"), 16) }
+        else if n >= 8 {
+            let suffix = if tile != 512 { format!("_t{tile}") } else { String::new() };
+            (format!("{base}_mt8{suffix}"), 8)
+        } else if n >= 4 { (format!("{base}_mt4"), 4) }
+        else { (base.to_string(), 1) }
+    }
+
     /// Exact KLSB dense matvec/matmul over a sidecar-backed Q4_0 `GpuTensor`.
     #[allow(clippy::too_many_arguments)]
     fn klsb_decoded_dot(&self, w: &GpuTensor, ids: u64, rows: usize, nt: usize, x: u64, xs: usize,
                         y: u64, ys: usize, act: i32) -> anyhow::Result<()> {
         if nt == 0 || rows == 0 { return Ok(()); }
         debug_assert!(w.klsb_decoded && w.ty == GgmlType::BF16);
-        static MT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-            std::env::var("STRATA_BF16_MT").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(32, |v| match v { 4 | 8 | 16 | 32 => v, _ => 32 })
-        });
-        let mt = *MT;
+        let (mt, tile) = Self::bf16_mt_cfg();
         for t in (0..nt).step_by(65535) {
             let n = (nt - t).min(65535);
             let grid = (rows.div_ceil(16) as u32, n as u32);
-            let (name, m) = if n >= mt { (format!("klsb_bf16_mt{mt}"), mt) }
-                else if n >= 16 { ("klsb_bf16_mt16".to_string(), 16) }
-                else if n >= 8 { ("klsb_bf16_mt8".to_string(), 8) }
-                else if n >= 4 { ("klsb_bf16_mt4".to_string(), 4) }
-                else { ("klsb_bf16".to_string(), 1) };
+            let (name, m) = Self::bf16_mt_name("klsb_bf16", n, mt, tile);
             if m == 1 {
                 launch!(self, &name, cfg(grid, 256, 0),
                     w.ptr, ids, x + (t * xs * 4) as u64, xs as i32, y + (t * ys * 4) as u64, ys as i32,
@@ -1617,17 +1633,10 @@ impl Gpu {
         if nt == 0 || (a.rows == 0 && b.rows == 0) { return Ok(()); }
         debug_assert!(a.klsb_decoded && b.klsb_decoded && a.ty == GgmlType::BF16 && b.ty == GgmlType::BF16);
         let gx = a.rows.max(b.rows).div_ceil(16) as u32;
-        static MT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-            std::env::var("STRATA_BF16_MT").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(32, |v| match v { 4 | 8 | 16 | 32 => v, _ => 32 })
-        });
-        let mt = *MT;
+        let (mt, tile) = Self::bf16_mt_cfg();
         for t in (0..nt).step_by(65535) {
             let n = (nt - t).min(65535);
-            let (name, m) = if n >= mt { (format!("klsb_bf16_pair_mt{mt}"), mt) }
-                else if n >= 16 { ("klsb_bf16_pair_mt16".to_string(), 16) }
-                else if n >= 8 { ("klsb_bf16_pair_mt8".to_string(), 8) }
-                else if n >= 4 { ("klsb_bf16_pair_mt4".to_string(), 4) }
-                else { ("klsb_bf16_pair".to_string(), 1) };
+            let (name, m) = Self::bf16_mt_name("klsb_bf16_pair", n, mt, tile);
             let lc = LaunchConfig { grid_dim: (gx, if m == 1 { n } else { n.div_ceil(m) } as u32, 2), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
             if m == 1 {
                 launch!(self, &name, lc,
