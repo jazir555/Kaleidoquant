@@ -4581,6 +4581,7 @@ fn main() {
     if std::env::args_os().nth(1).and_then(|a| a.to_str().map(str::to_owned)).as_deref() == Some("watchdog") {
         rusting_strata::memory::spawn_ram_watchdog_standalone();
     } else {
+        install_self_io_cap();
         rusting_strata::memory::spawn_ram_watchdog();
     }
     // Startup self-ID (Pass 66): the build profile and the exact executable path, so every log says which binary
@@ -4710,6 +4711,74 @@ fn no_power_throttling() {
 }
 #[cfg(not(windows))]
 fn no_power_throttling() {}
+
+#[cfg(windows)]
+fn install_self_io_cap() {
+    let mibs = std::env::var("STRATA_SELF_IO_CAP_MIBS").ok()
+        .and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0)
+        .unwrap_or(448.0);
+    if mibs == 0.0 {
+        say!("self IO cap: DISABLED (STRATA_SELF_IO_CAP_MIBS=0) — disk UNPROTECTED");
+        return;
+    }
+    let effective = mibs.min(448.0);
+    let bps = (effective * 1048576.0) as u64;
+    #[repr(C)]
+    struct IoRateInfo {
+        max_iops: u64,
+        max_bandwidth: u64,
+        reservation_iops: u64,
+        volume_name: *const u16,
+        base_io_size: u32,
+        control_flags: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *mut core::ffi::c_void, name: *const u16) -> *mut core::ffi::c_void;
+        fn SetIoRateControlInformationJobObject(job: *mut core::ffi::c_void, info: *mut IoRateInfo) -> i32;
+        fn AssignProcessToJobObject(job: *mut core::ffi::c_void, process: *mut core::ffi::c_void) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn SetLastError(code: u32);
+    }
+    let set_one = |job: *mut core::ffi::c_void, volume: *const u16| -> (bool, u32) {
+        let mut info = IoRateInfo {
+            max_iops: 0,
+            max_bandwidth: bps,
+            reservation_iops: 0,
+            volume_name: volume,
+            base_io_size: 8192,
+            control_flags: if volume.is_null() { 1 } else { 1 | 4 },
+        };
+        unsafe { SetLastError(0); }
+        let ok = unsafe { SetIoRateControlInformationJobObject(job, &raw mut info) } != 0;
+        let err = if ok { 0 } else { unsafe { GetLastError() } };
+        (ok, err)
+    };
+    let job = unsafe {
+        SetLastError(0);
+        CreateJobObjectW(core::ptr::null_mut(), core::ptr::null())
+    };
+    if job.is_null() {
+        let err = unsafe { GetLastError() };
+        say!("self IO cap: CreateJobObject failed (err {err}); app pace bucket only");
+        return;
+    }
+    let (g_ok, g_err) = set_one(job, core::ptr::null());
+    let vol_c: Vec<u16> = "\\DosDevices\\C:".encode_utf16().chain([0]).collect();
+    let vol_e: Vec<u16> = "\\DosDevices\\E:".encode_utf16().chain([0]).collect();
+    let (c_ok, c_err) = set_one(job, vol_c.as_ptr());
+    let (e_ok, e_err) = set_one(job, vol_e.as_ptr());
+    let (assigned, a_err) = unsafe {
+        SetLastError(0);
+        let ok = AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+        (ok, if ok { 0 } else { GetLastError() })
+    };
+    say!("self IO cap: MaxBandwidth={effective:.0} MiB/s (requested {mibs:.0}, STRATA_SELF_IO_CAP_MIBS) global={g_ok} C:={c_ok} E:={e_ok} assign={assigned} (errs g={g_err} c={c_err} e={e_err} a={a_err})");
+}
+
+#[cfg(not(windows))]
+fn install_self_io_cap() {}
 
 /// `--preset FILE` of any command, and the flags it set that the command line did not (`settings_line`).
 static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();

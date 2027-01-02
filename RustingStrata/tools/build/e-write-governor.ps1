@@ -10,7 +10,7 @@ param(
   [int]$SampleMs = 50,
   [int]$CycleMs = 100,
   [int]$MinOnMs = 3,
-  [int]$MaxOnMs = 12,
+  [int]$MaxOnMs = 80,
   [double]$InitialOnFraction = 0.10,
   [int]$IdleExitMs = 3000,
   [int]$WatchIntervalMs = 35,
@@ -500,7 +500,7 @@ function Run-GovernorLoop {
         continue
       }
       $emptySince = 0L
-      $step = [math]::Max(0.0005, 0.004 * $CycleMs / 400.0)
+      $step = [math]::Max(0.0005, 0.04 * $CycleMs / 400.0)
       $emergency = ($s.E -gt $BurstMiBs) -or ($s.Avg2s -gt $BudgetMiBs)
       if ($emergency) {
         $consecEmergency++
@@ -521,9 +521,11 @@ function Run-GovernorLoop {
       [System.IO.File]::AppendAllText($script:GovCsv, "$([math]::Round($cycleStart / 1000.0,3)),$([math]::Round($s.E,5)),$([math]::Round($s.Avg300,5)),$([math]::Round($s.Avg2s,5)),ON,$onMs,$([math]::Round($onFraction,4)),$($jobs.Count),0`n")
       if ($onMs -gt 0) {
         $onEnd = $cycleStart + $onMs
+        $nextOnSample = $sw.ElapsedMilliseconds + $SampleMs
         while ($sw.ElapsedMilliseconds -lt $onEnd) {
-          $sl = [math]::Min(5, $onEnd - $sw.ElapsedMilliseconds)
+          $sl = [math]::Min($SampleMs, $onEnd - $sw.ElapsedMilliseconds)
           if ($sl -gt 0) { Start-Sleep -Milliseconds $sl }
+          if ($sw.ElapsedMilliseconds -ge $nextOnSample) { $null = Sample-E $sw.ElapsedMilliseconds; $nextOnSample = $sw.ElapsedMilliseconds + $SampleMs }
         }
         $regs2 = @(Get-GovRegistrations | Where-Object { $_.Alive })
         $jobs2 = @($regs2 | Where-Object { $_.JobHandle -gt 0 } | ForEach-Object { [long]$_.JobHandle })

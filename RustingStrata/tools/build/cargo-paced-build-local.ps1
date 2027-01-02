@@ -1,7 +1,7 @@
 param(
   [double]$CapMiBs = 0.75,
   [string]$TargetDir = 'E:\cargo-target\rustingstrata',
-  [int]$Jobs = 2,
+  [int]$Jobs = 4,
   [switch]$TouchBuildRs,
   [switch]$AllowAltDir,
   [switch]$BackgroundCode,

@@ -1404,6 +1404,7 @@ impl DirectRows {
             buf.resize(len as usize + P as usize, 0);
             let s = buf.as_ptr().align_offset(P as usize);
             let w = &mut buf[s..s + len as usize];
+            crate::expert_cache::global_pace_consume(w.len() as u64);
             let mut n = 0;
             // The last page of the file reads short; the row is in it.
             while n < start + self.row {
@@ -1490,6 +1491,7 @@ impl DirectRows {
         for span in &spans {
             let span_len = usize::try_from(span.end - span.a).map_err(|_| invalid("span too large"))?;
             let base = align_off + span.scratch_off;
+            crate::expert_cache::global_pace_consume(span.required as u64);
             read_span_until_required(&self.f, span.a, &mut scratch[base..base + span_len], span.required)?;
             for p in &plans[span.start_idx..span.end_idx] {
                 let rel = usize::try_from(p.a - span.a).map_err(|_| invalid("range offset too large"))?
@@ -1787,6 +1789,7 @@ pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<P
                         let end = (start + piece).min(len);
                         while off < end && !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
                             let take = (end - off).min(buf.len());
+                            crate::expert_cache::global_pace_consume(take as u64);
                             match f.read_at(&mut buf[..take], off as u64) {
                                 Ok(0) | Err(_) => return,
                                 Ok(got) => off += got,
@@ -1875,7 +1878,9 @@ pub fn preload(b: &[u8], read: bool) {
             std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {
                 let a = next.fetch_add(2 << 20, std::sync::atomic::Ordering::Relaxed);
                 if a >= n { break; }
-                will_need(p + a, (2 << 20).min(n - a));
+                let piece = (2 << 20).min(n - a);
+                crate::expert_cache::global_pace_consume(piece as u64);
+                will_need(p + a, piece);
             }); });
         });
     }
@@ -2162,8 +2167,23 @@ impl Prefetch {
                     }
                 }
                 let coalesced = coalesce_ranges(&all);
-                if coalesced.is_empty() { continue; }
-                will_need_batch(&coalesced);
+                if coalesced.is_empty() || crate::expert_cache::pace_avail_low() { continue; }
+                let mut group: Vec<(usize, usize)> = Vec::new();
+                let mut group_bytes: usize = 0;
+                for &(p, n) in &coalesced {
+                    group.push((p, n));
+                    group_bytes += n;
+                    if group_bytes >= (4 << 20) {
+                        crate::expert_cache::global_pace_consume(group_bytes as u64);
+                        will_need_batch(&group);
+                        group.clear();
+                        group_bytes = 0;
+                    }
+                }
+                if !group.is_empty() {
+                    crate::expert_cache::global_pace_consume(group_bytes as u64);
+                    will_need_batch(&group);
+                }
                 crate::klsb::packed::note_pvm_batch(coalesced.len());
             }
         });

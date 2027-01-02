@@ -219,6 +219,7 @@ static PF_PREAD_Q: std::sync::OnceLock<(std::sync::Arc<std::sync::Mutex<PfPreadS
 static PF_AHEAD_RANGES: std::sync::Mutex<Option<(usize, Vec<(std::path::PathBuf, u64, u64)>)>> = std::sync::Mutex::new(None);
 
 fn pf_pread_into(f: &std::fs::File, mut off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    crate::expert_cache::global_pace_consume(buf.len() as u64);
     let mut done = 0usize;
     while done < buf.len() {
         let n = {
@@ -260,6 +261,7 @@ fn pf_pread_worker(lock: &std::sync::Mutex<PfPreadState>, cv: &std::sync::Condva
             std::collections::hash_map::Entry::Vacant(e) =>
                 crate::expert_cache::open_pread_file(path).ok().map(|f| e.insert(f)),
         };
+        crate::expert_cache::pace_avail_pause();
         match ring.take_slot(chunk.seq) {
             Ok(Some((idx, mut guard))) => {
                 if let Some(f) = &f {

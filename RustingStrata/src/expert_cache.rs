@@ -1024,10 +1024,10 @@ pub(crate) struct DmaStage {
     prefill: bool,
 }
 
-/// Pace-bucket burst allowance: 768 MiB of placements may run ahead of the
+/// Pace-bucket burst allowance: 384 MiB of placements may run ahead of the
 /// sustained rate before `pace_wait` sleeps (bounded below the watchdog's
 /// read-storm peak so a cold fill/prefill burst cannot trip it).
-const PACE_BURST: f64 = 768.0 * 1024.0 * 1024.0;
+const PACE_BURST: f64 = 384.0 * 1024.0 * 1024.0;
 
 struct GlobalPace {
     tokens: Mutex<(f64, std::time::Instant)>,
@@ -1045,8 +1045,8 @@ pub(crate) fn global_pace_cfg() -> (f64, f64) {
         *CFG.get_or_init(|| {
             let mib = |a: &str, b: &str, d: f64| std::env::var(a).or_else(|_| std::env::var(b)).ok()
                 .and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(d);
-            let rate = mib("STRATA_PACE_MIBPS", "STRATA_LOADER_PACE_MIBPS", 3072.0);
-            let burst = mib("STRATA_PACE_BURST_MIB", "STRATA_LOADER_BURST_MIB", 1024.0);
+            let rate = mib("STRATA_PACE_MIBPS", "STRATA_LOADER_PACE_MIBPS", 512.0);
+            let burst = mib("STRATA_PACE_BURST_MIB", "STRATA_LOADER_BURST_MIB", 384.0);
             (if rate > 0.0 { rate * 1048576.0 } else { f64::INFINITY },
              if burst > 0.0 { burst * 1048576.0 } else { f64::INFINITY })
         })
@@ -1080,6 +1080,14 @@ pub(crate) fn global_pace_charge(bytes: u64) {
     p.0 -= bytes as f64;
 }
 
+pub(crate) fn global_pace_consume(bytes: u64) {
+    if bytes == 0 { return; }
+    let rate = global_pace_cfg().0;
+    if !rate.is_finite() { return; }
+    let _ = global_pace_wait(rate);
+    global_pace_charge(bytes);
+}
+
 pub(crate) fn global_pace_refund(bytes: u64, burst: f64) {
     if bytes == 0 { return; }
     let mut p = global_pace().tokens.lock().unwrap_or_else(|e| e.into_inner());
@@ -1090,6 +1098,7 @@ pub(crate) fn global_pace_wait(rate: f64) -> std::time::Duration {
     let (_, burst) = global_pace_cfg();
     if !rate.is_finite() { return std::time::Duration::ZERO; }
     let mut slept = std::time::Duration::ZERO;
+    slept += pace_avail_pause();
     loop {
         let debt = global_pace_reserve(0, rate, burst);
         if debt.is_zero() { break; }
@@ -1102,6 +1111,22 @@ pub(crate) fn global_pace_wait(rate: f64) -> std::time::Duration {
 
 fn pace_rate_bounded() -> f64 {
     global_pace_cfg().0
+}
+
+pub(crate) fn pace_avail_low() -> bool {
+    let floor = (crate::memory::watchdog_floor_mb() << 20).saturating_add(2u64 << 30);
+    crate::memory::available_ram().is_some_and(|a| a < floor)
+}
+
+pub(crate) fn pace_avail_pause() -> std::time::Duration {
+    let mut slept = std::time::Duration::ZERO;
+    let mut avail_pause = 0u32;
+    while pace_avail_low() && avail_pause < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        slept += std::time::Duration::from_millis(25);
+        avail_pause += 1;
+    }
+    slept
 }
 
 impl DmaStage {
@@ -1294,10 +1319,13 @@ impl DmaStage {
                 return self.ring_copy(gpu, &file, path, file_off, src.len(), dst, off, sink);
             }
         }
+        let pace_direct = path.is_some();
+        if pace_direct { self.pace_wait(pace_rate_bounded()); }
         if let Some(s) = sink {
             s[..src.len()].copy_from_slice(src);
         }
         self.direct_bytes += src.len() as u64;
+        if pace_direct { self.pace_charge(src.len() as u64); }
         self.copy_direct(gpu, src, dst, off)
     }
 
@@ -1462,6 +1490,7 @@ impl DmaStage {
             if self.ring_used[idx] {
                 self.fence_ring_slot(idx)?;
             }
+            self.pace_wait(pace_rate_bounded());
             let t0 = std::time::Instant::now();
             {
                 let ring = self.ring.as_mut().unwrap();
@@ -1472,6 +1501,7 @@ impl DmaStage {
                     s[done..done + chunk].copy_from_slice(buf);
                 }
             }
+            self.pace_charge(chunk as u64);
             self.pread_ns += t0.elapsed().as_nanos();
             self.pread_bytes += chunk as u64;
             self.pread_calls += 1;

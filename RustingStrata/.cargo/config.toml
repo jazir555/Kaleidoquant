@@ -19,12 +19,13 @@ rustflags = ["-C", "target-cpu=native", "-C", "link-arg=/DEBUG:NONE"]
 # info from optimized/test builds. A `cargo test --release --lib` with default
 # jobs + debug info pushed system pagefile peak 7866 -> 21529 MiB on this 32 GiB
 # box (SSD wear). Debug info stays dropped (the two DEBUG=0 lines below are the
-# real guard). Jobs reverted 8 -> 2 (2026-12-29): E: is a worn drive (65%
-# health) and parallel writers multiply instantaneous MiB/s even when total
-# MB is unchanged; jobs=2 paces cold dep rebuilds (~20 opt3 crates serialized,
-# one-time) and keeps peak write rate down. Explicit env still overrides.
+# real guard). Jobs 2 -> 4 (2027-01-01): targets are E:-only, the slot Job
+# Object IO cap plus the global E: governor aggregate budget bound E: writes
+# across slots, and the C: guard aborts on C: saturation, so parallel writers
+# no longer need serialization to keep peak write rate down. Explicit env
+# still overrides.
 [env]
-CARGO_BUILD_JOBS = { value = "2", force = false }
+CARGO_BUILD_JOBS = { value = "4", force = false }
 CARGO_PROFILE_RELEASE_DEBUG = { value = "0", force = false }
 CARGO_PROFILE_TEST_DEBUG = { value = "0", force = false }
 # sccache cache pinned to E: (canonical release target volume). C: writes from
@@ -50,7 +51,7 @@ SCCACHE_DIR = { value = 'E:\cargo-target\sccache-cache', force = false }
 #   setx CARGO_TARGET_DIR "E:\cargo-target\rustingstrata"
 # then open a NEW shell. Incremental is off in all Cargo.toml profiles so neither
 # paced nor unpaced runs rewrite incremental sessions. Jobs/debug protocol
-# (CARGO_BUILD_JOBS=2, *_DEBUG=0) unchanged.
+# (CARGO_BUILD_JOBS=4, *_DEBUG=0) unchanged.
 #
 # Concurrent slot protocol (2026-12-31, see BUILD_SPEED.md):
 #   `%TEMP%\kilo\cargo-slot-build.ps1 -Slot A1|A2|A3|A4|main -BackgroundCode`

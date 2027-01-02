@@ -5,7 +5,7 @@ param(
   [double]$MaxSlotCapMiBs = 0.75,
   [double]$FloorMiBs = 0.75,
   [double]$SccacheCapMiBs = 0.75,
-  [int]$Jobs = 2,
+  [int]$Jobs = 4,
   [switch]$TouchBuildRs,
   [switch]$BackgroundCode,
   [switch]$Test,
@@ -18,7 +18,7 @@ param(
   [int]$GovSampleMs = 50,
   [int]$GovCycleMs = 100,
   [int]$GovMinOnMs = 3,
-  [int]$GovMaxOnMs = 12,
+  [int]$GovMaxOnMs = 80,
   [int]$GovHangSec = 60,
   [int]$WatchIntervalMs = 35,
   [int]$WatchIdleMs = 80,
@@ -274,8 +274,9 @@ if (-not ('SlotPacedJob' -as [type])) { Add-Type -TypeDefinition $code }
 $swQuiet = [Diagnostics.Stopwatch]::StartNew()
 $preQuiet = $false
 while (-not $preQuiet -and $swQuiet.Elapsed.TotalSeconds -lt $PreQuietWaitSec) {
-  $qp = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','Disk Write Bytes/sec','2 c:')
-  $qb = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','% Disk Time','2 c:')
+  $cInstQ = @(([System.Diagnostics.PerformanceCounterCategory]::new('PhysicalDisk')).GetInstanceNames()) | Where-Object { $_ -match '(?i)\bc:$' } | Select-Object -First 1
+  $qp = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','Disk Write Bytes/sec',$cInstQ)
+  $qb = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','% Disk Time',$cInstQ)
   $null = $qp.NextValue(); $null = $qb.NextValue()
   $qr = @(); $qbusy = @()
   for ($i = 0; $i -lt 20; $i++) {
@@ -448,8 +449,9 @@ $guardJob = Start-ThreadJob -ScriptBlock {
   $pc = $null; $pb = $null; $extCounters = @()
   $raw = @(); $extSeries = @(); $busySeries = @()
   try {
-    $pc = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','Disk Write Bytes/sec','2 c:'); $null = $pc.NextValue()
-    $pb = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','% Disk Time','2 c:'); $null = $pb.NextValue()
+    $cInstG = @(([System.Diagnostics.PerformanceCounterCategory]::new('PhysicalDisk')).GetInstanceNames()) | Where-Object { $_ -match '(?i)\bc:$' } | Select-Object -First 1
+    $pc = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','Disk Write Bytes/sec',$cInstG); $null = $pc.NextValue()
+    $pb = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','% Disk Time',$cInstG); $null = $pb.NextValue()
     $cat = [System.Diagnostics.PerformanceCounterCategory]::new('Process')
     foreach ($n in ($cat.GetInstanceNames() | Where-Object { $_ -like 'Code#*' -or $_ -like 'firefox#*' -or $_ -like 'MsMpEng*' -or $_ -like 'SearchIndexer*' })) {
       try { $cc = [System.Diagnostics.PerformanceCounter]::new('Process','IO Write Bytes/sec',$n); $null = $cc.NextValue(); $extCounters += $cc } catch {}

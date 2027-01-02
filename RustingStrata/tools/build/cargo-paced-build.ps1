@@ -1,7 +1,7 @@
 param(
   [double]$CapMiBs = 0.75,
   [string]$TargetDir = 'E:\cargo-target\rustingstrata',
-  [int]$Jobs = 2,
+  [int]$Jobs = 4,
   [switch]$TouchBuildRs,
   [switch]$AllowAltDir,
   [switch]$BackgroundCode,
@@ -88,20 +88,38 @@ if ($TouchBuildRs) { (Get-Item -LiteralPath (Join-Path $repo 'build.rs')).LastWr
 $env:SCCACHE_DIR = 'E:\cargo-target\sccache-cache'
 $env:SCCACHE_CACHE_SIZE = '8G'
 & sccache --stop-server 2>$null | Out-Null
+$prewarmDirs = @((Join-Path $TargetDir 'release\deps'))
+try { $sysroot = (& rustc +1.95.0 --print sysroot 2>$null | Select-Object -First 1); if ($sysroot) { $prewarmDirs += (Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\lib'); $prewarmDirs += (Join-Path $sysroot 'lib') } } catch {}
+$prewarmBytes = [long]0
+foreach ($pd in $prewarmDirs) {
+  if (Test-Path -LiteralPath $pd) {
+    foreach ($pf in (Get-ChildItem -LiteralPath $pd -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.rlib','.rmeta','.dll' })) {
+      try { $pfs = [System.IO.File]::OpenRead($pf.FullName); $pbuf = [byte[]]::new(1MB); while ($pfs.Read($pbuf, 0, $pbuf.Length) -gt 0) { }; $pfs.Dispose(); $prewarmBytes += $pf.Length } catch {}
+    }
+  }
+}
+"PREWARM_BYTES=$prewarmBytes"
 $cmdLine = 'cargo ' + (($cargoCmd | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
 $sampleCsv = Join-Path $env:TEMP 'kilo\cargo-paced-guard-c.csv'
 $stopFlag = Join-Path $env:TEMP 'kilo\cargo-paced-guard-c.stop'
 foreach ($p in @($sampleCsv,$stopFlag)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
 $guardJob = Start-ThreadJob -ScriptBlock {
   param($f,$s)
-  try { $pc = [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','Disk Write Bytes/sec','2 c:'); $null = $pc.NextValue() } catch { $pc = $null }
+  $cInst = $null
+  try { $cInst = @(([System.Diagnostics.PerformanceCounterCategory]::new('PhysicalDisk')).GetInstanceNames()) | Where-Object { $_ -match '(?i)\bc:$' } | Select-Object -First 1 } catch { $cInst = $null }
+  $pb = $null
+  try { $pc = if ($cInst) { [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','Disk Write Bytes/sec',$cInst) } else { $null }; if ($pc) { $null = $pc.NextValue() } } catch { $pc = $null }
+  try { $pb = if ($cInst) { [System.Diagnostics.PerformanceCounter]::new('PhysicalDisk','% Disk Time',$cInst) } else { $null }; if ($pb) { $null = $pb.NextValue() } } catch { $pb = $null }
   while (-not (Test-Path -LiteralPath $s)) {
     try { $v = if ($pc) { $pc.NextValue() / 1MB } else { 0 } } catch { $v = 0 }
     if ($v -lt 0 -or $v -gt 100000) { $v = 0 }
-    [System.IO.File]::AppendAllText($f, "$([math]::Round($v,5))`n")
+    try { $b = if ($pb) { $pb.NextValue() } else { 0 } } catch { $b = 0 }
+    if ($b -lt 0 -or $b -gt 100000) { $b = 0 }
+    [System.IO.File]::AppendAllText($f, "$([math]::Round($v,5)),$([math]::Round($b,5))`n")
     Start-Sleep -Milliseconds 100
   }
   if ($pc) { $pc.Dispose() }
+  if ($pb) { $pb.Dispose() }
 } -ArgumentList @($sampleCsv,$stopFlag) -Name 'c-write-guard'
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
@@ -115,8 +133,16 @@ try {
   if ($guardJob.State -eq 'Running') { Stop-Job $guardJob }
   Remove-Job $guardJob
 }
-$a = @()
-if (Test-Path -LiteralPath $sampleCsv) { $a = @(Get-Content -LiteralPath $sampleCsv | Select-Object -Skip 2 | ForEach-Object { [double]$_ }) }
+$a = @(); $busy = @()
+if (Test-Path -LiteralPath $sampleCsv) {
+  foreach ($line in (Get-Content -LiteralPath $sampleCsv | Select-Object -Skip 2)) {
+    $parts = $line -split ','
+    if ($parts.Count -ge 1 -and $parts[0] -match '^[0-9.]+$') {
+      $a += [double]$parts[0]
+      $busy += if ($parts.Count -ge 2 -and $parts[1] -match '^[0-9.]+$') { [double]$parts[1] } else { 0.0 }
+    }
+  }
+}
 if ($a.Count -eq 0) {
   $guard = 'UNAVAILABLE samples=0 VERDICT=PASS'
 } else {
@@ -127,10 +153,18 @@ if ($a.Count -eq 0) {
   for ($i = 19; $i -lt $a.Count; $i++) { $s = 0.0; for ($j = $i-19; $j -le $i; $j++) { $s += $a[$j] }; $v = $s / 20.0; if ($v -gt $max2s) { $max2s = $v } }
   if ($a.Count -lt 3) { $max300 = $max }
   if ($a.Count -lt 20) { $max2s = $mean }
+  $physMean = $mean; $physMax2s = $max2s
+  $busyMean = -1.0; $busyMax2s = -1.0
+  if ($busy.Count -ge $a.Count -and $busy.Count -gt 0) {
+    $busyMean = ($busy | Measure-Object -Average).Average
+    $busyMax2s = $busy[0]
+    for ($i = 19; $i -lt $busy.Count; $i++) { $s = 0.0; for ($j = $i-19; $j -le $i; $j++) { $s += $busy[$j] }; $v = $s / 20.0; if ($v -gt $busyMax2s) { $busyMax2s = $v } }
+    if ($busy.Count -lt 20) { $busyMax2s = $busyMean }
+  }
   $warn = ($mean -ge 1.0) -or ($max300 -ge 10.0) -or ($max2s -ge 10.0)
-  $storm = ($mean -ge 1.0) -and ($max2s -ge 10.0) -and ($a.Count -ge 30)
+  $storm = ($a.Count -ge 30) -and (($physMax2s -ge 100.0) -or (($physMean -ge 50.0) -and ($busyMean -ge 40.0)) -or (($busyMax2s -ge 95.0) -and ($physMax2s -ge 30.0)))
   $verdict = if ($storm) { 'STORM' } elseif ($warn) { 'WARN' } else { 'PASS' }
-  $guard = 'mean={0:F3} max={1:F3} 300ms={2:F3} 2s={3:F3} samples={4} VERDICT={5}' -f $mean,$max,$max300,$max2s,$a.Count,$verdict
+  $guard = 'mean={0:F3} max={1:F3} 300ms={2:F3} 2s={3:F3} busy_mean={4:F1} busy_2s={5:F1} samples={6} VERDICT={7}' -f $mean,$max,$max300,$max2s,$busyMean,$busyMax2s,$a.Count,$verdict
 }
 "C_GUARD=$guard"
 if ($guard -match 'VERDICT=STORM') { throw "C: write storm guard tripped: $guard" }

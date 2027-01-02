@@ -1752,6 +1752,7 @@ impl TierRing {
                 }
             };
             let Some(&(off, len, _, _, _)) = tier.entries.get(&key) else { continue };
+            if crate::expert_cache::pace_avail_low() { continue; }
             if len == 0 || len * 2 > (32 << 20) { continue; }
             let bytes = (len * 2) as usize;
             if self.budget > 0 && (bytes as u64) > self.budget { continue; }
@@ -2165,6 +2166,16 @@ pub fn prewarm_stats() -> (u64, u64) {
     (PREWARM_BYTES.load(Relaxed), PREWARM_SKIPPED.load(Relaxed))
 }
 
+fn read_exact_paced(f: &std::fs::File, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut r = f;
+    for chunk in buf.chunks_mut(1 << 20) {
+        crate::expert_cache::global_pace_consume(chunk.len() as u64);
+        r.read_exact(chunk)?;
+    }
+    Ok(())
+}
+
 impl PackedTier {
     fn open(path: &Path, m: &Model) -> Option<&'static PackedTier> {
         let Ok(mut file) = std::fs::File::open(path) else { return None };
@@ -2207,7 +2218,7 @@ impl PackedTier {
                 #[cfg(windows)]
                 {
                     if let Some(buf) = alloc_large_pages(len as usize) {
-                        match file.read_exact(buf) {
+                        match read_exact_paced(&file, buf) {
                             Ok(()) => {
                                 if ARENA_LARGE.load(std::sync::atomic::Ordering::Relaxed) {
                                     eprintln!("packed tier: {} MiB non-pageable large-page RAM arena", buf.len() >> 20);
@@ -2223,7 +2234,7 @@ impl PackedTier {
                                 eprintln!("packed tier: VirtualLock locked only {} MiB of {} MiB heap arena; using clean read-only mmap (no dirty pageable anon)", locked >> 20, v.len() >> 20);
                                 return None;
                             }
-                            match file.read_exact(&mut v) {
+                            match read_exact_paced(&file, &mut v) {
                                 Ok(()) => Some(&*Box::leak(v.into_boxed_slice())),
                                 Err(_) => None,
                             }
@@ -2232,7 +2243,7 @@ impl PackedTier {
                 }
                 #[cfg(not(windows))]
                 {
-                    alloc_heap_arena(len as usize).and_then(|mut v| match file.read_exact(&mut v) {
+                    alloc_heap_arena(len as usize).and_then(|mut v| match read_exact_paced(&file, &mut v) {
                         Ok(()) => Some(Box::leak(v.into_boxed_slice())),
                         Err(_) => None,
                     })
@@ -2335,6 +2346,7 @@ impl PackedTier {
                     if let Ok(mut f) = std::fs::File::open(path) {
                         let mut buf = vec![0u8; 1 << 20];
                         loop {
+                            crate::expert_cache::global_pace_consume(buf.len() as u64);
                             match f.read(&mut buf) {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
@@ -2503,6 +2515,7 @@ impl PackedTier {
         }
         TIER_CALLS.fetch_add(1, Relaxed);
         TIER_ROWS.fetch_add(1, Relaxed);
+        crate::expert_cache::global_pace_charge((cols * 2) as u64);
         if let Some(ent) = &self.ent {
             // PKT2: decode just this row's 256-element blocks (measured slower per token than raw reads;
             // the tier's win is file/page-cache footprint — see todolist Pass 15).
@@ -2606,6 +2619,7 @@ impl PackedTier {
     /// Slice-path row consumption (arena slice, PKT2 decode, or pread fallback):
     /// identical bytes to `row`, with the closure instead of a `Cow`.
     fn row_fallback<R>(&self, off: u64, seg_len: u64, r: usize, cols: usize, f: impl FnOnce(&[u16]) -> R) -> Option<R> {
+        crate::expert_cache::global_pace_charge((cols * 2) as u64);
         if let Some(ent) = &self.ent {
             let seg = ent.bytes.get(off as usize..(off + seg_len) as usize)?;
             return with_ent_row(seg, &ent.table, r * cols, cols, f);
@@ -2869,6 +2883,7 @@ impl PackedTier {
             TIER_PACE_US.fetch_add(debt.as_micros() as u64, Relaxed);
             std::thread::sleep(debt);
         }
+        crate::expert_cache::pace_avail_pause();
         TIER_LOADS.fetch_add(1, Relaxed);
         let staged: Option<std::sync::Arc<MatBuf>> = (|| {
             if (MATBUF_LIVE_BYTES.load(Relaxed).saturating_add(bytes as u64) > matbuf_live_limit()
@@ -2991,10 +3006,12 @@ impl TierHandle {
                 Some(f(arc.get(at..at.checked_add(cols)?)?))
             }
             TierKind::Slice(bits) => {
+                crate::expert_cache::global_pace_charge((cols * 2) as u64);
                 let at = r.checked_mul(cols)?;
                 Some(f(bits.get(at..at.checked_add(cols)?)?))
             }
             TierKind::Ent { off, seg_len } => {
+                crate::expert_cache::global_pace_charge((cols * 2) as u64);
                 let ent = self.tier.ent.as_ref()?;
                 let seg = ent.bytes.get(*off as usize..(*off + *seg_len) as usize)?;
                 with_ent_row(seg, &ent.table, r * cols, cols, f)
